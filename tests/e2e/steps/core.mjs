@@ -59,7 +59,10 @@ export function coreSteps(ctx) {
     },
 
     // ---- actions ----
-    async press(name, scope = page, options = {}) { await scope.getByRole('button', { name, ...options }).first().click(); },
+    // Toasts stay on screen for seconds, so a toast of an earlier save with the same text would satisfy a wait for this save before it finished.
+    // Clearing them before the click makes a toast seen after a press always the answer to that press.
+    async clearToasts() { await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach(toast => toast.remove())); },
+    async press(name, scope = page, options = {}) { await T.clearToasts(); await scope.getByRole('button', { name, ...options }).first().click(); },
     async tab(name) { await page.getByRole('tab', { name }).first().click(); },
     async fill(label, value, scope = page, exact = false) { await scope.getByLabel(label, { exact }).fill(value); },
     async fillAndLeave(label, value, scope = page) { const f = scope.getByLabel(label); await f.fill(value); await f.blur(); },
