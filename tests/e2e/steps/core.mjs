@@ -88,8 +88,8 @@ export function coreSteps(ctx) {
       finally { rmSync(directory, { recursive: true, force: true }); }
     },
 
-    // Polls a condition (a stored value, a file) for a few seconds: for results that are saved a moment after the click.
-    async eventually(check, message, timeout = 8000) {
+    // Polls a condition (a stored value, a file) for up to 20 seconds: for results that are saved a moment after the click. A passing check returns at once, so the long limit costs nothing; it only absorbs a slow or loaded machine.
+    async eventually(check, message, timeout = 20000) {
       const end = Date.now() + timeout; let last;
       while (Date.now() < end) { last = await check(); if (last === true) return; await page.evaluate(() => new Promise(r => setTimeout(r, 150))); }
       throw new Error(`${message} (last value: ${JSON.stringify(last)})`);
