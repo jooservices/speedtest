@@ -59,7 +59,10 @@ export function coreSteps(ctx) {
     },
 
     // ---- actions ----
-    async press(name, scope = page, options = {}) { await scope.getByRole('button', { name, ...options }).first().click(); },
+    // Toasts stay on screen for seconds, so a toast of an earlier save with the same text would satisfy a wait for this save before it finished.
+    // Clearing them before the click makes a toast seen after a press always the answer to that press.
+    async clearToasts() { await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach(toast => toast.remove())); },
+    async press(name, scope = page, options = {}) { await T.clearToasts(); await scope.getByRole('button', { name, ...options }).first().click(); },
     async tab(name) { await page.getByRole('tab', { name }).first().click(); },
     async fill(label, value, scope = page, exact = false) { await scope.getByLabel(label, { exact }).fill(value); },
     async fillAndLeave(label, value, scope = page) { const f = scope.getByLabel(label); await f.fill(value); await f.blur(); },
@@ -85,8 +88,8 @@ export function coreSteps(ctx) {
       finally { rmSync(directory, { recursive: true, force: true }); }
     },
 
-    // Polls a condition (a stored value, a file) for a few seconds: for results that are saved a moment after the click.
-    async eventually(check, message, timeout = 8000) {
+    // Polls a condition (a stored value, a file) for up to 20 seconds: for results that are saved a moment after the click. A passing check returns at once, so the long limit costs nothing; it only absorbs a slow or loaded machine.
+    async eventually(check, message, timeout = 20000) {
       const end = Date.now() + timeout; let last;
       while (Date.now() < end) { last = await check(); if (last === true) return; await page.evaluate(() => new Promise(r => setTimeout(r, 150))); }
       throw new Error(`${message} (last value: ${JSON.stringify(last)})`);

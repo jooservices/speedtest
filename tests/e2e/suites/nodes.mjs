@@ -265,8 +265,11 @@ export function nodesSuite(T, ctx) {
         assert.deepEqual(overflow.wide, [], `node server settings elements overflow at ${width}px (${theme})`);
         if (width >= 768) await assertPickerTableFits(libre, 'LibreSpeed');
         if (width <= 900) {
-          const menu = await page.locator('.menu-btn').boundingBox();
-          assert.ok(menu && menu.x >= 0 && menu.x + menu.width <= width, `mobile menu is outside the viewport at ${width}px (${theme}): ${JSON.stringify(menu)}`);
+          // The box is measured after a viewport change, so poll until the layout has settled instead of reading it once.
+          await T.eventually(async () => {
+            const menu = await page.locator('.menu-btn').boundingBox();
+            return Boolean(menu && menu.x >= 0 && menu.x + menu.width <= width);
+          }, `the mobile menu is inside the viewport at ${width}px (${theme})`);
         }
         if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/server-selection-${theme}-${width}.png`, fullPage: true });
       }
@@ -277,8 +280,10 @@ export function nodesSuite(T, ctx) {
 
   async function assertPickerTableFits(section, label) {
     const table = section.locator('.table-wrap').first();
-    const size = await table.evaluate(el => ({ client: el.clientWidth, scroll: el.scrollWidth }));
-    assert.ok(size.client > 0 && size.scroll <= size.client + 1, `${label} server table clips at desktop width: ${JSON.stringify(size)}`);
+    await T.eventually(async () => {
+      const size = await table.evaluate(el => ({ client: el.clientWidth, scroll: el.scrollWidth }));
+      return size.client > 0 && size.scroll <= size.client + 1;
+    }, `${label} server table fits at desktop width`);
   }
   return {
     async publishedUpdate() {

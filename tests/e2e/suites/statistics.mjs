@@ -108,7 +108,7 @@ export function statisticsSuite(T) {
       const summaryCard = page.locator('.card').filter({ hasText: 'Summary by node' });
       for (const percentile of ['P50', 'P95', 'P99']) await summaryCard.getByRole('columnheader', { name: new RegExp(percentile) }).waitFor();
       const row = summaryCard.getByRole('row').filter({ hasText: 'VM1' });
-      for (const value of [vm1.current.down.p50, vm1.current.down.p95, vm1.current.down.p99]) assert.ok((await row.innerText()).includes(value.toFixed(1)));
+      for (const value of [vm1.current.down.p50, vm1.current.down.p95, vm1.current.down.p99]) await T.eventually(async () => (await row.innerText()).includes(value.toFixed(1)), `the summary row shows ${value.toFixed(1)}`);
       const week = await T.api('/api/stats/summary?range=7d');
       const weekNode = week.body.data.find(x => x.nodeId === vm1.nodeId);
       const weekRow = page.locator('.card').filter({ hasText: 'Week over week' }).getByRole('row').filter({ hasText: 'VM1' });
