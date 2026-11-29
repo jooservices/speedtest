@@ -128,3 +128,47 @@ func TestValidID(t *testing.T) {
 		}
 	}
 }
+
+// TestValidHost pins the host rules that decide whether a typed host is safe to hand to SSH, one named case per rule.
+func TestValidHost(t *testing.T) {
+	tests := []struct {
+		name string
+		host string
+		want bool
+	}{
+		{"hostname with domain", "node.example.com", true},
+		{"single label", "localhost", true},
+		{"label with inner hyphen", "a-b.example.com", true},
+		{"digits only label", "123.example.com", true},
+		{"IPv4 address", "192.0.2.1", true},
+		{"IPv6 address", "2001:db8::1", true},
+		{"empty", "", false},
+		{"255 bytes", strings.Repeat("a.", 127) + "a", true},
+		{"256 bytes", strings.Repeat("a.", 127) + "aa", false},
+		{"label of 63 bytes", strings.Repeat("a", 63) + ".com", true},
+		{"label of 64 bytes", strings.Repeat("a", 64) + ".com", false},
+		{"space", "bad host", false},
+		{"tab", "bad\thost", false},
+		{"carriage return", "bad\rhost", false},
+		{"line feed", "bad\nhost", false},
+		{"slash", "host/path", false},
+		{"at sign", "user@host", false},
+		{"backslash", `bad\host`, false},
+		{"opening bracket", "[host", false},
+		{"closing bracket", "host]", false},
+		{"percent", "host%25", false},
+		{"label starting with hyphen", "-a.example.com", false},
+		{"label ending with hyphen", "a-.example.com", false},
+		{"empty label inside", "a..example.com", false},
+		{"trailing dot", "example.com.", false},
+		{"underscore", "a_b.example.com", false},
+		{"non ASCII letter", "é.example.com", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := validHost(tt.host); got != tt.want {
+				t.Fatalf("validHost(%q) = %v, want %v", tt.host, got, tt.want)
+			}
+		})
+	}
+}
