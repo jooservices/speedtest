@@ -28,7 +28,7 @@ class FinalProfileTests(unittest.TestCase):
 
     def test_AC1_ui_coverage_runs_the_browser_suite_exactly_once(self):
         self.assertEqual(stages()["ui-coverage"]["cmd"], "make ui-coverage")
-        plan = subprocess.run(["make", "-n", "ui-coverage"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        plan = subprocess.run(["make", "--no-print-directory", "-n", "ui-coverage"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
         commands = [line.strip() for line in plan.splitlines() if line.strip()]
         self.assertEqual(commands.count(BROWSER_SUITE), 1)
         self.assertEqual(commands[-1], COVERAGE_GATE)
