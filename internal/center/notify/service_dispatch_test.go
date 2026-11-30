@@ -1,10 +1,38 @@
 package notify
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAC4DirectTelegramTransportWithoutServiceConfig(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/botlegacy-token/sendMessage" {
+			t.Errorf("direct Bot API request: %s %s", r.Method, r.URL.Path)
+		}
+		var payload struct {
+			ChatID string `json:"chat_id"`
+			Text   string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		if payload.ChatID != "legacy-chat" || payload.Text != "alert" {
+			t.Errorf("direct Bot API payload: %+v", payload)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+	transport := &Transport{TelegramURL: server.URL, Client: server.Client()}
+	if err := transport.Send(context.Background(), "telegram", "legacy-chat", "legacy-token", "alert"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestServicePlainTextKeepsEscapedVariablesAndRemovesTemplateMarkup(t *testing.T) {
 	got := servicePlainText("⚠️ <b>Speed low</b>\nRouter &lt;east&gt; &amp; west")

@@ -16,7 +16,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/settings"
 )
 
-func TestAC4HTTPSenders(t *testing.T) {
+func TestHTTPSenders(t *testing.T) {
 	for _, channel := range []string{"telegram", "slack", "webhook"} {
 		t.Run(channel, func(t *testing.T) {
 			for _, result := range []struct {
