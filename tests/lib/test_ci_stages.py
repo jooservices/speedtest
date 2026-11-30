@@ -36,6 +36,11 @@ class CiStageTests(unittest.TestCase):
                    if stage["name"] in STATIC_AND_UNIT - RUN_THROUGH_ACTION and stage["cmd"] not in commands]
         self.assertEqual(missing, [])
 
+    def test_AC1_test_matrix_stage_runs_in_the_quick_round_with_its_full_command(self):
+        stage = next(stage for stage in json.loads(PROFILE.read_text(encoding="utf-8"))["stages"] if stage["name"] == "test-matrix")
+        self.assertEqual(stage.get("changedCmd"), "make test-matrix")
+        self.assertEqual(stage["changedCmd"], stage["cmd"])
+
     def test_lint_stage_runs_through_the_golangci_action(self):
         self.assertIn("golangci/golangci-lint-action", workflow_text())
 

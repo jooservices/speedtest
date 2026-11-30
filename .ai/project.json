@@ -182,6 +182,7 @@
       "group": "test",
       "order": 2,
       "cmd": "make test-matrix",
+      "changedCmd": "make test-matrix",
       "cwd": ".",
       "when": [
         "docs/openapi.yaml",
