@@ -80,7 +80,7 @@ Operations: 103. Without a test: 0.
 | getEvent | GET | `/api/alerts/events/{id}` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/httpx_test.go`<br>+3 more |
 | ackEvent | PUT | `/api/alerts/events/{id}/ack` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go` |
 | ackAllEvents | POST | `/api/alerts/acknowledgements` | `internal/center/server/owneralerts_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |
-| testNotification | POST | `/api/notifications/test/{channel}` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go` |
+| testNotification | POST | `/api/notifications/test/{channel}` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/e2e/suites/settings.mjs` |
 | listDeliveries | GET | `/api/notifications/deliveries` | `cmd/center/notifications_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownernotifications_integration_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>+3 more |
 | getDelivery | GET | `/api/notifications/deliveries/{id}` | `internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
 | listNotificationEvents | GET | `/api/notifications/events` | `internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |

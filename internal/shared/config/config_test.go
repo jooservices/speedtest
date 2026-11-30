@@ -10,6 +10,7 @@ import (
 
 var allEnvVars = []string{
 	"SPEEDTEST_SMTP_ADDR", "SPEEDTEST_SMTP_FROM", "SPEEDTEST_SMTP_USER", "SPEEDTEST_TELEGRAM_URL",
+	"SPEEDTEST_TELEGRAM_SERVICE_URL", "SPEEDTEST_TELEGRAM_SERVICE_KEY", "SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID",
 	"APP_ENV",
 	"SPEEDTEST_HTTP_ADDR",
 	"SPEEDTEST_UI_DIR",
@@ -36,6 +37,29 @@ func resetEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range allEnvVars {
 		t.Setenv(key, "")
+	}
+}
+
+func TestTelegramServiceConfiguration(t *testing.T) {
+	resetEnv(t)
+	t.Setenv("SPEEDTEST_TELEGRAM_SERVICE_URL", "http://127.0.0.1:8081")
+	if _, err := LoadCenter(); err == nil {
+		t.Fatal("partial service configuration must fail")
+	}
+	t.Setenv("SPEEDTEST_TELEGRAM_SERVICE_KEY", "producer-test-key")
+	t.Setenv("SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID", "10000000-0000-4000-8000-000000000001")
+	cfg, err := LoadCenter()
+	if err != nil || cfg.TelegramServiceURL != "http://127.0.0.1:8081" {
+		t.Fatalf("valid loopback service configuration: %v", err)
+	}
+	t.Setenv("SPEEDTEST_TELEGRAM_SERVICE_URL", "http://example.test")
+	if _, err := LoadCenter(); err == nil {
+		t.Fatal("non-loopback plaintext service URL must fail")
+	}
+	t.Setenv("SPEEDTEST_TELEGRAM_SERVICE_URL", "https://notifications.example.test")
+	t.Setenv("SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID", "bad")
+	if _, err := LoadCenter(); err == nil {
+		t.Fatal("invalid destination ID must fail")
 	}
 }
 

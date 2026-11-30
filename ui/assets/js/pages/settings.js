@@ -158,7 +158,7 @@
         testButton.disabled = true;
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
-          U.toast(delivery.status === 'sent' ? 'Test message delivered' : delivery.error || 'Test message failed', delivery.status === 'sent' ? null : 'error');
+          U.toast(delivery.status === 'sent' ? 'Test message delivered' : delivery.status === 'submitted' ? 'Test submitted to service. Check Delivery history for the final result.' : delivery.status === 'uncertain' ? 'Test outcome uncertain. Check Delivery history before retrying.' : delivery.status === 'pending' ? 'Test is still pending. Check Delivery history.' : delivery.error || 'Test message failed', delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
         }, fail).finally(function () { if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
@@ -329,6 +329,9 @@
     function sendTest(c) {
       flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
         if (delivery.status === 'sent') U.toast('Test message sent to ' + c.name);
+        else if (delivery.status === 'submitted') U.toast('Test submitted to service. Check Delivery history for the final result.', 'warn');
+        else if (delivery.status === 'uncertain') U.toast('Test outcome uncertain. Check Delivery history before retrying.', 'warn');
+        else if (delivery.status === 'pending') U.toast('Test is still pending. Check Delivery history.', 'warn');
         else U.toast('The test to ' + c.name + ' did not go through' + (delivery.error ? ': ' + delivery.error : '.'), 'error');
       }, function (error) {
         U.toast(error.status === 422 ? c.name + ' is not set up yet. Turn it on and fill in its details first.' : error.message, 'error');

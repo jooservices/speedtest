@@ -257,6 +257,41 @@ export function settingsSuite(T, ctx) {
       await T.press('Send a test', setting('Telegram'));
       await T.toast('Telegram is not set up yet').waitFor();
       T.expectRefusal(422);
+			const telegramBefore = (await T.api('/api/settings')).body.data.notify.telegram;
+			assert.equal(telegramBefore.on, false, 'Telegram starts disabled for this E2E scenario');
+			assert.equal(telegramBefore.configured, false, 'Telegram starts without a saved token');
+			let intercept, testID;
+			try {
+				await T.fillAndLeave('Chat ID for Telegram', '-1001234567890');
+				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.to === '-1001234567890', 'Telegram chat ID is saved');
+				await T.fillAndLeave('Bot token for Telegram', 'test-only-bot-token');
+				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.configured, 'Telegram test token is saved');
+				await page.getByLabel('Enable Telegram').check({ force: true });
+				await T.eventually(async () => {
+					const channel = (await T.api('/api/settings')).body.data.notify.telegram;
+					return channel.on && channel.configured && channel.to === '-1001234567890' ? true : channel;
+				}, 'Telegram test channel is enabled');
+				intercept = async route => {
+					const response = await route.fetch();
+					const body = await response.json();
+					assert.match(body.data.id, /^[0-9a-f-]{36}$/i);
+					testID = body.data.id;
+					T.db(`UPDATE notification_deliveries SET status='uncertain',error='shared notification delivery outcome uncertain' WHERE id='${body.data.id}'`);
+					await route.fulfill({ response });
+				};
+				await page.route('**/api/notifications/test/telegram', intercept);
+				await T.press('Send a test', setting('Telegram'));
+				await T.toast('Test outcome uncertain. Check Delivery history before retrying.').waitFor();
+				assert.equal(T.db(`SELECT status FROM notification_deliveries WHERE id='${testID}'`), 'uncertain', 'the real center stores the uncertain result');
+			} finally {
+				if (intercept) await page.unroute('**/api/notifications/test/telegram', intercept);
+				await page.getByLabel('Enable Telegram').uncheck({ force: true });
+				await T.eventually(async () => !(await T.api('/api/settings')).body.data.notify.telegram.on, 'Telegram test channel is disabled');
+				await T.fillAndLeave('Chat ID for Telegram', '');
+				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.to === '', 'Telegram test chat ID is cleared');
+				T.db("DELETE FROM settings WHERE key='notify.telegram.secret'");
+				await page.reload();
+			}
     },
 
     // Event catalog: edit, preview, deliver, and reset the exact event template.
@@ -776,6 +811,19 @@ export function settingsSuite(T, ctx) {
         assert.equal(await deliveryHistory.activeName(), 'Status', 'clamping to one page restores focus to an enabled filter');
         await page.unroute('**/api/notifications/deliveries**', clampHandler);
         clampHandler = null;
+			T.db(`INSERT INTO notification_deliveries(id,channel,status,service_route,service_may_have_posted,attempts,created_at,next_attempt_at,service_text,service_receipt_id,service_destination_id,service_binding_hash,error)
+			  VALUES ('d1260000-0000-4000-8000-000000000013','telegram','submitted',true,true,1,now()+interval '2 hours',now()+interval '2 hours','private message canary','20000000-0000-4000-8000-000000000013','10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),NULL),
+			         ('d1260000-0000-4000-8000-000000000014','telegram','uncertain',true,true,2,now()+interval '2 hours',now()+interval '2 hours','private message canary','20000000-0000-4000-8000-000000000014','10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'shared notification delivery outcome uncertain')`);
+			const submittedAPI = await T.api('/api/notifications/deliveries?status=submitted');
+			assert.equal(submittedAPI.status, 200, `submitted delivery API refused: ${submittedAPI.text}`);
+			assert.equal(submittedAPI.body.data.length, 1, 'submitted delivery is filterable in the real API');
+			await deliveryHistory.status('submitted');
+			await deliveryHistory.results().getByText('Submitted to service', { exact: true }).waitFor();
+			assert.equal(await deliveryHistory.rows().count(), 2, 'accepted receipt is shown as submitted, not sent');
+			await deliveryHistory.status('uncertain');
+			await deliveryHistory.results().getByText('Outcome uncertain', { exact: true }).waitFor();
+			assert.equal(await deliveryHistory.rows().count(), 2, 'uncertain outcome has a separate filter');
+			assert.ok(!(await page.content()).includes('private message canary'), 'service payload remains absent from the delivery UI');
       } finally {
         if (loadingGate) await loadingGate.remove();
         if (removeFailure) await removeFailure();

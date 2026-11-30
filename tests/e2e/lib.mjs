@@ -1,5 +1,6 @@
 // End-to-end harness: a real command center on a throw-away worktree database, real agents driven by a fake speed test.
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer as createHTTPServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -8,6 +9,7 @@ import { resolve, join } from 'node:path';
 export const root = resolve(new URL('../..', import.meta.url).pathname);
 const out = join(root, '.tmp', 'e2e');
 const processes = [];
+const fakeServers = [];
 
 export function parseEnv(file) {
   const values = {};
@@ -64,6 +66,14 @@ export async function startStack({ seed = true } = {}) {
   run('go', ['build', '-o', join(out, 'bin', 'fake-speedtest'), './internal/agent/testdata/fake-speedtest']);
   sql(db, 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   const port = await e2ePort();
+  // All Telegram traffic stays inside the E2E harness, even if a worker races a test fixture update.
+  const fakeTelegram = createHTTPServer((req, res) => {
+    if (req.method !== 'POST' || !/^\/bot[^/]+\/sendMessage$/.test(req.url || '')) { res.writeHead(404).end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+  });
+  await new Promise(resolve => fakeTelegram.listen(0, '127.0.0.1', resolve));
+  fakeServers.push(fakeTelegram);
+  const telegramURL = `http://127.0.0.1:${fakeTelegram.address().port}`;
   const releaseDir = join(out, 'release');
   mkdirSync(releaseDir, { recursive: true });
   const artifact = 'speedtest-agent-linux-amd64';
@@ -73,7 +83,7 @@ export async function startStack({ seed = true } = {}) {
   const centerEnv = { ...env, ...process.env, APP_ENV: 'local', APP_KEY: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=', SPEEDTEST_HTTP_ADDR: `127.0.0.1:${port}`, // gitleaks:allow (fixed test-only key)
     SPEEDTEST_PUBLIC_URL: `http://127.0.0.1:${port}`, SPEEDTEST_RELEASE_DIR: releaseDir, SPEEDTEST_ADMIN_EMAIL: '', SPEEDTEST_LOGIN_MAX_ATTEMPTS: '100', SPEEDTEST_GEO_DBIP_AUTO_UPDATE: 'false',
     // /api/notifications/* shares the agent request limit (default 120 a minute, burst 40); scenarios call it faster than a person and got 429 (JOOST-146).
-    SPEEDTEST_AGENT_REQUESTS_PER_MINUTE: '600' };
+    SPEEDTEST_AGENT_REQUESTS_PER_MINUTE: '600', SPEEDTEST_TELEGRAM_URL: telegramURL };
   run('go', ['run', './internal/center/db/cmd/migrate', 'up'], { env: centerEnv });
   run(join(out, 'bin', 'center'), ['seed-admin'], { env: centerEnv });
   if (seed) sqlFile(db, join(root, 'tests', 'e2e', 'seed.sql'));
@@ -185,5 +195,6 @@ export async function sendAgentHeartbeat(stack, { name }) {
 
 export function stopAll() {
   for (const p of processes.splice(0)) { try { p.kill('SIGTERM'); } catch { /* already gone */ } }
+  for (const server of fakeServers.splice(0)) server.close();
 }
 process.on('exit', stopAll);

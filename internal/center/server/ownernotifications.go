@@ -213,11 +213,11 @@ func deliveryFilter(w http.ResponseWriter, r *http.Request, query url.Values) (n
 		invalid(w, r, "event must be an alert event ID.")
 		return filter, false
 	}
-	if filter.Status, present, ok = notificationFilterValue(w, r, query, "status", "status must be pending, sent or failed."); !ok {
+	if filter.Status, present, ok = notificationFilterValue(w, r, query, "status", "status must be pending, submitted, sent, failed or uncertain."); !ok {
 		return filter, false
 	}
 	if present && !notify.ValidDeliveryStatus(filter.Status) {
-		invalid(w, r, "status must be pending, sent or failed.")
+		invalid(w, r, "status must be pending, submitted, sent, failed or uncertain.")
 		return filter, false
 	}
 	if filter.Channel, present, ok = notificationFilterValue(w, r, query, "channel", "channel must be email, telegram, slack or webhook."); !ok {

@@ -7,7 +7,7 @@ On dev-workspaces this puts Playwright on vm-tools. Check the worktree database 
 Direct `make e2e` and `make ui-coverage` invoke the harness without that routing layer and can launch Chromium locally.
 
 `make e2e` (`node tests/e2e/main.mjs`) runs real browser scenarios against a **real command center**, **real agents** and a seeded
-PostgreSQL database. Nothing in the data path is faked except the speed test itself (`internal/agent/testdata/fake-speedtest`).
+PostgreSQL database. The speed test (`internal/agent/testdata/fake-speedtest`) and external Telegram Bot API are replaced by local test servers; the center, worker, database and UI are real.
 
 ## What it needs
 

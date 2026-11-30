@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // validSSLModes lists the PostgreSQL sslmode values accepted by
@@ -35,6 +37,8 @@ type CenterConfig struct {
 	SMTPFrom    string
 	SMTPUser    string
 	TelegramURL string
+	// TelegramService routes alert deliveries through the shared notification API when complete.
+	TelegramServiceURL, TelegramServiceKey, TelegramServiceDestination string
 	// AppEnv controls environment-gated operations such as default seeding.
 	AppEnv string
 	// UIDir optionally selects a development directory instead of embedded assets.
@@ -145,13 +149,23 @@ func LoadCenter() (CenterConfig, error) {
 		PublicURL:                 strings.TrimSpace(getString("SPEEDTEST_PUBLIC_URL", "")),
 		ReleaseDir:                strings.TrimSpace(getString("SPEEDTEST_RELEASE_DIR", "")),
 	}
+	loadTelegramServiceEnv(&cfg)
 	if err := cfg.validate(); err != nil {
 		return CenterConfig{}, err
 	}
 	return cfg, nil
 }
 
+func loadTelegramServiceEnv(cfg *CenterConfig) {
+	cfg.TelegramServiceURL = strings.TrimSpace(os.Getenv("SPEEDTEST_TELEGRAM_SERVICE_URL"))
+	cfg.TelegramServiceKey = strings.TrimSpace(os.Getenv("SPEEDTEST_TELEGRAM_SERVICE_KEY"))
+	cfg.TelegramServiceDestination = strings.TrimSpace(os.Getenv("SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID"))
+}
+
 func (c CenterConfig) validate() error {
+	if err := c.validateTelegramService(); err != nil {
+		return err
+	}
 	if (c.PublicURL == "") != (c.ReleaseDir == "") {
 		return errors.New("SPEEDTEST_PUBLIC_URL and SPEEDTEST_RELEASE_DIR must be set together")
 	}
@@ -189,6 +203,53 @@ func (c CenterConfig) validate() error {
 		return err
 	}
 	return nil
+}
+
+func (c CenterConfig) validateTelegramService() error {
+	serviceFields := 0
+	for _, value := range []string{c.TelegramServiceURL, c.TelegramServiceKey, c.TelegramServiceDestination} {
+		if value != "" {
+			serviceFields++
+		}
+	}
+	if serviceFields != 0 && serviceFields != 3 {
+		return errors.New("SPEEDTEST_TELEGRAM_SERVICE_URL, SPEEDTEST_TELEGRAM_SERVICE_KEY and SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID must be set together")
+	}
+	if serviceFields == 3 {
+		if !validTelegramServiceURL(c.TelegramServiceURL) {
+			return errors.New("SPEEDTEST_TELEGRAM_SERVICE_URL must be an HTTPS origin or loopback HTTP origin")
+		}
+		if _, err := uuid.Parse(c.TelegramServiceDestination); err != nil {
+			return errors.New("SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID must be a UUID")
+		}
+	}
+	return nil
+}
+
+func validTelegramServiceURL(raw string) bool {
+	endpoint, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if !cleanTelegramServiceOrigin(endpoint) {
+		return false
+	}
+	if endpoint.Scheme == "https" {
+		return true
+	}
+	if endpoint.Scheme != "http" {
+		return false
+	}
+	switch endpoint.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanTelegramServiceOrigin(endpoint *url.URL) bool {
+	return endpoint.Host != "" && endpoint.User == nil && (endpoint.Path == "" || endpoint.Path == "/") && endpoint.RawQuery == "" && endpoint.Fragment == ""
 }
 
 func validateCIDRList(raw string) error {

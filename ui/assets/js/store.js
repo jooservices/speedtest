@@ -698,8 +698,8 @@
           (function poll() {
             API.request(path).then(function (reply) {
               var d = reply.data;
-              if (d.status === 'sent' || d.status === 'failed') { resolve(d); return; }
-              if (Date.now() - started > 30000) { resolve({ status: 'failed', error: 'no answer from the center in time' }); return; }
+              if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') { resolve(d); return; }
+              if (Date.now() - started > 30000) { resolve(d.status === 'submitted' ? { status: 'submitted', error: 'Shared service is still processing. Check Delivery history.' } : d.status === 'pending' ? { status: 'pending', error: 'Delivery is still pending. Check Delivery history.' } : { status: 'failed', error: 'no answer from the center in time' }); return; }
               setTimeout(poll, 1000);
             }, reject);
           })();
@@ -715,8 +715,8 @@
           (function poll() {
             API.request(deliveryPath).then(function (reply) {
               var delivery = reply.data;
-              if (delivery.status === 'sent' || delivery.status === 'failed') { resolve(delivery); return; }
-              if (Date.now() - started > 30000) { resolve({ status: 'failed', error: 'no answer from the center in time' }); return; }
+              if (delivery.status === 'sent' || delivery.status === 'failed' || delivery.status === 'uncertain') { resolve(delivery); return; }
+              if (Date.now() - started > 30000) { resolve(delivery.status === 'submitted' ? { status: 'submitted', error: 'Shared service is still processing. Check Delivery history.' } : delivery.status === 'pending' ? { status: 'pending', error: 'Delivery is still pending. Check Delivery history.' } : { status: 'failed', error: 'no answer from the center in time' }); return; }
               setTimeout(poll, 1000);
             }, reject);
           })();

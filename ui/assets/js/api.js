@@ -115,7 +115,7 @@
       }
       var query = new URLSearchParams({ page: String(page), size: String(size) });
       if (filters.status) {
-        if (!['pending', 'sent', 'failed'].includes(filters.status)) throw problem(0, 'Invalid delivery history status filter.');
+		if (!['pending', 'submitted', 'sent', 'failed', 'uncertain'].includes(filters.status)) throw problem(0, 'Invalid delivery history status filter.');
         query.set('status', filters.status);
       }
       if (filters.channel) {
