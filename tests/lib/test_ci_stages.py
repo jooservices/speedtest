@@ -8,7 +8,7 @@ PROFILE = ROOT / ".ai" / "project.json"
 WORKFLOWS = ROOT / ".github" / "workflows"
 # The static and unit stages of the project profile that pull requests must run.
 STATIC_AND_UNIT = {"vet", "lint", "typecheck", "ui-syntax", "shell", "secrets",
-                   "unit-go", "unit-ui", "python", "scripts", "test-matrix"}
+                   "unit-go", "unit-ui", "python", "scripts", "test-matrix", "e2e-scenarios"}
 # lint runs through golangci/golangci-lint-action, which is the CI form of `golangci-lint run`.
 RUN_THROUGH_ACTION = {"lint"}
 
@@ -40,6 +40,18 @@ class CiStageTests(unittest.TestCase):
         stage = next(stage for stage in json.loads(PROFILE.read_text(encoding="utf-8"))["stages"] if stage["name"] == "test-matrix")
         self.assertEqual(stage.get("changedCmd"), "make test-matrix")
         self.assertEqual(stage["changedCmd"], stage["cmd"])
+
+    def test_AC1_lint_stage_runs_make_lint_with_the_new_code_complexity_gate(self):
+        stage = next(stage for stage in json.loads(PROFILE.read_text(encoding="utf-8"))["stages"] if stage["name"] == "lint")
+        self.assertEqual(stage["cmd"], "make lint")
+        self.assertEqual(stage["changedCmd"], "make lint")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("$(MAKE) lint-new-code", makefile.split("\nlint:", 1)[1].split("\n\n", 1)[0])
+
+    def test_AC2_a_stage_runs_the_e2e_scenario_list_as_ci_does(self):
+        stage = next(stage for stage in json.loads(PROFILE.read_text(encoding="utf-8"))["stages"] if stage["name"] == "e2e-scenarios")
+        self.assertEqual(stage["cmd"], "node scripts/e2e-scenarios.mjs")
+        self.assertIn("node scripts/e2e-scenarios.mjs", workflow_commands(workflow_text()))
 
     def test_lint_stage_runs_through_the_golangci_action(self):
         self.assertIn("golangci/golangci-lint-action", workflow_text())
