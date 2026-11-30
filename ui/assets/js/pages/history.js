@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
+  var tr = ST.i18n.t;
   var q = { nodes: null, allNodes: true, status: 'all', ispId: '', text: '', minDown: '', maxDown: '', range: null, sort: 'ts', dir: 'desc', page: 1, size: 25 };
 
   ST.pages.history = function (root) {
@@ -43,32 +44,32 @@
       var rows = filtered(), pages = Math.max(1, Math.ceil(rows.length / q.size));
       if (q.page > pages) q.page = pages;
       var slice = rows.slice((q.page - 1) * q.size, q.page * q.size);
-      countHost.textContent = F.num(rows.length) + ' results';
+      countHost.textContent = tr('{count} results', { count: F.num(rows.length) });
       U.clear(listHost);
       listHost.appendChild(U.table({
         columns: [
-          { key: 'ts', label: 'Time', sort: true, render: function (r) { return F.date(r.ts); } },
-          { key: 'node', label: 'Node', sort: true, render: function (r) { var n = ST.node(r.nodeId); return h('span', { class: 'row' }, U.dot(ST.nodeColor(n)), n.name); } },
-          { key: 'down', label: 'Download', sort: true, num: true, render: function (r) { return F.speed(r.down); } },
-          { key: 'up', label: 'Upload', sort: true, num: true, render: function (r) { return F.speed(r.up); } },
-          { key: 'bytesTotal', label: 'Data used', sort: false, render: function (r) { return F.bytes(r.bytesDown) + ' down · ' + F.bytes(r.bytesUp) + ' up · ' + F.bytes(F.bytesTotal(r.bytesDown, r.bytesUp)) + ' total'; } },
-          { key: 'ping', label: 'Ping', sort: true, num: true, render: function (r) { return F.ms(r.ping); } },
-          { key: 'jitter', label: 'Jitter', sort: true, num: true, render: function (r) { return F.ms(r.jitter); } },
-          { key: 'loss', label: 'Loss', sort: true, num: true, render: function (r) { return r.loss == null ? '—' : F.num(r.loss, 1) + '%'; } },
-          { key: 'server', label: 'Server', sort: true, render: function (r) {
+          { key: 'ts', label: tr('Time'), sort: true, render: function (r) { return F.date(r.ts); } },
+          { key: 'node', label: tr('Node'), sort: true, render: function (r) { var n = ST.node(r.nodeId); return h('span', { class: 'row' }, U.dot(ST.nodeColor(n)), n.name); } },
+          { key: 'down', label: tr('Download'), sort: true, num: true, render: function (r) { return F.speed(r.down); } },
+          { key: 'up', label: tr('Upload'), sort: true, num: true, render: function (r) { return F.speed(r.up); } },
+          { key: 'bytesTotal', label: tr('Data used'), sort: false, render: function (r) { return tr('{down} down · {up} up · {total} total', { down: F.bytes(r.bytesDown), up: F.bytes(r.bytesUp), total: F.bytes(F.bytesTotal(r.bytesDown, r.bytesUp)) }); } },
+          { key: 'ping', label: tr('Ping'), sort: true, num: true, render: function (r) { return F.ms(r.ping); } },
+          { key: 'jitter', label: tr('Jitter'), sort: true, num: true, render: function (r) { return F.ms(r.jitter); } },
+          { key: 'loss', label: tr('Loss'), sort: true, num: true, render: function (r) { return r.loss == null ? '—' : F.num(r.loss, 1) + '%'; } },
+          { key: 'server', label: tr('Server'), sort: true, render: function (r) {
             if (r.serverId == null && !r.server) return '—';
             var s = r.server || ST.server(r.serverId), used = r.serverId == null && r.server ? r.server.id : r.serverId;
             var differs = r.pinnedServerId != null && used != null && Number(r.pinnedServerId) !== Number(used);
-            return h('span', { class: 'row wrap' }, s.name + (s.city ? ', ' + s.city : ''), differs ? U.chip('Different from pinned', 'warn', 'alert') : null);
+            return h('span', { class: 'row wrap' }, s.name + (s.city ? ', ' + s.city : ''), differs ? U.chip(tr('Different from pinned'), 'warn', 'alert') : null);
           } },
-          { key: 'ip', label: 'Public IP', sort: true, render: function (r) { return h('span', { class: 'mono' }, r.ip); } },
-          { key: 'status', label: 'Status', sort: true, render: U.resultStatus }],
+          { key: 'ip', label: tr('Public IP'), sort: true, render: function (r) { return h('span', { class: 'mono' }, r.ip); } },
+          { key: 'status', label: tr('Status'), sort: true, render: U.resultStatus }],
         rows: slice, sortKey: q.sort, sortDir: q.dir, onSort: function (k) { if (q.sort === k) q.dir = q.dir === 'asc' ? 'desc' : 'asc'; else { q.sort = k; q.dir = k === 'ts' ? 'desc' : 'asc'; } draw(); },
         onRow: function (r) { ST.openResult(r); }, rowAction: {
-          column: 'ts', label: function (r) { var n = ST.node(r.nodeId); return 'Open result details for ' + (n ? n.name : 'unknown node') + ' at ' + F.date(r.ts); },
+          column: 'ts', label: function (r) { var n = ST.node(r.nodeId); return n ? tr('Open result details for {name} at {time}', { name: n.name, time: F.date(r.ts) }) : tr('Open result details for unknown node at {time}', { time: F.date(r.ts) }); },
           onClick: function (r) { ST.openResult(r); }
         },
-        empty: U.empty('No results match', 'Try a wider time range or clear some filters.', U.btn('Clear filters', { onClick: function () {
+        empty: U.empty(tr('No results match'), tr('Try a wider time range or clear some filters.'), U.btn(tr('Clear filters'), { onClick: function () {
           q.allNodes = true; q.nodes = nodes.map(function (n) { return n.id; }); q.status = 'all'; q.ispId = ''; q.text = ''; q.minDown = ''; q.maxDown = ''; q.page = 1;
           if (statusSelect) statusSelect.value = 'all';
           if (ispSelect) ispSelect.value = '';
@@ -80,22 +81,22 @@
         } }))
       }));
       var pageSize = U.select([10, 25, 50, 100], q.size, function (v) { q.size = +v; q.page = 1; draw(); }, 'auto');
-      pageSize.setAttribute('aria-label', 'Rows per page');
+      pageSize.setAttribute('aria-label', tr('Rows per page'));
       var pager = h('div', { class: 'pager' },
-        h('span', { class: 'row' }, 'Rows per page', pageSize),
-        h('span', { class: 'muted tabnum' }, rows.length ? F.count((q.page - 1) * q.size + 1) + '–' + F.count(Math.min(rows.length, q.page * q.size)) + ' of ' + F.num(rows.length) : '0 of 0'),
+        h('span', { class: 'row' }, tr('Rows per page'), pageSize),
+        h('span', { class: 'muted tabnum' }, rows.length ? tr('{start}–{end} of {total}', { start: F.count((q.page - 1) * q.size + 1), end: F.count(Math.min(rows.length, q.page * q.size)), total: F.num(rows.length) }) : tr('0 of 0')),
         h('span', { class: 'row' },
-          U.btn('', { icon: 'chevron', size: 'sm', title: 'Previous page', disabled: q.page <= 1, onClick: function () { q.page--; draw(); } }),
-          h('span', { class: 'tabnum' }, 'Page ' + F.count(q.page) + ' of ' + F.count(pages)),
-          U.btn('', { icon: 'chevron', size: 'sm', title: 'Next page', disabled: q.page >= pages, onClick: function () { q.page++; draw(); } })));
+          U.btn('', { icon: 'chevron', size: 'sm', title: tr('Previous page'), disabled: q.page <= 1, onClick: function () { q.page--; draw(); } }),
+          h('span', { class: 'tabnum' }, tr('Page {page} of {pages}', { page: F.count(q.page), pages: F.count(pages) })),
+          U.btn('', { icon: 'chevron', size: 'sm', title: tr('Next page'), disabled: q.page >= pages, onClick: function () { q.page++; draw(); } })));
       pager.querySelectorAll('button')[0].firstChild.style.transform = 'rotate(180deg)';
       listHost.appendChild(pager);
     }
 
     root.appendChild(ST.engineSelector());
-    root.appendChild(U.pageHead('Results', 'Every speed test, newest first. Click a row for all the details.', [
-      U.btn('Export CSV', { icon: 'download', onClick: function () { var rows = filtered(); U.download('speedtest-results-' + new Date().toISOString().slice(0, 10) + '.csv', ST.csv(rows), 'text/csv'); U.toast('Exported ' + rows.length + ' results'); } }),
-      U.btn('Run tests', { icon: 'play', variant: 'primary', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } })]));
+    root.appendChild(U.pageHead(tr('Results'), tr('Every speed test, newest first. Click a row for all the details.'), [
+      U.btn(tr('Export CSV'), { icon: 'download', onClick: function () { var rows = filtered(); U.download('speedtest-results-' + new Date().toISOString().slice(0, 10) + '.csv', ST.csv(rows), 'text/csv'); U.toast(tr('Exported {count} results', { count: rows.length })); } }),
+      U.btn(tr('Run tests'), { icon: 'play', variant: 'primary', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } })]));
 
     /* filter bar */
     var nodeBox = h('div', { class: 'legend' });
@@ -111,16 +112,16 @@
       h('div', { class: 'row wrap between' },
         h('div', { class: 'row wrap' },
           U.rangeSelect(rangeKey, function (v) { q.range = v; q.page = 1; draw(); }),
-          (statusSelect = U.select([{ value: 'all', label: 'Any status' }, { value: 'ok', label: 'OK' }, { value: 'degraded', label: 'Degraded' }, { value: 'failed', label: 'Failed' }], q.status, function (v) { q.status = v; q.page = 1; draw(); }, 'auto')),
-          h('div', { style: 'min-width:190px' }, U.field('ISP', (ispSelect = U.select([{ value: '', label: 'Any ISP' }].concat(ST.ispOptions()), q.ispId, function (v) {
+          (statusSelect = U.select([{ value: 'all', label: tr('Any status') }, { value: 'ok', label: tr('OK') }, { value: 'degraded', label: tr('Degraded') }, { value: 'failed', label: tr('Failed') }], q.status, function (v) { q.status = v; q.page = 1; draw(); }, 'auto')),
+          h('div', { style: 'min-width:190px' }, U.field(tr('ISP'), (ispSelect = U.select([{ value: '', label: tr('Any ISP') }].concat(ST.ispOptions()), q.ispId, function (v) {
             q.ispId = v; q.page = 1; draw();
           }, 'auto')))),
-          h('div', { style: 'width:190px' }, U.suffix((minDownInput = U.input(q.minDown, function (v) { q.minDown = v; q.page = 1; draw(); }, { type: 'number', min: 0, placeholder: 'Min download', 'aria-label': 'Minimum download' })), 'Mbps')),
-          h('div', { style: 'width:190px' }, U.suffix((maxDownInput = U.input(q.maxDown, function (v) { q.maxDown = v; q.page = 1; draw(); }, { type: 'number', min: 0, placeholder: 'Max download', 'aria-label': 'Maximum download' })), 'Mbps')),
-          h('div', { style: 'width:280px;position:relative' }, (searchInput = U.input(q.text, function (v) { q.text = v; q.page = 1; draw(); }, { type: 'search', placeholder: 'Search IP, server, city, error', 'aria-label': 'Search results' })))),
+          h('div', { style: 'width:190px' }, U.suffix((minDownInput = U.input(q.minDown, function (v) { q.minDown = v; q.page = 1; draw(); }, { type: 'number', min: 0, placeholder: tr('Min download'), 'aria-label': tr('Minimum download') })), 'Mbps')),
+          h('div', { style: 'width:190px' }, U.suffix((maxDownInput = U.input(q.maxDown, function (v) { q.maxDown = v; q.page = 1; draw(); }, { type: 'number', min: 0, placeholder: tr('Max download'), 'aria-label': tr('Maximum download') })), 'Mbps')),
+          h('div', { style: 'width:280px;position:relative' }, (searchInput = U.input(q.text, function (v) { q.text = v; q.page = 1; draw(); }, { type: 'search', placeholder: tr('Search IP, server, city, error'), 'aria-label': tr('Search results') })))),
         countHost),
       nodeBox);
-    statusSelect.setAttribute('aria-label', 'Result status');
+    statusSelect.setAttribute('aria-label', tr('Result status'));
     root.appendChild(filters);
     root.appendChild(h('div', { class: 'card' }, listHost));
     draw();
