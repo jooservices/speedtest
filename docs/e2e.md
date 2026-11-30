@@ -64,6 +64,13 @@ The test process, center and agents run natively in this worktree. When using th
 local port to vm-tools and provide the remote Playwright server through `PW_TEST_CONNECT_WS_ENDPOINT`; the vm-tools browser
 reaches the center through the reverse tunnel at `E2E_BROWSER_ORIGIN`.
 
+## Scenario boundary
+
+`tests/e2e/runner.mjs` runs the scenarios on one shared page. Before every scenario it resets the viewport to the default 1440x900 and removes open dialogs;
+after every scenario, passed or failed, it restores the viewport again. A failure is recorded once, with its screenshot taken before the restoration; a
+restoration error is a separate `CLEANUP` record and fails the run. When the viewport cannot be reset, the run stops with an `INFRASTRUCTURE` failure and lists
+the remaining scenarios as `UNEXECUTED`. `tests/e2e/runner.test.mjs` pins this, including a real-browser case.
+
 ## Coverage of the UI code
 
 `make ui-coverage` runs the E2E suite, the demo/API smoke run, the wizard test and the Node unit tests, each recording V8 line coverage of

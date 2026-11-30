@@ -21,6 +21,7 @@ import { qualitySuite } from './suites/quality.mjs';
 import { scenarios as buildScenarios } from './scenarios/index.mjs';
 import { recordContract } from './contract.mjs';
 import { trackCoverage } from '../lib/v8cov.mjs';
+import { DEFAULT_VIEWPORT, runScenarios } from './runner.mjs';
 
 const shots = join(root, '.tmp', 'e2e', 'shots');
 mkdirSync(shots, { recursive: true });
@@ -28,7 +29,7 @@ const axeSource = readFileSync(join(root, 'node_modules', 'axe-core', 'axe.min.j
 const stack = await startStack();
 const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
   : await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
-const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
+const context = await browser.newContext({ viewport: DEFAULT_VIEWPORT, acceptDownloads: true });
 const page = await context.newPage();
 await page.route('**/__e2e_axe.js', route => route.fulfill({ status: 200, contentType: 'text/javascript', headers: { 'cache-control': 'public, max-age=3600' }, body: axeSource }));
 const coverage = await trackCoverage(page);
@@ -54,29 +55,12 @@ const S = { engines: enginesSuite(T, ctx), auth: authSuite(T, ctx), dashboard: d
   network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), quality: qualitySuite(T, ctx) };
 const scenarios = buildScenarios({ T, S });
 if (process.env.E2E_TRACE) page.on('response', r => {  if (r.url().includes('/api/') && r.request().method() !== 'GET') console.log('  ', r.request().method(), r.url().replace(stack.browserOrigin, ''), r.status(), process.env.E2E_BODY ? (r.request().postData() || '') : ''); });
-let failed = 0;
 const only = process.env.E2E_ONLY;
 // E2E_ONLY filters by scenario id, area or words of the title (comma separated); sign-in always runs first.
 const wanted = only ? only.split(',').map(x => x.trim().toLowerCase()) : null;
-const results = [];
-for (const sc of scenarios) {
-  if (wanted && sc.id !== 'SC-AUTH-01' && !wanted.some(w => sc.id.toLowerCase() === w || sc.area === w || sc.title.toLowerCase().includes(w))) continue;
-  problems.length = 0;
-  // A failed scenario can leave a dialog open; start every scenario from a clean page.
-  await page.evaluate(() => document.querySelectorAll('.overlay, .drawer-wrap').forEach(e => e.remove())).catch(() => {});
-  const started = Date.now();
-  try {
-    await sc.run();
-    if (problems.length) throw new Error('console problems: ' + problems.join(' | '));
-    console.log(`PASS ${sc.id} ${sc.title} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
-    results.push({ ...sc, ok: true });
-  } catch (error) {
-    failed++;
-    await page.screenshot({ path: join(shots, `FAIL-${sc.id}.png`) }).catch(() => {});
-    console.log(`FAIL ${sc.id} ${sc.title}: ${error.message}`);
-    results.push({ ...sc, ok: false });
-  }
-}
+const selected = sc => !wanted || sc.id === 'SC-AUTH-01' || wanted.some(w => sc.id.toLowerCase() === w || sc.area === w || sc.title.toLowerCase().includes(w));
+const { results, failed: scenarioFailures } = await runScenarios({ scenarios, page, problems, shotsDir: shots, selected });
+let failed = scenarioFailures;
 console.log(`scenarios: ${results.filter(r => r.ok).length}/${results.length} passed`);
 await coverage.finish('e2e');
 const contractResult = contractRecorder.check();
