@@ -229,8 +229,8 @@ func TestVersionedResponseRejectsEmptyAliasHeaders_AC3(t *testing.T) {
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = w.Write([]byte(`{"type":"/problems/validation"}`))
 			})
-			case_ := errorParityCase{area: "test", method: http.MethodGet, path: "/api/test", wantStatus: http.StatusUnprocessableEntity}
-			if err := checkErrorOperationParity(handler, case_); err == nil || !strings.Contains(err.Error(), "carries alias headers") {
+			case_ := parityCase{area: "test", method: http.MethodGet, path: "/api/test", wantStatus: http.StatusUnprocessableEntity}
+			if err := checkResponseParity(handler, case_); err == nil || !strings.Contains(err.Error(), "carries alias headers") {
 				t.Fatalf("parity check did not reject the empty versioned %s header: %v", name, err)
 			}
 		})
@@ -285,6 +285,7 @@ func TestEveryOperationServedUnderAPIv1(t *testing.T) {
 		})
 	}
 	checkErrorParityPerArea(t)
+	checkSuccessParityPerArea(t)
 }
 
 // tagRoutes names the route that serves each OpenAPI resource area (its tag), as routes.go registers the areas.
@@ -536,7 +537,7 @@ func TestParityNamesBrokenAlertsEventRoute(t *testing.T) {
 	})
 }
 
-type errorParityCase struct {
+type parityCase struct {
 	area, method, path, body string
 	prepare                  func(*http.Request)
 	wantStatus               int
@@ -546,8 +547,7 @@ func checkErrorParityPerArea(t *testing.T) {
 	t.Helper()
 	authHandler := NewHandler(Options{Auth: anonymousNodeTestAuth{}})
 	handler := newNodeHandler(configuredOptions())
-	areasByOperation, areas := specOperationAreas(t)
-	cases := []errorParityCase{
+	cases := []parityCase{
 		{area: "Auth", method: http.MethodPost, path: "/api/auth/login", body: `{"email":"bad address","password":"valid password"}`, prepare: ownerWriteWith(nil), wantStatus: http.StatusUnprocessableEntity},
 		{area: "Access tokens", method: http.MethodGet, path: "/api/access-tokens?page=0", prepare: ownerRead, wantStatus: http.StatusUnprocessableEntity},
 		{area: "Agent", method: http.MethodPost, path: "/api/agent/heartbeat", body: `{}`, prepare: func(r *http.Request) { r.Header.Set("Authorization", "Bearer good") }, wantStatus: http.StatusUnprocessableEntity},
@@ -566,32 +566,79 @@ func checkErrorParityPerArea(t *testing.T) {
 		{area: "ISPs", method: http.MethodGet, path: "/api/isps/compare?range=7d&isps=,,,", prepare: ownerRead, wantStatus: http.StatusUnprocessableEntity},
 		{area: "Reports", method: http.MethodGet, path: "/api/reports/monthly?format=xml", prepare: ownerRead, wantStatus: http.StatusUnprocessableEntity},
 	}
+	checkParityPerArea(t, "error", cases, func(area string) http.Handler {
+		if area == "Auth" {
+			return authHandler
+		}
+		return handler
+	})
+}
+
+// checkSuccessParityPerArea compares one successful response per resource area on /api/v1 and on the alias, using the
+// configured fixtures. Jobs and Installer answer not found in the shared fixtures, so they get a store that has the job.
+func checkSuccessParityPerArea(t *testing.T) {
+	t.Helper()
+	handler := newNodeHandler(configuredOptions())
+	jobsHandler := jobsHandlerFor(fakeOwnerJobs{})
+	installerHandler := newNodeHandler(Options{Installer: &fakeInstallerService{}, NodeCredentials: &fakeNodeCredentialService{}})
+	agent := func(r *http.Request) { r.Header.Set("Authorization", "Bearer good") }
+	cases := []parityCase{
+		{area: "Auth", method: http.MethodGet, path: "/api/auth/me", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Access tokens", method: http.MethodGet, path: "/api/access-tokens", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Agent", method: http.MethodGet, path: "/api/agent/config", prepare: agent, wantStatus: http.StatusOK},
+		{area: "Nodes", method: http.MethodGet, path: "/api/nodes", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Results", method: http.MethodGet, path: "/api/results", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Statistics", method: http.MethodGet, path: "/api/stats/summary", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Bandwidth", method: http.MethodGet, path: "/api/usage", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Dashboard", method: http.MethodGet, path: "/api/dashboard", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Schedules", method: http.MethodGet, path: "/api/schedules", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Alerts", method: http.MethodGet, path: "/api/alerts/rules", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Notifications", method: http.MethodGet, path: "/api/notifications/deliveries", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Settings", method: http.MethodGet, path: "/api/settings", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "IP", method: http.MethodGet, path: "/api/ip/providers", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Jobs", method: http.MethodGet, path: "/api/jobs/{id}", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Installer", method: http.MethodGet, path: "/api/installations/{id}", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "ISPs", method: http.MethodGet, path: "/api/isps", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Reports", method: http.MethodGet, path: "/api/reports/monthly", prepare: ownerRead, wantStatus: http.StatusOK},
+	}
+	checkParityPerArea(t, "success", cases, func(area string) http.Handler {
+		switch area {
+		case "Jobs":
+			return jobsHandler
+		case "Installer":
+			return installerHandler
+		}
+		return handler
+	})
+}
+
+// checkParityPerArea runs one comparison per resource area of docs/openapi.yaml: each case must belong to its area, an
+// area may have only one case, and an area without a case fails by name.
+func checkParityPerArea(t *testing.T, kind string, cases []parityCase, handlerFor func(area string) http.Handler) {
+	t.Helper()
+	areasByOperation, areas := specOperationAreas(t)
 	seen := make(map[string]bool, len(cases))
 	for _, tc := range cases {
 		if seen[tc.area] {
-			t.Errorf("multiple error comparisons for resource area %q", tc.area)
+			t.Errorf("multiple %s comparisons for resource area %q", kind, tc.area)
 			continue
 		}
 		seen[tc.area] = true
 		operation := tc.method + " " + strings.SplitN(tc.path, "?", 2)[0]
 		if got := areasByOperation[operation]; got != tc.area {
-			t.Errorf("error comparison %s belongs to area %q, want %q", operation, got, tc.area)
+			t.Errorf("%s comparison %s belongs to area %q, want %q", kind, operation, got, tc.area)
 			continue
 		}
-		t.Run("error AC1 AC2 AC3 "+tc.area, func(t *testing.T) {
-			areaHandler := handler
-			if tc.area == "Auth" {
-				areaHandler = authHandler
-			}
-			if err := checkErrorOperationParity(areaHandler, tc); err != nil {
+		t.Run(kind+" AC1 AC2 AC3 "+tc.area, func(t *testing.T) {
+			if err := checkResponseParity(handlerFor(tc.area), tc); err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("error response parity: area=%s operation=%s %s status=%d", tc.area, tc.method, strings.SplitN(tc.path, "?", 2)[0], tc.wantStatus)
+			t.Logf("%s response parity: area=%s operation=%s %s status=%d", kind, tc.area, tc.method, strings.SplitN(tc.path, "?", 2)[0], tc.wantStatus)
 		})
 	}
 	for area := range areas {
 		if !seen[area] {
-			t.Errorf("no error comparison for OpenAPI resource area %q", area)
+			t.Errorf("no %s comparison for OpenAPI resource area %q", kind, area)
 		}
 	}
 }
@@ -630,7 +677,7 @@ func specOperationAreas(t *testing.T) (map[string]string, map[string]bool) {
 	return operations, areas
 }
 
-func checkErrorOperationParity(handler http.Handler, tc errorParityCase) error {
+func checkResponseParity(handler http.Handler, tc parityCase) error {
 	legacy := concretePath(tc.path)
 	versioned := concretePath(apiVersionPrefix + strings.TrimPrefix(tc.path, apiLegacyPrefix))
 	onV1 := serveParityRequest(handler, tc.method, versioned, tc.body, tc.prepare)
@@ -639,7 +686,7 @@ func checkErrorOperationParity(handler http.Handler, tc errorParityCase) error {
 		return fmt.Errorf("status on %s = %d, on alias %s = %d", versioned, onV1.Code, legacy, onAlias.Code)
 	}
 	if onV1.Code != tc.wantStatus {
-		return fmt.Errorf("%s error status = %d, want %d", tc.area, onV1.Code, tc.wantStatus)
+		return fmt.Errorf("%s status = %d, want %d", tc.area, onV1.Code, tc.wantStatus)
 	}
 	if maskTimestamps(onV1.Body.String()) != maskTimestamps(onAlias.Body.String()) {
 		return fmt.Errorf("body on %s = %q, on alias %s = %q", versioned, onV1.Body.String(), legacy, onAlias.Body.String())
