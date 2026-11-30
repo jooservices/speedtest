@@ -80,7 +80,7 @@ export async function startServer() {
         send(200, envelope({ id: installId, nodeId: data.node.id, status: control.installFails ? 'failed' : 'succeeded', step: 'done', error: control.installFails ? 'Sudo is not allowed for this account.' : null })); return;
       }
       if (url.pathname === '/api/auth/me') {
-        send(200, envelope({ user: control.session ? { id: 'owner', email: 'owner@example.com' } : null,
+        send(200, envelope({ user: control.session ? { id: 'owner', email: 'owner@example.com', role: 'owner' } : null,
           csrfToken: 'fixture-csrf', expiresAt: new Date(Date.now() + 60000).toISOString() })); return;
       }
       if (req.method !== 'GET') {
