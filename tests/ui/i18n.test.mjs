@@ -678,3 +678,15 @@ test('AC2 R4 delta percentages preserve English output and use Vietnamese separa
   assert.equal(await percentage('en', 1011.5, 1000), '▲ 1.1%');
   assert.equal(await percentage('vi', 1011.5, 1000), '▲ 1,1%');
 });
+
+test('AC2 the dictionary of a language takes entries with named placeholders and refuses an unknown language', () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  ST.i18n.add('vi', { 'Run {node} now': 'Chạy {node} ngay' });
+  ST.i18n.setLanguage('vi');
+  assert.equal(ST.i18n.t('Run {node} now', { node: 'Hà Nội' }), 'Chạy Hà Nội ngay');
+  assert.equal(ST.i18n.t('Could not save language'), 'Không thể lưu ngôn ngữ');
+  assert.equal(ST.i18n.t('Not in the dictionary {name}', { name: 'x' }), 'Not in the dictionary x');
+  ST.i18n.setLanguage('en');
+  assert.equal(ST.i18n.t('Run {node} now', { node: 'VM1' }), 'Run VM1 now');
+  assert.throws(() => ST.i18n.add('fr', {}), error => error.name === 'RangeError');
+});
