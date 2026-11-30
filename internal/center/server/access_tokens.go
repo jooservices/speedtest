@@ -13,7 +13,8 @@ import (
 	"github.com/jooservices/speedtest/internal/center/apitoken"
 )
 
-const maxAccessTokenBody = 8 * 1024
+// maxOwnerBody bounds the small JSON requests of the owner account APIs (access tokens, viewers).
+const maxOwnerBody = 8 * 1024
 
 // AccessTokenStore persists and authenticates owner API tokens.
 type AccessTokenStore interface {
@@ -93,7 +94,7 @@ func (h *accessTokens) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input apitoken.CreateInput
-	if !decodeAccessTokenBody(w, r, &input) {
+	if !decodeOwnerBody(w, r, &input, "API token request") {
 		return
 	}
 	if !apitoken.ValidInput(input, time.Now()) {
@@ -139,22 +140,24 @@ func (h *accessTokens) revoke(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func decodeAccessTokenBody(w http.ResponseWriter, r *http.Request, target any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxAccessTokenBody)
+// decodeOwnerBody reads exactly one JSON object of at most maxOwnerBody bytes without unknown fields; subject names the
+// request in the problem details it writes when it refuses the body.
+func decodeOwnerBody(w http.ResponseWriter, r *http.Request, target any, subject string) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOwnerBody)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeAPIProblem(w, r, http.StatusRequestEntityTooLarge, "Request too large", "The API token request exceeds the allowed size.")
+			writeAPIProblem(w, r, http.StatusRequestEntityTooLarge, "Request too large", "The "+subject+" exceeds the allowed size.")
 			return false
 		}
-		writeAPIProblem(w, r, http.StatusBadRequest, "Invalid JSON", "Provide a valid API token request.")
+		writeAPIProblem(w, r, http.StatusBadRequest, "Invalid JSON", "Provide a valid "+subject+".")
 		return false
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		writeAPIProblem(w, r, http.StatusBadRequest, "Invalid JSON", "Provide exactly one API token request.")
+		writeAPIProblem(w, r, http.StatusBadRequest, "Invalid JSON", "Provide exactly one "+subject+".")
 		return false
 	}
 	return true

@@ -416,3 +416,55 @@ func assertDeliveryFilterMigrationState(t *testing.T, ctx context.Context, pool 
 		t.Fatalf("delivery filter indexes = %d, want %d, error=%v", count, indexes, err)
 	}
 }
+
+func TestUserRoleMigrationUpgradesAndRollsBackIntegration(t *testing.T) {
+	pool, ctx := testPool(t)
+	dbtest.Reset(t, pool)
+	t.Cleanup(func() { dbtest.Reset(t, pool) })
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal(err)
+	}
+	latest := currentMigrationVersion(t, ctx, pool)
+	if err := db.MigrateDownTo(ctx, pool, 37); err != nil {
+		t.Fatal(err)
+	}
+	roleColumns := func() int {
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name='users' AND column_name='role'`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if roleColumns() != 0 {
+		t.Fatal("the role column exists before the migration")
+	}
+	exec(t, ctx, pool, `INSERT INTO users(id,email,password_hash) VALUES('83800000-0000-4000-8000-000000000001','existing-owner@example.test','hash')`)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal(err)
+	}
+	var role string
+	if err := pool.QueryRow(ctx, `SELECT role FROM users WHERE email='existing-owner@example.test'`).Scan(&role); err != nil || role != "owner" {
+		t.Fatalf("an existing user has role %q (%v), want owner", role, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users(id,email,password_hash,role) VALUES('83800000-0000-4000-8000-000000000002','bad-role@example.test','hash','admin')`); err == nil {
+		t.Fatal("a role other than owner and viewer was accepted")
+	}
+	exec(t, ctx, pool, `INSERT INTO users(id,email,password_hash,role) VALUES('83800000-0000-4000-8000-000000000003','viewer@example.test','hash','viewer');
+INSERT INTO sessions(token_hash,user_id,csrf_token_hash,expires_at) VALUES('viewer-session','83800000-0000-4000-8000-000000000003','csrf',now()+interval '1 hour')`)
+	if err := db.MigrateDownTo(ctx, pool, 37); err != nil {
+		t.Fatal(err)
+	}
+	var remaining, sessions int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("users after the rollback = %d (%v), want only the owner", remaining, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE token_hash='viewer-session'`).Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("viewer sessions after the rollback = %d (%v), want 0", sessions, err)
+	}
+	if roleColumns() != 0 || currentMigrationVersion(t, ctx, pool) != 37 {
+		t.Fatal("the rollback did not restore the previous schema")
+	}
+	if err := db.Migrate(ctx, pool, "up"); err != nil || currentMigrationVersion(t, ctx, pool) != latest {
+		t.Fatalf("upgrading again failed: %v", err)
+	}
+}

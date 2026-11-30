@@ -10,6 +10,7 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Added
 - JOOST-100: the whole browser UI is available in Vietnamese through the translation layer (1,188 dictionary entries in `ui/assets/js/i18n-vi.js`), with named placeholders and the owner's own data unchanged; English output is unchanged.
+- JOOST-118: every user has a role (owner or viewer; existing users are owners), `auth/me` and login return it, and the owner creates, lists and removes viewer accounts through `/api/viewers`; removing a viewer ends its sessions, and both changes are recorded in the audit log.
 - Durable daily and weekly digest scheduling (JOOST-125): owner-local 08:00 period selection, a unique period claim with a time-zone snapshot, lease renewal, retry after a failed enqueue and one completion per period across restarts and concurrent centers.
 - Delivery flow (JOOST-94): the project profile `.ai/project.json`, the pull request template and guard, and per-worktree databases from `scripts/db/tree`.
 - UI/UX improvements (JOOST-82): failure-class chips in result tables, KPI comparison with the previous period, a one-row mobile top bar, a download icon on exports, a not-enough-data note with expected-speed reference lines on sparse charts, upload percentage of expected in the Nodes table, the engine selector, keyboard fixes and an automated axe accessibility check in the E2E suite.

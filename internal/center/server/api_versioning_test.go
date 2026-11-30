@@ -15,6 +15,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/alerts"
 	"github.com/jooservices/speedtest/internal/center/apicontract"
 	"github.com/jooservices/speedtest/internal/center/apitoken"
+	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/installer"
 	"github.com/jooservices/speedtest/internal/center/jobs"
 	"gopkg.in/yaml.v3"
@@ -164,6 +165,7 @@ func configuredOptions() Options {
 		OwnerReport:        &fakeReports{},
 		OwnerAlerts:        &fakeOwnerAlerts{},
 		Installer:          &fakeInstallerService{serviceErr: installer.ErrNotFound},
+		Viewers:            &fakeViewerAccounts{removeErr: auth.ErrNotFound},
 	}
 }
 
@@ -293,7 +295,7 @@ var tagRoutes = map[string]string{
 	"Access tokens": "access-tokens", "Agent": "agent", "Alerts": "alerts", "Auth": "auth", "Bandwidth": "usage",
 	"Dashboard": "dashboard", "IP": "ip", "ISPs": "isps", "Installer": "installer", "Jobs": "jobs", "Nodes": "nodes",
 	"Notifications": "notifications", "Reports": "reports", "Results": "results", "Schedules": "schedules",
-	"Settings": "settings", "Statistics": "statistics",
+	"Settings": "settings", "Statistics": "statistics", "Viewers": "viewers",
 }
 
 // operationRoutes are the operations served by a route other than their tag's: node creation and credential rotation by
@@ -565,6 +567,7 @@ func checkErrorParityPerArea(t *testing.T) {
 		{area: "Installer", method: http.MethodGet, path: "/api/installations/{id}", prepare: ownerRead, wantStatus: http.StatusNotFound},
 		{area: "ISPs", method: http.MethodGet, path: "/api/isps/compare?range=7d&isps=,,,", prepare: ownerRead, wantStatus: http.StatusUnprocessableEntity},
 		{area: "Reports", method: http.MethodGet, path: "/api/reports/monthly?format=xml", prepare: ownerRead, wantStatus: http.StatusUnprocessableEntity},
+		{area: "Viewers", method: http.MethodDelete, path: "/api/viewers/{id}", prepare: ownerWriteWith(nil), wantStatus: http.StatusNotFound},
 	}
 	checkParityPerArea(t, "error", cases, func(area string) http.Handler {
 		if area == "Auth" {
@@ -600,6 +603,7 @@ func checkSuccessParityPerArea(t *testing.T) {
 		{area: "Installer", method: http.MethodGet, path: "/api/installations/{id}", prepare: ownerRead, wantStatus: http.StatusOK},
 		{area: "ISPs", method: http.MethodGet, path: "/api/isps", prepare: ownerRead, wantStatus: http.StatusOK},
 		{area: "Reports", method: http.MethodGet, path: "/api/reports/monthly", prepare: ownerRead, wantStatus: http.StatusOK},
+		{area: "Viewers", method: http.MethodGet, path: "/api/viewers", prepare: ownerRead, wantStatus: http.StatusOK},
 	}
 	checkParityPerArea(t, "success", cases, func(area string) http.Handler {
 		switch area {

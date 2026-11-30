@@ -36,6 +36,7 @@ type authSessionResponse struct {
 type authUserResponse struct {
 	ID    string `json:"id"`
 	Email string `json:"email"`
+	Role  string `json:"role"`
 }
 
 type loginRequest struct {

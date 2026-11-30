@@ -102,7 +102,7 @@ func (s *serverAuth) requireSession(next http.Handler) http.Handler {
 
 func (s *serverAuth) validSessionAndCSRF(w http.ResponseWriter, r *http.Request) (string, auth.SessionView, bool) {
 	if principal, ok := apitoken.PrincipalFromContext(r.Context()); ok {
-		return principal.TokenID, auth.SessionView{Identity: &auth.Identity{ID: principal.UserID, Email: principal.Email}}, true
+		return principal.TokenID, auth.SessionView{Identity: &auth.Identity{ID: principal.UserID, Email: principal.Email, Role: auth.RoleOwner}}, true
 	}
 	token, present, invalid := readSessionCookie(r)
 	if !present || invalid {
