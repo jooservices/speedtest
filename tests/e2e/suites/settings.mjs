@@ -21,6 +21,10 @@ async function checkLocationSettingsLayout(page, assert) {
 		for (const theme of ['dark', 'light']) {
 			for (const width of [390, 768, 1440]) {
 				await page.setViewportSize({ width, height: 900 });
+				if (width <= 900) {
+					await page.locator('#sidebar').evaluate(sidebar => sidebar.classList.remove('open'));
+					await page.waitForFunction(() => document.getElementById('sidebar').getBoundingClientRect().right <= 1);
+				}
 				await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
 				await page.waitForTimeout(220);
 				await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
@@ -190,6 +194,7 @@ export function settingsSuite(T, ctx) {
       await T.tab('Location');
       await T.see('Provider budgets');
       await setting('Provider budgets').getByText('IPinfo Lite', { exact: true }).waitFor();
+		await page.locator('#sidebar').evaluate(sidebar => sidebar.classList.add('open'));
 		await checkLocationSettingsLayout(page, assert);
       const providers = await T.api('/api/ip/providers');
       assert.ok(Array.isArray(providers.body.data) && providers.body.data.some(p => p.name === 'ipwho' && Number.isInteger(p.requestsToday)), 'provider switches and persisted usage are visible');

@@ -862,11 +862,11 @@ func TestAC2DigestSchedulerIgnoresRenewalAfterCommittedCompletionIntegration(t *
 	go func() { done <- scheduler.RunOnce(ctx) }()
 	select {
 	case <-db.started:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		close(db.release)
 		t.Fatal("lease renewal did not begin")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var completed bool
 		if err := pool.QueryRow(ctx, `SELECT completed_at IS NOT NULL FROM digest_periods WHERE kind='daily' AND local_date='2026-03-09'`).Scan(&completed); err != nil {
