@@ -193,6 +193,19 @@ func match(pattern, path string) (id string, ok bool) {
 
 // Classify turns an owner write into an entry (without actor, time or origin). ok is false for requests that are
 // not changes worth recording (reads, agent traffic, sign-in).
+// ActionRejected is recorded when a read-only (viewer) account tries a write.
+const ActionRejected = "role.rejected"
+
+// Rejected turns what Classify knew about a refused write (the zero Entry for a route the table does not know) into the
+// record of the refusal. It carries no request body, query or credential: only what the viewer tried.
+func Rejected(attempt Entry, method, route string) Entry {
+	summary := "A read-only account tried a change: " + method + " " + route
+	if attempt.Summary != "" {
+		summary = "A read-only account was refused: " + attempt.Summary
+	}
+	return Entry{Action: ActionRejected, TargetType: attempt.TargetType, TargetID: attempt.TargetID, Summary: summary}
+}
+
 func Classify(method, path string) (Entry, bool) {
 	path = strings.TrimRight(path, "/")
 	if !strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/api/agent/") {

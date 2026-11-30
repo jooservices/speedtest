@@ -136,7 +136,7 @@ func (s *authMemoryStore) SeedAdmin(_ context.Context, email, hash string) error
 	defer s.mu.Unlock()
 	key := strings.ToLower(email)
 	if _, exists := s.users[key]; !exists {
-		s.users[key] = auth.Credential{Identity: auth.Identity{ID: "owner-id", Email: key}, PasswordHash: hash}
+		s.users[key] = auth.Credential{Identity: auth.Identity{ID: "owner-id", Email: key, Role: auth.RoleOwner}, PasswordHash: hash}
 	}
 	return nil
 }
@@ -153,7 +153,7 @@ func newAuthHandlerWithHTTPS(t *testing.T, maxAttempts int, requireHTTPS bool) h
 		t.Fatal(err)
 	}
 	store.users["owner@example.com"] = auth.Credential{
-		Identity: auth.Identity{ID: "user-id", Email: "owner@example.com"}, PasswordHash: hash,
+		Identity: auth.Identity{ID: "user-id", Email: "owner@example.com", Role: auth.RoleOwner}, PasswordHash: hash,
 	}
 	service, err := auth.NewService(store, auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: maxAttempts, LoginWindow: time.Minute})
 	if err != nil {
@@ -283,7 +283,7 @@ func logoutAndAssertAuthRevoked(t *testing.T, handler http.Handler, cookie *http
 
 func TestAuthLoginRecordsSecurityEventsWithoutCredentials(t *testing.T) {
 	events := &fakeNotificationEvents{}
-	identity := auth.Identity{ID: "user-123", Email: "owner@example.com"}
+	identity := auth.Identity{ID: "user-123", Email: "owner@example.com", Role: auth.RoleOwner}
 	created := testSessionView()
 	created.Identity = &identity
 	validService := scriptedAuthService{
@@ -659,7 +659,7 @@ func serveAuthTestRequest(service AuthService, method, path, body string, withCo
 
 func TestAuthRoutesMapServiceErrors(t *testing.T) {
 	internal := errors.New("private database error")
-	identity := &auth.Identity{ID: "owner-id", Email: "owner@example.com"}
+	identity := &auth.Identity{ID: "owner-id", Email: "owner@example.com", Role: auth.RoleOwner}
 	identifiedSession := testSessionView()
 	identifiedSession.Identity = identity
 
@@ -749,7 +749,7 @@ func TestAuthRoutesValidateBodiesAndCookies(t *testing.T) {
 	} {
 		service := scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) {
 			view := testSessionView()
-			view.Identity = &auth.Identity{ID: "owner-id", Email: "owner@example.com"}
+			view.Identity = &auth.Identity{ID: "owner-id", Email: "owner@example.com", Role: auth.RoleOwner}
 			return view, nil
 		}}
 		response := serveAuthTestRequest(service, http.MethodPost, "/api/auth/password", body, true)
@@ -759,7 +759,7 @@ func TestAuthRoutesValidateBodiesAndCookies(t *testing.T) {
 	}
 	passwordService := scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) {
 		view := testSessionView()
-		view.Identity = &auth.Identity{ID: "owner-id", Email: "owner@example.com"}
+		view.Identity = &auth.Identity{ID: "owner-id", Email: "owner@example.com", Role: auth.RoleOwner}
 		return view, nil
 	}}
 	if response := serveAuthTestRequest(passwordService, http.MethodPost, "/api/auth/password", `{`, true); response.Code != http.StatusBadRequest {
@@ -891,7 +891,7 @@ func TestAuthMethodGuardsAndSessionCSRFFailures(t *testing.T) {
 }
 
 func TestAuthSuccessfulPasswordRotationAndRetryDuration(t *testing.T) {
-	identity := &auth.Identity{ID: "owner-id", Email: "owner@example.com"}
+	identity := &auth.Identity{ID: "owner-id", Email: "owner@example.com", Role: auth.RoleOwner}
 	service := scriptedAuthService{
 		session: func(context.Context, string) (auth.SessionView, error) {
 			view := testSessionView()

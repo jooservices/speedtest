@@ -97,7 +97,7 @@ func (nodeTestAuth) Session(_ context.Context, token string) (auth.SessionView, 
 		return auth.SessionView{}, auth.ErrInvalidSession
 	}
 	return auth.SessionView{
-		Token: token, Identity: &auth.Identity{ID: "owner-id", Email: "owner@example.test"},
+		Token: token, Identity: &auth.Identity{ID: "owner-id", Email: "owner@example.test", Role: auth.RoleOwner},
 		CSRFToken: "csrf-value", ExpiresAt: time.Now().Add(time.Hour),
 	}, nil
 }

@@ -42,7 +42,7 @@ func newViewerHandlerWithLimiter(accounts ViewerAccounts, auth *serverAuth, limi
 		if r.URL.Path == "/api/viewers" {
 			switch r.Method {
 			case http.MethodGet:
-				ownerReader(auth, limiter, h.list).ServeHTTP(w, r)
+				ownerOnlyReader(auth, limiter, h.list).ServeHTTP(w, r)
 			case http.MethodPost:
 				auth.requireOwner(http.HandlerFunc(h.create)).ServeHTTP(w, r)
 			default:

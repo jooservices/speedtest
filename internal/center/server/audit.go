@@ -18,7 +18,18 @@ type AuditStore interface {
 }
 
 type auditRecordedKey struct{}
-type auditRecordedState struct{ recorded atomic.Bool }
+type auditRecordedState struct {
+	recorded atomic.Bool
+	rejected atomic.Bool
+}
+
+// markAuditRejected notes that the request was refused because its account is read-only, so withAudit records the
+// refusal with that account as the actor.
+func markAuditRejected(ctx context.Context) {
+	if state, ok := ctx.Value(auditRecordedKey{}).(*auditRecordedState); ok {
+		state.rejected.Store(true)
+	}
+}
 
 func markAuditRecorded(ctx context.Context) {
 	if state, ok := ctx.Value(auditRecordedKey{}).(*auditRecordedState); ok {
@@ -48,12 +59,15 @@ func withAudit(next http.Handler, store AuditStore, auth *serverAuth, events Not
 			next.ServeHTTP(w, r)
 			return
 		}
-		entry, ok := audit.Classify(r.Method, r.URL.Path)
-		if !ok {
+		entry, classified := audit.Classify(r.Method, r.URL.Path)
+		if !classified && !ownerAPIPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		actor := auth.actor(r)
+		actor := ""
+		if classified {
+			actor = auth.actor(r)
+		}
 		state := &auditRecordedState{}
 		metadata := &auditMetadata{}
 		ctx := context.WithValue(r.Context(), auditRecordedKey{}, state)
@@ -61,11 +75,15 @@ func withAudit(next http.Handler, store AuditStore, auth *serverAuth, events Not
 		r = r.WithContext(ctx)
 		response := &statusWriter{ResponseWriter: w}
 		next.ServeHTTP(response, r)
+		if state.rejected.Load() {
+			recordRejection(r, store, auth, logger, actor, entry)
+			return
+		}
 		status := response.status
 		if status == 0 {
 			status = http.StatusOK
 		}
-		if status < 200 || status > 299 || actor == "" {
+		if !classified || status < 200 || status > 299 || actor == "" {
 			return
 		}
 		if store != nil && !state.recorded.Load() {
@@ -85,6 +103,30 @@ func withAudit(next http.Handler, store AuditStore, auth *serverAuth, events Not
 		}
 		publishAuditNotification(r, events, entry)
 	})
+}
+
+// ownerAPIPath tells the owner API (/api/..., the agent API excluded) from the routes that are never an owner write, such
+// as the agent protocol and the MCP endpoint: those pass through withAudit untouched.
+func ownerAPIPath(path string) bool {
+	return strings.HasPrefix(path, "/api/") && !strings.HasPrefix(path, "/api/agent/")
+}
+
+// recordRejection records a write that a read-only account attempted, with that account as the actor. attempt is what the
+// audit table knows of the route (the zero Entry for an unknown one). Like every audit entry it is best effort.
+func recordRejection(r *http.Request, store AuditStore, auth *serverAuth, logger *slog.Logger, actor string, attempt audit.Entry) {
+	if store == nil {
+		return
+	}
+	if actor == "" {
+		actor = auth.actor(r)
+	}
+	entry := audit.Rejected(attempt, r.Method, routeLabel(r.URL.Path))
+	entry.Actor = actor
+	entry.AuthMethod = audit.AuthMethodSession
+	entry.Remote = remoteIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), auth.trustedProxyCIDRs)
+	if err := store.Record(context.WithoutCancel(r.Context()), entry); err != nil && logger != nil {
+		logger.ErrorContext(r.Context(), "audit entry not recorded", slog.String("action", entry.Action), slog.String("request_id", requestIDFromContext(r.Context())))
+	}
 }
 
 func publishAuditNotification(r *http.Request, events NotificationEvents, entry audit.Entry) {
@@ -145,7 +187,7 @@ func (s *serverAuth) actor(r *http.Request) string {
 func auditRoute(path string) bool { return path == "/api/audit" }
 
 func newOwnerAuditHandler(store AuditStore, auth *serverAuth) http.Handler {
-	return ownerReader(auth, newOwnerRateLimiter(), func(w http.ResponseWriter, r *http.Request) {
+	return ownerOnlyReader(auth, newOwnerRateLimiter(), func(w http.ResponseWriter, r *http.Request) {
 		page, size, ok := paging(w, r)
 		if !ok {
 			return

@@ -47,7 +47,7 @@ func newAccessTokenHandlerWithLimiter(store AccessTokenStore, auth *serverAuth, 
 		if r.URL.Path == "/api/access-tokens" {
 			switch r.Method {
 			case http.MethodGet:
-				ownerReader(auth, limiter, h.list).ServeHTTP(w, r)
+				ownerOnlyReader(auth, limiter, h.list).ServeHTTP(w, r)
 			case http.MethodPost:
 				auth.requireOwner(http.HandlerFunc(h.create)).ServeHTTP(w, r)
 			default:

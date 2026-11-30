@@ -117,7 +117,7 @@ func newTFHandler(t *testing.T, appKey bool) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.users["owner@example.com"] = auth.Credential{Identity: auth.Identity{ID: "user-id", Email: "owner@example.com"}, PasswordHash: hash}
+	store.users["owner@example.com"] = auth.Credential{Identity: auth.Identity{ID: "user-id", Email: "owner@example.com", Role: auth.RoleOwner}, PasswordHash: hash}
 	cfg := auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: 100, LoginWindow: time.Minute}
 	if appKey {
 		cfg.AppKey = []byte(strings.Repeat("k", 32))
