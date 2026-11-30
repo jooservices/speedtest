@@ -11,7 +11,7 @@
 - **Locations** come from a sample lookup keyed by IP, standing in for GeoLite2.
 - **Server selection** in live node settings is per engine. Ookla lists may show the distance supplied by Ookla; LibreSpeed lists are alphabetical and have no distance column. Demo mode keeps its local preview control.
 - **The map is illustrative.** The real build should use a map library with tiles.
-- Page text remains English until JOOST-100 is delivered; the owner reviews in Vietnamese.
+- **Vietnamese interface (JOOST-100).** Every user-visible string of the browser UI goes through `ST.i18n.t`, with the English text as its key; the Vietnamese dictionary is `ui/assets/js/i18n-vi.js` and a language without an entry shows the English text. A string with a value uses named placeholders (`{name}`) so the word order can differ, and a plural is two keys because Vietnamese has none. Owner data (node, ISP and rule names), unit symbols, product words such as Node, engine, token and e-mail, demo seed data and texts the server generates (notification messages, error details, audit summaries) are not translated. The owner reviews the Vietnamese wording in Settings > Language.
 
 ## Production review improvements (JOOST-82)
 
