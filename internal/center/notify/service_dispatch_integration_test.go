@@ -31,7 +31,7 @@ func (s *countingDirectSender) Send(context.Context, string, string, string, str
 	return nil
 }
 
-func TestSharedTelegramRolloutPinsExistingDirectRows(t *testing.T) {
+func TestAC1SharedTelegramAlertRolloutPinsExistingDirectRows(t *testing.T) {
 	p, ctx := database(t)
 	const destination = "10000000-0000-4000-8000-000000000001"
 	const receiptID = "20000000-0000-4000-8000-000000000001"
@@ -56,7 +56,10 @@ func TestSharedTelegramRolloutPinsExistingDirectRows(t *testing.T) {
 	if got, _ := worker.Delivery(ctx, oldID); got.Status != "sent" || sender.calls != 1 || posts != 0 {
 		t.Fatalf("legacy row switched transport: status=%s direct=%d service=%d", got.Status, sender.calls, posts)
 	}
-	newRow, err := worker.Test(ctx, "telegram")
+	if _, err := (&EventStore{DB: p}).UpdateEvent(ctx, "test.success", EventPatch{Channels: []string{"telegram"}}); err != nil {
+		t.Fatal("route template test to Telegram", err)
+	}
+	newRow, err := worker.TestNotificationEvent(ctx, "test.success", "telegram")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +271,7 @@ func TestSharedTelegramPollEscalatesOnlyConsecutiveFailures(t *testing.T) {
 	check(3, true)
 }
 
-func TestSharedTelegramServiceLostReplyAndRestart(t *testing.T) {
+func TestAC2AC3SharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 	p, ctx := database(t)
 	const destination = "10000000-0000-4000-8000-000000000001"
 	const receiptID = "20000000-0000-4000-8000-000000000002"
@@ -402,7 +405,7 @@ func TestSharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 	}
 }
 
-func TestSharedTelegramServiceUncertainOutcomesAndDisabledMode(t *testing.T) {
+func TestAC3SharedTelegramServiceUncertainOutcomesAndDisabledMode(t *testing.T) {
 	p, ctx := database(t)
 	execute(t, p, `INSERT INTO settings(key,value) VALUES('display',$1)`, []byte(`{"notify":{"telegram":{"on":true}}}`))
 	cipher, err := settings.NewCipherFromKey([]byte(strings.Repeat("k", 32)))

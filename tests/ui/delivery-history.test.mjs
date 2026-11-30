@@ -47,7 +47,7 @@ test('AC2 delivery history row view handles unknown or malformed metadata and bo
   assert.ok(long.detail.startsWith('<img>'));
 });
 
-test('shared Telegram service states never claim accepted is sent', () => {
+test('AC3 shared Telegram service states never claim accepted is sent', () => {
   const rowView = deliveryView();
   const submitted = rowView({ channel: 'telegram', status: 'submitted', attempts: 1 });
   assert.equal(submitted.statusLabel, 'Submitted to service');
