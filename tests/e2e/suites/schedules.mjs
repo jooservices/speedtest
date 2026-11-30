@@ -20,16 +20,20 @@ export function schedulesSuite(T) {
       assert.ok(matchesEstimate(rowText, await estimates(30)), `30-minute estimate matches its fixture: ${rowText}`);
       await T.choose(T.row('VM1').locator('select'), '5');
       await T.toast('5 minutes').waitFor();
+      await T.eventually(() => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'") === '5', 'the 5-minute interval is stored before the page is reloaded');
       await page.reload();
       await T.heading('Schedules').waitFor();
       assert.equal(await T.row('VM1').locator('select').inputValue(), '5', 'the 5-minute minimum persists after reload');
       rowText = await usageRow().innerText();
       assert.ok(matchesEstimate(rowText, await estimates(5)), `5-minute estimate matches its fixture: ${rowText}`);
       await T.choose(T.row('VM1').locator('select'), '30');
+      // Reloading while this save is in flight would send the next change with a stale version (412), so wait until it is stored.
+      await T.eventually(() => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'") === '30', 'the 30-minute interval is stored before the page is reloaded');
       await page.reload();
       await T.heading('Schedules').waitFor();
       await T.choose(T.row('VM1').locator('select'), '60');
       await T.toast('hour').waitFor();
+      await T.eventually(() => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'") === '60', 'the 60-minute interval is stored before the page is reloaded');
       await page.reload();
       await T.heading('Schedules').waitFor();
       assert.equal(await T.row('VM1').locator('select').inputValue(), '60', 'the interval is stored on the center');
