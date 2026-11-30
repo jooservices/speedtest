@@ -73,19 +73,17 @@ export function coreSteps(ctx) {
     dialog: name => page.getByRole('dialog', { name }),
     async dismiss() { await page.keyboard.press('Escape'); },
     async see(text, scope = page, timeout) { await scope.getByText(text).first().waitFor(timeout ? { timeout } : undefined); },
-    async download(trigger) {
-      const [file] = await Promise.all([page.waitForEvent('download'), trigger()]);
-      const directory = mkdtempSync(join(process.cwd(), '.tmp', 'e2e-download-'));
-      const path = join(directory, file.suggestedFilename());
-      try { await file.saveAs(path); return readFileSync(path, 'utf8'); }
-      finally { rmSync(directory, { recursive: true, force: true }); }
-    },
-    async downloadBytes(trigger) {
+    async download(trigger) { return (await T.savedDownload(trigger)).toString('utf8'); },
+    async downloadBytes(trigger) { return T.savedDownload(trigger); },
+    // Saves what the page offers for download and returns its bytes. U.download revokes its object URL 500 ms after the
+    // click, so the page is given 600 ms before the next step can navigate: the revoke callback then always runs and the
+    // UI coverage run records it, whatever the speed of the machine.
+    async savedDownload(trigger) {
       const [file] = await Promise.all([page.waitForEvent('download'), trigger()]);
       const directory = mkdtempSync(join(process.cwd(), '.tmp', 'e2e-download-'));
       const path = join(directory, file.suggestedFilename());
       try { await file.saveAs(path); return readFileSync(path); }
-      finally { rmSync(directory, { recursive: true, force: true }); }
+      finally { rmSync(directory, { recursive: true, force: true }); await page.waitForTimeout(600); }
     },
 
     // Polls a condition (a stored value, a file) for up to 20 seconds: for results that are saved a moment after the click. A passing check returns at once, so the long limit costs nothing; it only absorbs a slow or loaded machine.
