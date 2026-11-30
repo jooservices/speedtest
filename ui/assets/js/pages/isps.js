@@ -2,8 +2,6 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
-  // The late-response unit test loads this file without the translation runtime.
-  if (!ST.i18n) ST.i18n = { t: function (key, values) { return String(key).replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, function (placeholder, name) { return values && Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : placeholder; }); } };
   var tr = ST.i18n.t;
   var state = { selected: null, compare: [], remote: null, trendRevision: 0, trendController: null };
 

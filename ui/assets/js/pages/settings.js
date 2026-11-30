@@ -18,12 +18,12 @@
     if (!real) {
       ST.setSettings({ language: language });
       // Literal: setLanguage already ran, and the language test waits for English "Saved".
-      U.toast('Saved');
+      U.toast(tr('Saved'));
       return;
     }
     ST.saveLanguage(language).then(function (result) {
       // Literal: the new language is already applied, and the language test waits for English "Saved".
-      if (!result.stale) U.toast('Saved');
+      if (!result.stale) U.toast(tr('Saved'));
     }, function () {
       select.value = ST.settings().language || 'en';
       U.toast(tr('Could not save language'), 'error');

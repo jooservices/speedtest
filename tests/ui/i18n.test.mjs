@@ -14,6 +14,9 @@ async function openBrowserPage(t, options = {}) {
   return context.newPage();
 }
 
+// The language selector is labelled in the language of the page.
+const languageField = page => page.getByLabel(/^(Language|Ngôn ngữ)$/);
+
 async function fulfillListPage(route, rows) {
   const response = await route.fetch();
   const payload = await response.json();
@@ -157,13 +160,13 @@ test('AC3 a successful Vietnamese save stays successful when its follow-up read 
 
   await page.goto(`${server.origin}/#/settings`);
   await page.waitForFunction(() => ST.remote.status === 'ready');
-  await page.getByLabel('Language', { exact: true }).selectOption('vi');
-  await page.getByText('Saved', { exact: true }).waitFor();
+  await languageField(page).selectOption('vi');
+  await page.getByText('Đã lưu', { exact: true }).waitFor();
 
   assert.equal(server.data.settings.language, 'vi');
   assert.equal(await page.evaluate(() => ST.settings().language), 'vi');
   assert.equal(await page.evaluate(() => ST.i18n.lang()), 'vi');
-  assert.equal(await page.getByLabel('Language', { exact: true }).inputValue(), 'vi');
+  assert.equal(await languageField(page).inputValue(), 'vi');
   assert.equal(await page.locator('#toasts .toast.error').count(), 0);
   assert.equal(await page.getByText('Could not save language', { exact: true }).count(), 0);
   assert.equal(await page.getByText('Không thể lưu ngôn ngữ', { exact: true }).count(), 0);
@@ -233,11 +236,11 @@ test('AC3 a failed English save rereads and keeps the successful Vietnamese serv
 
   await page.goto(`${server.origin}/#/settings`);
   await page.waitForFunction(() => ST.remote.status === 'ready');
-  const selector = page.getByLabel('Language', { exact: true });
+  const selector = languageField(page);
   await selector.selectOption('vi');
   await firstPersisted;
   assert.equal(server.data.settings.language, 'vi');
-  await page.getByLabel('Language', { exact: true }).selectOption('en');
+  await languageField(page).selectOption('en');
   releaseFirstWrite();
 
   await page.getByText('Không thể lưu ngôn ngữ', { exact: true }).waitFor();
@@ -245,7 +248,7 @@ test('AC3 a failed English save rereads and keeps the successful Vietnamese serv
   assert.equal(await page.evaluate(() => ST.settings().language), 'vi');
   assert.equal(await page.evaluate(() => ST.i18n.lang()), 'vi');
   assert.equal(await page.locator('html').getAttribute('lang'), 'vi');
-  assert.equal(await page.getByLabel('Language', { exact: true }).inputValue(), 'vi');
+  assert.equal(await languageField(page).inputValue(), 'vi');
 });
 
 test('AC3 R1 a Vietnamese save applies after an English load when the held PUT succeeds', async t => {
@@ -267,20 +270,20 @@ test('AC3 R1 a Vietnamese save applies after an English load when the held PUT s
   });
   await page.goto(`${server.origin}/#/settings`);
   await page.waitForFunction(() => ST.remote.status === 'ready');
-  await page.getByLabel('Language', { exact: true }).selectOption('vi');
+  await languageField(page).selectOption('vi');
   await putHeld;
 
   assert.equal(server.data.settings.language, 'en');
   await page.evaluate(() => ST.load());
   assert.equal(await page.evaluate(() => ST.settings().language), 'en');
   releasePut();
-  await page.getByText('Saved', { exact: true }).waitFor();
+  await page.getByText('Đã lưu', { exact: true }).waitFor();
 
   assert.equal(server.data.settings.language, 'vi');
   assert.equal(await page.evaluate(() => ST.settings().language), 'vi');
   assert.equal(await page.evaluate(() => ST.i18n.lang()), 'vi');
   assert.equal(await page.locator('html').getAttribute('lang'), 'vi');
-  assert.equal(await page.getByLabel('Language', { exact: true }).inputValue(), 'vi');
+  assert.equal(await languageField(page).inputValue(), 'vi');
 });
 
 test('AC3 R2 a failed language save during an English load restores Vietnamese and shows the translated error', async t => {
@@ -305,7 +308,7 @@ test('AC3 R2 a failed language save during an English load restores Vietnamese a
   });
   await page.goto(`${server.origin}/#/settings`);
   await page.waitForFunction(() => ST.remote.status === 'ready');
-  await page.getByLabel('Language', { exact: true }).selectOption('en');
+  await languageField(page).selectOption('en');
   await putHeld;
 
   await page.evaluate(() => ST.load());
@@ -317,7 +320,7 @@ test('AC3 R2 a failed language save during an English load restores Vietnamese a
   assert.equal(await page.evaluate(() => ST.settings().language), 'vi');
   assert.equal(await page.evaluate(() => ST.i18n.lang()), 'vi');
   assert.equal(await page.locator('html').getAttribute('lang'), 'vi');
-  assert.equal(await page.getByLabel('Language', { exact: true }).inputValue(), 'vi');
+  assert.equal(await languageField(page).inputValue(), 'vi');
 });
 
 test('AC3 R2 an in-flight English settings snapshot cannot revert a saved Vietnamese language', async t => {
@@ -372,7 +375,7 @@ test('AC3 a delayed Vietnamese response rereads English after a newer server sav
     const save = ST.saveLanguage;
     ST.saveLanguage = language => save(language).finally(() => { window.languageSaveFinished = true; });
   });
-  await page.getByLabel('Language', { exact: true }).selectOption('vi');
+  await languageField(page).selectOption('vi');
   await firstPersisted;
   assert.equal(server.data.settings.language, 'vi');
 
@@ -390,7 +393,7 @@ test('AC3 a delayed Vietnamese response rereads English after a newer server sav
   assert.equal(await page.evaluate(() => ST.settings().language), 'en');
   assert.equal(await page.evaluate(() => ST.i18n.lang()), 'en');
   assert.equal(await page.locator('html').getAttribute('lang'), 'en');
-  assert.equal(await page.getByLabel('Language', { exact: true }).inputValue(), 'en');
+  assert.equal(await languageField(page).inputValue(), 'en');
 });
 
 test('AC3 an English snapshot read before a Vietnamese save cannot revert its later server read', async t => {
@@ -436,7 +439,7 @@ test('AC3 an English snapshot read before a Vietnamese save cannot revert its la
 
   await page.goto(`${server.origin}/#/settings`);
   await page.waitForFunction(() => ST.remote.status === 'ready');
-  await page.getByLabel('Language', { exact: true }).selectOption('vi');
+  await languageField(page).selectOption('vi');
   await putHeld;
 
   captureSnapshotSettings = true;
@@ -446,7 +449,7 @@ test('AC3 an English snapshot read before a Vietnamese save cannot revert its la
   await nodesHeld;
 
   releasePut();
-  await page.getByText('Saved', { exact: true }).waitFor();
+  await page.getByText('Đã lưu', { exact: true }).waitFor();
   assert.equal(server.data.settings.language, 'vi');
   releaseNodes();
   await page.evaluate(() => window.pendingSnapshotLoad);
@@ -454,7 +457,7 @@ test('AC3 an English snapshot read before a Vietnamese save cannot revert its la
   assert.equal(await page.evaluate(() => ST.settings().language), 'vi');
   assert.equal(await page.evaluate(() => ST.i18n.lang()), 'vi');
   assert.equal(await page.locator('html').getAttribute('lang'), 'vi');
-  assert.equal(await page.getByLabel('Language', { exact: true }).inputValue(), 'vi');
+  assert.equal(await languageField(page).inputValue(), 'vi');
 });
 
 test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations, and monthly counts without changing ASN identifiers', async t => {
@@ -490,7 +493,7 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
 
   await page.goto(`${server.origin}/#/`);
   await page.waitForFunction(() => ST.remote.status === 'ready');
-  const bandwidth = page.locator('section.card').filter({ has: page.getByRole('heading', { name: 'Bandwidth', exact: true }) });
+  const bandwidth = page.locator('section.card').filter({ has: page.getByRole('heading', { name: 'Băng thông', exact: true }) });
   await bandwidth.getByRole('cell', { name: '17/11/2026 UTC', exact: true }).waitFor();
   assert.equal(await bandwidth.locator('.stat-value').first().innerText(), '1,5 KB');
 
@@ -498,7 +501,7 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await page.getByRole('row').filter({ hasText: '203.0.113.9' }).click();
   const location = await page.getByRole('dialog').innerText();
   assert.ok(location.includes('0,0000001, 106,9876'));
-  assert.ok(location.includes('About 1.000,5 km'));
+  assert.ok(location.includes('Khoảng 1.000,5 km'));
   assert.ok(location.includes('75,5 / 100'));
   assert.ok(location.includes('AS64500'));
   assert.ok(!location.includes('AS64.500'));
@@ -526,7 +529,7 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   assert.ok(!(await report.innerText()).includes('AS64.500'));
 
   await page.goto(`${server.origin}/#/settings`);
-  await page.getByLabel('Language', { exact: true }).selectOption('en');
+  await languageField(page).selectOption('en');
   await page.getByText('Saved', { exact: true }).waitFor();
   await page.goto(`${server.origin}/#/isps`);
   const englishMonthPicker = page.locator('select.report-month');
@@ -557,6 +560,10 @@ for (const language of ['en', 'vi']) {
     const page = await openBrowserPage(t);
     const total = 1234;
     const expected = language === 'vi' ? '1.234' : '1234';
+    // Words the page shows come from the dictionary of the language under test, so only the numbers are spelled out here.
+    const { ST: translation } = runtime('http://localhost');
+    translation.i18n.setLanguage(language);
+    const tx = (key, values) => translation.i18n.t(key, values);
     const now = Date.now();
     const results = Array.from({ length: total }, (_, index) => ({ ...server.data.result, id: `result-${index}`,
       ts: new Date(now - index * 60000).toISOString(), status: 'failed', failureClass: 'rate_limited', down: null, up: null, ping: null }));
@@ -620,46 +627,46 @@ for (const language of ['en', 'vi']) {
 
     await page.goto(`${server.origin}/#/`);
     await page.waitForFunction(() => ST.remote.status === 'ready');
-    const dashboardCount = page.locator('.stat').filter({ hasText: 'IP changes' }).locator('.stat-value');
+    const dashboardCount = page.locator('.stat').filter({ hasText: language === 'vi' ? 'Lần đổi IP' : 'IP changes' }).locator('.stat-value');
     await dashboardCount.waitFor();
     assert.equal(await dashboardCount.locator('span').first().innerText(), expected);
 
     await page.goto(`${server.origin}/#/nodes/node-contract`);
-    const nodeSummary = `${expected} failed; ${expected} rate-limited excluded of ${expected}`;
+    const nodeSummary = tx('{failed} failed; {excluded} rate-limited excluded of {total}', { failed: expected, excluded: expected, total: expected });
     await page.getByText(nodeSummary, { exact: true }).waitFor();
 
     await page.goto(`${server.origin}/#/history`);
     const history = page.locator('.pager');
-    await page.getByText(language === 'vi' ? '1.234 results' : '1,234 results', { exact: true }).waitFor();
-    await page.getByLabel('Rows per page').selectOption('100');
-    for (let index = 0; index < 11; index++) await page.getByTitle('Next page').click();
-    const pageRange = language === 'vi' ? '1.101–1.200 of 1.234' : '1101–1200 of 1,234';
+    await page.getByText(tx('{count} results', { count: language === 'vi' ? '1.234' : '1,234' }), { exact: true }).waitFor();
+    await page.getByLabel(tx('Rows per page')).selectOption('100');
+    for (let index = 0; index < 11; index++) await page.getByTitle(tx('Next page')).click();
+    const pageRange = language === 'vi' ? tx('{start}–{end} of {total}', { start: '1.101', end: '1.200', total: '1.234' }) : tx('{start}–{end} of {total}', { start: '1101', end: '1200', total: '1,234' });
     await history.getByText(pageRange, { exact: true }).waitFor();
 
     await page.goto(`${server.origin}/#/stats`);
-    await page.getByText(`Contract node: ${expected} samples`, { exact: false }).waitFor();
-    const distribution = page.locator('.card').filter({ has: page.getByRole('heading', { name: 'Distribution', exact: true }) });
-    await distribution.getByText(`${expected} tests`, { exact: true }).waitFor();
-    await distribution.locator('svg[aria-label="Distribution for Contract node"] rect.hit').first().hover();
+    await page.getByText(language === 'vi' ? `Contract node: ${expected} mẫu` : `Contract node: ${expected} samples`, { exact: false }).waitFor();
+    const distribution = page.locator('.card').filter({ has: page.getByRole('heading', { name: tx('Distribution'), exact: true }) });
+    await distribution.getByText(tx('{count} tests', { count: expected }), { exact: true }).waitFor();
+    await distribution.locator(`svg[aria-label="${tx('Distribution for {name}', { name: 'Contract node' })}"] rect.hit`).first().hover();
     await distribution.locator('.tooltip.show').getByText(`${expected} (100%)`, { exact: true }).waitFor();
-    const heatmap = page.locator('.card').filter({ has: page.getByRole('heading', { name: 'Week at a glance', exact: true }) });
+    const heatmap = page.locator('.card').filter({ has: page.getByRole('heading', { name: tx('Week at a glance'), exact: true }) });
     const heatCell = heatmap.getByRole('gridcell').first();
     await heatCell.focus();
-    await heatCell.getAttribute('aria-label').then(label => assert.ok(label.includes(`${expected} tests`)));
+    await heatCell.getAttribute('aria-label').then(label => assert.ok(label.includes(tx('{count} tests', { count: expected }))));
     await heatmap.locator('.tooltip.show').getByText(expected, { exact: true }).waitFor();
 
     await page.goto(`${server.origin}/#/settings`);
-    await page.getByRole('tab', { name: 'Activity log' }).click();
-    await page.getByText(`${expected} changes shown.`, { exact: true }).waitFor();
+    await page.getByRole('tab', { name: tx('Activity log') }).click();
+    await page.getByText(tx('{count} changes shown.', { count: expected }), { exact: true }).waitFor();
 
     await page.goto(`${server.origin}/#/alerts`);
     await page.locator('.nav a[href="#/alerts"] .badge').getByText(expected, { exact: true }).waitFor();
-    await page.getByRole('tab', { name: new RegExp(`Activity\\s*${expected.replace('.', '\\.')}`) }).waitFor();
+    await page.getByRole('tab', { name: new RegExp(`${tx('Activity')}\\s*${expected.replace('.', '\\.')}`) }).waitFor();
     expandedNodes = true;
     await page.evaluate(() => ST.load());
     await page.waitForFunction(() => ST.remote.status === 'ready' && ST.nodes().length === 1234);
-    const activeNodeCount = page.locator('.sidebar-actions .chip[title="Nodes reporting"]');
-    await activeNodeCount.getByText(`${expected} of ${expected} nodes active`, { exact: true }).waitFor();
+    const activeNodeCount = page.locator(`.sidebar-actions .chip[title="${tx('Nodes reporting')}"]`);
+    await activeNodeCount.getByText(tx('{active} of {total} nodes active', { active: expected, total: expected }), { exact: true }).waitFor();
   });
 }
 
