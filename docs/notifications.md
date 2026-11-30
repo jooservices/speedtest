@@ -132,6 +132,18 @@ The center reads these `.env` values (defaults are in `.env.example`):
 | `SPEEDTEST_SMTP_FROM` | `speedtest@example.com` | Sender mailbox |
 | `SPEEDTEST_SMTP_USER` | empty | Optional SMTP username |
 | `SPEEDTEST_TELEGRAM_URL` | `https://api.telegram.org` | Telegram API origin; trusted gateway override |
+| `SPEEDTEST_TELEGRAM_SERVICE_URL` | empty | Shared Telegram notifications API origin; set with the next two values to enable alert handoff |
+| `SPEEDTEST_TELEGRAM_SERVICE_KEY` | empty | Producer API key; keep in the deployment secret store |
+| `SPEEDTEST_TELEGRAM_SERVICE_DESTINATION_ID` | empty | Destination UUID granted to the producer |
+
+### Shared Telegram notification service pilot
+
+Register a bot, destination and Speedtest producer in the shared service, grant that producer access to the destination, then set all three `SPEEDTEST_TELEGRAM_SERVICE_*` variables. Telegram alerts remain controlled by the existing Telegram channel's On switch. New delivery rows pin their transport when created. Existing rows keep the direct Bot API path after shared mode is enabled, so retain the old bot token and chat ID until all legacy pending deliveries have drained. New shared-service rows do not need either credential in Speedtest. This adapter covers alert delivery rows, including test notifications; the monthly report's separate transport is outside this pilot.
+
+The worker commits the rendered text, destination UUID and a hash binding the service URL to its producer key before submitting. It then commits a separate marker that a POST may occur, so a crash before or after the HTTP call cannot falsely imply no send. It uses the delivery UUID as the idempotency key on every POST retry for at most 23 hours. A later destination setting does not change a pending row. A changed service URL or producer key holds that row until the original configuration is restored. A `202` response is **submitted**, not sent. The worker polls the returned receipt and records `sent` only for `delivered`. A remote `uncertain` outcome or missing receipt remains visible as `uncertain` for operator investigation; it is never automatically resent. The 23-hour window stays inside the service's minimum one-day metadata retention setting.
+Speedtest clears its local message text once the service returns a receipt or the outcome becomes terminal; pending submissions retain it for exact replay. The worker checks the channel's On switch before each first POST or retry. A known API rejection (such as missing producer permission) remains `pending` with an actionable HTTP status and can retry after the original producer access is restored. A network or server error remains retryable. After 23 hours, a row with no committed POST marker is `failed`; one that may have been posted is `uncertain` for operator investigation. Repeated service failures and final failed or uncertain outcomes generate the existing delivery-failing escalation for alert deliveries.
+
+For rollback, stop the Speedtest worker, inspect and resolve shared-service `pending`, `submitted` and `uncertain` rows, then remove all three service variables and restart. Shared-service rows are held if service configuration disappears; restore configuration to resume them. Do not requeue these rows through the old Bot API because the service may already have accepted them. New rows use the direct Bot API path when the feature is disabled.
 
 SMTP sends plain UTF-8 text. Telegram uses `sendMessage`; Slack and JSON
 webhooks receive `{"text":"…"}`. Redirects are refused, non-2xx HTTP responses
@@ -149,18 +161,21 @@ Catalog events create an `alert_events` history row and use the same durable
 outbox. Disabled or cooldown-suppressed events remain in history without an
 outbox delivery. One logical delivery is created per event and channel.
 
-Each retry reads current channel enablement and credentials, so an operator can
-repair Settings before retry. Pending deliveries retry after 1, 2, 4, 8, 16, 32,
-then 60 minutes (capped); after 24 hours they become terminal `failed` without
-another send. Success becomes `sent`. A process crash after provider acceptance
-but before the database commit can cause a duplicate message; exactly-once
-delivery to an external SMTP/HTTP provider cannot be guaranteed.
+For direct transports, each retry reads current channel enablement and credentials,
+so an operator can repair Settings before retry. Pending deliveries retry after
+1, 2, 4, 8, 16, 32, then 60 minutes (capped); after 24 hours they become terminal
+`failed` without another send. Success becomes `sent`. A process crash after
+direct provider acceptance but before the database commit can cause a duplicate.
+For the shared Telegram service, Speedtest persists its plain-text payload before
+submission and reuses the same idempotency key for POST retries. Its `submitted`
+status means accepted by the service; only a `delivered` receipt becomes `sent`.
+An unknown remote outcome stays `uncertain` for manual investigation.
 
 - `POST /api/notifications/test/{channel}` queues a channel test and returns 202
   with a `Location` such as `/api/notifications/deliveries/{id}`.
 - `GET /api/notifications/deliveries` lists recent deliveries. `page` defaults
   to 1; `size` defaults to 25 and accepts 1–100; optional `event` filters by
-  alert-event UUID, `status` by `pending`, `sent` or `failed`, and `channel` by
+  alert-event UUID, `status` by `pending`, `submitted`, `sent`, `failed` or `uncertain`, and `channel` by
   `email`, `telegram`, `slack` or `webhook`. Filters combine and keep newest-first
   pages and totals. Unknown values, repeated filter parameters and malformed query
   encoding return 422; a malformed filter is rejected before the list is read.

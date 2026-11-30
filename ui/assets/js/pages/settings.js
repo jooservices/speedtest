@@ -166,7 +166,7 @@
         testButton.disabled = true;
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
-          U.toast(delivery.status === 'sent' ? tr('Test message delivered') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : 'error');
+          U.toast(delivery.status === 'sent' ? tr('Test message delivered') : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
         }, fail).finally(function () { if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
@@ -337,6 +337,9 @@
     function sendTest(c) {
       flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
         if (delivery.status === 'sent') U.toast(tr('Test message sent to {name}', { name: tr(c.name) }));
+        else if (delivery.status === 'submitted') U.toast(tr('Test submitted to service. Check Delivery history for the final result.'), 'warn');
+        else if (delivery.status === 'uncertain') U.toast(tr('Test outcome uncertain. Check Delivery history before retrying.'), 'warn');
+        else if (delivery.status === 'pending') U.toast(tr('Test is still pending. Check Delivery history.'), 'warn');
         else U.toast(delivery.error ? tr('The test to {name} did not go through: {error}', { name: tr(c.name), error: delivery.error }) : tr('The test to {name} did not go through.', { name: tr(c.name) }), 'error');
       }, function (error) {
         U.toast(error.status === 422 ? tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: tr(c.name) }) : error.message, 'error');

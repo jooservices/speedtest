@@ -221,7 +221,7 @@
   /* ---------- Overlays ---------- */
   U.toast = function (msg, kind) {
     var box = document.getElementById('toasts');
-    var t = h('div', { class: 'toast ' + (kind || ''), role: 'status' }, U.icon(kind === 'error' ? 'alert' : 'check', 16), msg);
+    var t = h('div', { class: 'toast ' + (kind || ''), role: 'status' }, U.icon(kind === 'error' ? 'alert' : kind === 'warn' ? 'info' : 'check', 16), msg);
     box.appendChild(t);
     setTimeout(function () { t.style.opacity = 0; t.style.transition = 'opacity .25s'; setTimeout(function () { t.remove(); }, 260); }, 3200);
   };

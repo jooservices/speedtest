@@ -70,6 +70,16 @@ test('AC1 delivery history client defaults paging and rejects invalid filters or
     await assert.rejects(malformed.api.deliveries.list({ page: 1 }), /Invalid delivery history pagination/);
   }
 });
+test('shared Telegram receipt states are accepted as delivery filters', async () => {
+  const seen = [];
+  const ST = runtime('http://center.test', { apiOnly: true, fetch: async url => {
+    seen.push(new URL(url).searchParams.get('status'));
+    return Response.json(envelope([], { pagination: { current_page: 1, per_page: 10, total: 0, last_page: 1 } }));
+  } }).ST;
+  await ST.api.deliveries.list({ status: 'submitted' });
+  await ST.api.deliveries.list({ status: 'uncertain' });
+  assert.deepEqual(seen, ['submitted', 'uncertain']);
+});
 test('errors preserve RFC problem status, fields and rate limit without replaying writes', async t => {
   const { ST, control } = await setup(t);
   await ST.api.session();

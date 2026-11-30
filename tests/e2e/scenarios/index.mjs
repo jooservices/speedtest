@@ -69,7 +69,7 @@ export function scenarios({ T, S }) {
     { id: 'SC-I18N-01', area: 'settings', title: 'AC1/AC3 language selection persists across reload and restores after a failed save', covers: 'saved language, document language, Vietnamese bandwidth date and number, translated save failure', run: S.settings.languagePreference },
     { id: 'SC-SET-02', area: 'settings', title: 'speed test and location settings are kept; provider budgets are visible and keys stay write-only', covers: 'engine, location, provider enabled state and daily usage', run: S.settings.engineAndLocation },
     { id: 'SC-SET-03', area: 'settings', title: 'notification secrets are write-only and encrypted', covers: 'secrets', run: S.settings.notificationSecrets },
-    { id: 'SC-SET-04', area: 'settings', title: 'a test notification reaches the configured channel', covers: 'webhook test, unset channel refused', run: S.settings.notificationTest },
+    { id: 'SC-SET-04', area: 'settings', title: 'a test notification reaches the configured channel', covers: 'webhook test, unset channel refused, shared Telegram uncertain outcome shown without claiming failure', run: S.settings.notificationTest },
     { id: 'SC-SET-09', area: 'settings', title: 'notification events and templates can be configured globally and per node', covers: 'event catalog toggles, quality consecutive-test threshold, per-node override, template editor, live preview and reset', run: S.settings.notificationEventCatalog },
     { id: 'SC-SET-07', area: 'settings', title: 'notification quiet hours are saved as a complete window', covers: 'quiet hours for messages, critical exemption', run: S.settings.notificationQuietHours },
     { id: 'SC-SET-05', area: 'settings', title: 'retention and the full exports work', covers: 'retention, CSV and JSON export', run: S.settings.dataRetentionAndExport },
@@ -83,7 +83,7 @@ export function scenarios({ T, S }) {
     { id: 'SC-NODE-06', area: 'nodes', title: 'a node can be removed from the dashboard', covers: 'node removal', run: () => S.nodes.removeFromDashboard('E2E-1') },
 
     { id: 'SC-SET-08', area: 'settings', title: 'the activity log lists owner changes without secrets', covers: 'audit log, filter, no secrets', run: S.settings.activityLog },
-    { id: 'SC-SET-12', area: 'settings', title: 'AC1/AC2 delivery history filters, pages and exposes safe details accessibly', covers: 'authenticated sent/failed deliveries, newest-first paging, status/channel filters, loading/empty/error states, text-only failure details, keyboard pagination, 390/768 layouts in both themes', run: S.settings.deliveryHistory },
+    { id: 'SC-SET-12', area: 'settings', title: 'AC1/AC2 delivery history filters, pages and exposes safe details accessibly', covers: 'authenticated sent/failed/submitted/uncertain deliveries, newest-first paging, status/channel filters, loading/empty/error states, text-only failure details, keyboard pagination, 390/768 layouts in both themes', run: S.settings.deliveryHistory },
 
     { id: 'SC-AUTH-02', area: 'auth', title: 'the owner can change the password', covers: 'change password, old password refused, new one works', run: () => S.auth.changePassword('a brand new passphrase 2026') },
     { id: 'SC-AUTH-04', area: 'auth', title: 'two-factor sign-in can be turned on, used and turned off', covers: 'authenticator setup, code at sign-in, recovery code once, turn off', run: () => S.auth.twoFactor(process.env.E2E_ONLY ? undefined : 'a brand new passphrase 2026') },
