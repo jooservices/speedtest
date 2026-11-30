@@ -36,37 +36,40 @@ func (f *fakeViewerStore) DeleteViewer(_ context.Context, id string) error {
 	return f.deleteErr
 }
 
-func TestViewerServiceRequiresAStore(t *testing.T) {
-	if _, err := NewViewerService(nil); err == nil {
-		t.Fatal("a nil store was accepted")
-	}
-}
-
-func TestViewerServiceCreateNormalisesValidatesAndHashes(t *testing.T) {
+func TestViewerServiceCreateStoresTheNormalisedEmailAndAHash(t *testing.T) {
 	store := &fakeViewerStore{}
-	service, err := NewViewerService(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	viewer, err := service.Create(context.Background(), "  Family@Example.TEST ", "a long enough password")
+	viewer, err := NewViewerService(store).Create(context.Background(), "  Family@Example.TEST ", "a long enough password")
 	if err != nil || viewer.Email != "family@example.test" || len(store.created) != 1 || store.created[0] != "family@example.test" {
 		t.Fatalf("Create = %+v, %v, stored %v", viewer, err, store.created)
 	}
 	if store.passwordHashes[0] == "a long enough password" || !VerifyPassword("a long enough password", store.passwordHashes[0]) {
 		t.Fatal("the stored value is not an Argon2id hash of the password")
 	}
-	for _, email := range []string{"", "not an address", "Name <a@b.test>"} {
-		if _, err := service.Create(context.Background(), email, "a long enough password"); !errors.Is(err, ErrInvalidEmail) {
-			t.Errorf("Create(%q) error = %v, want ErrInvalidEmail", email, err)
+}
+
+func TestViewerServiceCreateRejectsInvalidInputBeforeTheStore(t *testing.T) {
+	store := &fakeViewerStore{}
+	service := NewViewerService(store)
+	for name, test := range map[string]struct {
+		email, password string
+		want            error
+	}{
+		"empty e-mail":   {"", "a long enough password", ErrInvalidEmail},
+		"not an e-mail":  {"not an address", "a long enough password", ErrInvalidEmail},
+		"display name":   {"Name <a@b.test>", "a long enough password", ErrInvalidEmail},
+		"short password": {"ok@example.test", "short", ErrPasswordPolicy},
+	} {
+		if _, err := service.Create(context.Background(), test.email, test.password); !errors.Is(err, test.want) {
+			t.Errorf("%s: error = %v, want %v", name, err, test.want)
 		}
 	}
-	if _, err := service.Create(context.Background(), "ok@example.test", "short"); !errors.Is(err, ErrPasswordPolicy) {
-		t.Errorf("a short password error = %v, want ErrPasswordPolicy", err)
-	}
-	if len(store.created) != 1 {
+	if len(store.created) != 0 {
 		t.Fatalf("a rejected request reached the store: %v", store.created)
 	}
-	store.createErr = ErrEmailTaken
+}
+
+func TestViewerServiceCreateReportsATakenEmail(t *testing.T) {
+	service := NewViewerService(&fakeViewerStore{createErr: ErrEmailTaken})
 	if _, err := service.Create(context.Background(), "taken@example.test", "a long enough password"); !errors.Is(err, ErrEmailTaken) {
 		t.Fatalf("a taken e-mail error = %v, want ErrEmailTaken", err)
 	}
@@ -74,7 +77,7 @@ func TestViewerServiceCreateNormalisesValidatesAndHashes(t *testing.T) {
 
 func TestViewerServiceListsPagesAndRemoves(t *testing.T) {
 	store := &fakeViewerStore{deleteErr: ErrNotFound}
-	service, _ := NewViewerService(store)
+	service := NewViewerService(store)
 	viewers, total, err := service.List(context.Background(), 3, 10)
 	if err != nil || total != 7 || len(viewers) != 1 || store.listLimit != 10 || store.listOffset != 20 {
 		t.Fatalf("List = %v, %d, %v; limit %d offset %d", viewers, total, err, store.listLimit, store.listOffset)
@@ -108,17 +111,23 @@ func TestPostgresStoreCreateViewer(t *testing.T) {
 	}
 }
 
-func TestPostgresStoreListViewers(t *testing.T) {
-	failure := errors.New("query failed")
+func TestPostgresStoreListViewersDecodesOnePage(t *testing.T) {
 	list := &PostgresStore{pool: &storeTestPool{queryRows: []storeTestRow{{values: []any{2}}, {values: []any{[]byte(`[{"id":"a","email":"a@example.test","createdAt":"2026-11-30T12:00:00Z"},{"id":"b","email":"b@example.test","createdAt":"2026-11-30T13:00:00Z"}]`)}}}}}
 	viewers, total, err := list.ListViewers(context.Background(), 25, 0)
 	if err != nil || total != 2 || len(viewers) != 2 || viewers[1].Email != "b@example.test" || viewers[0].CreatedAt.Hour() != 12 {
 		t.Fatalf("ListViewers = %+v, %d, %v", viewers, total, err)
 	}
+}
+
+func TestPostgresStoreListViewersReturnsAnEmptySliceForNoViewers(t *testing.T) {
 	empty := &PostgresStore{pool: &storeTestPool{queryRows: []storeTestRow{{values: []any{0}}, {values: []any{[]byte(`[]`)}}}}}
 	if viewers, total, err := empty.ListViewers(context.Background(), 25, 0); err != nil || total != 0 || viewers == nil || len(viewers) != 0 {
 		t.Fatalf("an empty page = %#v, %d, %v", viewers, total, err)
 	}
+}
+
+func TestPostgresStoreListViewersReportsQueryAndDecodeFailures(t *testing.T) {
+	failure := errors.New("query failed")
 	for name, rows := range map[string][]storeTestRow{
 		"count fails":  {{err: failure}},
 		"list fails":   {{values: []any{1}}, {err: failure}},

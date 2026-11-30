@@ -94,6 +94,8 @@ type Options struct {
 	AgentAPI agentapi.Store
 	// AccessTokens enables named owner bearer tokens and the authenticated /mcp endpoint.
 	AccessTokens AccessTokenStore
+	// Viewers enables the owner's viewer account API (/api/viewers); without it the area does not exist.
+	Viewers ViewerAccounts
 	// AccessTokenRateLimit and AccessTokenBurst set each token's independent API rate bucket.
 	AccessTokenRateLimit int
 	AccessTokenBurst     int

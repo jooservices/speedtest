@@ -15,8 +15,13 @@ See the [OpenAPI specification](https://spec.openapis.org/oas/v3.1.0) and
 
 UI requests use the opaque `speedtest_session` cookie, with `HttpOnly`,
 `SameSite=Lax`, `Path=/`, and `Secure` over HTTPS. The session is stored server-side;
-passwords use argon2id. Every authenticated UI session has the single owner's
-permissions; this contract does not introduce roles or SSO.
+passwords use argon2id. Every user has a role, `owner` or `viewer`, returned by
+`auth/me` and by login; existing users are owners and the contract has no SSO. The
+owner creates, lists and removes viewer accounts through `/api/viewers` (a signed-in
+session only, never an access token); a duplicate e-mail is rejected with 409, and
+removing a viewer ends all of that viewer's sessions at once. Limiting a viewer
+session to read-only routes is a separate change: until it lands, every
+authenticated session still has the owner's permissions.
 
 The center stores only SHA-256 hashes of the opaque session and CSRF bearer
 values. `csrfToken` is a per-session synchronizer token; the server reissues it

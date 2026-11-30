@@ -17,7 +17,7 @@ func TestOperationsIncludeScopedAPIAndResolveNestedSchemas(t *testing.T) {
 	}
 	for _, operation := range operations {
 		if strings.HasPrefix(operation.Path, "/api/") && !strings.HasPrefix(operation.Path, "/api/auth/") &&
-			!strings.HasPrefix(operation.Path, "/api/agent/") && !strings.HasPrefix(operation.Path, "/api/access-tokens") && operation.Scope == "" {
+			!strings.HasPrefix(operation.Path, "/api/agent/") && !strings.HasPrefix(operation.Path, "/api/access-tokens") && !strings.HasPrefix(operation.Path, "/api/viewers") && operation.Scope == "" {
 			t.Errorf("owner operation %s %s has no access-token scope", operation.Method, operation.Path)
 		}
 		if operation.Tool != "" {

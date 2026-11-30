@@ -33,11 +33,8 @@ type ViewerService struct {
 }
 
 // NewViewerService returns a service over store.
-func NewViewerService(store ViewerStore) (*ViewerService, error) {
-	if store == nil {
-		return nil, errors.New("viewer store is required")
-	}
-	return &ViewerService{store: store}, nil
+func NewViewerService(store ViewerStore) *ViewerService {
+	return &ViewerService{store: store}
 }
 
 // Create adds a viewer with an initial password. The e-mail is normalised like at sign-in; ErrInvalidEmail,

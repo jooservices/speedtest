@@ -1,0 +1,177 @@
+//go:build integration
+
+package auth_test
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jooservices/speedtest/internal/center/audit"
+	"github.com/jooservices/speedtest/internal/center/auth"
+	"github.com/jooservices/speedtest/internal/center/db"
+	"github.com/jooservices/speedtest/internal/center/server"
+)
+
+type signedIn struct {
+	cookie *http.Cookie
+	csrf   string
+}
+
+// signIn bootstraps an anonymous session and signs in with it, as the browser does.
+func signIn(t *testing.T, handler http.Handler, email, password string) signedIn {
+	t.Helper()
+	bootstrap := httptest.NewRecorder()
+	handler.ServeHTTP(bootstrap, httptest.NewRequest(http.MethodGet, "http://speedtest.local/api/auth/me", nil))
+	var anonymous struct {
+		Data struct {
+			CSRFToken string `json:"csrfToken"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &anonymous); err != nil || len(bootstrap.Result().Cookies()) == 0 {
+		t.Fatalf("anonymous bootstrap = %d %s", bootstrap.Code, bootstrap.Body.String())
+	}
+	login := httptest.NewRequest(http.MethodPost, "http://speedtest.local/api/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)))
+	login.AddCookie(bootstrap.Result().Cookies()[0])
+	login.Header.Set("Origin", "http://speedtest.local")
+	login.Header.Set("X-CSRF-Token", anonymous.Data.CSRFToken)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, login)
+	var session struct {
+		Data struct {
+			CSRFToken string `json:"csrfToken"`
+			User      struct {
+				Role string `json:"role"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || response.Code != http.StatusOK || len(response.Result().Cookies()) == 0 {
+		t.Fatalf("login %s = %d %s", email, response.Code, response.Body.String())
+	}
+	return signedIn{cookie: response.Result().Cookies()[0], csrf: session.Data.CSRFToken}
+}
+
+func (s signedIn) request(method, path, body string) *http.Request {
+	request := httptest.NewRequest(method, "http://speedtest.local"+path, strings.NewReader(body))
+	request.AddCookie(s.cookie)
+	request.Header.Set("Origin", "http://speedtest.local")
+	request.Header.Set("X-CSRF-Token", s.csrf)
+	return request
+}
+
+func TestOwnerManagesViewersAndRemovalEndsTheirSessionsIntegration(t *testing.T) {
+	pool, ctx := integrationPool(t)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := auth.NewPostgresStore(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := auth.NewService(store, auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: 20, LoginWindow: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	tag := hex.EncodeToString(suffix[:])
+	ownerEmail, viewerEmail := "owner-"+tag+"@example.test", "viewer-"+tag+"@example.test"
+	const password = "integration password one"
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SeedAdmin(ctx, ownerEmail, hash); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := store.FindUserByEmail(ctx, ownerEmail)
+	if err != nil || owner.Role != auth.RoleOwner {
+		t.Fatalf("the seeded user = %+v, %v; want role owner", owner.Identity, err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE lower(email) IN ($1,$2)`, ownerEmail, viewerEmail)
+		_, _ = pool.Exec(ctx, `DELETE FROM audit_log WHERE actor=$1`, ownerEmail)
+	})
+	handler := server.NewHandler(server.Options{Auth: service, Viewers: auth.NewViewerService(store), Audit: &audit.Store{DB: pool}})
+	ownerSession := signIn(t, handler, ownerEmail, password)
+
+	create := func(email string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, ownerSession.request(http.MethodPost, "/api/viewers", fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)))
+		return response
+	}
+	created := create(viewerEmail)
+	var viewer struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &viewer); err != nil || created.Code != http.StatusCreated || viewer.Data.ID == "" {
+		t.Fatalf("create viewer = %d %s", created.Code, created.Body.String())
+	}
+	if duplicate := create(strings.ToUpper(viewerEmail)); duplicate.Code != http.StatusConflict {
+		t.Fatalf("the same e-mail in another case = %d, want 409", duplicate.Code)
+	}
+	if existing := create(ownerEmail); existing.Code != http.StatusConflict {
+		t.Fatalf("the e-mail of an owner = %d, want 409", existing.Code)
+	}
+
+	listed := httptest.NewRecorder()
+	handler.ServeHTTP(listed, ownerSession.request(http.MethodGet, "/api/viewers?size=100", ""))
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), viewerEmail) || strings.Contains(listed.Body.String(), ownerEmail) || strings.Contains(listed.Body.String(), "password") {
+		t.Fatalf("list viewers = %d %s", listed.Code, listed.Body.String())
+	}
+
+	viewerSession := signIn(t, handler, viewerEmail, password)
+	me := httptest.NewRecorder()
+	handler.ServeHTTP(me, viewerSession.request(http.MethodGet, "/api/auth/me", ""))
+	if me.Code != http.StatusOK || !strings.Contains(me.Body.String(), `"role":"viewer"`) {
+		t.Fatalf("the viewer's session = %d %s; want role viewer", me.Code, me.Body.String())
+	}
+
+	removed := httptest.NewRecorder()
+	handler.ServeHTTP(removed, ownerSession.request(http.MethodDelete, "/api/viewers/"+viewer.Data.ID, ""))
+	if removed.Code != http.StatusNoContent {
+		t.Fatalf("remove viewer = %d %s", removed.Code, removed.Body.String())
+	}
+	after := httptest.NewRecorder()
+	handler.ServeHTTP(after, viewerSession.request(http.MethodGet, "/api/auth/me", ""))
+	if after.Code != http.StatusUnauthorized {
+		t.Fatalf("a removed viewer's old session = %d, want 401", after.Code)
+	}
+	again := httptest.NewRecorder()
+	handler.ServeHTTP(again, ownerSession.request(http.MethodDelete, "/api/viewers/"+viewer.Data.ID, ""))
+	if again.Code != http.StatusNotFound {
+		t.Fatalf("removing the same viewer again = %d, want 404", again.Code)
+	}
+	ownerID := httptest.NewRecorder()
+	handler.ServeHTTP(ownerID, ownerSession.request(http.MethodDelete, "/api/viewers/"+owner.ID, ""))
+	if ownerID.Code != http.StatusNotFound {
+		t.Fatalf("removing an owner through the viewer API = %d, want 404", ownerID.Code)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT action, target_id FROM audit_log WHERE actor=$1 AND action LIKE 'viewer.%' ORDER BY ts, action`, ownerEmail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var entries []string
+	for rows.Next() {
+		var action, target string
+		if err := rows.Scan(&action, &target); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, action+" "+target)
+	}
+	if len(entries) != 2 || !strings.Contains(strings.Join(entries, ";"), "viewer.create "+viewer.Data.ID) || !strings.Contains(strings.Join(entries, ";"), "viewer.remove "+viewer.Data.ID) {
+		t.Fatalf("the audit log of the owner holds %v, want one create and one remove of the viewer", entries)
+	}
+}
