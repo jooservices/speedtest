@@ -6,7 +6,7 @@ Operations: 103. Without a test: 0.
 
 | Operation | Method | Path | Tests |
 |---|---|---|---|
-| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go`<br>`internal/center/server/auth_twofactor_test.go`<br>+8 more |
+| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/auth_test.go`<br>+9 more |
 | login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+5 more |
 | logout | POST | `/api/auth/logout` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go` |
 | changePassword | POST | `/api/auth/password` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go`<br>`tests/ui/api.test.mjs`<br>+2 more |
@@ -33,7 +33,7 @@ Operations: 103. Without a test: 0.
 | rotateCredential | POST | `/api/nodes/{id}/credential` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go`<br>`internal/center/server/ownernodes_test.go` |
 | revokeCredential | DELETE | `/api/nodes/{id}/credential` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go`<br>`internal/center/server/ownernodes_test.go` |
 | ingestResults | POST | `/api/agent/results` | `cmd/center/main_integration_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/audit/audit_test.go`<br>+8 more |
-| getAgentConfig | GET | `/api/agent/config` | `cmd/agent/main_test.go`<br>`cmd/agent/update_test.go`<br>`internal/agent/control/regression_test.go`<br>`internal/agent/control/update_test.go`<br>+7 more |
+| getAgentConfig | GET | `/api/agent/config` | `cmd/agent/main_test.go`<br>`cmd/agent/update_test.go`<br>`internal/agent/control/regression_test.go`<br>`internal/agent/control/update_test.go`<br>+8 more |
 | heartbeat | POST | `/api/agent/heartbeat` | `internal/agent/control/control_test.go`<br>`internal/agent/control/regression_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>+7 more |
 | pollCommands | GET | `/api/agent/commands` | `internal/agent/control/update_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>+2 more |
 | ackCommand | POST | `/api/agent/commands/{id}/ack` | `internal/agent/control/control_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>+1 more |
@@ -44,7 +44,7 @@ Operations: 103. Without a test: 0.
 | exportAllCSV | GET | `/api/export/results.csv` | `internal/center/server/httpx_test.go`<br>`internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | exportAllJSON | GET | `/api/export/results.json` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/report/report_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerreport_test.go`<br>`tests/e2e/suites/isps.mjs`<br>+2 more |
-| listISPs | GET | `/api/isps` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>`tests/ui/contract.test.mjs`<br>+2 more |
+| listISPs | GET | `/api/isps` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>+3 more |
 | compareISPs | GET | `/api/isps/compare` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui-fixtures/server.mjs` |
 | getISP | GET | `/api/isps/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>+3 more |
 | getISPTrend | GET | `/api/isps/{id}/trend` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui/smoke.mjs` |
@@ -52,7 +52,7 @@ Operations: 103. Without a test: 0.
 | createISPPlan | POST | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs`<br>`tests/ui/store.test.mjs` |
 | updateISPPlan | PUT | `/api/isps/{id}/plans/{planId}` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs` |
 | deleteISPPlan | DELETE | `/api/isps/{id}/plans/{planId}` | `internal/center/server/ownerisp_test.go` |
-| getSummary | GET | `/api/stats/summary` | `internal/center/server/httpx_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go`<br>+6 more |
+| getSummary | GET | `/api/stats/summary` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/httpx_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`internal/center/server/ownerstats_integration_test.go`<br>+7 more |
 | getTrend | GET | `/api/stats/trend` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go`<br>`tests/e2e/suites/statistics.mjs`<br>+2 more |
 | getHourOfDay | GET | `/api/stats/hour-of-day` | `internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go`<br>`tests/e2e/suites/statistics.mjs`<br>`tests/ui/contract.test.mjs` |
 | getHeatmap | GET | `/api/stats/heatmap` | `internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go`<br>`tests/e2e/suites/statistics.mjs`<br>`tests/ui/contract.test.mjs`<br>+1 more |
@@ -65,7 +65,7 @@ Operations: 103. Without a test: 0.
 | getStatisticsEvents | GET | `/api/stats/events` | `internal/center/server/httpx_test.go`<br>`internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go`<br>`tests/e2e/suites/statistics.mjs`<br>+1 more |
 | getDashboard | GET | `/api/dashboard` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/engine_test.go`<br>`internal/center/server/engines_integration_test.go`<br>`internal/center/server/ownerdashboard_integration_test.go`<br>+5 more |
 | getSeries | GET | `/api/series` | `internal/center/server/engine_test.go`<br>`internal/center/server/engines_integration_test.go`<br>`internal/center/server/ownerdashboard_integration_test.go`<br>`internal/center/server/ownerdashboard_test.go` |
-| getSchedules | GET | `/api/schedules` | `internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>`tests/perf/dashboard.mjs`<br>`tests/ui/store.test.mjs`<br>+1 more |
+| getSchedules | GET | `/api/schedules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>`tests/perf/dashboard.mjs`<br>+2 more |
 | getSchedule | GET | `/api/schedules/{node}` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/httpx_test.go`<br>+5 more |
 | replaceSchedule | PUT | `/api/schedules/{node}` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>+3 more |
 | replaceScheduleRules | PUT | `/api/schedules/rules` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>+2 more |
@@ -100,7 +100,7 @@ Operations: 103. Without a test: 0.
 | listIPChanges | GET | `/api/ip/history` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/ui/contract.test.mjs`<br>`tests/ui/i18n.test.mjs`<br>+2 more |
 | listIPAddresses | GET | `/api/ip/addresses` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/ui/contract.test.mjs`<br>`tests/ui/i18n.test.mjs`<br>+2 more |
 | lookupIP | GET | `/api/ip/lookup` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/e2e/suites/network.mjs` |
-| listGeoProviders | GET | `/api/ip/providers` | `internal/center/server/ownerip_test.go`<br>`tests/e2e/suites/settings.mjs` |
+| listGeoProviders | GET | `/api/ip/providers` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/e2e/suites/settings.mjs` |
 | getMap | GET | `/api/ip/map` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go` |
 | getJob | GET | `/api/jobs/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`internal/center/server/ownerjobs_test.go` |
 | probeSSH | POST | `/api/installer/probes` | `internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |
