@@ -133,6 +133,7 @@ func buildHandler(cfg config.CenterConfig, svc services, logger *slog.Logger, ui
 		OwnerJobs:            svc.OwnerJobs,
 		Audit:                svc.Audit,
 		AccessTokens:         svc.AccessTokens,
+		Viewers:              svc.Viewers,
 		Installer:            svc.Installer,
 		AgentAPI:             svc.Agent,
 		Logger:               logger,

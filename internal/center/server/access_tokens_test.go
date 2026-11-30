@@ -95,7 +95,7 @@ func TestAccessTokenHTTPValidationAndSafeFailures(t *testing.T) {
 		{"unknown field", `{"name":"x","scope":"read","secret":"secret-value"}`, http.StatusBadRequest},
 		{"trailing JSON", `{"name":"x","scope":"read"}{}`, http.StatusBadRequest},
 		{"invalid input", `{"name":"x","scope":"admin"}`, http.StatusUnprocessableEntity},
-		{"oversized", `{"name":"` + strings.Repeat("x", maxAccessTokenBody) + `","scope":"read"}`, http.StatusRequestEntityTooLarge},
+		{"oversized", `{"name":"` + strings.Repeat("x", maxOwnerBody) + `","scope":"read"}`, http.StatusRequestEntityTooLarge},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()

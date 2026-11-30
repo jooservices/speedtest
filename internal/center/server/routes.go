@@ -131,6 +131,9 @@ func ownerAreas(o Options, auth *serverAuth) routeTable {
 	if o.AccessTokens != nil {
 		t.add("access-tokens", newAccessTokenHandler(o.AccessTokens, auth), onPath(accessTokenRoute))
 	}
+	if o.Viewers != nil {
+		t.add("viewers", newViewerHandler(o.Viewers, auth), onPath(viewerRoute))
+	}
 	return t
 }
 

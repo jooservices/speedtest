@@ -59,6 +59,8 @@ var apiRoutes = map[string]bool{
 	"/api/auth/2fa/disable":                           true,
 	"/api/access-tokens":                              true,
 	"/api/access-tokens/{id}":                         true,
+	"/api/viewers":                                    true,
+	"/api/viewers/{id}":                               true,
 	"/mcp":                                            true,
 	"/api/nodes":                                      true,
 	"/api/agent/tokens":                               true,

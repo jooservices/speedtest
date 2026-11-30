@@ -20,6 +20,7 @@ type storeExecOutcome struct {
 }
 
 type storeTestPool struct {
+	queryRows   []storeTestRow // answered in order before queryValues is used
 	queryValues []any
 	queryErr    error
 	exec        []storeExecOutcome
@@ -32,6 +33,11 @@ func (p *storeTestPool) Exec(context.Context, string, ...any) (pgconn.CommandTag
 }
 
 func (p *storeTestPool) QueryRow(context.Context, string, ...any) pgx.Row {
+	if len(p.queryRows) > 0 {
+		row := p.queryRows[0]
+		p.queryRows = p.queryRows[1:]
+		return row
+	}
 	return storeTestRow{values: p.queryValues, err: p.queryErr}
 }
 
@@ -122,12 +128,12 @@ func TestPostgresStoreCreateAndReadSessionResults(t *testing.T) {
 		t.Fatalf("GetSession query error = %v", err)
 	}
 	expires := time.Now().Add(time.Hour)
-	anonymous, err := store([]any{"csrf-hash", expires, pgtype.Text{}, pgtype.Text{}}, nil).GetSession(context.Background(), "token", time.Now())
+	anonymous, err := store([]any{"csrf-hash", expires, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}}, nil).GetSession(context.Background(), "token", time.Now())
 	if err != nil || anonymous.Identity != nil || anonymous.CSRFTokenHash != "csrf-hash" {
 		t.Fatalf("GetSession anonymous result = %+v, %v", anonymous, err)
 	}
-	owner, err := store([]any{"csrf-hash", expires, pgtype.Text{String: "owner-id", Valid: true}, pgtype.Text{String: "owner@example.com", Valid: true}}, nil).GetSession(context.Background(), "token", time.Now())
-	if err != nil || owner.Identity == nil || owner.Identity.ID != "owner-id" || owner.Identity.Email != "owner@example.com" {
+	owner, err := store([]any{"csrf-hash", expires, pgtype.Text{String: "owner-id", Valid: true}, pgtype.Text{String: "owner@example.com", Valid: true}, pgtype.Text{String: RoleViewer, Valid: true}}, nil).GetSession(context.Background(), "token", time.Now())
+	if err != nil || owner.Identity == nil || owner.Identity.ID != "owner-id" || owner.Identity.Email != "owner@example.com" || owner.Identity.Role != RoleViewer {
 		t.Fatalf("GetSession owner result = %+v, %v", owner, err)
 	}
 }
@@ -143,8 +149,8 @@ func TestPostgresStoreFindAndDeleteResults(t *testing.T) {
 	if _, err := storeForRow(nil, failure).FindUserByID(context.Background(), "owner-id"); !errors.Is(err, failure) {
 		t.Fatalf("FindUser query error = %v", err)
 	}
-	credential, err := storeForRow([]any{"owner-id", "owner@example.com", "argon2id-hash"}, nil).FindUserByEmail(context.Background(), "owner@example.com")
-	if err != nil || credential.ID != "owner-id" || credential.Email != "owner@example.com" || credential.PasswordHash != "argon2id-hash" {
+	credential, err := storeForRow([]any{"owner-id", "owner@example.com", "argon2id-hash", RoleOwner}, nil).FindUserByEmail(context.Background(), "owner@example.com")
+	if err != nil || credential.ID != "owner-id" || credential.Email != "owner@example.com" || credential.PasswordHash != "argon2id-hash" || credential.Role != RoleOwner {
 		t.Fatalf("FindUser result = %+v, %v", credential, err)
 	}
 

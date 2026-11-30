@@ -34,7 +34,14 @@ var (
 type Identity struct {
 	ID    string
 	Email string
+	Role  string
 }
+
+// The two roles of a user: an owner has full control, a viewer reads only.
+const (
+	RoleOwner  = "owner"
+	RoleViewer = "viewer"
+)
 
 // Credential contains a user's password hash and must never be serialized or
 // logged. Identity is safe for API responses.

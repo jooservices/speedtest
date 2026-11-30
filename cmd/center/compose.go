@@ -64,6 +64,7 @@ type services struct {
 	OwnerJobs          server.OwnerJobsStore
 	Audit              server.AuditStore
 	AccessTokens       server.AccessTokenStore
+	Viewers            server.ViewerAccounts
 	Installer          *installer.Service
 	// Background runs until the context ends, for example the daily retention job.
 	Background func(context.Context)
@@ -200,6 +201,7 @@ func buildServices(ctx context.Context, pool *pgxpool.Pool, cfg config.CenterCon
 		OwnerJobs:          &jobs.Registry{DB: pool},
 		Audit:              &audit.Store{DB: pool},
 		AccessTokens:       &apitoken.Store{DB: pool},
+		Viewers:            auth.NewViewerService(store),
 		Installer:          installerService,
 		Background:         backgroundServices(notifications, retention, usageStore, logger, mailer, backfill, watcher, dbip, alertStore, digest),
 	}, cleanup, nil

@@ -10,7 +10,7 @@ import (
 func sessionResponse(session auth.SessionView) authSessionResponse {
 	var user *authUserResponse
 	if session.Identity != nil {
-		user = &authUserResponse{ID: session.Identity.ID, Email: session.Identity.Email}
+		user = &authUserResponse{ID: session.Identity.ID, Email: session.Identity.Email, Role: session.Identity.Role}
 	}
 	return authSessionResponse{User: user, CSRFToken: session.CSRFToken, ExpiresAt: session.ExpiresAt.UTC()}
 }
