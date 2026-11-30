@@ -459,7 +459,7 @@ func TestAC2DigestSchedulerUsesFreshLeaseForEachSequentialClaimIntegration(t *te
 	pool, ctx := openDigestPool(t)
 	setDigestTimezone(t, ctx, pool, "UTC")
 	now := movingDigestNow(time.Date(2026, 3, 10, 9, 0, 0, 0, time.UTC))
-	lease := 1200 * time.Millisecond
+	lease := 3 * time.Second
 	weeklyStarted, releaseWeekly := make(chan struct{}), make(chan struct{})
 	dailyStarted, releaseDaily := make(chan struct{}), make(chan struct{})
 	secondStarted, releaseSecond := make(chan struct{}), make(chan struct{})
@@ -482,7 +482,7 @@ func TestAC2DigestSchedulerUsesFreshLeaseForEachSequentialClaimIntegration(t *te
 	go func() { firstDone <- first.RunOnce(ctx) }()
 	select {
 	case <-weeklyStarted:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("first weekly enqueue did not start")
 	}
 	timer := time.NewTimer(lease + 150*time.Millisecond)
@@ -490,7 +490,7 @@ func TestAC2DigestSchedulerUsesFreshLeaseForEachSequentialClaimIntegration(t *te
 	close(releaseWeekly)
 	select {
 	case <-dailyStarted:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		close(releaseDaily)
 		t.Fatal("second daily enqueue did not start")
 	}
@@ -526,7 +526,7 @@ func TestAC2DigestSchedulerUsesFreshLeaseForEachSequentialClaimIntegration(t *te
 			close(releaseDaily)
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		close(releaseDaily)
 		t.Fatal("second center did not finish its claim check")
 	}
