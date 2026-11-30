@@ -7,7 +7,8 @@ ALTER TABLE notification_deliveries
     ADD COLUMN service_text text,
     ADD COLUMN service_receipt_id uuid,
     ADD COLUMN service_destination_id uuid,
-    ADD COLUMN service_binding_hash bytea;
+    ADD COLUMN service_binding_hash bytea,
+    ADD COLUMN service_failure_streak integer NOT NULL DEFAULT 0;
 ALTER TABLE notification_deliveries DROP CONSTRAINT notification_deliveries_status_check;
 ALTER TABLE notification_deliveries ADD CONSTRAINT notification_deliveries_status_check
     CHECK (status IN ('pending','submitted','sent','failed','uncertain'));
@@ -40,4 +41,4 @@ ALTER TABLE notification_deliveries ADD CONSTRAINT notification_deliveries_statu
     CHECK (status IN ('pending','sent','failed'));
 ALTER TABLE notification_deliveries DROP COLUMN service_receipt_id, DROP COLUMN service_text,
     DROP COLUMN service_destination_id, DROP COLUMN service_binding_hash,
-    DROP COLUMN service_may_have_posted, DROP COLUMN service_route;
+    DROP COLUMN service_failure_streak, DROP COLUMN service_may_have_posted, DROP COLUMN service_route;

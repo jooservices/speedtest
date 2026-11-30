@@ -197,6 +197,77 @@ func TestSharedTelegramRepeatedOutageEscalates(t *testing.T) {
 	}
 }
 
+func TestSharedTelegramSubmissionExpiresDuringQuietHours(t *testing.T) {
+	p, ctx := database(t)
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC) // 01:00 in Ho Chi Minh City.
+	const eventID = "30000000-0000-4000-8000-000000000051"
+	const nodeID = "30000000-0000-4000-8000-000000000052"
+	const deliveryID = "30000000-0000-4000-8000-000000000053"
+	execute(t, p, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES($1,'Fiber',100,50)`, nodeID)
+	execute(t, p, `INSERT INTO alert_events(id,node_id,severity,ts,title) VALUES($1,$2,'warn',$3,'Alert')`, eventID, nodeID, now)
+	execute(t, p, `INSERT INTO settings(key,value) VALUES ('notifyQuietStart','"22:00"'),('notifyQuietEnd','"07:00"'),('notifyQuietTimezone','"Asia/Ho_Chi_Minh"')
+		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`)
+	service := &ServiceClient{URL: "http://127.0.0.1:1", Key: "producer-key", DestinationID: "10000000-0000-4000-8000-000000000001"}
+	binding := service.bindingHash()
+	execute(t, p, `INSERT INTO notification_deliveries(id,event_id,channel,service_route,service_may_have_posted,service_text,service_destination_id,service_binding_hash,created_at,next_attempt_at)
+		VALUES($1,$2,'telegram',true,true,'alert text',$3,$4,$5,$6)`, deliveryID, eventID, service.DestinationID, binding[:], now.Add(-24*time.Hour), now)
+	worker := &Store{DB: p, Settings: escalationSettings{}, Service: service, Now: func() time.Time { return now }}
+	if ok, err := worker.Dispatch(ctx); !ok || err != nil {
+		t.Fatalf("expired dispatch: %t %v", ok, err)
+	}
+	if got, err := worker.Delivery(ctx, deliveryID); err != nil || got.Status != "uncertain" {
+		t.Fatalf("expired alert remained held by quiet hours: %+v %v", got, err)
+	}
+}
+
+func TestSharedTelegramPollEscalatesOnlyConsecutiveFailures(t *testing.T) {
+	p, ctx := database(t)
+	const deliveryID = "30000000-0000-4000-8000-000000000061"
+	const eventID = "30000000-0000-4000-8000-000000000062"
+	const nodeID = "30000000-0000-4000-8000-000000000063"
+	const receiptID = "20000000-0000-4000-8000-000000000061"
+	var healthy atomic.Bool
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"` + receiptID + `","status":"processing"}`))
+	}))
+	defer remote.Close()
+	service := &ServiceClient{URL: remote.URL, Key: "producer-key", DestinationID: "10000000-0000-4000-8000-000000000001"}
+	binding := service.bindingHash()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	execute(t, p, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES($1,'Fiber',100,50)`, nodeID)
+	execute(t, p, `INSERT INTO alert_events(id,node_id,severity,ts,title,detail,acked,event_key,payload)
+		VALUES($1,$2,'info',$3,'Test success','Sample',true,'test.success','{"node":"Fiber"}')`, eventID, nodeID, now)
+	execute(t, p, `INSERT INTO notification_deliveries(id,event_id,channel,status,attempts,service_route,service_may_have_posted,service_receipt_id,service_destination_id,service_binding_hash,created_at,next_attempt_at)
+		VALUES($1,$2,'telegram','submitted',3,true,true,$3,$4,$5,$6,$6)`, deliveryID, eventID, receiptID, service.DestinationID, binding[:], now)
+	worker := &Store{DB: p, Settings: escalationSettings{}, Service: service, Now: func() time.Time { return now }}
+	check := func(wantStreak int, wantEscalation bool) {
+		t.Helper()
+		if ok, err := worker.Dispatch(ctx); !ok || err != nil {
+			t.Fatalf("poll dispatch: %t %v", ok, err)
+		}
+		var streak, attempts int
+		var escalated *time.Time
+		if err := p.QueryRow(ctx, `SELECT service_failure_streak,attempts,escalated_at FROM notification_deliveries WHERE id=$1`, deliveryID).Scan(&streak, &attempts, &escalated); err != nil {
+			t.Fatal(err)
+		}
+		if streak != wantStreak || (escalated != nil) != wantEscalation || attempts < 4 {
+			t.Fatalf("streak=%d attempts=%d escalated=%v, want streak=%d escalated=%v", streak, attempts, escalated, wantStreak, wantEscalation)
+		}
+		now = now.Add(time.Hour)
+	}
+	check(1, false) // Three prior successful attempts do not make one poll error an escalation.
+	healthy.Store(true)
+	check(0, false) // Processing is progress and resets the failure streak.
+	healthy.Store(false)
+	check(1, false)
+	check(2, false)
+	check(3, true)
+}
+
 func TestSharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 	p, ctx := database(t)
 	const destination = "10000000-0000-4000-8000-000000000001"

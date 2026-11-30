@@ -57,6 +57,7 @@ type Delivery struct {
 	serviceReceiptID     *string
 	serviceDestinationID *string
 	serviceBindingHash   []byte
+	serviceFailureStreak int
 }
 
 const (
@@ -152,7 +153,7 @@ func scanDelivery(row pgx.Row) (Delivery, error) {
 }
 func scanDispatchDelivery(row pgx.Row) (Delivery, error) {
 	var d Delivery
-	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error, &d.serviceRoute, &d.serviceMayHavePosted, &d.serviceText, &d.serviceReceiptID, &d.serviceDestinationID, &d.serviceBindingHash)
+	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error, &d.serviceRoute, &d.serviceMayHavePosted, &d.serviceText, &d.serviceReceiptID, &d.serviceDestinationID, &d.serviceBindingHash, &d.serviceFailureStreak)
 	normalizeDeliveryTimes(&d)
 	return d, err
 }
@@ -265,7 +266,7 @@ func (s *Store) Dispatch(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	d, err := scanDispatchDelivery(tx.QueryRow(ctx, `SELECT `+columns+`,service_route,service_may_have_posted,service_text,service_receipt_id::text,service_destination_id::text,service_binding_hash FROM notification_deliveries WHERE `+duePendingSQL+` ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, now))
+	d, err := scanDispatchDelivery(tx.QueryRow(ctx, `SELECT `+columns+`,service_route,service_may_have_posted,service_text,service_receipt_id::text,service_destination_id::text,service_binding_hash,service_failure_streak FROM notification_deliveries WHERE `+duePendingSQL+` ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, now))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -285,10 +286,23 @@ func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID); err != nil {
+	streak := d.serviceFailureStreak
+	if d.serviceRoute {
+		switch {
+		case o.attemptErr != nil:
+			streak++
+		case o.status == "submitted" && o.safeError == nil:
+			streak = 0
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak); err != nil {
 		return err
 	}
-	if d.EventID != nil && ((o.attemptErr != nil && o.attempts >= 3) || (d.serviceRoute && (o.status == "failed" || o.status == "uncertain"))) {
+	failureThreshold := o.attemptErr != nil && o.attempts >= 3
+	if d.serviceRoute {
+		failureThreshold = o.attemptErr != nil && streak >= 3
+	}
+	if d.EventID != nil && (failureThreshold || (d.serviceRoute && (o.status == "failed" || o.status == "uncertain"))) {
 		reason := "Delivery failed after repeated attempts."
 		if d.serviceRoute {
 			reason = "Shared Telegram delivery failed or its outcome is unknown."

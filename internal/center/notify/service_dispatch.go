@@ -135,15 +135,15 @@ func (s *Store) submitServicePayload(ctx context.Context, tx pgx.Tx, d Delivery,
 }
 
 func (s *Store) checkServiceSubmission(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time) (settleOutcome, bool, error) {
+	if outcome, expired := serviceSubmissionExpired(d, now); expired {
+		return outcome, true, nil
+	}
 	held, err := s.serviceQuietHold(ctx, tx, d, now)
 	if err != nil {
 		return settleOutcome{}, false, err
 	}
 	if held {
 		return settleOutcome{status: "pending", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}, true, nil
-	}
-	if outcome, expired := serviceSubmissionExpired(d, now); expired {
-		return outcome, true, nil
 	}
 	if d.Status == "submitted" {
 		text := "submitted notification has no receipt identity"
