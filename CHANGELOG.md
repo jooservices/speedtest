@@ -31,6 +31,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - E2E stability (JOOST-94): the webhook receiver of the E2E harness runs in its own thread so a blocked scenario cannot make a delivery attempt fail, and two sparse-trend fixtures no longer depend on the time of day.
 
 ### Changed
+- JOOST-134: the end-to-end runner restores the default 1440x900 viewport after every scenario, takes a failure screenshot before that, reports a failed restoration as its own record, and stops with an infrastructure failure instead of starting a scenario under a viewport it could not reset.
 - JOOST-112: the project profile runs the same checks as CI: the lint stage runs `make lint` (golangci-lint and the new-code complexity gate) and a new `e2e-scenarios` stage runs `node scripts/e2e-scenarios.mjs`; a test pins both.
 - JOOST-142: the quick round of the project profile runs the test-matrix gate, so a stale `docs/test-matrix.md` or an operation without a test is found before the final round.
 - JOOST-174: the final check runs the browser suite once, through UI coverage, with the existing 85 percent gate; the `e2e` stage stays callable on its own, and a test pins the gate's exit status.
