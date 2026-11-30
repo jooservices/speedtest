@@ -44,8 +44,8 @@
       "name": "lint",
       "group": "static",
       "order": 1,
-      "cmd": "golangci-lint run --allow-parallel-runners",
-      "changedCmd": "golangci-lint run --allow-parallel-runners",
+      "cmd": "make lint",
+      "changedCmd": "make lint",
       "cwd": ".",
       "when": [
         "**/*.go",
@@ -192,6 +192,22 @@
       ],
       "parallel": "",
       "expectedSeconds": 30,
+      "requiresServices": []
+    },
+    {
+      "name": "e2e-scenarios",
+      "group": "test",
+      "order": 2,
+      "cmd": "node scripts/e2e-scenarios.mjs",
+      "changedCmd": "node scripts/e2e-scenarios.mjs",
+      "cwd": ".",
+      "when": [
+        "docs/e2e-scenarios.md",
+        "scripts/e2e-scenarios.mjs",
+        "tests/e2e/**"
+      ],
+      "parallel": "",
+      "expectedSeconds": 5,
       "requiresServices": []
     },
     {

@@ -187,6 +187,8 @@ make mutation-check    # five deliberate breakages the suite must catch
 
 `make test-matrix` also runs in `scripts/dev/check quick` when a changed file matches the stage, so a stale matrix or an operation without a test shows up before the final round.
 
+The profile runs the same checks as CI: its `lint` stage runs `make lint` (golangci-lint and the new-code complexity gate against `BASE`, default `origin/develop`), and its `e2e-scenarios` stage runs `node scripts/e2e-scenarios.mjs`, so a complexity finding or a scenario list that is out of date shows up before the pull request.
+
 `scripts/test-matrix.mjs` finds the test files that mention each operation's path and
 regenerates [test-matrix.md](test-matrix.md) (`node scripts/test-matrix.mjs --write`); CI fails on
 an untested operation or a stale matrix. The E2E run (`tests/e2e/contract.mjs`) validates every
