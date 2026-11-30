@@ -185,6 +185,8 @@ make test-matrix       # every docs/openapi.yaml operation must have a test (par
 make mutation-check    # five deliberate breakages the suite must catch
 ```
 
+`make test-matrix` also runs in `scripts/dev/check quick` when a changed file matches the stage, so a stale matrix or an operation without a test shows up before the final round.
+
 `scripts/test-matrix.mjs` finds the test files that mention each operation's path and
 regenerates [test-matrix.md](test-matrix.md) (`node scripts/test-matrix.mjs --write`); CI fails on
 an untested operation or a stale matrix. The E2E run (`tests/e2e/contract.mjs`) validates every
