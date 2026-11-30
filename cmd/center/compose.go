@@ -220,7 +220,11 @@ func buildPreferences(pool *pgxpool.Pool, cfg config.CenterConfig, logger *slog.
 	}
 	preferences := settings.NewPostgresStore(pool, cipher, settings.Defaults(cfg.PublicURL))
 	sender := &notify.Transport{SMTPAddr: cfg.SMTPAddr, SMTPFrom: cfg.SMTPFrom, SMTPUser: cfg.SMTPUser, TelegramURL: cfg.TelegramURL}
-	return preferences, &notify.Store{DB: pool, Settings: preferences, Logger: logger, Sender: sender}, nil
+	store := &notify.Store{DB: pool, Settings: preferences, Logger: logger, Sender: sender}
+	if cfg.TelegramServiceURL != "" {
+		store.Service = &notify.ServiceClient{URL: cfg.TelegramServiceURL, Key: cfg.TelegramServiceKey, DestinationID: cfg.TelegramServiceDestination}
+	}
+	return preferences, store, nil
 }
 
 // buildInstaller creates the SSH installer when the deployment can serve the agent (public URL, release directory, APP_KEY).

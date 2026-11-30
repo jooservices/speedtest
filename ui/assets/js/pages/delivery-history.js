@@ -6,8 +6,10 @@
   var CHANNELS = { email: 'Email', telegram: 'Telegram', slack: 'Slack', webhook: 'Webhook' };
   var STATUSES = {
     pending: { label: 'Pending', kind: 'warn' },
+		submitted: { label: 'Submitted to service', kind: 'warn' },
     sent: { label: 'Sent', kind: 'good' },
-    failed: { label: 'Failed', kind: 'crit' }
+		failed: { label: 'Failed', kind: 'crit' },
+		uncertain: { label: 'Outcome uncertain', kind: 'warn' }
   };
 
   function deliveryTime(value) {
@@ -17,7 +19,7 @@
   function channelName(value) { return Object.prototype.hasOwnProperty.call(CHANNELS, value) ? CHANNELS[value] : 'Other'; }
   function attemptCount(value) { return Number.isInteger(value) && value >= 0 ? F.num(value) : '—'; }
   function failureDetail(delivery) {
-    if (!delivery || delivery.status !== 'failed') return '—';
+		if (!delivery || (delivery.status !== 'failed' && delivery.status !== 'uncertain')) return '—';
     return typeof delivery.error === 'string' && delivery.error.trim() ? delivery.error.trim().slice(0, 240) : 'No safe failure detail available.';
   }
   function rowView(delivery) {
@@ -43,7 +45,9 @@
     var pagination = h('nav', { class: 'row between wrap', 'aria-label': 'Delivery history pagination' }, previous, pageStatus, next);
     var statusSelect = U.select([
       { value: '', label: 'All statuses' }, { value: 'pending', label: 'Pending' },
-      { value: 'sent', label: 'Sent' }, { value: 'failed', label: 'Failed' }
+			{ value: 'submitted', label: 'Submitted to service' },
+			{ value: 'sent', label: 'Sent' }, { value: 'failed', label: 'Failed' },
+			{ value: 'uncertain', label: 'Outcome uncertain' }
     ], state.status, changeStatus);
     var channelSelect = U.select([
       { value: '', label: 'All channels' }, { value: 'email', label: 'Email' },

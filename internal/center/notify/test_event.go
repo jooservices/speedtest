@@ -43,8 +43,8 @@ func (s *Store) TestNotificationEvent(ctx context.Context, key, channel string) 
 		VALUES($1,NULL,$2,$3,$3,$4,$5,true,$6,$7)`, eventID, event.Severity, now, event.Title, templateTestDetail, key, marshalEventPayload(payload)); err != nil {
 		return Delivery{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO notification_deliveries(id,event_id,channel,created_at,next_attempt_at)
-		VALUES($1,$2,$3,$4,$4)`, deliveryID, eventID, channel, now); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO notification_deliveries(id,event_id,channel,service_route,created_at,next_attempt_at)
+		VALUES($1,$2,$3,$4,$5,$5)`, deliveryID, eventID, channel, s.serviceRoute(channel), now); err != nil {
 		return Delivery{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

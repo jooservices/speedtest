@@ -5344,8 +5344,10 @@ components:
       type: string
       enum:
         - pending
+        - submitted
         - sent
         - failed
+        - uncertain
     Severity:
       type: string
       enum:
@@ -8348,11 +8350,7 @@ components:
         channel:
           $ref: "#/components/schemas/Channel"
         status:
-          type: string
-          enum:
-            - pending
-            - sent
-            - failed
+          $ref: "#/components/schemas/DeliveryStatus"
         attempts:
           type: integer
           minimum: 0

@@ -46,3 +46,14 @@ test('AC2 delivery history row view handles unknown or malformed metadata and bo
   assert.equal(long.detail.length, 240);
   assert.ok(long.detail.startsWith('<img>'));
 });
+
+test('AC3 shared Telegram service states never claim accepted is sent', () => {
+  const rowView = deliveryView();
+  const submitted = rowView({ channel: 'telegram', status: 'submitted', attempts: 1 });
+  assert.equal(submitted.statusLabel, 'Submitted to service');
+  assert.equal(submitted.statusKind, 'warn');
+  assert.equal(submitted.detail, '—');
+  const uncertain = rowView({ channel: 'telegram', status: 'uncertain', error: 'shared notification delivery outcome uncertain' });
+  assert.equal(uncertain.statusLabel, 'Outcome uncertain');
+  assert.equal(uncertain.detail, 'shared notification delivery outcome uncertain');
+});
