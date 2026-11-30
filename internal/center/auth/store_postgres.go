@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -45,11 +46,11 @@ func (s *PostgresStore) CreateSession(ctx context.Context, tokenHash string, use
 
 func (s *PostgresStore) GetSession(ctx context.Context, tokenHash string, now time.Time) (SessionRecord, error) {
 	var record SessionRecord
-	var userID, email pgtype.Text
-	err := s.pool.QueryRow(ctx, `SELECT s.csrf_token_hash,s.expires_at,u.id::text,u.email
+	var userID, email, role pgtype.Text
+	err := s.pool.QueryRow(ctx, `SELECT s.csrf_token_hash,s.expires_at,u.id::text,u.email,u.role
 		FROM sessions s LEFT JOIN users u ON u.id=s.user_id
 		WHERE s.token_hash=$1 AND s.expires_at>$2`, tokenHash, now).
-		Scan(&record.CSRFTokenHash, &record.ExpiresAt, &userID, &email)
+		Scan(&record.CSRFTokenHash, &record.ExpiresAt, &userID, &email, &role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SessionRecord{}, ErrInvalidSession
 	}
@@ -57,22 +58,22 @@ func (s *PostgresStore) GetSession(ctx context.Context, tokenHash string, now ti
 		return SessionRecord{}, err
 	}
 	if userID.Valid {
-		record.Identity = &Identity{ID: userID.String, Email: email.String}
+		record.Identity = &Identity{ID: userID.String, Email: email.String, Role: role.String}
 	}
 	return record, nil
 }
 
 func (s *PostgresStore) FindUserByEmail(ctx context.Context, email string) (Credential, error) {
-	return s.findUser(ctx, `SELECT id::text,email,password_hash FROM users WHERE lower(email)=lower($1)`, email)
+	return s.findUser(ctx, `SELECT id::text,email,password_hash,role FROM users WHERE lower(email)=lower($1)`, email)
 }
 
 func (s *PostgresStore) FindUserByID(ctx context.Context, id string) (Credential, error) {
-	return s.findUser(ctx, `SELECT id::text,email,password_hash FROM users WHERE id=$1`, id)
+	return s.findUser(ctx, `SELECT id::text,email,password_hash,role FROM users WHERE id=$1`, id)
 }
 
 func (s *PostgresStore) findUser(ctx context.Context, query string, value string) (Credential, error) {
 	var user Credential
-	err := s.pool.QueryRow(ctx, query, value).Scan(&user.ID, &user.Email, &user.PasswordHash)
+	err := s.pool.QueryRow(ctx, query, value).Scan(&user.ID, &user.Email, &user.PasswordHash, &user.Role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Credential{}, ErrNotFound
 	}
@@ -209,4 +210,55 @@ func (s *PostgresStore) ConsumeRecoveryCode(ctx context.Context, userID, hash st
 	tag, err := s.pool.Exec(ctx, `UPDATE user_two_factor SET recovery_hashes=array_remove(recovery_hashes,$2)
 		WHERE user_id=$1 AND enabled AND $2 = ANY(recovery_hashes)`, userID, hash)
 	return err == nil && tag.RowsAffected() == 1, err
+}
+
+// CreateViewer inserts a viewer account; an e-mail that any user already has gives ErrEmailTaken.
+func (s *PostgresStore) CreateViewer(ctx context.Context, email, passwordHash string) (Viewer, error) {
+	id, err := randomUUID()
+	if err != nil {
+		return Viewer{}, err
+	}
+	viewer := Viewer{ID: id, Email: email}
+	err = s.pool.QueryRow(ctx, `INSERT INTO users(id,email,password_hash,role) VALUES ($1,$2,$3,$4) RETURNING created_at`,
+		id, email, passwordHash, RoleViewer).Scan(&viewer.CreatedAt)
+	var violation *pgconn.PgError
+	if errors.As(err, &violation) && violation.Code == "23505" {
+		return Viewer{}, ErrEmailTaken
+	}
+	if err != nil {
+		return Viewer{}, err
+	}
+	return viewer, nil
+}
+
+// ListViewers returns one page of viewers, oldest first, with the total number of viewers.
+func (s *PostgresStore) ListViewers(ctx context.Context, limit, offset int) ([]Viewer, int, error) {
+	var total int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE role=$1`, RoleViewer).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	var raw []byte
+	if err := s.pool.QueryRow(ctx, `SELECT coalesce(json_agg(v ORDER BY v."createdAt", v.id), '[]'::json) FROM (
+		SELECT id::text AS id, email, created_at AS "createdAt" FROM users WHERE role=$1 ORDER BY created_at, id LIMIT $2 OFFSET $3) v`,
+		RoleViewer, limit, offset).Scan(&raw); err != nil {
+		return nil, 0, err
+	}
+	viewers := []Viewer{}
+	if err := json.Unmarshal(raw, &viewers); err != nil {
+		return nil, 0, err
+	}
+	return viewers, total, nil
+}
+
+// DeleteViewer removes a viewer. The sessions of that viewer go with the row (foreign key cascade), so the next
+// request with an old session is rejected. An account that is not a viewer is never removed.
+func (s *PostgresStore) DeleteViewer(ctx context.Context, id string) error {
+	deleted, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id=$1 AND role=$2`, id, RoleViewer)
+	if err != nil {
+		return err
+	}
+	if deleted.RowsAffected() != 1 {
+		return ErrNotFound
+	}
+	return nil
 }
