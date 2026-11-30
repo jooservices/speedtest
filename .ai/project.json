@@ -214,6 +214,7 @@
       "group": "test",
       "order": 4,
       "cmd": "make e2e",
+      "coveredBy": "ui-coverage",
       "cwd": ".",
       "when": [
         "ui/**",
@@ -236,9 +237,13 @@
       "cwd": ".",
       "when": [
         "ui/**",
+        "internal/**",
+        "cmd/**",
         "tests/e2e/**",
         "tests/ui/**",
+        "tests/ui-fixtures/**",
         "tests/lib/**",
+        "docs/openapi.yaml",
         "scripts/ui-coverage.mjs"
       ],
       "parallel": "",

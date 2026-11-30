@@ -71,6 +71,10 @@ reaches the center through the reverse tunnel at `E2E_BROWSER_ORIGIN`.
 `node scripts/ui-coverage.mjs`. The gate is **85% of lines per file**; `--detail <file>` lists the lines nothing ran. Go packages are
 measured with `go test -coverprofile` (see docs/development.md).
 
+The final round of `scripts/dev/check` runs the browser suite once, through `make ui-coverage`: the `e2e` stage of `.ai/project.json` is
+marked `coveredBy: ui-coverage`, so it is left out of the final round and every path that used to trigger it triggers `ui-coverage` instead.
+`make e2e` and `scripts/dev/check run e2e --all` remain for an ad-hoc standalone run of the same suite.
+
 ## Independent engines (JOOST-71)
 
 `SC-ENG-01` enables LibreSpeed on an installed node, checks the new 60-minute

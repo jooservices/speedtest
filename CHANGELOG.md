@@ -31,6 +31,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - E2E stability (JOOST-94): the webhook receiver of the E2E harness runs in its own thread so a blocked scenario cannot make a delivery attempt fail, and two sparse-trend fixtures no longer depend on the time of day.
 
 ### Changed
+- JOOST-174: the final check runs the browser suite once, through UI coverage, with the existing 85 percent gate; the `e2e` stage stays callable on its own, and a test pins the gate's exit status.
 - JOOST-175: the project test-name patterns also read an acceptance ID from a literal `t.Run` name in Go tests, so the acceptance mapping credits subtests; dynamic names stay out of scope.
 - New nodes, missing agent intervals, and newly enabled engine schedules default to 60 minutes; existing schedules retain their configured values.
 - JOOST-89: Docker staging nodes (entrypoint, node entrypoint and nodes.sh) default to a 60-minute interval, the staging default offsets spread across it, and the staging interval is written to both schedule tables.
