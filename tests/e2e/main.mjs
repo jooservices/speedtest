@@ -17,6 +17,7 @@ import { ispsSuite } from './suites/isps.mjs';
 import { schedulesSuite } from './suites/schedules.mjs';
 import { alertsSuite } from './suites/alerts.mjs';
 import { settingsSuite } from './suites/settings.mjs';
+import { viewersSuite } from './suites/viewers.mjs';
 import { qualitySuite } from './suites/quality.mjs';
 import { scenarios as buildScenarios } from './scenarios/index.mjs';
 import { recordContract } from './contract.mjs';
@@ -52,7 +53,7 @@ await new Promise(resolve => receiverWorker.on('message', function onMessage(mes
 const ctx = { page, stack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, query, problems, receiver, browser };
 const T = coreSteps(ctx);
 const S = { engines: enginesSuite(T, ctx), auth: authSuite(T, ctx), dashboard: dashboardSuite(T, ctx), nodes: nodesSuite(T, ctx), results: resultsSuite(T, ctx), statistics: statisticsSuite(T, ctx),
-  network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), quality: qualitySuite(T, ctx) };
+  network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), viewers: viewersSuite(T), quality: qualitySuite(T, ctx) };
 const scenarios = buildScenarios({ T, S });
 if (process.env.E2E_TRACE) page.on('response', r => {  if (r.url().includes('/api/') && r.request().method() !== 'GET') console.log('  ', r.request().method(), r.url().replace(stack.browserOrigin, ''), r.status(), process.env.E2E_BODY ? (r.request().postData() || '') : ''); });
 const only = process.env.E2E_ONLY;

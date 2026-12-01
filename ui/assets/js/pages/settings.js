@@ -82,6 +82,7 @@
   }
 
   ST.pages.settings = function (root) {
+    if (!ST.can.write()) return viewerSettings(root);
     var s = ST.settings();
     root.appendChild(U.pageHead(tr('Settings'), tr('Preferences for this dashboard and for every node.')));
     root.appendChild(U.tabs([
@@ -352,6 +353,13 @@
         U.btn(tr('CSV'), { icon: 'download', onClick: function () { download('/api/export/results.csv', 'speedtest-all.csv'); } }),
         U.btn(tr('JSON'), { icon: 'download', onClick: function () { download('/api/export/results.json', 'speedtest-all.json'); } }))));
     }
+    // A viewer may change only the password of the signed-in account. Every other settings control writes data.
+    function viewerSettings(host) {
+      host.appendChild(U.pageHead(tr('Settings')));
+      var card = h('div', { class: 'card card-pad', style: 'max-width:860px' });
+      host.appendChild(card);
+      card.appendChild(row(tr('Password'), tr('Change the password you sign in with. Other sessions are signed out.'), U.btn(tr('Change password…'), { size: 'sm', onClick: passwordDialog })));
+    }
     function passwordDialog() {
       var cur = '', next = '', again = '', box = h('div'), layer;
       function problem(msg) { U.clear(box); if (msg) box.appendChild(U.callout(msg, 'crit', 'alert')); }
@@ -462,6 +470,73 @@
             });
           } })))));
       accessTokens();
+      viewersSection();
+    }
+    function viewersSection() {
+      var emailInput = U.input('', null, { type: 'email', autocomplete: 'off', name: 'viewer-email' });
+      var password = '';
+      var passwordInput = U.input('', function (value) { password = value; }, { type: 'password', autocomplete: 'new-password', name: 'viewer-password' });
+      var note = h('div');
+      var list = h('div', { 'aria-live': 'polite' });
+      var addButton, adding = false;
+      function showError(message) {
+        U.clear(note);
+        if (message) note.appendChild(U.callout(message, 'crit', 'alert'));
+      }
+      function loadViewers() {
+        U.clear(list);
+        list.appendChild(h('p', { class: 'hint', role: 'status' }, tr('Loading viewers…')));
+        ST.viewers.list().then(drawViewers, function (error) {
+          U.clear(list);
+          list.appendChild(U.callout(tr('Could not load viewers: {message}', { message: error.message }), 'crit', 'alert'));
+          list.appendChild(U.btn(tr('Try again'), { size: 'sm', onClick: loadViewers }));
+        });
+      }
+      function drawViewers(viewers) {
+        U.clear(list);
+        if (!viewers.length) {
+          list.appendChild(U.empty(tr('No viewers yet'), tr('A viewer can sign in and read the dashboard, but cannot change it.')));
+          return;
+        }
+        list.appendChild(U.table({ columns: [
+          { key: 'email', label: tr('Email') },
+          { key: 'createdAt', label: tr('Created'), render: function (viewer) { return F.date(Date.parse(viewer.createdAt), 'full'); } },
+          { key: 'actions', label: '', render: function (viewer) { return U.btn(tr('Remove'), { size: 'sm', variant: 'danger', onClick: function () { removeViewer(viewer); } }); } }
+        ], rows: viewers }));
+      }
+      function removeViewer(viewer) {
+        U.confirm({ title: tr('Remove this viewer?'), text: tr('{email} will be signed out everywhere and can no longer open the dashboard.', { email: viewer.email }), confirm: tr('Remove'), danger: true }).then(function (ok) {
+          if (!ok) return;
+          ST.viewers.remove(viewer.id).then(function () { U.toast(tr('Viewer removed')); loadViewers(); }, function (error) { showError(error.message); });
+        });
+      }
+      function addViewer() {
+        if (adding) return;
+        var email = emailInput.value.trim();
+        if (!email) return showError(tr('Enter an e-mail address.'));
+        if (password.length < 12) return showError(tr('The new password needs at least 12 characters.'));
+        adding = true;
+        addButton.disabled = true;
+        showError(null);
+        ST.viewers.create(email, password).then(function () {
+          password = '';
+          emailInput.value = '';
+          passwordInput.value = '';
+          U.toast(tr('Viewer added'));
+          loadViewers();
+        }, function (error) { showError(error.message); }).finally(function () { adding = false; addButton.disabled = false; });
+      }
+      body.appendChild(h('section', { class: 'setting', style: 'align-items:flex-start' },
+        h('div', null, h('div', { style: 'font-weight:600' }, tr('Viewers')),
+          h('div', { class: 'hint' }, tr('A viewer can sign in and read the dashboard, but cannot change it.'))),
+        h('div', { class: 's-ctl', style: 'width:min(100%,680px)' },
+          h('div', { class: 'stack', style: 'gap:8px' },
+            U.field(tr('Email'), emailInput),
+            U.field(tr('Initial password'), passwordInput, tr('Use a long, unique passphrase (at least 12 characters).')),
+            note,
+            (addButton = U.btn(tr('Add viewer'), { variant: 'primary', onClick: addViewer })),
+            list))));
+      loadViewers();
     }
     function accessTokens() {
       var name = U.input('', null, { maxlength: 80, autocomplete: 'off', 'aria-label': tr('Token name'), placeholder: tr('e.g. monitoring') });

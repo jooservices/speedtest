@@ -6,7 +6,7 @@ Operations: 106. Without a test: 0.
 
 | Operation | Method | Path | Tests |
 |---|---|---|---|
-| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+10 more |
+| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+12 more |
 | login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>+6 more |
 | logout | POST | `/api/auth/logout` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go` |
 | changePassword | POST | `/api/auth/password` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
@@ -17,9 +17,9 @@ Operations: 106. Without a test: 0.
 | listAccessTokens | GET | `/api/access-tokens` | `internal/center/apicontract/contract_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+5 more |
 | createAccessToken | POST | `/api/access-tokens` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/audit_test.go`<br>+4 more |
 | revokeAccessToken | DELETE | `/api/access-tokens/{id}` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go` |
-| listViewers | GET | `/api/viewers` | `internal/center/apicontract/contract_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>+1 more |
-| createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>`internal/center/server/viewers_test.go` |
-| removeViewer | DELETE | `/api/viewers/{id}` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewers_test.go` |
+| listViewers | GET | `/api/viewers` | `internal/center/apicontract/contract_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>+2 more |
+| createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>`internal/center/server/viewers_test.go`<br>+1 more |
+| removeViewer | DELETE | `/api/viewers/{id}` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewers_test.go`<br>`tests/ui/session.test.mjs` |
 | listNodes | GET | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+24 more |
 | createNode | POST | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+17 more |
 | createEnrollmentToken | POST | `/api/agent/tokens` | `internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go` |

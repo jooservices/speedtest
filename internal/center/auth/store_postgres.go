@@ -228,6 +228,8 @@ func (s *PostgresStore) CreateViewer(ctx context.Context, email, passwordHash st
 	if err != nil {
 		return Viewer{}, err
 	}
+	// A timestamptz scan keeps the session offset. JSON timestamps are UTC with a Z suffix.
+	viewer.CreatedAt = viewer.CreatedAt.UTC()
 	return viewer, nil
 }
 
@@ -246,6 +248,9 @@ func (s *PostgresStore) ListViewers(ctx context.Context, limit, offset int) ([]V
 	viewers := []Viewer{}
 	if err := json.Unmarshal(raw, &viewers); err != nil {
 		return nil, 0, err
+	}
+	for i := range viewers {
+		viewers[i].CreatedAt = viewers[i].CreatedAt.UTC()
 	}
 	return viewers, total, nil
 }
