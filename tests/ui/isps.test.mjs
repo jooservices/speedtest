@@ -17,7 +17,7 @@ function pendingISPPage() {
     clear: target => { target.children = []; },
   };
   const ST = {
-    demo: false, pages: {}, ui, fmt: {}, settings: () => ({ range: '6h' }), engineQuery: () => '',
+    demo: false, pages: {}, ui, fmt: {}, settings: () => ({ range: '6h' }), engineQuery: () => '', i18n: { t: key => key },
     api: { request(_path, options) { signal = options?.signal; return pending; } },
   };
   vm.runInNewContext(source, { window: { ST }, AbortController });

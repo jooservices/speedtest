@@ -2,12 +2,18 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST;
+  var tr = ST.i18n.t;
   var KEY = 'st.demo.v1';
   ST.demo = new URLSearchParams(location.search).get('demo') === '1';
   var MIN = 60000, HOUR = 3600000, DAY = 86400000;
   ST.MIN = MIN; ST.HOUR = HOUR; ST.DAY = DAY;
   ST.ranges = { '6h': 6 * HOUR, '24h': DAY, '7d': 7 * DAY, '30d': 30 * DAY };
-  ST.rangeLabels = { '6h': 'Last 6 hours', '24h': 'Last 24 hours', '7d': 'Last 7 days', '30d': 'Last 30 days' };
+  ST.rangeLabels = {
+    get '6h'() { return tr('Last 6 hours'); },
+    get '24h'() { return tr('Last 24 hours'); },
+    get '7d'() { return tr('Last 7 days'); },
+    get '30d'() { return tr('Last 30 days'); }
+  };
   ST.palette = [null, 's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'];
 
   /* ---------- Tiny event bus ---------- */
@@ -100,7 +106,7 @@
     });
     return Object.keys(byASN).map(function (id) { return byASN[id]; }).sort(function (a, b) { return a.name.localeCompare(b.name); });
   };
-  ST.ispOptions = function () { return ST.isps().map(function (isp) { return { value: isp.id, label: isp.name + ' (AS' + isp.asn + ')' }; }); };
+  ST.ispOptions = function () { return ST.isps().map(function (isp) { return { value: isp.id, label: tr('{name} (AS{asn})', { name: isp.name, asn: isp.asn }) }; }); };
   ST.resultISP = function (result) {
     if (result && result.ispId) return result.ispId;
     var geo = result && result.ip ? ST.geo(result.ip) : null;
@@ -139,7 +145,7 @@
   ST.selectedEngine = '';
   ST.engineQuery = function () { return ST.selectedEngine ? '&engine=' + encodeURIComponent(ST.selectedEngine) : ''; };
   ST.engineSelector = function () {
-    return ST.ui.field('Engine', ST.ui.select([{ value: '', label: 'Primary engine' }, { value: 'ookla', label: 'Ookla' }, { value: 'librespeed', label: 'LibreSpeed' }], ST.selectedEngine, function (value) {
+    return ST.ui.field(tr('Engine'), ST.ui.select([{ value: '', label: tr('Primary engine') }, { value: 'ookla', label: tr('Ookla') }, { value: 'librespeed', label: tr('LibreSpeed') }], ST.selectedEngine, function (value) {
       ST.selectedEngine = value;
       if (ST.demo) ST.refresh(); else ST.load();
     }));
@@ -178,7 +184,7 @@
   ST.rangeFrom = function (key) { return Date.now() - ST.ranges[key || state.settings.range]; };
   ST.latest = function (id) { var a = ST.nodeResults(id); for (var i = a.length - 1; i >= 0; i--) return a[i]; return null; };
   ST.latestOk = function (id) { var a = ST.nodeResults(id); for (var i = a.length - 1; i >= 0; i--) if (a[i].status !== 'failed') return a[i]; return null; };
-  ST.server = function (id) { return ST.servers.filter(function (s) { return s.id === id; })[0] || { id: id, name: 'Unknown server', city: '', sponsor: '' }; };
+  ST.server = function (id) { return ST.servers.filter(function (s) { return s.id === id; })[0] || { id: id, name: tr('Unknown server'), city: '', sponsor: '' }; };
 
   /* ---------- Statistics ---------- */
   var S = /** @type {any} */ (ST.stats = {});
@@ -221,11 +227,11 @@
     return null;
   };
   ST.metrics = {
-    down: { label: 'Download', short: 'Down', unit: 'speed', good: 'high' },
-    up: { label: 'Upload', short: 'Up', unit: 'speed', good: 'high' },
-    ping: { label: 'Latency', short: 'Ping', unit: 'ms', good: 'low' },
-    jitter: { label: 'Jitter', short: 'Jitter', unit: 'ms', good: 'low' },
-    loss: { label: 'Packet loss', short: 'Loss', unit: '%', good: 'low' }
+    down: { get label() { return tr('Download'); }, get short() { return tr('Down'); }, unit: 'speed', good: 'high' },
+    up: { get label() { return tr('Upload'); }, get short() { return tr('Up'); }, unit: 'speed', good: 'high' },
+    ping: { get label() { return tr('Latency'); }, get short() { return tr('Ping'); }, unit: 'ms', good: 'low' },
+    jitter: { get label() { return tr('Jitter'); }, get short() { return tr('Jitter'); }, unit: 'ms', good: 'low' },
+    loss: { get label() { return tr('Packet loss'); }, get short() { return tr('Loss'); }, unit: '%', good: 'low' }
   };
   S.nodeSummary = function (id, from, to, isp, ispId) {
     var rs = ST.results({ nodeIds: [id], from: from, to: to, isp: isp || null, ispId: ispId || null }), ok = rs.filter(function (r) { return r.status !== 'failed'; }), n = ST.node(id);
@@ -265,7 +271,10 @@
   // Same text as the center's alert event (internal/center/alerts ipChangeDetail): the old and the new address, then the city when known.
   function ipChangeText(from, to) {
     var geo = ST.geo(to);
-    return (from ? 'Changed from ' + from + ' to ' + to : 'Now ' + to) + (geo ? ' (' + geo.city + ')' : '');
+    if (from && geo) return tr('Changed from {from} to {to} ({city})', { from: from, to: to, city: geo.city });
+    if (from) return tr('Changed from {from} to {to}', { from: from, to: to });
+    if (geo) return tr('Now {to} ({city})', { to: to, city: geo.city });
+    return tr('Now {to}', { to: to });
   }
 
   function ruleMatch(rule, r, node, prevIp) {
@@ -282,8 +291,13 @@
   ST.ruleText = function (rule) {
     var m = { down_pct: 'Download', up_pct: 'Upload', ping: 'Latency', jitter: 'Jitter', loss: 'Packet loss', failed: 'Failed tests', ip_changed: 'Public IP changes' };
     var u = { down_pct: '% of expected', up_pct: '% of expected', ping: ' ms', jitter: ' ms', loss: '%' };
-    if (rule.metric === 'ip_changed') return 'Public IP address changes';
-    if (rule.metric === 'failed') return rule.forTests + ' failed tests in a row';
+    if (rule.metric === 'ip_changed') return tr('Public IP address changes');
+    if (rule.metric === 'failed') return tr('{count} failed tests in a row', { count: rule.forTests });
+    if (rule.metric === 'down_pct') return tr('Download {op} {value}% of expected for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
+    if (rule.metric === 'up_pct') return tr('Upload {op} {value}% of expected for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
+    if (rule.metric === 'ping') return tr('Latency {op} {value} ms for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
+    if (rule.metric === 'jitter') return tr('Jitter {op} {value} ms for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
+    if (rule.metric === 'loss') return tr('Packet loss {op} {value}% for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
     return m[rule.metric] + ' ' + rule.op + ' ' + rule.value + (u[rule.metric] || '') + ' for ' + rule.forTests + ' tests in a row';
   };
   ST.recomputeEvents = function () {
@@ -345,18 +359,21 @@
   F.rel = function (ts) {
     if (ts == null) return '—';
     var s = Math.round((Date.now() - ts) / 1000);
-    if (s < 0) { s = -s; return 'in ' + F.dur(s * 1000); }
-    if (s < 45) return 'just now';
-    if (s < 3600) return Math.round(s / 60) + ' min ago';
-    if (s < 86400) return Math.round(s / 3600) + ' h ago';
-    return Math.round(s / 86400) + ' d ago';
+    if (s < 0) { s = -s; return tr('in {duration}', { duration: F.dur(s * 1000) }); }
+    if (s < 45) return tr('just now');
+    if (s < 3600) return tr('{count} min ago', { count: Math.round(s / 60) });
+    if (s < 86400) return tr('{count} h ago', { count: Math.round(s / 3600) });
+    return tr('{count} d ago', { count: Math.round(s / 86400) });
   };
   F.dur = function (ms) {
     var s = Math.round(ms / 1000);
-    if (s < 60) return s + 's';
-    if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60 ? (s % 60) + 's' : '');
-    if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
-    return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
+    if (s < 60) return tr('{count}s', { count: s });
+    if (s < 3600) {
+      var minutes = Math.floor(s / 60), seconds = s % 60;
+      return seconds ? tr('{minutes}m {seconds}s', { minutes: minutes, seconds: seconds }) : tr('{minutes}m ', { minutes: minutes });
+    }
+    if (s < 86400) return tr('{hours}h {minutes}m', { hours: Math.floor(s / 3600), minutes: Math.floor((s % 3600) / 60) });
+    return tr('{days}d {hours}h', { days: Math.floor(s / 86400), hours: Math.floor((s % 86400) / 3600) });
   };
   F.num = function (v, d) { return ST.i18n.localize(v, { type: 'number', minimumFractionDigits: d == null ? 0 : d, maximumFractionDigits: d == null ? 0 : d }); };
   F.count = function (v) { return ST.i18n.lang() === 'vi' ? F.num(v) : String(v); };
@@ -375,7 +392,7 @@
     if (mbps >= 1000) return F.num(mbps / 1000, mbps % 1000 ? 1 : 0) + 'G';
     return F.num(mbps, 0);
   };
-  F.axisUnit = function () { var u = ST.settings().units; return u === 'MBps' ? 'MB/s' : u === 'Gbps' ? 'Gbps' : u === 'Mbps' ? 'Mbps' : 'Mbps (G = Gbps)'; };
+  F.axisUnit = function () { var u = ST.settings().units; return u === 'MBps' ? 'MB/s' : u === 'Gbps' ? 'Gbps' : u === 'Mbps' ? 'Mbps' : tr('Mbps (G = Gbps)'); };
   F.speed = function (mbps) { var p = F.speedParts(mbps); return mbps == null ? '—' : p.v + ' ' + p.u; };
   F.ms = function (v) { return v == null ? '—' : F.num(v, 1) + ' ms'; };
   F.pct = function (v, d) { return v == null ? '—' : F.num(v, d == null ? 0 : d) + '%'; };
@@ -399,11 +416,11 @@
       res.id = 'rm_' + now + '_' + nodeId; res.manual = true;
       var srv = ST.server(res.serverId);
       var phases = [
-        { name: 'Finding the best server', ms: 900 },
-        { name: 'Measuring latency', ms: 1100, value: res.ping, unit: 'ms' },
-        { name: 'Testing download', ms: 3200, value: res.down, unit: 'speed' },
-        { name: 'Testing upload', ms: 2800, value: res.up, unit: 'speed' },
-        { name: 'Saving result', ms: 500 }
+        { name: tr('Finding the best server'), ms: 900 },
+        { name: tr('Measuring latency'), ms: 1100, value: res.ping, unit: 'ms' },
+        { name: tr('Testing download'), ms: 3200, value: res.down, unit: 'speed' },
+        { name: tr('Testing upload'), ms: 2800, value: res.up, unit: 'speed' },
+        { name: tr('Saving result'), ms: 500 }
       ];
       var total = phases.reduce(function (a, p) { return a + p.ms; }, 0), elapsed = 0, i = 0;
       (function step() {
@@ -479,7 +496,7 @@
       ST.emit('remote');
       try {
         var session = await API.session(options);
-        if (!session.data.user) { API.signIn(); throw new Error('Sign in to view your nodes.'); }
+        if (!session.data.user) { API.signIn(); throw new Error(tr('Sign in to view your nodes.')); }
         var settings = await readSettings(options);
         if (current !== revision) return;
         var range = settings.data.range;
@@ -631,8 +648,8 @@
       return API.request(path).then(function (response) {
         var command = response.data;
         if (command.status === 'succeeded') return command;
-        if (command.status === 'failed') throw new Error(command.error || 'The agent could not retrieve its server list.');
-        if (Date.now() >= deadline) throw new Error('Server discovery is still running. Retry the server list refresh.');
+        if (command.status === 'failed') throw new Error(command.error || tr('The agent could not retrieve its server list.'));
+        if (Date.now() >= deadline) throw new Error(tr('Server discovery is still running. Retry the server list refresh.'));
         return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(function () { return waitForServerCommand(id, commandId, deadline); });
       });
     }
@@ -699,7 +716,7 @@
             API.request(path).then(function (reply) {
               var d = reply.data;
               if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') { resolve(d); return; }
-              if (Date.now() - started > 30000) { resolve(d.status === 'submitted' ? { status: 'submitted', error: 'Shared service is still processing. Check Delivery history.' } : d.status === 'pending' ? { status: 'pending', error: 'Delivery is still pending. Check Delivery history.' } : { status: 'failed', error: 'no answer from the center in time' }); return; }
+              if (Date.now() - started > 30000) { resolve(d.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') } : d.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') } : { status: 'failed', error: tr('no answer from the center in time') }); return; }
               setTimeout(poll, 1000);
             }, reject);
           })();
@@ -716,7 +733,7 @@
             API.request(deliveryPath).then(function (reply) {
               var delivery = reply.data;
               if (delivery.status === 'sent' || delivery.status === 'failed' || delivery.status === 'uncertain') { resolve(delivery); return; }
-              if (Date.now() - started > 30000) { resolve(delivery.status === 'submitted' ? { status: 'submitted', error: 'Shared service is still processing. Check Delivery history.' } : delivery.status === 'pending' ? { status: 'pending', error: 'Delivery is still pending. Check Delivery history.' } : { status: 'failed', error: 'no answer from the center in time' }); return; }
+              if (Date.now() - started > 30000) { resolve(delivery.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') } : delivery.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') } : { status: 'failed', error: tr('no answer from the center in time') }); return; }
               setTimeout(poll, 1000);
             }, reject);
           })();
@@ -763,7 +780,7 @@
         API.request('/api/installations/' + encodeURIComponent(id)).then(function (reply) {
           var job = reply.data;
           if (!finished && (job.status === 'succeeded' || job.status === 'failed')) {
-            onEvent({ id: 'final', status: job.status, message: job.error || (job.status === 'succeeded' ? 'Done.' : 'It did not finish.'), pct: 100 });
+            onEvent({ id: 'final', status: job.status, message: job.error || (job.status === 'succeeded' ? tr('Done.') : tr('It did not finish.')), pct: 100 });
             finish();
           }
         }, function () {});
@@ -789,16 +806,16 @@
           (function poll() {
             API.request(base + '/commands/' + encodeURIComponent(command.id)).then(function (reply) {
               var c = reply.data;
-              if (onProgress) onProgress({ phase: c.phase || (c.status === 'pending' ? 'Waiting for the node to pick this up' : 'Running the test'), pct: c.pct || 0, value: null, unit: 'speed', index: 0 });
+              if (onProgress) onProgress({ phase: c.phase || (c.status === 'pending' ? tr('Waiting for the node to pick this up') : tr('Running the test')), pct: c.pct || 0, value: null, unit: 'speed', index: 0 });
               if (c.status === 'succeeded' || c.status === 'failed') {
                 ST.load();
                 if (c.status === 'succeeded' && c.resultId) {
                   // The result travels from the node after the command is acknowledged, so reload once more when it is in.
                   API.request('/api/results/' + encodeURIComponent(c.resultId)).then(function (r) { ST.load(); resolve(result(r.data)); }, reject);
-                } else resolve({ status: 'failed', error: c.error || 'The test did not finish.' });
+                } else resolve({ status: 'failed', error: c.error || tr('The test did not finish.') });
                 return;
               }
-              if (Date.now() - started > 5 * 60 * 1000) { resolve({ status: 'failed', error: 'The node did not answer in time. Check that it is online.' }); return; }
+              if (Date.now() - started > 5 * 60 * 1000) { resolve({ status: 'failed', error: tr('The node did not answer in time. Check that it is online.') }); return; }
               setTimeout(poll, 1500);
             }, reject);
           })();

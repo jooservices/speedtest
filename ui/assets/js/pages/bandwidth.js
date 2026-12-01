@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
+  var tr = ST.i18n.t;
   var usageCache = {}, adviceCache = {}, adviceDrafts = {}, budgets = { items: null, etag: null, pending: null, error: null }, demoBudgets = ST.demo ? ST.demoBandwidthBudgets() : [], usageGroup = 'day', usageISP = '';
   var engines = ['ookla', 'librespeed'];
 
@@ -28,7 +29,7 @@
   }
   function ispName(id) {
     var matches = ST.isps().filter(function (isp) { return isp.id === id; });
-    return matches.length ? matches[0].name : id || 'Unassigned';
+    return matches.length ? matches[0].name : id || tr('Unassigned');
   }
   function emptyBytes() { return { bytesDown: 0, bytesUp: 0, totalBytes: 0 }; }
   function addBytes(target, down, up) {
@@ -95,14 +96,15 @@
       .then(function (response) { result.loading = false; result.data = response.data; ST.refresh(); }, function (error) { result.loading = false; result.error = error; ST.refresh(); });
     return result;
   }
-  function moneylessComparison(value) { return value == null ? 'No previous month data' : (value > 0 ? '+' : '') + F.num(value, 1) + '% vs. previous month'; }
-  function nodeName(id) { var n = ST.node(id); return n ? n.name : id || 'All nodes'; }
+  function moneylessComparison(value) { return value == null ? tr('No previous month data') : tr('{change}% vs. previous month', { change: (value > 0 ? '+' : '') + F.num(value, 1) }); }
+  function nodeName(id) { var n = ST.node(id); return n ? n.name : id || tr('All nodes'); }
+  function seriesLabel(nodeId, engine, ispName) { return tr('{node} · {engine} · {isp}', { node: nodeName(nodeId), engine: engine, isp: ispName || tr('Unassigned') }); }
 
   function groupedSeries(series, group) {
     var buckets = {};
     (series || []).forEach(function (item) {
       var start = bucketStart(Date.parse(item.start), group), key = item.nodeId + '|' + item.engine + '|' + (item.ispId || '') + '|' + start;
-      buckets[key] = buckets[key] || { nodeId: item.nodeId, engine: item.engine, ispId: item.ispId || '', ispName: item.ispName || 'Unassigned', start: new Date(start).toISOString(), bytesDown: 0, bytesUp: 0, totalBytes: 0 };
+      buckets[key] = buckets[key] || { nodeId: item.nodeId, engine: item.engine, ispId: item.ispId || '', ispName: item.ispName || tr('Unassigned'), start: new Date(start).toISOString(), bytesDown: 0, bytesUp: 0, totalBytes: 0 };
       addBytes(buckets[key], item.bytesDown, item.bytesUp);
     });
     return Object.keys(buckets).map(function (key) { return buckets[key]; }).sort(function (a, b) { return b.start.localeCompare(a.start) || a.nodeId.localeCompare(b.nodeId) || a.engine.localeCompare(b.engine) || a.ispId.localeCompare(b.ispId); });
@@ -112,13 +114,13 @@
     var grouped = {};
     (series || []).forEach(function (item) {
       var key = item.nodeId + '|' + item.engine + '|' + (item.ispId || ''), node = ST.node(item.nodeId);
-      grouped[key] = grouped[key] || { name: nodeName(item.nodeId) + ' · ' + item.engine + ' · ' + (item.ispName || 'Unassigned'), color: node ? ST.nodeColor(node) : 'var(--accent)', dashed: item.engine === 'librespeed', points: [] };
+      grouped[key] = grouped[key] || { name: seriesLabel(item.nodeId, item.engine, item.ispName), color: node ? ST.nodeColor(node) : 'var(--accent)', dashed: item.engine === 'librespeed', points: [] };
       grouped[key].points.push([Date.parse(item.start), item.totalBytes]);
     });
     var lines = Object.keys(grouped).sort().map(function (key) { return grouped[key]; });
     var now = Date.now();
-    ST.charts.line(host, { series: lines, x: { type: 'time', min: now - 365 * 86400000, max: now }, y: { min: 0, format: F.bytes, unit: 'bytes per day' },
-      height: 300, label: 'Daily bandwidth usage by node and engine', tipValue: function (_, value) { return F.bytes(value); } });
+    ST.charts.line(host, { series: lines, x: { type: 'time', min: now - 365 * 86400000, max: now }, y: { min: 0, format: F.bytes, unit: tr('bytes per day') },
+      height: 300, label: tr('Daily bandwidth usage by node and engine'), tipValue: function (_, value) { return F.bytes(value); } });
   }
 
   function adviceDraft(nodeId, engine, interval) {
@@ -146,55 +148,60 @@
   };
   ST.bandwidth.panel = function (root) {
     var group = usageGroup, state = usage(group), host = h('div', { class: 'stack' });
-    if (state.loading) host.appendChild(h('div', { role: 'status', class: 'empty' }, 'Loading bandwidth usage…'));
-    else if (state.error) host.appendChild(U.empty('Bandwidth usage is unavailable', state.error.message || 'Retry the page to reload usage.'));
+    if (state.loading) host.appendChild(h('div', { role: 'status', class: 'empty' }, tr('Loading bandwidth usage…')));
+    else if (state.error) host.appendChild(U.empty(tr('Bandwidth usage is unavailable'), state.error.message || tr('Retry the page to reload usage.')));
     else {
       var data = state.data, cards = h('div', { class: 'grid cols-4' });
-      [ ['Selected range', data.totals.totalBytes], ['Month to date', data.monthToDate.totalBytes], ['Projected month end', data.projectedMonthEnd.totalBytes], ['Previous month', data.previousMonth.totalBytes] ].forEach(function (x) {
+      [ [tr('Selected range'), data.totals.totalBytes], [tr('Month to date'), data.monthToDate.totalBytes], [tr('Projected month end'), data.projectedMonthEnd.totalBytes], [tr('Previous month'), data.previousMonth.totalBytes] ].forEach(function (x) {
         cards.appendChild(h('div', { class: 'card stat' }, h('div', { class: 'stat-label' }, x[0]), h('div', { class: 'stat-value tabnum' }, F.bytes(x[1]))));
       });
       host.appendChild(cards);
       host.appendChild(h('div', { class: 'hint' }, moneylessComparison(data.comparison.changePercent)));
       (data.budgets || []).filter(function (b) { return b.alert; }).forEach(function (b) {
         var atLimit = b.ratio >= 1;
-        var policy = atLimit ? (b.action === 'pause' ? 'Tests are paused until the budget resets.' : b.atMaximumInterval ? 'Schedules already at 24 hours are paused; shorter schedules are widened.' : 'The test interval is widened until the budget resets.') : 'The configured schedule policy applies when the budget is reached.';
-        host.appendChild(U.callout((atLimit ? 'Monthly bandwidth budget reached' : 'Monthly bandwidth budget is at least 80% used') + ' · ' + (b.scopeKey === 'global' ? 'Global' : nodeName(b.nodeId || b.scopeKey)) + ': ' + F.bytes(b.usedBytes) + ' of ' + F.bytes(b.monthlyBytes) + '. ' + policy, atLimit ? 'crit' : 'warn', 'alert'));
+        var scope = b.scopeKey === 'global' ? tr('Global') : nodeName(b.nodeId || b.scopeKey);
+        var values = { scope: scope, used: F.bytes(b.usedBytes), limit: F.bytes(b.monthlyBytes) };
+        var notice = !atLimit ? tr('Monthly bandwidth budget is at least 80% used · {scope}: {used} of {limit}. The configured schedule policy applies when the budget is reached.', values)
+          : b.action === 'pause' ? tr('Monthly bandwidth budget reached · {scope}: {used} of {limit}. Tests are paused until the budget resets.', values)
+          : b.atMaximumInterval ? tr('Monthly bandwidth budget reached · {scope}: {used} of {limit}. Schedules already at 24 hours are paused; shorter schedules are widened.', values)
+          : tr('Monthly bandwidth budget reached · {scope}: {used} of {limit}. The test interval is widened until the budget resets.', values);
+        host.appendChild(U.callout(notice, atLimit ? 'crit' : 'warn', 'alert'));
       });
       var rows = data.byNodeEngine || [];
       host.appendChild(U.table({ columns: [
-        { key: 'node', label: 'Node', render: function (r) { return nodeName(r.nodeId); } },
-        { key: 'engine', label: 'Engine' },
-        { key: 'isp', label: 'ISP', render: function (r) { return r.ispName || 'Unassigned'; } },
-        { key: 'down', label: 'Download', num: true, render: function (r) { return F.bytes(r.bytesDown); } },
-        { key: 'up', label: 'Upload', num: true, render: function (r) { return F.bytes(r.bytesUp); } },
-        { key: 'total', label: 'Range total', num: true, render: function (r) { return F.bytes(r.totalBytes); } },
-        { key: 'mtd', label: 'Month to date', num: true, render: function (r) { return F.bytes(r.monthToDate.totalBytes); } },
-        { key: 'projected', label: 'Projected month end', num: true, render: function (r) { return F.bytes(r.projectedMonthEnd.totalBytes); } },
-        { key: 'previous', label: 'Previous month', num: true, render: function (r) { return F.bytes(r.previousMonth.totalBytes); } }], rows: rows }));
+        { key: 'node', label: tr('Node'), render: function (r) { return nodeName(r.nodeId); } },
+        { key: 'engine', label: tr('Engine') },
+        { key: 'isp', label: tr('ISP'), render: function (r) { return r.ispName || tr('Unassigned'); } },
+        { key: 'down', label: tr('Download'), num: true, render: function (r) { return F.bytes(r.bytesDown); } },
+        { key: 'up', label: tr('Upload'), num: true, render: function (r) { return F.bytes(r.bytesUp); } },
+        { key: 'total', label: tr('Range total'), num: true, render: function (r) { return F.bytes(r.totalBytes); } },
+        { key: 'mtd', label: tr('Month to date'), num: true, render: function (r) { return F.bytes(r.monthToDate.totalBytes); } },
+        { key: 'projected', label: tr('Projected month end'), num: true, render: function (r) { return F.bytes(r.projectedMonthEnd.totalBytes); } },
+        { key: 'previous', label: tr('Previous month'), num: true, render: function (r) { return F.bytes(r.previousMonth.totalBytes); } }], rows: rows }));
       var chartHost = h('div'), legend = h('div', { class: 'row wrap gap-sm mb' });
       (data.series || []).reduce(function (seen, item) {
         var key = item.nodeId + '|' + item.engine + '|' + (item.ispId || '');
         if (seen[key]) return seen;
         seen[key] = true;
         var node = ST.node(item.nodeId);
-        legend.appendChild(h('span', { class: 'row gap-sm' }, U.dot(node ? ST.nodeColor(node) : 'var(--accent)'), h('span', null, nodeName(item.nodeId) + ' · ' + item.engine + ' · ' + (item.ispName || 'Unassigned'))));
+        legend.appendChild(h('span', { class: 'row gap-sm' }, U.dot(node ? ST.nodeColor(node) : 'var(--accent)'), h('span', null, seriesLabel(item.nodeId, item.engine, item.ispName))));
         return seen;
       }, {});
-      host.appendChild(U.card('Daily usage', 'Download and upload bytes summed per day for each node and engine. Hover or touch the chart for exact values.', h('div', null, legend, chartHost)));
+      host.appendChild(U.card(tr('Daily usage'), tr('Download and upload bytes summed per day for each node and engine. Hover or touch the chart for exact values.'), h('div', null, legend, chartHost)));
       dailyChart(chartHost, data.series || []);
       var series = groupedSeries(data.series || [], group);
       host.appendChild(U.table({ columns: [
-        { key: 'start', label: group === 'month' ? 'Month (UTC)' : group === 'week' ? 'Week starting (UTC)' : 'Day (UTC)', render: function (r) { return utcBucketLabel(Date.parse(r.start), group); } },
-        { key: 'node', label: 'Node', render: function (r) { return nodeName(r.nodeId); } }, { key: 'engine', label: 'Engine' }, { key: 'isp', label: 'ISP', render: function (r) { return r.ispName || 'Unassigned'; } },
-        { key: 'down', label: 'Down', num: true, render: function (r) { return F.bytes(r.bytesDown); } },
-        { key: 'up', label: 'Up', num: true, render: function (r) { return F.bytes(r.bytesUp); } },
-        { key: 'total', label: 'Total', num: true, render: function (r) { return F.bytes(r.totalBytes); } }], rows: series }));
+        { key: 'start', label: group === 'month' ? tr('Month (UTC)') : group === 'week' ? tr('Week starting (UTC)') : tr('Day (UTC)'), render: function (r) { return utcBucketLabel(Date.parse(r.start), group); } },
+        { key: 'node', label: tr('Node'), render: function (r) { return nodeName(r.nodeId); } }, { key: 'engine', label: tr('Engine') }, { key: 'isp', label: tr('ISP'), render: function (r) { return r.ispName || tr('Unassigned'); } },
+        { key: 'down', label: tr('Down'), num: true, render: function (r) { return F.bytes(r.bytesDown); } },
+        { key: 'up', label: tr('Up'), num: true, render: function (r) { return F.bytes(r.bytesUp); } },
+        { key: 'total', label: tr('Total'), num: true, render: function (r) { return F.bytes(r.totalBytes); } }], rows: series }));
     }
-    var groupSelect = U.select([{ value: 'day', label: 'By day' }, { value: 'week', label: 'By week' }, { value: 'month', label: 'By month' }], group, function (v) { usageGroup = v; ST.refresh(); });
-    var ispSelect = U.select([{ value: '', label: 'Any ISP' }].concat(ST.ispOptions()), usageISP, function (value) { usageISP = value; usageCache = {}; ST.refresh(); });
-    groupSelect.setAttribute('aria-label', 'Bandwidth period');
-    ispSelect.setAttribute('aria-label', 'Bandwidth ISP');
-    root.appendChild(U.card('Bandwidth', 'Measured download and upload bytes remain separate by node, engine and recorded ISP. Calendar buckets use UTC.', host, [groupSelect, ispSelect]));
+    var groupSelect = U.select([{ value: 'day', label: tr('By day') }, { value: 'week', label: tr('By week') }, { value: 'month', label: tr('By month') }], group, function (v) { usageGroup = v; ST.refresh(); });
+    var ispSelect = U.select([{ value: '', label: tr('Any ISP') }].concat(ST.ispOptions()), usageISP, function (value) { usageISP = value; usageCache = {}; ST.refresh(); });
+    groupSelect.setAttribute('aria-label', tr('Bandwidth period'));
+    ispSelect.setAttribute('aria-label', tr('Bandwidth ISP'));
+    root.appendChild(U.card(tr('Bandwidth'), tr('Measured download and upload bytes remain separate by node, engine and recorded ISP. Calendar buckets use UTC.'), host, [groupSelect, ispSelect]));
   };
 
   function readBudgets(done) {
@@ -221,32 +228,33 @@
       } else if (method === 'DELETE') { budgets.items = null; budgets.etag = null; }
       else { budgets.items = response.data || budgets.items; budgets.etag = response.etag || budgets.etag; }
       usageCache = {}; adviceCache = {};
-      U.toast(method === 'DELETE' ? 'Budget removed' : 'Bandwidth budget saved'); ST.refresh();
-    }, function (error) { U.toast(error.status === 412 ? 'Budgets changed elsewhere. Reload and try again.' : error.message, 'error'); });
+      U.toast(method === 'DELETE' ? tr('Budget removed') : tr('Bandwidth budget saved')); ST.refresh();
+    }, function (error) { U.toast(error.status === 412 ? tr('Budgets changed elsewhere. Reload and try again.') : error.message, 'error'); });
   }
   ST.bandwidth.budgets = function (root) {
     var host = h('div', { class: 'stack' });
-    root.appendChild(U.card('Monthly bandwidth budgets', 'Set an optional global or per-node cap. At 80% the dashboard shows a warning; at 100% the selected schedule policy is applied until next month.', host));
+    root.appendChild(U.card(tr('Monthly bandwidth budgets'), tr('Set an optional global or per-node cap. At 80% the dashboard shows a warning; at 100% the selected schedule policy is applied until next month.'), host));
     readBudgets(function () {});
-    if (budgets.error) { host.appendChild(U.empty('Budgets are unavailable', budgets.error.message || 'Check the connection, then retry.', U.btn('Retry budgets', { onClick: retryBudgets }))); return; }
+    if (budgets.error) { host.appendChild(U.empty(tr('Budgets are unavailable'), budgets.error.message || tr('Check the connection, then retry.'), U.btn(tr('Retry budgets'), { onClick: retryBudgets }))); return; }
     var items = ST.demo ? demoBudgets : budgets.items;
-    if (!items) { host.appendChild(h('div', { role: 'status', class: 'empty' }, 'Loading budgets…')); return; }
-    var target = U.select([{ value: 'global', label: 'Global' }].concat(ST.nodes().map(function (n) { return { value: n.id, label: n.name }; })), 'global', function () {});
-    var amount = U.input('', function () {}, { type: 'number', min: '0.001', step: '0.001', required: true, 'aria-label': 'Monthly budget (GiB)' });
-    var action = U.select([{ value: 'widen', label: 'Widen test interval' }, { value: 'pause', label: 'Pause tests' }], 'widen', function () {});
-    var multiplier = U.input('2', function () {}, { type: 'number', min: 2, max: 10, step: 1, 'aria-label': 'Interval multiplier' });
-    var form = h('form', { class: 'row wrap' }, U.field('Scope', target), U.field('Monthly budget (GiB)', amount), U.field('At 100%', action), U.field('Widen by', multiplier), h('button', { type: 'submit', class: 'btn primary' }, 'Save budget'));
+    if (!items) { host.appendChild(h('div', { role: 'status', class: 'empty' }, tr('Loading budgets…'))); return; }
+    var target = U.select([{ value: 'global', label: tr('Global') }].concat(ST.nodes().map(function (n) { return { value: n.id, label: n.name }; })), 'global', function () {});
+    var amount = U.input('', function () {}, { type: 'number', min: '0.001', step: '0.001', required: true, 'aria-label': tr('Monthly budget (GiB)') });
+    var action = U.select([{ value: 'widen', label: tr('Widen test interval') }, { value: 'pause', label: tr('Pause tests') }], 'widen', function () {});
+    var multiplier = U.input('2', function () {}, { type: 'number', min: 2, max: 10, step: 1, 'aria-label': tr('Interval multiplier') });
+    var form = h('form', { class: 'row wrap' }, U.field(tr('Scope'), target), U.field(tr('Monthly budget (GiB)'), amount), U.field(tr('At 100%'), action), U.field(tr('Widen by'), multiplier), h('button', { type: 'submit', class: 'btn primary' }, tr('Save budget')));
     form.addEventListener('submit', function (event) {
       event.preventDefault(); var bytes = Math.round(Number(amount.value) * 1024 * 1024 * 1024), scope = target.value, kind = action.value;
-      if (!(bytes > 0) || kind === 'widen' && (+multiplier.value < 2 || +multiplier.value > 10)) { U.toast('Enter a valid monthly budget and interval multiplier.', 'error'); return; }
+      if (!(bytes > 0) || kind === 'widen' && (+multiplier.value < 2 || +multiplier.value > 10)) { U.toast(tr('Enter a valid monthly budget and interval multiplier.'), 'error'); return; }
       budgetAction(scope, 'PUT', { monthlyBytes: bytes, action: kind, widenMultiplier: kind === 'widen' ? +multiplier.value : 2 });
     });
     host.appendChild(form);
-    if (!items.length) host.appendChild(U.empty('No budgets configured', 'Budgets are optional and do not change test schedules until a limit is reached.'));
+    if (!items.length) host.appendChild(U.empty(tr('No budgets configured'), tr('Budgets are optional and do not change test schedules until a limit is reached.')));
     items.forEach(function (b) {
-      var label = b.scopeKey === 'global' ? 'Global' : nodeName(b.nodeId || b.scopeKey);
-      host.appendChild(h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', null, label), h('div', { class: 'muted' }, F.bytes(b.monthlyBytes) + ' per month · ' + (b.action === 'pause' ? 'pause at limit' : 'widen ×' + b.widenMultiplier))),
-        U.btn('Remove', { size: 'sm', variant: 'ghost', onClick: function () { budgetAction(b.scopeKey, 'DELETE'); } })));
+      var label = b.scopeKey === 'global' ? tr('Global') : nodeName(b.nodeId || b.scopeKey);
+      var summary = b.action === 'pause' ? tr('{amount} per month · pause at limit', { amount: F.bytes(b.monthlyBytes) }) : tr('{amount} per month · widen ×{multiplier}', { amount: F.bytes(b.monthlyBytes), multiplier: b.widenMultiplier });
+      host.appendChild(h('div', { class: 'list-row' }, h('div', { class: 'grow' }, h('b', null, label), h('div', { class: 'muted' }, summary)),
+        U.btn(tr('Remove'), { size: 'sm', variant: 'ghost', onClick: function () { budgetAction(b.scopeKey, 'DELETE'); } })));
     });
   };
   function configuredBudget(nodeId) {
@@ -304,7 +312,7 @@
         rows.push({ node: node, engine: engine, draft: draft });
       });
     });
-    root.appendChild(U.card('Bandwidth cost advice', 'Estimated from recent measurements for the chosen engine and interval.', h('div', { class: 'stack' },
+    root.appendChild(U.card(tr('Bandwidth cost advice'), tr('Estimated from recent measurements for the chosen engine and interval.'), h('div', { class: 'stack' },
       rows.map(function (r) {
         return adviceRow(r.node, r.engine, r.draft);
       })
@@ -313,21 +321,24 @@
 
   function adviceRow(node, engine, draft) {
     var row = h('div', { class: 'card stack' }), detail = h('p', { class: 'hint' }), recommendation = h('div');
-    var intervalInput = U.input(draft.interval, function (value) { draft.interval = value; }, { type: 'number', min: 5, max: 1440, step: 1, 'aria-label': node.name + ' ' + engine + ' proposed interval in minutes', onBlur: function () { ST.bandwidth.setDraftInterval(node.id, engine, intervalInput.value); refreshEstimate(); } });
-    var budgetInput = U.input(draft.budgetGiB, function (value) { draft.budgetGiB = value; }, { type: 'number', min: 0.001, step: 0.001, 'aria-label': node.name + ' ' + engine + ' proposed monthly budget in GiB', onBlur: refreshEstimate });
-    var controls = h('div', { class: 'row wrap' }, U.field('Interval (minutes)', intervalInput), U.field('Budget (GiB per month)', budgetInput));
+    var intervalInput = U.input(draft.interval, function (value) { draft.interval = value; }, { type: 'number', min: 5, max: 1440, step: 1, 'aria-label': tr('{name} {engine} proposed interval in minutes', { name: node.name, engine: engine }), onBlur: function () { ST.bandwidth.setDraftInterval(node.id, engine, intervalInput.value); refreshEstimate(); } });
+    var budgetInput = U.input(draft.budgetGiB, function (value) { draft.budgetGiB = value; }, { type: 'number', min: 0.001, step: 0.001, 'aria-label': tr('{name} {engine} proposed monthly budget in GiB', { name: node.name, engine: engine }), onBlur: refreshEstimate });
+    var controls = h('div', { class: 'row wrap' }, U.field(tr('Interval (minutes)'), intervalInput), U.field(tr('Budget (GiB per month)'), budgetInput));
     function refreshEstimate() {
       var interval = Math.max(5, Math.min(1440, Math.round(Number(draft.interval) || 60)));
       var budget = Math.max(0, Math.round(Number(draft.budgetGiB) * 1024 * 1024 * 1024) || 0);
       var state = ST.bandwidth.advice(node, engine, interval, budget);
-      var text = state.loading ? 'Calculating estimate…' : state.error ? 'Advice is unavailable. Check the connection and try again.' : !state.data.measurementAvailable ? 'Unavailable — no complete byte measurements.' : F.bytes(state.data.estimatedBytesPerDay) + ' per day · ' + F.bytes(state.data.estimatedBytesPerMonth) + ' per month';
-      detail.textContent = 'Estimate for every ' + interval + ' minutes: ' + text;
+      var text = state.loading ? tr('Estimate for every {interval} minutes: Calculating estimate…', { interval: interval })
+        : state.error ? tr('Estimate for every {interval} minutes: Advice is unavailable. Check the connection and try again.', { interval: interval })
+        : !state.data.measurementAvailable ? tr('Estimate for every {interval} minutes: Unavailable — no complete byte measurements.', { interval: interval })
+        : tr('Estimate for every {interval} minutes: {perDay} per day · {perMonth} per month', { interval: interval, perDay: F.bytes(state.data.estimatedBytesPerDay), perMonth: F.bytes(state.data.estimatedBytesPerMonth) });
+      detail.textContent = text;
       U.clear(recommendation);
       var message = adviceRecommendation(state);
       if (message) recommendation.appendChild(h('p', { class: 'hint', role: 'status' }, message));
       state.refresh = refreshEstimate;
     }
-    row.appendChild(h('div', { class: 'row gap-sm' }, U.dot(ST.nodeColor(node)), h('b', null, node.name + ' · ' + engine)));
+    row.appendChild(h('div', { class: 'row gap-sm' }, U.dot(ST.nodeColor(node)), h('b', null, tr('{name} · {engine}', { name: node.name, engine: engine }))));
     row.appendChild(controls);
     row.appendChild(detail);
     row.appendChild(recommendation);
@@ -337,10 +348,10 @@
 
   function adviceRecommendation(state) {
     if (state.loading || state.error || !state.data) return '';
-    if (!state.data.measurementAvailable) return state.data.budgetBytes > 0 ? 'A budget is set, but there are no complete byte measurements yet. Run tests that report both download and upload byte counters.' : 'Run tests with both byte counters to get estimates and interval advice.';
-    if (!state.data.sharedMeasurementsAvailable) return 'Some enabled schedules sharing this budget lack complete byte measurements, so interval advice is unavailable.';
-    if (state.data.recommendationStatus === 'feasible' && state.data.recommendedIntervalMinutes) return 'Recommended minimum interval for this budget: ' + state.data.recommendedIntervalMinutes + ' minutes.';
-    if (state.data.recommendationStatus === 'infeasible') return 'This budget cannot be met even at a 24-hour interval. Increase the budget or reduce test volume.';
-    return 'Enter a monthly budget to get an interval recommendation.';
+    if (!state.data.measurementAvailable) return state.data.budgetBytes > 0 ? tr('A budget is set, but there are no complete byte measurements yet. Run tests that report both download and upload byte counters.') : tr('Run tests with both byte counters to get estimates and interval advice.');
+    if (!state.data.sharedMeasurementsAvailable) return tr('Some enabled schedules sharing this budget lack complete byte measurements, so interval advice is unavailable.');
+    if (state.data.recommendationStatus === 'feasible' && state.data.recommendedIntervalMinutes) return tr('Recommended minimum interval for this budget: {minutes} minutes.', { minutes: state.data.recommendedIntervalMinutes });
+    if (state.data.recommendationStatus === 'infeasible') return tr('This budget cannot be met even at a 24-hour interval. Increase the budget or reduce test volume.');
+    return tr('Enter a monthly budget to get an interval recommendation.');
   }
 })();

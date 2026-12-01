@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, svg = U.svg;
+  var tr = ST.i18n.t;
   var C = /** @type {any} */ (ST.charts = {});
 
   function niceStep(span, count) {
@@ -87,7 +88,7 @@
       ymax = Math.max(ymax, yt.ticks[yt.ticks.length - 1]);
       var X = function (v) { return M.l + (v - xmin) / (xmax - xmin || 1) * plotW; };
       var Y = function (v) { return M.t + plotH - (v - ymin) / (ymax - ymin || 1) * plotH; };
-      var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + height, width: W, height: height, role: 'img', 'aria-label': o.label || 'Line chart' });
+      var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + height, width: W, height: height, role: 'img', 'aria-label': o.label || tr('Line chart') });
       var g = svg('g', { class: 'grid' });
       yt.ticks.forEach(function (t) { g.appendChild(svg('line', { x1: M.l, x2: W - M.r, y1: Y(t), y2: Y(t) })); });
       root.appendChild(g);
@@ -130,7 +131,7 @@
       host.appendChild(root);
       tip = makeTooltip(host);
       if (!drawn.some(function (d) { return d.pts.length; })) {
-        root.appendChild(svg('text', { x: W / 2, y: height / 2, 'text-anchor': 'middle', fill: 'var(--muted)' }, o.emptyText || 'No data in this range'));
+        root.appendChild(svg('text', { x: W / 2, y: height / 2, 'text-anchor': 'middle', fill: 'var(--muted)' }, o.emptyText || tr('No data in this range')));
       }
       function nearest(pts, xv) {
         var lo = 0, hi = pts.length - 1;
@@ -173,7 +174,7 @@
       var vals = o.bars.map(function (b) { return b.value || 0; }), ymax = o.max != null ? o.max : Math.max.apply(null, vals.concat([1])) * 1.1;
       var yt = niceTicks(0, ymax, 4); ymax = Math.max(ymax, yt.ticks[yt.ticks.length - 1]);
       var Y = function (v) { return M.t + plotH - v / ymax * plotH; };
-      var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + height, width: W, height: height, role: 'img', 'aria-label': o.label || 'Bar chart' });
+      var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + height, width: W, height: height, role: 'img', 'aria-label': o.label || tr('Bar chart') });
       var g = svg('g', { class: 'grid' }), ax = svg('g', { class: 'axis' });
       yt.ticks.forEach(function (t) { g.appendChild(svg('line', { x1: M.l, x2: W - M.r, y1: Y(t), y2: Y(t) })); ax.appendChild(svg('text', { x: M.l - 8, y: Y(t) + 4, 'text-anchor': 'end' }, o.format ? o.format(t) : t)); });
       root.appendChild(g); root.appendChild(ax);
@@ -186,7 +187,7 @@
         root.appendChild(r);
         if (i % every === 0) ax.appendChild(svg('text', { x: x + bw / 2, y: height - 10, 'text-anchor': 'middle' }, b.label));
         var hit = svg('rect', { class: 'hit', x: M.l + slot * i, y: M.t, width: slot, height: plotH });
-        hit.addEventListener('mousemove', function () { r.setAttribute('opacity', .8); tip.show(x + bw / 2, y, b.tipHead || b.label, b.tip || [{ label: o.name || 'Value', value: o.format ? o.format(b.value) : b.value, color: b.color || o.color }]); });
+        hit.addEventListener('mousemove', function () { r.setAttribute('opacity', .8); tip.show(x + bw / 2, y, b.tipHead || b.label, b.tip || [{ label: o.name || tr('Value'), value: o.format ? o.format(b.value) : b.value, color: b.color || o.color }]); });
         hit.addEventListener('mouseleave', function () { r.setAttribute('opacity', b.dim ? .35 : 1); tip.hide(); });
         root.appendChild(hit);
       });
@@ -208,7 +209,7 @@
       var vals = []; o.values.forEach(function (r) { r.forEach(function (v) { if (v != null) vals.push(v); }); });
       var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
       if (!vals.length) { min = 0; max = 1; }
-      var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, role: 'grid', 'aria-label': o.label || 'Heatmap' });
+      var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, role: 'grid', 'aria-label': o.label || tr('Heatmap') });
       var ax = svg('g', { class: 'axis' });
       rows.forEach(function (r, ri) { ax.appendChild(svg('text', { x: M.l - 8, y: M.t + ri * cellH + cellH / 2 + 4, 'text-anchor': 'end' }, r)); });
       cols.forEach(function (c, ci) { if (ci % 3 === 0) ax.appendChild(svg('text', { x: M.l + ci * cw + cw / 2, y: H - 6, 'text-anchor': 'middle' }, c)); });
@@ -221,9 +222,12 @@
           var v = o.values[ri][ci], idx = v == null ? -1 : Math.min(6, Math.floor((v - min) / (max - min || 1) * 6.999));
           if (o.invert && idx >= 0) idx = 6 - idx;
           var count = o.counts ? o.counts[ri][ci] : 0;
-          var detail = r + ' ' + c + ':00, ' + (v == null ? 'no data' : o.name + ' ' + o.format(v)) + ', ' + ST.fmt.count(count) + ' tests';
+          var countLabel = ST.fmt.count(count);
+          var detail = v == null
+            ? tr('{day} {hour}:00, no data, {count} tests', { day: r, hour: c, count: countLabel })
+            : tr('{day} {hour}:00, {name} {value}, {count} tests', { day: r, hour: c, name: o.name, value: o.format(v), count: countLabel });
           var rect = svg('rect', { x: M.l + ci * cw + 1, y: M.t + ri * cellH + 1, width: Math.max(1, cw - 2), height: cellH - 2, rx: 3, tabindex: 0, role: 'gridcell', 'aria-label': detail, style: idx < 0 ? 'fill:var(--surface-3)' : 'fill:var(--heat-' + idx + ')' });
-          function show() { tip.show(M.l + ci * cw + cw / 2, M.t + ri * cellH, r + ' · ' + c + ':00', [{ label: o.name, value: v == null ? 'No data' : o.format(v) }, { label: 'Tests', value: ST.fmt.count(count) }]); }
+          function show() { tip.show(M.l + ci * cw + cw / 2, M.t + ri * cellH, r + ' · ' + c + ':00', [{ label: o.name, value: v == null ? tr('No data') : o.format(v) }, { label: tr('Tests'), value: countLabel }]); }
           rect.addEventListener('mousemove', show);
           rect.addEventListener('focus', show);
           rect.addEventListener('mouseleave', function () { tip.hide(); });
@@ -259,7 +263,7 @@
   function leafletMap(host, o) {
     if (host._map) { host._map.remove(); host._map = null; } // release the previous map's listeners before redrawing
     U.clear(host); host.classList.add('map', 'map-live');
-    var el = h('div', { class: 'map-canvas', role: 'region', 'aria-label': 'Map of connection locations' });
+    var el = h('div', { class: 'map-canvas', role: 'region', 'aria-label': tr('Map of connection locations') });
     host.appendChild(el);
     var pins = (o.pins || []).filter(function (p) { return Number.isFinite(+p.lat) && Number.isFinite(+p.lon); });
     var map = (/** @type {any} */ (window)).L.map(el, { zoomControl: true, attributionControl: true, worldCopyJump: false, minZoom: 2 });
@@ -271,7 +275,7 @@
       var colors = pin.colors && pin.colors.length ? pin.colors : ['var(--accent)'];
       var dot = h('span', { class: 'map-pin' }, colors.map(function (c) { return h('i', { style: { background: c } }); }));
       var icon = (/** @type {any} */ (window)).L.divIcon({ html: dot.outerHTML, className: 'map-pin-wrap', iconSize: [14 + colors.length * 6, 20], iconAnchor: [(14 + colors.length * 6) / 2, 10] });
-      var marker = (/** @type {any} */ (window)).L.marker([pin.lat, pin.lon], { icon: icon, keyboard: true, title: pin.label + ': ' + pin.names, alt: pin.label }).addTo(map);
+      var marker = (/** @type {any} */ (window)).L.marker([pin.lat, pin.lon], { icon: icon, keyboard: true, title: tr('{label}: {names}', { label: pin.label, names: pin.names }), alt: pin.label }).addTo(map);
       var body = h('div', { class: 'map-tip' }, h('b', null, pin.label), (pin.tip || []).map(function (t) { return h('div', null, h('span', { class: 'dot', style: { background: t.color } }), ' ' + t.label + ' ', h('span', { class: 'mono' }, t.value)); }));
       marker.bindTooltip(body, { direction: 'top', offset: [0, -8] });
       marker.on('keypress', function () { marker.openTooltip(); });
@@ -289,7 +293,7 @@
     U.clear(host); host.classList.add('map');
     var W = 360, H = 620, lon0 = 101.5, lon1 = 110.2, lat0 = 8, lat1 = 23.8;
     var P = function (lat, lon) { return [(lon - lon0) / (lon1 - lon0) * W, (lat1 - lat) / (lat1 - lat0) * H]; };
-    var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Map of connection locations', style: 'max-height:560px;margin:0 auto' });
+    var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': tr('Map of connection locations'), style: 'max-height:560px;margin:0 auto' });
     for (var lat = 10; lat <= 22; lat += 4) { var y = P(lat, lon0)[1]; root.appendChild(svg('line', { class: 'graticule', x1: 0, x2: W, y1: y, y2: y })); root.appendChild(svg('text', { x: 6, y: y - 3, fill: 'var(--muted)', 'font-size': 10 }, lat + '°N')); }
     for (var lon = 103; lon <= 109; lon += 2) { var x = P(lat0, lon)[0]; root.appendChild(svg('line', { class: 'graticule', x1: x, x2: x, y1: 0, y2: H })); root.appendChild(svg('text', { x: x + 3, y: H - 6, fill: 'var(--muted)', 'font-size': 10 }, lon + '°E')); }
     root.appendChild(svg('path', { class: 'land', d: OUTLINE.map(function (p, i) { var q = P(p[1], p[0]); return (i ? 'L' : 'M') + q[0].toFixed(1) + ' ' + q[1].toFixed(1); }).join('') + 'Z' }));
@@ -297,7 +301,7 @@
     var tip = makeTooltip(host);
     (o.pins || []).forEach(function (pin) {
       var q = P(pin.lat, pin.lon), colors = pin.colors && pin.colors.length ? pin.colors : ['var(--accent)'], n = colors.length;
-      var grp = svg('g', { tabindex: 0, role: 'button', 'aria-label': pin.label + ': ' + pin.names });
+      var grp = svg('g', { tabindex: 0, role: 'button', 'aria-label': tr('{label}: {names}', { label: pin.label, names: pin.names }) });
       grp.appendChild(svg('circle', { cx: q[0], cy: q[1], r: 8 + n * 2.5, fill: 'var(--accent)', opacity: .12 }));
       colors.forEach(function (c, i) {
         var a = (i / n) * Math.PI * 2 - Math.PI / 2, rr = n === 1 ? 0 : 7;
@@ -309,6 +313,6 @@
       grp.addEventListener('mouseleave', function () { tip.hide(); }); grp.addEventListener('blur', function () { tip.hide(); });
       root.appendChild(grp);
     });
-    host.appendChild(h('div', { class: 'tag' }, 'Illustrative map. The production build uses real map tiles.'));
+    host.appendChild(h('div', { class: 'tag' }, tr('Illustrative map. The production build uses real map tiles.')));
   };
 })();

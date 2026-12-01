@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
+  var tr = ST.i18n.t;
   ST.pages = ST.pages || {};
 
   var NAV = [
@@ -51,36 +52,36 @@
     var open = ST.openEventCount(), settings = ST.settings(), nodes = ST.nodes();
     sb.appendChild(h('div', { class: 'brand' },
       h('div', { class: 'brand-mark' }, U.icon('gauge', 18)),
-      h('div', null, h('div', { class: 'brand-name' }, 'Speedtest'), h('div', { class: 'brand-sub' }, 'Network monitor'))));
+      h('div', null, h('div', { class: 'brand-name' }, tr('Speedtest')), h('div', { class: 'brand-sub' }, tr('Network monitor')))));
     var nav = h('nav', { class: 'nav' });
     NAV.forEach(function (n) {
       var active = current && (current.path === n.path);
       nav.appendChild(h('a', { href: '#' + n.path, class: active ? 'active' : '', 'aria-current': active ? 'page' : null, onClick: closeMenu },
-        U.icon(n.icon, 18), n.label, n.badge && open ? h('span', { class: 'badge', 'aria-label': F.count(open) + ' open alerts' }, F.count(open)) : null));
+        U.icon(n.icon, 18), tr(n.label), n.badge && open ? h('span', { class: 'badge', 'aria-label': tr('{count} open alerts', { count: F.count(open) }) }, F.count(open)) : null));
     });
     sb.appendChild(nav);
     if (ST.demo) sb.appendChild(h('div', { class: 'sidebar-foot' },
-      h('div', { class: 'demo-note' }, h('b', null, 'Interface preview. '), 'All data on screen is sample data generated in your browser; nothing is measured yet.'),
+      h('div', { class: 'demo-note' }, h('b', null, tr('Interface preview. ')), tr('All data on screen is sample data generated in your browser; nothing is measured yet.')),
       h('button', { class: 'btn sm', type: 'button', onClick: function () {
-        U.confirm({ title: 'Reset demo data?', text: 'This clears everything you changed in this preview (nodes, rules, settings, manual tests) and restores the sample data.', confirm: 'Reset', danger: true }).then(function (ok) { if (ok) ST.resetDemo(); });
-      } }, U.icon('refresh', 14), 'Reset demo data')));
+        U.confirm({ title: tr('Reset demo data?'), text: tr('This clears everything you changed in this preview (nodes, rules, settings, manual tests) and restores the sample data.'), confirm: tr('Reset'), danger: true }).then(function (ok) { if (ok) ST.resetDemo(); });
+      } }, U.icon('refresh', 14), tr('Reset demo data'))));
     var actions = h('div', { class: 'sidebar-actions' }), dark = settings.theme !== 'light';
-    actions.appendChild(h('div', { class: 'chip good', role: 'status', title: 'Nodes reporting' }, U.icon('activity', 12), F.count(nodes.filter(function (n) { return n.enabled; }).length) + ' of ' + F.count(nodes.length) + ' nodes active'));
-    actions.appendChild(U.btn(dark ? 'Light theme' : 'Dark theme', { icon: dark ? 'sun' : 'moon', variant: 'ghost sidebar-action', title: dark ? 'Switch to light theme' : 'Switch to dark theme', onClick: ST.toggleTheme }));
-    if (!ST.demo) actions.appendChild(U.btn('Sign out', { icon: 'logout', variant: 'ghost sidebar-action', onClick: function () { ST.signOut(); } }));
+    actions.appendChild(h('div', { class: 'chip good', role: 'status', title: tr('Nodes reporting') }, U.icon('activity', 12), tr('{active} of {total} nodes active', { active: F.count(nodes.filter(function (n) { return n.enabled; }).length), total: F.count(nodes.length) })));
+    actions.appendChild(U.btn(dark ? tr('Light theme') : tr('Dark theme'), { icon: dark ? 'sun' : 'moon', variant: 'ghost sidebar-action', title: dark ? tr('Switch to light theme') : tr('Switch to dark theme'), onClick: ST.toggleTheme }));
+    if (!ST.demo) actions.appendChild(U.btn(tr('Sign out'), { icon: 'logout', variant: 'ghost sidebar-action', onClick: function () { ST.signOut(); } }));
     sb.appendChild(actions);
   }
 
   function renderTopbar() {
     var tb = document.getElementById('topbar'); U.clear(tb);
     var s = ST.settings(), nodes = ST.nodes();
-    tb.appendChild(U.btn('', { icon: 'menu', variant: 'ghost menu-btn', title: 'Open menu', onClick: function () { document.getElementById('sidebar').classList.toggle('open'); } }));
-    tb.appendChild(h('span', { class: 'row muted', style: 'gap:6px' }, U.icon('clock', 15), h('span', { class: 'hide-phone' }, 'Time range')));
+    tb.appendChild(U.btn('', { icon: 'menu', variant: 'ghost menu-btn', title: tr('Open menu'), onClick: function () { document.getElementById('sidebar').classList.toggle('open'); } }));
+    tb.appendChild(h('span', { class: 'row muted', style: 'gap:6px' }, U.icon('clock', 15), h('span', { class: 'hide-phone' }, tr('Time range'))));
     tb.appendChild(U.rangeSelect(s.range, function (v) { savePreferences({ range: v }); }));
     tb.appendChild(h('div', { class: 'spacer' }));
-    tb.appendChild(U.btn('Run all tests', { icon: 'play', variant: 'primary', onClick: function () {
+    tb.appendChild(U.btn(tr('Run all tests'), { icon: 'play', variant: 'primary', onClick: function () {
       var ids = nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; });
-      if (!ids.length) { U.toast('No active nodes to test', 'error'); return; }
+      if (!ids.length) { U.toast(tr('No active nodes to test'), 'error'); return; }
       U.runTestDialog(ids);
     } }));
   }
@@ -103,16 +104,16 @@
       } else if (blocked) {
         var failed = remote.status === 'error';
         view.appendChild(h('div', { role: failed ? 'alert' : 'status', 'aria-live': 'polite', 'data-load-state': remote.status },
-          U.empty(failed ? 'Could not load data' : 'Loading data',
-            failed ? remote.error.message : 'Loading this view from the command center…',
-            failed ? U.btn('Retry', { icon: 'refresh', onClick: function () { ST.load(); } }) : null)));
+          U.empty(failed ? tr('Could not load data') : tr('Loading data'),
+            failed ? remote.error.message : tr('Loading this view from the command center…'),
+            failed ? U.btn(tr('Retry'), { icon: 'refresh', onClick: function () { ST.load(); } }) : null)));
       } else cleanup = fn ? fn(view, current.params) : null;
     } catch (e) {
       console.error(e);
-      view.appendChild(U.empty('Something went wrong', 'This view could not be drawn: ' + e.message));
+      view.appendChild(U.empty(tr('Something went wrong'), tr('This view could not be drawn: {message}', { message: e.message })));
     }
-    if (!fn && current.page !== 'signin') view.appendChild(U.empty('Page not found', 'There is no page at this address.', h('a', { class: 'btn', href: '#/' }, 'Back to the dashboard')));
-    document.title = (current.page === 'dashboard' ? 'Dashboard' : (current.page.replace(/([A-Z])/g, ' $1').replace(/^./, function (c) { return c.toUpperCase(); }))) + ' · Speedtest';
+    if (!fn && current.page !== 'signin') view.appendChild(U.empty(tr('Page not found'), tr('There is no page at this address.'), h('a', { class: 'btn', href: '#/' }, tr('Back to the dashboard'))));
+    document.title = (current.page === 'dashboard' ? tr('Dashboard') : tr(current.page.replace(/([A-Z])/g, ' $1').replace(/^./, function (c) { return c.toUpperCase(); }))) + ' · ' + tr('Speedtest');
     renderSidebar(); renderTopbar();
     return scroll;
   }

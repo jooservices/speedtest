@@ -7,10 +7,8 @@
   var appliedReadSeq = 0;
   var saveSeq = 0;
   var formatters = new Map();
-  var dictionaries = {
-    en: {},
-    vi: { 'Could not save language': 'Không thể lưu ngôn ngữ' }
-  };
+  // English text is its own key, so the English dictionary stays empty; the Vietnamese entries are added by i18n-vi.js.
+  var dictionaries = { en: {}, vi: {} };
   var dateFormats = {
     day: { day: '2-digit', month: 'short' },
     time: { hour: '2-digit', minute: '2-digit' },
@@ -82,6 +80,11 @@
         throw error;
       });
     });
+  };
+  // add merges translated entries (English text to translated text, with named {placeholders}) into a language.
+  i18n.add = function (value, entries) {
+    if (!Object.prototype.hasOwnProperty.call(dictionaries, value)) throw new RangeError('Unsupported interface language.');
+    Object.keys(entries).forEach(function (key) { dictionaries[value][key] = entries[key]; });
   };
   i18n.t = function (key, values) {
     var dictionary = dictionaries[language];
