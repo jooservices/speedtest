@@ -187,7 +187,7 @@ func buildEventPayload(ctx context.Context, tx pgx.Tx, event EventView, nodeID s
 	return data, nil
 }
 
-func (s *Store) escalateDeliveryFailure(ctx context.Context, tx pgx.Tx, deliveryID, sourceEventID, failedChannel string, attempts int, now time.Time) error {
+func (s *Store) escalateDeliveryFailure(ctx context.Context, tx pgx.Tx, deliveryID, sourceEventID, failedChannel string, attempts int, now time.Time, reason string) error {
 	var sourceKey, nodeID string
 	err := tx.QueryRow(ctx, `SELECT COALESCE(event_key,''),COALESCE(node_id::text,'') FROM alert_events WHERE id=$1`, sourceEventID).Scan(&sourceKey, &nodeID)
 	if err != nil {
@@ -203,7 +203,7 @@ func (s *Store) escalateDeliveryFailure(ctx context.Context, tx pgx.Tx, delivery
 	if escalated != nil {
 		return nil
 	}
-	payload := map[string]string{"event": sourceKey, "channel": failedChannel, "count": fmt.Sprint(attempts), "failure_reason": "Delivery failed after repeated attempts."}
+	payload := map[string]string{"event": sourceKey, "channel": failedChannel, "count": fmt.Sprint(attempts), "failure_reason": reason}
 	sent, err := s.publishEventTx(ctx, tx, "platform.delivery_failing", nodeID, payload, now, failedChannel)
 	if err != nil || !sent {
 		return err

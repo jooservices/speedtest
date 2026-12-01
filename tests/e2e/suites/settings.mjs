@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { request as apiRequest } from 'playwright';
 import { join } from 'node:path';
 import { deliveryHistorySteps } from '../steps/delivery-history.mjs';
+import { vi } from '../../lib/vi.mjs';
 
 function localizedBytes(value) {
   const units = ['B', 'KB', 'MB', 'GB'];
@@ -21,6 +22,10 @@ async function checkLocationSettingsLayout(page, assert) {
 		for (const theme of ['dark', 'light']) {
 			for (const width of [390, 768, 1440]) {
 				await page.setViewportSize({ width, height: 900 });
+				if (width <= 900) {
+					await page.locator('#sidebar').evaluate(sidebar => sidebar.classList.remove('open'));
+					await page.waitForFunction(() => document.getElementById('sidebar').getBoundingClientRect().right <= 1);
+				}
 				await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
 				await page.waitForTimeout(220);
 				await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
@@ -100,49 +105,54 @@ export function settingsSuite(T, ctx) {
   return {
     // Language: the saved preference survives reload and a failed update restores it in the active locale.
     async languagePreference() {
-      await T.open('#/settings', 'Settings');
-      await T.chooseLanguage('vi');
-      await T.toast('Saved').waitFor();
-      await T.eventually(() => T.savedLanguage() === 'vi', 'Vietnamese language is stored');
-      await T.reloadSettings();
-      assert.equal(await T.languageSelector().inputValue(), 'vi', 'the selected language survives reload');
-      assert.equal(await T.documentLanguage(), 'vi', 'the document language follows the saved setting');
-
-      await T.open('#/', 'Dashboard');
-      const usageRequest = page.waitForRequest(request => new URL(request.url()).pathname === '/api/usage');
-      await page.reload();
-      await T.heading('Dashboard').waitFor();
-      assert.equal(await T.documentLanguage(), 'vi', 'the document language is restored after a dashboard reload');
-      // The body is read again through the page's cookies, not from the response of the reload: a body of a response the
-      // reload navigated away from is no longer available.
-      const usageURL = (await usageRequest).url();
-      const usage = (await (await page.request.get(usageURL)).json()).data;
-      const latestBucket = Math.max(...usage.series.map(item => Date.parse(item.start)));
-      assert.ok(Number.isFinite(latestBucket), 'the seeded bandwidth series includes a UTC bucket');
-      const expectedDate = new Intl.DateTimeFormat('vi-VN', { timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).format(latestBucket) + ' UTC';
-      await T.eventually(async () => await T.bandwidthBucketDate() === expectedDate, 'the latest bandwidth bucket is displayed in vi-VN UTC format');
-      const totalBytes = Number(usage.totals.totalBytes);
-      assert.ok(totalBytes >= 1024, 'the seeded bandwidth total shows a localized fractional unit');
-      const expectedNumber = localizedBytes(totalBytes);
-      assert.ok(expectedNumber.includes(','), 'the displayed bandwidth number has a Vietnamese decimal separator');
-      await T.eventually(async () => await T.bandwidthRangeNumber() === expectedNumber, 'the bandwidth total is displayed in vi-VN number format');
-      await T.open('#/settings', 'Settings');
-
-      await T.failNextLanguageSave('en');
       try {
-        await T.chooseLanguage('en');
-        await T.toast('Không thể lưu ngôn ngữ').waitFor();
-        T.expectRefusal(500);
-        assert.equal(await T.languageSelector().inputValue(), 'vi', 'a failed save restores the previous language');
-        assert.equal(T.savedLanguage(), 'vi', 'a failed save leaves the stored language unchanged');
-      } finally {
-        await T.allowLanguageSaves();
-      }
+        await T.open('#/settings', 'Settings');
+        await T.chooseLanguage('vi');
+        await T.toast(vi('Saved')).waitFor();
+        await T.eventually(() => T.savedLanguage() === 'vi', 'Vietnamese language is stored');
+        await T.reloadSettings('vi');
+        assert.equal(await T.languageSelector().inputValue(), 'vi', 'the selected language survives reload');
+        assert.equal(await T.documentLanguage(), 'vi', 'the document language follows the saved setting');
 
-      await T.chooseLanguage('en');
-      await T.toast('Saved').waitFor();
-      await T.eventually(() => T.savedLanguage() === 'en', 'English is restored for later scenarios');
-      assert.equal(await T.documentLanguage(), 'en');
+        await T.open('#/', vi('Dashboard'));
+        const usageRequest = page.waitForRequest(request => new URL(request.url()).pathname === '/api/usage');
+        await page.reload();
+        await T.heading(vi('Dashboard')).waitFor();
+        assert.equal(await T.documentLanguage(), 'vi', 'the document language is restored after a dashboard reload');
+        // The body is read again through the page's cookies, not from the response of the reload: a body of a response the
+        // reload navigated away from is no longer available.
+        const usageURL = (await usageRequest).url();
+        const usage = (await (await page.request.get(usageURL)).json()).data;
+        const latestBucket = Math.max(...usage.series.map(item => Date.parse(item.start)));
+        assert.ok(Number.isFinite(latestBucket), 'the seeded bandwidth series includes a UTC bucket');
+        const expectedDate = new Intl.DateTimeFormat('vi-VN', { timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).format(latestBucket) + ' UTC';
+        await T.eventually(async () => await T.bandwidthBucketDate('vi') === expectedDate, 'the latest bandwidth bucket is displayed in vi-VN UTC format');
+        const totalBytes = Number(usage.totals.totalBytes);
+        assert.ok(totalBytes >= 1024, 'the seeded bandwidth total shows a localized fractional unit');
+        const expectedNumber = localizedBytes(totalBytes);
+        assert.ok(expectedNumber.includes(','), 'the displayed bandwidth number has a Vietnamese decimal separator');
+        await T.eventually(async () => await T.bandwidthRangeNumber('vi') === expectedNumber, 'the bandwidth total is displayed in vi-VN number format');
+        await T.open('#/settings', vi('Settings'));
+
+        await T.failNextLanguageSave('en');
+        try {
+          await T.chooseLanguage('en');
+          await T.toast('Không thể lưu ngôn ngữ').waitFor();
+          T.expectRefusal(500);
+          assert.equal(await T.languageSelector().inputValue(), 'vi', 'a failed save restores the previous language');
+          assert.equal(T.savedLanguage(), 'vi', 'a failed save leaves the stored language unchanged');
+        } finally {
+          await T.allowLanguageSaves();
+        }
+
+        await T.chooseLanguage('en');
+        await T.toast('Saved').waitFor();
+        await T.eventually(() => T.savedLanguage() === 'en', 'English is restored for later scenarios');
+        assert.equal(await T.documentLanguage(), 'en');
+      } finally {
+        // A failure above must not leave the other scenarios on a Vietnamese page.
+        T.db(`UPDATE settings SET value = jsonb_set(value, '{language}', '"en"') WHERE key='display'`);
+      }
     },
 
     // General: every preference is saved on the center and survives a reload.
@@ -190,6 +200,7 @@ export function settingsSuite(T, ctx) {
       await T.tab('Location');
       await T.see('Provider budgets');
       await setting('Provider budgets').getByText('IPinfo Lite', { exact: true }).waitFor();
+		await page.locator('#sidebar').evaluate(sidebar => sidebar.classList.add('open'));
 		await checkLocationSettingsLayout(page, assert);
       const providers = await T.api('/api/ip/providers');
       assert.ok(Array.isArray(providers.body.data) && providers.body.data.some(p => p.name === 'ipwho' && Number.isInteger(p.requestsToday)), 'provider switches and persisted usage are visible');
@@ -257,6 +268,41 @@ export function settingsSuite(T, ctx) {
       await T.press('Send a test', setting('Telegram'));
       await T.toast('Telegram is not set up yet').waitFor();
       T.expectRefusal(422);
+			const telegramBefore = (await T.api('/api/settings')).body.data.notify.telegram;
+			assert.equal(telegramBefore.on, false, 'Telegram starts disabled for this E2E scenario');
+			assert.equal(telegramBefore.configured, false, 'Telegram starts without a saved token');
+			let intercept, testID;
+			try {
+				await T.fillAndLeave('Chat ID for Telegram', '-1001234567890');
+				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.to === '-1001234567890', 'Telegram chat ID is saved');
+				await T.fillAndLeave('Bot token for Telegram', 'test-only-bot-token');
+				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.configured, 'Telegram test token is saved');
+				await page.getByLabel('Enable Telegram').check({ force: true });
+				await T.eventually(async () => {
+					const channel = (await T.api('/api/settings')).body.data.notify.telegram;
+					return channel.on && channel.configured && channel.to === '-1001234567890' ? true : channel;
+				}, 'Telegram test channel is enabled');
+				intercept = async route => {
+					const response = await route.fetch();
+					const body = await response.json();
+					assert.match(body.data.id, /^[0-9a-f-]{36}$/i);
+					testID = body.data.id;
+					T.db(`UPDATE notification_deliveries SET status='uncertain',error='shared notification delivery outcome uncertain' WHERE id='${body.data.id}'`);
+					await route.fulfill({ response });
+				};
+				await page.route('**/api/notifications/test/telegram', intercept);
+				await T.press('Send a test', setting('Telegram'));
+				await T.toast('Test outcome uncertain. Check Delivery history before retrying.').waitFor();
+				assert.equal(T.db(`SELECT status FROM notification_deliveries WHERE id='${testID}'`), 'uncertain', 'the real center stores the uncertain result');
+			} finally {
+				if (intercept) await page.unroute('**/api/notifications/test/telegram', intercept);
+				await page.getByLabel('Enable Telegram').uncheck({ force: true });
+				await T.eventually(async () => !(await T.api('/api/settings')).body.data.notify.telegram.on, 'Telegram test channel is disabled');
+				await T.fillAndLeave('Chat ID for Telegram', '');
+				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.to === '', 'Telegram test chat ID is cleared');
+				T.db("DELETE FROM settings WHERE key='notify.telegram.secret'");
+				await page.reload();
+			}
     },
 
     // Event catalog: edit, preview, deliver, and reset the exact event template.
@@ -418,10 +464,15 @@ export function settingsSuite(T, ctx) {
       await T.tab('Bandwidth');
       const adviceBudgetForm = page.locator('form');
       await adviceBudgetForm.getByLabel('Scope').selectOption('global');
-      await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('10000');
+      await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('1000000');
       await adviceBudgetForm.getByLabel('At 100%').selectOption('pause');
       await adviceBudgetForm.getByRole('button', { name: 'Save budget' }).click();
-      await T.toast('Bandwidth budget saved').waitFor();
+      await T.eventually(() => T.db("select monthly_bytes from usage_budgets where scope_key='global'") === '1073741824000000', 'the large global budget is stored');
+      await adviceBudgetForm.getByLabel('Scope').selectOption('10000000-0000-4000-8000-000000000001');
+      await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('1000000');
+      await adviceBudgetForm.getByLabel('At 100%').selectOption('widen');
+      await adviceBudgetForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.eventually(() => T.db("select monthly_bytes from usage_budgets where scope_key='10000000-0000-4000-8000-000000000001'") === '1073741824000000', 'the large node budget is stored');
       await T.open('#/nodes/10000000-0000-4000-8000-000000000001', /VM1/);
       await T.tab('Settings');
       await T.see('Recommended minimum interval', page);
@@ -776,6 +827,19 @@ export function settingsSuite(T, ctx) {
         assert.equal(await deliveryHistory.activeName(), 'Status', 'clamping to one page restores focus to an enabled filter');
         await page.unroute('**/api/notifications/deliveries**', clampHandler);
         clampHandler = null;
+			T.db(`INSERT INTO notification_deliveries(id,channel,status,service_route,service_may_have_posted,attempts,created_at,next_attempt_at,service_text,service_receipt_id,service_destination_id,service_binding_hash,error)
+			  VALUES ('d1260000-0000-4000-8000-000000000013','telegram','submitted',true,true,1,now()+interval '2 hours',now()+interval '2 hours','private message canary','20000000-0000-4000-8000-000000000013','10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),NULL),
+			         ('d1260000-0000-4000-8000-000000000014','telegram','uncertain',true,true,2,now()+interval '2 hours',now()+interval '2 hours','private message canary','20000000-0000-4000-8000-000000000014','10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'),'shared notification delivery outcome uncertain')`);
+			const submittedAPI = await T.api('/api/notifications/deliveries?status=submitted');
+			assert.equal(submittedAPI.status, 200, `submitted delivery API refused: ${submittedAPI.text}`);
+			assert.equal(submittedAPI.body.data.length, 1, 'submitted delivery is filterable in the real API');
+			await deliveryHistory.status('submitted');
+			await deliveryHistory.results().getByText('Submitted to service', { exact: true }).waitFor();
+			assert.equal(await deliveryHistory.rows().count(), 2, 'accepted receipt is shown as submitted, not sent');
+			await deliveryHistory.status('uncertain');
+			await deliveryHistory.results().getByText('Outcome uncertain', { exact: true }).waitFor();
+			assert.equal(await deliveryHistory.rows().count(), 2, 'uncertain outcome has a separate filter');
+			assert.ok(!(await page.content()).includes('private message canary'), 'service payload remains absent from the delivery UI');
       } finally {
         if (loadingGate) await loadingGate.remove();
         if (removeFailure) await removeFailure();

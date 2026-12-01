@@ -444,7 +444,9 @@ test('polling waits for pending commands and deliveries and gives up after its t
   control.pending = 99;
   assert.match((await ST.runTest(data.node.id)).error, /did not answer in time/);
   control.pending = 99;
-  assert.match((await ST.testNotification('webhook')).error, /no answer/);
+  const waiting = await ST.testNotification('webhook');
+  assert.equal(waiting.status, 'pending');
+  assert.match(waiting.error, /still pending/);
 });
 
 test('the idle refresh reloads only when nothing is being typed, no dialog is open and the tab is visible', async t => {
@@ -598,7 +600,7 @@ test('an event template test resolves with a failed delivery and rejects when a 
   context.setTimeout = fn => { fn(); return 0; };
   await assert.rejects(ST.sendEventTemplateTest('test.success', 'webhook'), error => error.status === 500);
 });
-test('an event template test that the center never answers fails after 30 seconds without waiting in real time', async () => {
+test('an event template test still pending after 30 seconds stays pending without waiting in real time', async () => {
   const center = templateTestCenter(['pending', 'pending']);
   const { ST, context } = runtime('http://localhost', { fetch: center.fetch });
   const vm = await import('node:vm');
@@ -606,7 +608,31 @@ test('an event template test that the center never answers fails after 30 second
   context.setTimeout = (fn, ms) => { waits.push(ms); fn(); return 0; };
   vm.runInContext('var templateClock = 0; Date.now = function () { templateClock += 16000; return templateClock; };', context);
   const delivery = await ST.sendEventTemplateTest('test.success', 'webhook');
-  assert.deepEqual({ status: delivery.status, error: delivery.error }, { status: 'failed', error: 'no answer from the center in time' });
+  assert.deepEqual({ status: delivery.status, error: delivery.error }, { status: 'pending', error: 'Delivery is still pending. Check Delivery history.' });
   assert.equal(center.requests.filter(r => r.path.startsWith('/api/notifications/deliveries/')).length, 2);
   assert.deepEqual(waits, [1000]);
+});
+
+test('shared Telegram test polling preserves submitted and uncertain outcomes', async () => {
+  const uncertainCenter = templateTestCenter(['submitted', 'uncertain']);
+  const uncertain = runtime('http://localhost', { fetch: uncertainCenter.fetch });
+  uncertain.context.setTimeout = fn => { fn(); return 0; };
+  assert.equal((await uncertain.ST.sendEventTemplateTest('test.success', 'telegram')).status, 'uncertain');
+
+  const submittedCenter = templateTestCenter(['submitted', 'submitted']);
+  const submitted = runtime('http://localhost', { fetch: submittedCenter.fetch });
+  submitted.context.setTimeout = fn => { fn(); return 0; };
+  const vm = await import('node:vm');
+  vm.runInContext('var submittedClock = 0; Date.now = function () { submittedClock += 16000; return submittedClock; };', submitted.context);
+  const outcome = await submitted.ST.testNotification('telegram');
+  assert.equal(outcome.status, 'submitted');
+  assert.match(outcome.error, /still processing/);
+
+  const pendingCenter = templateTestCenter(['pending', 'pending']);
+  const pending = runtime('http://localhost', { fetch: pendingCenter.fetch });
+  pending.context.setTimeout = fn => { fn(); return 0; };
+  vm.runInContext('var pendingClock = 0; Date.now = function () { pendingClock += 16000; return pendingClock; };', pending.context);
+  const waiting = await pending.ST.testNotification('telegram');
+  assert.equal(waiting.status, 'pending', 'a recoverable delivery must not become a false failure');
+  assert.match(waiting.error, /still pending/);
 });

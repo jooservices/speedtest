@@ -2,6 +2,8 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST = (/** @type {any} */ (window)).ST || {};
+  // This file loads before i18n.js, so resolve t when a message is built.
+  var tr = function (key, values) { return ST.i18n.t(key, values); };
   var cache = new Map(), csrf = null, generation = 0;
   var API = /** @type {any} */ (ST.api = {});
 
@@ -22,7 +24,7 @@
     options = options || {};
     // Accept only API paths on this origin, including when callers supply user input.
     if (!/^\/api\//.test(path) || /[\\\r\n#]/.test(path) || new URL(path, location.href).origin !== location.origin) {
-      throw problem(0, 'Invalid API path.');
+      throw problem(0, tr('Invalid API path.'));
     }
     var method = (options.method || 'GET').toUpperCase();
     var read = method === 'GET', auth = path.indexOf('/api/auth/') === 0;
@@ -49,7 +51,7 @@
         credentials: 'same-origin', cache: 'no-store', signal: options.signal });
     } catch (error) {
       if (error.name === 'AbortError' || (options.signal && options.signal.aborted)) throw error;
-      throw problem(0, 'Cannot reach the command center. Check your connection and retry.');
+      throw problem(0, tr('Cannot reach the command center. Check your connection and retry.'));
     }
     // A wrong current password or code also answers 401 here, which is not an expired session: stay on the page.
     if (response.status === 401 && !/^\/api\/auth\/(password|2fa)/.test(path)) API.signIn();
@@ -60,18 +62,18 @@
     var json;
     try { json = await response.json(); }
     catch (error) {
-      throw problem(response.status, 'The command center returned invalid JSON. Retry or contact the operator.');
+      throw problem(response.status, tr('The command center returned invalid JSON. Retry or contact the operator.'));
     }
     if (!response.ok) {
       if (response.status === 403) csrf = null;
       json = json || {};
-      throw problem(response.status, json.detail || json.title || 'Request failed. Please retry.', {
+      throw problem(response.status, json.detail || json.title || tr('Request failed. Please retry.'), {
         type: json.type, errors: json.errors, traceId: json.trace_id,
         retryAfter: response.headers.get('Retry-After')
       });
     }
     if (!json || json.success !== true || json.code !== response.status || !('data' in json) || !json.meta || json.errors !== null) {
-      throw problem(response.status, 'The command center returned an invalid response. Please retry.');
+      throw problem(response.status, tr('The command center returned an invalid response. Please retry.'));
     }
     var result = { data: json.data, meta: json.meta, etag: response.headers.get('ETag'), status: response.status };
     if (auth && result.data && result.data.csrfToken) csrf = result.data.csrfToken;
@@ -95,11 +97,11 @@
       var pagination = result.meta.pagination;
       if (!Array.isArray(result.data) || !pagination || pagination.current_page !== page ||
           !Number.isInteger(pagination.last_page) || pagination.last_page < 1) {
-        throw problem(0, 'Invalid pagination from the command center. Please retry.');
+        throw problem(0, tr('Invalid pagination from the command center. Please retry.'));
       }
       last = pagination.last_page;
       // Never silently display partial data or allow a malformed server to exhaust the browser.
-      if (last > 1000) throw problem(0, 'Too much data for this view. Choose a shorter time range and retry.');
+      if (last > 1000) throw problem(0, tr('Too much data for this view. Choose a shorter time range and retry.'));
       rows = rows.concat(result.data);
       page++;
     } while (page <= last);
@@ -111,22 +113,22 @@
       var page = filters.page == null ? 1 : Number(filters.page);
       var size = filters.size == null ? 10 : Number(filters.size);
       if (!Number.isInteger(page) || page < 1 || page > 1000000 || !Number.isInteger(size) || size < 1 || size > 100) {
-        throw problem(0, 'Invalid delivery history pagination.');
+        throw problem(0, tr('Invalid delivery history pagination.'));
       }
       var query = new URLSearchParams({ page: String(page), size: String(size) });
       if (filters.status) {
-        if (!['pending', 'sent', 'failed'].includes(filters.status)) throw problem(0, 'Invalid delivery history status filter.');
+        if (!['pending', 'submitted', 'sent', 'failed', 'uncertain'].includes(filters.status)) throw problem(0, tr('Invalid delivery history status filter.'));
         query.set('status', filters.status);
       }
       if (filters.channel) {
-        if (!['email', 'telegram', 'slack', 'webhook'].includes(filters.channel)) throw problem(0, 'Invalid delivery history channel filter.');
+        if (!['email', 'telegram', 'slack', 'webhook'].includes(filters.channel)) throw problem(0, tr('Invalid delivery history channel filter.'));
         query.set('channel', filters.channel);
       }
       var result = await API.request('/api/notifications/deliveries?' + query.toString(), options);
       var pagination = result.meta && result.meta.pagination;
       if (!Array.isArray(result.data) || !pagination || pagination.current_page !== page || pagination.per_page !== size ||
           !Number.isInteger(pagination.total) || pagination.total < 0 || !Number.isInteger(pagination.last_page) || pagination.last_page < 1) {
-        throw problem(0, 'Invalid delivery history pagination returned by the command center. Retry.');
+        throw problem(0, tr('Invalid delivery history pagination returned by the command center. Retry.'));
       }
       return result;
     }

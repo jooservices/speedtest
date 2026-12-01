@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   var ST = (/** @type {any} */ (window)).ST;
+  var translate = ST.i18n.t;
   ST.pages = ST.pages || {};
   var U = /** @type {any} */ (ST.ui = {});
 
@@ -106,7 +107,7 @@
     return el;
   };
   U.toggle = function (checked, onChange, label) {
-    var inp = h('input', { type: 'checkbox', checked: !!checked, 'aria-label': label || 'Toggle', onChange: function () { onChange && onChange(inp.checked); } });
+    var inp = h('input', { type: 'checkbox', checked: !!checked, 'aria-label': label || translate('Toggle'), onChange: function () { onChange && onChange(inp.checked); } });
     return h('span', { class: 'switch' }, inp, h('i'));
   };
   var fieldCount = 0;
@@ -146,13 +147,13 @@
   };
   U.chip = function (text, kind, icon) { return h('span', { class: 'chip ' + (kind || '') }, icon ? U.icon(icon, 12) : null, text); };
   U.statusChip = function (s) {
-    if (s === 'ok') return U.chip('OK', 'good', 'check');
-    if (s === 'degraded') return U.chip('Degraded', 'warn', 'alert');
-    if (s === 'failed') return U.chip('Failed', 'crit', 'x');
+    if (s === 'ok') return U.chip(translate('OK'), 'good', 'check');
+    if (s === 'degraded') return U.chip(translate('Degraded'), 'warn', 'alert');
+    if (s === 'failed') return U.chip(translate('Failed'), 'crit', 'x');
     return U.chip(s);
   };
   U.failureClassLabel = function (c) {
-    return ({ rate_limited: 'Rate limited', no_network: 'No network', server_unreachable: 'Server unreachable', engine_missing: 'Engine missing', timeout: 'Timeout', other: 'Other' })[c] || 'Other';
+    return translate(({ rate_limited: 'Rate limited', no_network: 'No network', server_unreachable: 'Server unreachable', engine_missing: 'Engine missing', timeout: 'Timeout', other: 'Other' })[c] || 'Other');
   };
   U.failureChip = function (r) {
     if (!r || r.status !== 'failed') return null;
@@ -213,14 +214,14 @@
       tb.appendChild(row);
     });
     t.appendChild(tb); wrap.appendChild(t);
-    if (!o.rows.length) wrap.appendChild(o.empty || U.empty('Nothing to show', 'No rows match the current filters.'));
+    if (!o.rows.length) wrap.appendChild(o.empty || U.empty(translate('Nothing to show'), translate('No rows match the current filters.')));
     return wrap;
   };
 
   /* ---------- Overlays ---------- */
   U.toast = function (msg, kind) {
     var box = document.getElementById('toasts');
-    var t = h('div', { class: 'toast ' + (kind || ''), role: 'status' }, U.icon(kind === 'error' ? 'alert' : 'check', 16), msg);
+    var t = h('div', { class: 'toast ' + (kind || ''), role: 'status' }, U.icon(kind === 'error' ? 'alert' : kind === 'warn' ? 'info' : 'check', 16), msg);
     box.appendChild(t);
     setTimeout(function () { t.style.opacity = 0; t.style.transition = 'opacity .25s'; setTimeout(function () { t.remove(); }, 260); }, 3200);
   };
@@ -232,7 +233,7 @@
     var foot = o.actions ? h('div', { class: 'modal-foot' }, o.actions(layer)) : null;
     var body = h('div', { class: 'modal-body' }, typeof o.body === 'function' ? o.body(layer) : o.body);
     var box = h('div', { class: 'modal ' + (o.wide ? 'wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
-      h('div', { class: 'modal-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: 'Close', onClick: function () { close(); } })), body, foot);
+      h('div', { class: 'modal-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: translate('Close'), onClick: function () { close(); } })), body, foot);
     overlay.appendChild(box); document.body.appendChild(overlay); openLayers.push(layer);
     var first = box.querySelector('input,select,textarea,button.primary'); if (first) setTimeout(function () { first.focus(); }, 30);
     function close() {
@@ -248,7 +249,7 @@
       U.modal({
         title: o.title, body: h('p', null, o.text), sticky: false,
         onClose: function () { if (!done) resolve(false); },
-        actions: function (l) { return [U.btn('Cancel', { onClick: function () { done = true; l.close(); resolve(false); } }), U.btn(o.confirm || 'Confirm', { variant: o.danger ? 'danger solid' : 'primary', onClick: function () { done = true; l.close(); resolve(true); } })]; }
+        actions: function (l) { return [U.btn(translate('Cancel'), { onClick: function () { done = true; l.close(); resolve(false); } }), U.btn(o.confirm || translate('Confirm'), { variant: o.danger ? 'danger solid' : 'primary', onClick: function () { done = true; l.close(); resolve(true); } })]; }
       });
     });
   };
@@ -256,14 +257,14 @@
     var wrap = h('div', { class: 'drawer-wrap', onMousedown: function (e) { if (e.target === wrap) close(); } });
     var layer = { close: close };
     wrap.appendChild(h('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
-      h('div', { class: 'drawer-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: 'Close', onClick: function () { close(); } })),
+      h('div', { class: 'drawer-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: translate('Close'), onClick: function () { close(); } })),
       h('div', { class: 'drawer-body' }, o.body)));
     document.body.appendChild(wrap); openLayers.push(layer);
     function close() { if (!wrap.parentNode) return; wrap.remove(); openLayers = openLayers.filter(function (l) { return l !== layer; }); }
     return layer;
   };
   U.copy = function (text, msg) {
-    var done = function () { U.toast(msg || 'Copied to clipboard'); };
+    var done = function () { U.toast(msg || translate('Copied to clipboard')); };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
     function fallback() { var ta = h('textarea', { style: 'position:fixed;opacity:0' }); ta.value = text; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e) {} ta.remove(); done(); }
   };
@@ -272,7 +273,7 @@
     var a = h('a', { href: url, download: name }); document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(url); }, 500);
   };
   U.code = function (text) {
-    return h('div', { class: 'code-copy' }, h('pre', { class: 'code' }, text), U.btn('Copy', { size: 'sm', icon: 'copy', onClick: function () { U.copy(text); } }));
+    return h('div', { class: 'code-copy' }, h('pre', { class: 'code' }, text), U.btn(translate('Copy'), { size: 'sm', icon: 'copy', onClick: function () { U.copy(text); } }));
   };
   U.kv = function (pairs) {
     var dl = h('dl', { class: 'kv' });
@@ -283,32 +284,32 @@
   /* ---------- Domain components ---------- */
   U.meter = function (value, expected, color) {
     var max = Math.max(expected * 1.1, value || 0), pct = value == null ? 0 : Math.min(100, value / max * 100);
-    return h('div', { class: 'meter', role: 'img', 'aria-label': value == null ? 'No data' : Math.round(value / expected * 100) + '% of expected speed' },
-      h('i', { style: { width: pct + '%', background: color } }), h('b', { style: { left: (expected / max * 100) + '%' }, title: 'Expected ' + ST.fmt.speed(expected) }));
+    return h('div', { class: 'meter', role: 'img', 'aria-label': value == null ? translate('No data') : translate('{percent}% of expected speed', { percent: Math.round(value / expected * 100) }) },
+      h('i', { style: { width: pct + '%', background: color } }), h('b', { style: { left: (expected / max * 100) + '%' }, title: translate('Expected {speed}', { speed: ST.fmt.speed(expected) }) }));
   };
   U.deltaTag = function (cur, prev, goodHigh) {
-    if (cur == null) return h('span', { class: 'delta flat' }, 'No data');
-    if (prev == null) return h('span', { class: 'delta flat' }, 'No previous period');
-    if (prev === 0) return h('span', { class: 'delta flat' }, cur === 0 ? 'No change' : 'New this period');
+    if (cur == null) return h('span', { class: 'delta flat' }, translate('No data'));
+    if (prev == null) return h('span', { class: 'delta flat' }, translate('No previous period'));
+    if (prev === 0) return h('span', { class: 'delta flat' }, cur === 0 ? translate('No change') : translate('New this period'));
     var d = (cur - prev) / Math.abs(prev) * 100, flat = Math.abs(d) < 1;
     var good = goodHigh ? d > 0 : d < 0;
     var fixedPercent = Math.abs(d).toFixed(1);
     var percent = ST.i18n.lang() === 'vi'
       ? ST.i18n.localize(Number(fixedPercent), { type: 'number', minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: true })
       : fixedPercent;
-    return h('span', { class: 'delta ' + (flat ? 'flat' : good ? 'up' : 'down'), title: 'Compared with the previous period',
-    'aria-label': (flat ? 'About the same' : (d > 0 ? 'Up ' : 'Down ') + percent + '%') + ' compared with the previous period' },
-    flat ? '≈ same' : (d > 0 ? '▲ ' : '▼ ') + percent + '%');
+    return h('span', { class: 'delta ' + (flat ? 'flat' : good ? 'up' : 'down'), title: translate('Compared with the previous period'),
+    'aria-label': flat ? translate('About the same compared with the previous period') : translate(d > 0 ? 'Up {percent}% compared with the previous period' : 'Down {percent}% compared with the previous period', { percent: percent }) },
+    flat ? translate('≈ same') : (d > 0 ? '▲ ' : '▼ ') + percent + '%');
   };
   U.rangeSelect = function (value, onChange) {
     var select = U.select(Object.keys(ST.ranges).map(function (k) { return { value: k, label: ST.rangeLabels[k] }; }), value, onChange, 'auto');
-    select.setAttribute('aria-label', 'Time range');
+    select.setAttribute('aria-label', translate('Time range'));
     return select;
   };
   U.legend = function (items, hidden, onToggle) {
     var wrap = h('div', { class: 'legend' });
     items.forEach(function (it) {
-      var b = h('button', { type: 'button', class: hidden[it.id] ? 'off' : '', 'aria-pressed': !hidden[it.id], title: 'Show or hide ' + it.name, onClick: function () { onToggle(it.id); } }, U.dot(it.color), it.name);
+      var b = h('button', { type: 'button', class: hidden[it.id] ? 'off' : '', 'aria-pressed': !hidden[it.id], title: translate('Show or hide {name}', { name: it.name }), onClick: function () { onToggle(it.id); } }, U.dot(it.color), it.name);
       wrap.appendChild(b);
     });
     return wrap;
@@ -323,21 +324,21 @@
     var items = {};
     nodes.forEach(function (n) {
       var ic = h('span', { style: 'width:16px;display:inline-grid' }, U.icon('clock', 14));
-      items[n.id] = { ic: ic, li: h('li', null, ic, ST.nodeTitle(n), h('span', { class: 'muted', style: 'margin-left:auto' }, 'Waiting')) };
+      items[n.id] = { ic: ic, li: h('li', null, ic, ST.nodeTitle(n), h('span', { class: 'muted', style: 'margin-left:auto' }, translate('Waiting'))) };
       list.appendChild(items[n.id].li);
     });
     var cancelled = false;
     var layer = U.modal({
-      title: nodes.length > 1 ? 'Running tests on ' + nodes.length + ' nodes' : 'Running speed test', sticky: true, onClose: function () { cancelled = true; },
+      title: nodes.length > 1 ? translate('Running tests on {count} nodes', { count: nodes.length }) : translate('Running speed test'), sticky: true, onClose: function () { cancelled = true; },
       body: h('div', null, title, h('div', { style: 'margin:10px 0 6px' }, big), phase, h('div', { class: 'progress', style: 'margin-top:12px' }, prog), list,
-        nodes.length > 1 ? h('p', { class: 'hint', style: 'margin-top:10px' }, 'Tests run one after another so they do not compete for the same connection.') : null),
-      actions: function (l) { return [U.btn('Close', { onClick: function () { l.close(); } })]; }
+        nodes.length > 1 ? h('p', { class: 'hint', style: 'margin-top:10px' }, translate('Tests run one after another so they do not compete for the same connection.')) : null),
+      actions: function (l) { return [U.btn(translate('Close'), { onClick: function () { l.close(); } })]; }
     });
     (function next() {
-      if (!queue.length || cancelled) { if (!cancelled) { phase.textContent = 'All tests finished.'; big.textContent = '✓'; prog.style.width = '100%'; } return; }
+      if (!queue.length || cancelled) { if (!cancelled) { phase.textContent = translate('All tests finished.'); big.textContent = '✓'; prog.style.width = '100%'; } return; }
       var id = queue.shift(), node = ST.node(id), it = items[id];
       U.clear(title); title.appendChild(U.dot(ST.nodeColor(node))); title.appendChild(h('b', null, ST.nodeTitle(node)));
-      it.li.className = 'run'; U.clear(it.ic); it.ic.appendChild(h('span', { class: 'spinner' })); it.li.lastChild.textContent = 'Testing…';
+      it.li.className = 'run'; U.clear(it.ic); it.ic.appendChild(h('span', { class: 'spinner' })); it.li.lastChild.textContent = translate('Testing…');
       ST.runTest(id, function (p) {
         if (cancelled) return;
         phase.textContent = p.phase + (p.server && p.index === 0 ? '' : p.server ? ' · ' + p.server.name + ', ' + p.server.city : '');
@@ -345,12 +346,12 @@
         big.textContent = p.value == null ? '…' : p.unit === 'ms' ? ST.fmt.ms(p.value) : ST.fmt.speed(p.value);
       }).then(function (res) {
         it.li.className = 'ok'; U.clear(it.ic); it.ic.appendChild(U.icon(res.status === 'failed' ? 'x' : 'check', 14));
-        it.li.lastChild.textContent = res.status === 'failed' ? 'Failed' + (res.error ? ': ' + res.error : '') : ST.fmt.speed(res.down) + ' ↓  ' + ST.fmt.speed(res.up) + ' ↑';
+        it.li.lastChild.textContent = res.status === 'failed' ? (res.error ? translate('Failed: {error}', { error: res.error }) : translate('Failed')) : ST.fmt.speed(res.down) + ' ↓  ' + ST.fmt.speed(res.up) + ' ↑';
         if (!cancelled) next();
       }, function (error) {
         // The test could not even be queued, for example because the node is paused or already has a test waiting.
         it.li.className = 'ok'; U.clear(it.ic); it.ic.appendChild(U.icon('x', 14));
-        it.li.lastChild.textContent = error.status === 409 ? 'Not started: the node is paused or already has a test waiting' : 'Not started: ' + error.message;
+        it.li.lastChild.textContent = error.status === 409 ? translate('Not started: the node is paused or already has a test waiting') : translate('Not started: {message}', { message: error.message });
         if (!cancelled) next();
       });
     })();

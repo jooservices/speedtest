@@ -34,7 +34,7 @@ type DeliveryFilter struct {
 	Channel string
 }
 
-var deliveryStatuses = []string{"pending", "sent", "failed"}
+var deliveryStatuses = []string{"pending", "submitted", "sent", "failed", "uncertain"}
 
 // ValidDeliveryStatus reports whether status is a supported delivery outcome.
 func ValidDeliveryStatus(status string) bool {
@@ -43,14 +43,21 @@ func ValidDeliveryStatus(status string) bool {
 
 // Delivery is safe metadata. Payloads, destinations and credentials are absent.
 type Delivery struct {
-	ID          string     `json:"id"`
-	EventID     *string    `json:"eventId"`
-	Channel     string     `json:"channel"`
-	Status      string     `json:"status"`
-	Attempts    int        `json:"attempts"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	LastAttempt *time.Time `json:"lastAttempt"`
-	Error       *string    `json:"error"`
+	ID                   string     `json:"id"`
+	EventID              *string    `json:"eventId"`
+	Channel              string     `json:"channel"`
+	Status               string     `json:"status"`
+	Attempts             int        `json:"attempts"`
+	CreatedAt            time.Time  `json:"createdAt"`
+	LastAttempt          *time.Time `json:"lastAttempt"`
+	Error                *string    `json:"error"`
+	serviceRoute         bool
+	serviceMayHavePosted bool
+	serviceText          *string
+	serviceReceiptID     *string
+	serviceDestinationID *string
+	serviceBindingHash   []byte
+	serviceFailureStreak int
 }
 
 const (
@@ -61,7 +68,7 @@ const (
 	// outboxPendingSQL and duePendingSQL are the claim predicates. The probes and the
 	// locking selects share them, so the two cannot drift apart.
 	outboxPendingSQL = `consumed_at IS NULL`
-	duePendingSQL    = `status='pending' AND next_attempt_at<=$1`
+	duePendingSQL    = `status IN ('pending','submitted') AND next_attempt_at<=$1`
 )
 
 // Store owns durable delivery creation and dispatch. Now is injectable for retry tests.
@@ -73,6 +80,7 @@ type Store struct {
 	EventsDB eventDB
 	Settings Preferences
 	Sender   Sender
+	Service  *ServiceClient
 	Now      func() time.Time
 	Logger   *slog.Logger
 }
@@ -82,6 +90,10 @@ func (s *Store) now() time.Time {
 		return s.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (s *Store) serviceRoute(channel string) bool {
+	return channel == "telegram" && s.Service.enabled()
 }
 
 func Channel(view settings.Settings, channel string) (settings.ChannelConfig, bool) {
@@ -101,19 +113,23 @@ func (s *Store) configuration(ctx context.Context, channel string) (settings.Set
 	return s.configurationTx(ctx, nil, channel)
 }
 func (s *Store) configurationTx(ctx context.Context, tx pgx.Tx, channel string) (settings.Settings, settings.ChannelConfig, string, error) {
+	return s.configurationTxForMode(ctx, tx, channel, channel == "telegram" && s.Service.enabled())
+}
+func (s *Store) configurationTxForMode(ctx context.Context, tx pgx.Tx, channel string, sharedTelegram bool) (settings.Settings, settings.ChannelConfig, string, error) {
 	view, secret, err := s.Settings.NotificationConfig(ctx, tx, channel)
 	if err != nil {
 		return view, settings.ChannelConfig{}, "", err
 	}
 	ch, ok := Channel(view, channel)
 	facts, known := catalog.LookupChannel(channel)
-	if !ok || !known || !ch.On || (facts.Destination != "webhook" && ch.To == "") {
-		return view, ch, "", ErrUnconfigured
-	}
-	if facts.SecretRequired && secret == "" {
+	if !ok || !known || !channelReady(ch, facts, secret, sharedTelegram) {
 		return view, ch, "", ErrUnconfigured
 	}
 	return view, ch, secret, nil
+}
+
+func channelReady(ch settings.ChannelConfig, facts catalog.Channel, secret string, sharedTelegram bool) bool {
+	return ch.On && (sharedTelegram || facts.Destination == "webhook" || ch.To != "") && (sharedTelegram || !facts.SecretRequired || secret != "")
 }
 
 // Test queues a test through the same retry path as an alert.
@@ -123,7 +139,7 @@ func (s *Store) Test(ctx context.Context, channel string) (Delivery, error) {
 	}
 	id := uuid.NewString()
 	now := s.now()
-	_, err := s.DB.Exec(ctx, `INSERT INTO notification_deliveries(id,channel,created_at,next_attempt_at) VALUES($1,$2,$3,$3)`, id, channel, now)
+	_, err := s.DB.Exec(ctx, `INSERT INTO notification_deliveries(id,channel,service_route,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4)`, id, channel, s.serviceRoute(channel), now)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -132,13 +148,22 @@ func (s *Store) Test(ctx context.Context, channel string) (Delivery, error) {
 func scanDelivery(row pgx.Row) (Delivery, error) {
 	var d Delivery
 	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error)
+	normalizeDeliveryTimes(&d)
+	return d, err
+}
+func scanDispatchDelivery(row pgx.Row) (Delivery, error) {
+	var d Delivery
+	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error, &d.serviceRoute, &d.serviceMayHavePosted, &d.serviceText, &d.serviceReceiptID, &d.serviceDestinationID, &d.serviceBindingHash, &d.serviceFailureStreak)
+	normalizeDeliveryTimes(&d)
+	return d, err
+}
+func normalizeDeliveryTimes(d *Delivery) {
 	// The API contract uses UTC timestamps ending in Z, whatever the server's local zone is.
 	d.CreatedAt = d.CreatedAt.UTC()
 	if d.LastAttempt != nil {
 		t := d.LastAttempt.UTC()
 		d.LastAttempt = &t
 	}
-	return d, err
 }
 func (s *Store) Delivery(ctx context.Context, id string) (Delivery, error) {
 	d, err := scanDelivery(s.DB.QueryRow(ctx, `SELECT `+columns+` FROM notification_deliveries WHERE id=$1`, id))
@@ -213,7 +238,7 @@ func (s *Store) Consume(ctx context.Context) (bool, error) {
 	}
 	now := s.now()
 	for _, channel := range channels {
-		if _, err = tx.Exec(ctx, `INSERT INTO notification_deliveries(id,event_id,channel,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4) ON CONFLICT(event_id,channel) DO NOTHING`, uuid.NewString(), event, channel, now); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO notification_deliveries(id,event_id,channel,service_route,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$5,$5) ON CONFLICT(event_id,channel) DO NOTHING`, uuid.NewString(), event, channel, s.serviceRoute(channel), now); err != nil {
 			return false, err
 		}
 	}
@@ -241,7 +266,7 @@ func (s *Store) Dispatch(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	d, err := scanDelivery(tx.QueryRow(ctx, `SELECT `+columns+` FROM notification_deliveries WHERE `+duePendingSQL+` ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, now))
+	d, err := scanDispatchDelivery(tx.QueryRow(ctx, `SELECT `+columns+`,service_route,service_may_have_posted,service_text,service_receipt_id::text,service_destination_id::text,service_binding_hash,service_failure_streak FROM notification_deliveries WHERE `+duePendingSQL+` ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, now))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -261,11 +286,28 @@ func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next); err != nil {
+	streak := d.serviceFailureStreak
+	if d.serviceRoute {
+		switch {
+		case o.attemptErr != nil:
+			streak++
+		case o.status == "submitted" && o.safeError == nil:
+			streak = 0
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak); err != nil {
 		return err
 	}
-	if o.attemptErr != nil && o.attempts >= 3 && d.EventID != nil {
-		return s.escalateDeliveryFailure(ctx, tx, d.ID, *d.EventID, d.Channel, o.attempts, now)
+	failureThreshold := o.attemptErr != nil && o.attempts >= 3
+	if d.serviceRoute {
+		failureThreshold = o.attemptErr != nil && streak >= 3
+	}
+	if d.EventID != nil && (failureThreshold || (d.serviceRoute && (o.status == "failed" || o.status == "uncertain"))) {
+		reason := "Delivery failed after repeated attempts."
+		if d.serviceRoute {
+			reason = "Shared Telegram delivery failed or its outcome is unknown."
+		}
+		return s.escalateDeliveryFailure(ctx, tx, d.ID, *d.EventID, d.Channel, o.attempts, now, reason)
 	}
 	return nil
 }
@@ -278,11 +320,15 @@ type settleOutcome struct {
 	next       time.Time
 	attempts   int
 	attemptErr error
+	receiptID  *string
 }
 
 // decide picks the outcome for one claimed delivery: hold for quiet hours, expire after 24 hours,
 // or make an attempt.
 func (s *Store) decide(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time) (settleOutcome, error) {
+	if d.serviceRoute {
+		return s.serviceOutcome(ctx, tx, d, now)
+	}
 	deadline := d.CreatedAt.Add(24 * time.Hour)
 	if !now.Before(deadline) {
 		text := "delivery expired after 24 hours"
@@ -411,7 +457,7 @@ func (s *Store) Loop(ctx context.Context) {
 func (s *Store) attempt(ctx context.Context, tx pgx.Tx, d Delivery) error {
 	attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	view, ch, secret, sendErr := s.configurationTx(attemptCtx, tx, d.Channel)
+	view, ch, secret, sendErr := s.configurationTxForMode(attemptCtx, tx, d.Channel, false)
 	if sendErr != nil {
 		return sendErr
 	}

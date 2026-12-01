@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { vi } from '../../lib/vi.mjs';
 
 export const OWNER = { email: 'jooservices@gmail.com', password: 'password' };
 
@@ -13,14 +14,15 @@ export function coreSteps(ctx) {
     assert,
     url: hash => `${stack.browserOrigin}/${hash}`,
     heading: name => page.getByRole('heading', { name, level: 1 }),
-    bandwidthCard: () => page.locator('section.card').filter({ has: page.getByRole('heading', { name: 'Bandwidth', exact: true }) }),
-    bandwidthBucketDate: () => T.bandwidthCard().locator('table').last().locator('tbody tr').first().locator('td').first().innerText(),
-    bandwidthRangeNumber: () => T.bandwidthCard().locator('.stat-value').first().innerText(),
+    bandwidthCard: (language = 'en') => page.locator('section.card').filter({ has: page.getByRole('heading', { name: language === 'vi' ? vi('Bandwidth') : 'Bandwidth', exact: true }) }),
+    bandwidthBucketDate: (language = 'en') => T.bandwidthCard(language).locator('table').last().locator('tbody tr').first().locator('td').first().innerText(),
+    bandwidthRangeNumber: (language = 'en') => T.bandwidthCard(language).locator('.stat-value').first().innerText(),
     toast: text => page.locator('#toasts').getByText(text).first(),
-    languageSelector: () => page.getByLabel('Language', { exact: true }),
+    // The selector is labelled in the language of the page.
+    languageSelector: () => page.getByLabel(new RegExp(`^(Language|${vi('Language')})$`)),
     savedLanguage: () => query(stack.db, "select value->>'language' from settings where key='display'"),
     async chooseLanguage(language) { await T.choose(T.languageSelector(), language); },
-    async reloadSettings() { await page.reload(); await T.heading('Settings').waitFor(); },
+    async reloadSettings(language = 'en') { await page.reload(); await T.heading(language === 'vi' ? vi('Settings') : 'Settings').waitFor(); },
     async documentLanguage() { return page.locator('html').getAttribute('lang'); },
     async failNextLanguageSave(language) {
       let refused = false;

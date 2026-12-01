@@ -158,7 +158,7 @@ export function statisticsSuite(T) {
 
       await T.fill('Filter by ISP', 'No matching ISP'); await T.press('Apply');
       await T.see('No data in the last 30 days');
-      assert.match(await T.row('VM1').innerText(), /0/);
+      assert.match(await T.summaryRow('VM1').innerText(), /0/);
       await T.press('Clear ISP filter');
       await verifyEventCapIsolated(T, page, assert);
     },
