@@ -89,10 +89,10 @@ func TestViewerServiceListsPagesAndRemoves(t *testing.T) {
 
 func TestPostgresStoreCreateViewer(t *testing.T) {
 	failure := errors.New("insert failed")
-	created := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	created := time.Date(2026, 11, 30, 19, 0, 0, 0, time.FixedZone("ICT", 7*3600))
 	ok := &PostgresStore{pool: &storeTestPool{queryValues: []any{created}}}
 	viewer, err := ok.CreateViewer(context.Background(), "v@example.test", "hash")
-	if err != nil || viewer.Email != "v@example.test" || viewer.ID == "" || !viewer.CreatedAt.Equal(created) {
+	if err != nil || viewer.Email != "v@example.test" || viewer.ID == "" || !viewer.CreatedAt.Equal(created) || viewer.CreatedAt.Location() != time.UTC {
 		t.Fatalf("CreateViewer = %+v, %v", viewer, err)
 	}
 	duplicate := &PostgresStore{pool: &storeTestPool{queryErr: &pgconn.PgError{Code: "23505"}}}
@@ -112,9 +112,9 @@ func TestPostgresStoreCreateViewer(t *testing.T) {
 }
 
 func TestPostgresStoreListViewersDecodesOnePage(t *testing.T) {
-	list := &PostgresStore{pool: &storeTestPool{queryRows: []storeTestRow{{values: []any{2}}, {values: []any{[]byte(`[{"id":"a","email":"a@example.test","createdAt":"2026-11-30T12:00:00Z"},{"id":"b","email":"b@example.test","createdAt":"2026-11-30T13:00:00Z"}]`)}}}}}
+	list := &PostgresStore{pool: &storeTestPool{queryRows: []storeTestRow{{values: []any{2}}, {values: []any{[]byte(`[{"id":"a","email":"a@example.test","createdAt":"2026-11-30T19:00:00+07:00"},{"id":"b","email":"b@example.test","createdAt":"2026-11-30T13:00:00Z"}]`)}}}}}
 	viewers, total, err := list.ListViewers(context.Background(), 25, 0)
-	if err != nil || total != 2 || len(viewers) != 2 || viewers[1].Email != "b@example.test" || viewers[0].CreatedAt.Hour() != 12 {
+	if err != nil || total != 2 || len(viewers) != 2 || viewers[1].Email != "b@example.test" || viewers[0].CreatedAt.Hour() != 12 || viewers[0].CreatedAt.Location() != time.UTC {
 		t.Fatalf("ListViewers = %+v, %d, %v", viewers, total, err)
 	}
 }
