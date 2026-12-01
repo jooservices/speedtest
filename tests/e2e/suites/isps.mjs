@@ -219,10 +219,14 @@ export function ispsSuite(T) {
       assert.equal(T.db(`select expected_down_mbps::int||'/'||expected_up_mbps::int||':'||COALESCE(isp_plan_id::text,'none') from nodes where id='10000000-0000-4000-8000-000000000001'`), '500/100:none', 'plan scenario restores the seeded node state');
     },
     async monthlyReport() {
-      const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
+      // The base seed holds the last seven days of results, so in the first week of a month it reaches into the previous
+      // month. The fixture month is two months back, which no seeded result touches, and the picker is set to it.
+      const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 2, 1)).toISOString().slice(0, 7);
       await seedMonthlyReport(T, month);
       await T.open('#/isps', 'ISPs');
       await T.see('Monthly report');
+      await T.settled();
+      await T.choose(T.page.locator('select.report-month'), month);
       await T.settled();
       const json = await T.api(`/api/reports/monthly?month=${month}`);
       T.assert(json.status === 200 && json.body.data.rows.length === 2, 'the known monthly fixture returns one row for each node');
