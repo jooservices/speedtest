@@ -15,6 +15,7 @@
   API.signIn = function () {
     csrf = null;
     API.clear();
+    if (ST.session) ST.session.clear();
     if (location.hash !== '#/signin') location.hash = '#/signin';
   };
   API.clear = function () { generation++; cache.clear(); };

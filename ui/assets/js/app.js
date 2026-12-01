@@ -26,6 +26,10 @@
     Promise.resolve(ST.setSettings(patch)).catch(function (error) { U.toast(error.message, 'error'); });
   }
   ST.toggleTheme = function () { savePreferences({ theme: ST.settings().theme === 'light' ? 'dark' : 'light' }); };
+  function roleChip(extra) {
+    if (!ST.demo && !ST.session.user()) return null;
+    return h('span', { class: 'chip' + (extra ? ' ' + extra : ''), role: 'status' }, ST.session.label());
+  }
 
   function route() {
     var raw = (location.hash || '#/').slice(1).split('?')[0] || '/';
@@ -67,19 +71,24 @@
       } }, U.icon('refresh', 14), tr('Reset demo data'))));
     var actions = h('div', { class: 'sidebar-actions' }), dark = settings.theme !== 'light';
     actions.appendChild(h('div', { class: 'chip good', role: 'status', title: tr('Nodes reporting') }, U.icon('activity', 12), tr('{active} of {total} nodes active', { active: F.count(nodes.filter(function (n) { return n.enabled; }).length), total: F.count(nodes.length) })));
-    actions.appendChild(U.btn(dark ? tr('Light theme') : tr('Dark theme'), { icon: dark ? 'sun' : 'moon', variant: 'ghost sidebar-action', title: dark ? tr('Switch to light theme') : tr('Switch to dark theme'), onClick: ST.toggleTheme }));
+    var signedIn = roleChip('');
+    if (signedIn) actions.appendChild(signedIn);
+    if (ST.can.write()) actions.appendChild(U.btn(dark ? tr('Light theme') : tr('Dark theme'), { icon: dark ? 'sun' : 'moon', variant: 'ghost sidebar-action', title: dark ? tr('Switch to light theme') : tr('Switch to dark theme'), onClick: ST.toggleTheme }));
     if (!ST.demo) actions.appendChild(U.btn(tr('Sign out'), { icon: 'logout', variant: 'ghost sidebar-action', onClick: function () { ST.signOut(); } }));
     sb.appendChild(actions);
   }
 
   function renderTopbar() {
     var tb = document.getElementById('topbar'); U.clear(tb);
-    var s = ST.settings(), nodes = ST.nodes();
+    var s = ST.settings(), nodes = ST.nodes(), write = ST.can.write();
     tb.appendChild(U.btn('', { icon: 'menu', variant: 'ghost menu-btn', title: tr('Open menu'), onClick: function () { document.getElementById('sidebar').classList.toggle('open'); } }));
     tb.appendChild(h('span', { class: 'row muted', style: 'gap:6px' }, U.icon('clock', 15), h('span', { class: 'hide-phone' }, tr('Time range'))));
-    tb.appendChild(U.rangeSelect(s.range, function (v) { savePreferences({ range: v }); }));
+    if (write) tb.appendChild(U.rangeSelect(s.range, function (v) { savePreferences({ range: v }); }));
+    else tb.appendChild(h('span', { class: 'muted' }, tr(ST.rangeLabels[s.range])));
     tb.appendChild(h('div', { class: 'spacer' }));
-    tb.appendChild(U.btn(tr('Run all tests'), { icon: 'play', variant: 'primary', onClick: function () {
+    var signedIn = roleChip('hide-phone');
+    if (signedIn) tb.appendChild(signedIn);
+    if (write) tb.appendChild(U.btn(tr('Run all tests'), { icon: 'play', variant: 'primary', onClick: function () {
       var ids = nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; });
       if (!ids.length) { U.toast(tr('No active nodes to test'), 'error'); return; }
       U.runTestDialog(ids);

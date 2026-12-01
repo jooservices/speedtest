@@ -14,10 +14,11 @@
   /* ---------- List ---------- */
   ST.pages.nodes = function (root) {
     var nodes = ST.nodes(), now = Date.now();
+    var write = ST.can.write();
     root.appendChild(U.pageHead(tr('Nodes'), tr('A node is a machine that measures one internet connection. Add as many as you need.'),
-      [U.btn(tr('Add a node'), { icon: 'plus', variant: 'primary', onClick: function () { openWizard(); } })]));
+      write ? [U.btn(tr('Add a node'), { icon: 'plus', variant: 'primary', onClick: function () { openWizard(); } })] : null));
     if (!nodes.length) {
-      root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add a node and the app installs a small program on that machine for you.'), U.btn(tr('Add your first node'), { icon: 'plus', variant: 'primary', onClick: openWizard }))));
+      root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add a node and the app installs a small program on that machine for you.'), write ? U.btn(tr('Add your first node'), { icon: 'plus', variant: 'primary', onClick: openWizard }) : null)));
       return;
     }
     var rows = nodes.map(function (n) { var last = ST.latest(n.id); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
@@ -31,8 +32,8 @@
         { key: 'ping', label: tr('Latency'), num: true, render: function (r) { return F.ms(r.sum.ping.median); } },
         { key: 'ip', label: tr('Public IP'), render: function (r) { return h('span', { class: 'mono' }, r.last ? r.last.ip : '—'); } },
         { key: 'seen', label: tr('Last test'), render: function (r) { return r.last ? F.rel(r.last.ts) : tr('Never'); } },
-        { key: 'agent', label: tr('Agent'), render: function (r) { return h('span', { class: 'mono' }, r.n.agent ? 'v' + r.n.agent : '—'); } },
-        { key: 'act', label: '', render: function (r) { return h('span', { class: 'row', style: 'justify-content:flex-end' }, U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: r.n.name }), onClick: function (e) { e.stopPropagation(); U.runTestDialog([r.n.id]); } })); } }],
+        { key: 'agent', label: tr('Agent'), render: function (r) { return h('span', { class: 'mono' }, r.n.agent ? 'v' + r.n.agent : '—'); } }].concat(write ? [
+        { key: 'act', label: '', render: function (r) { return h('span', { class: 'row', style: 'justify-content:flex-end' }, U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: r.n.name }), onClick: function (e) { e.stopPropagation(); U.runTestDialog([r.n.id]); } })); } }] : []),
       rows: rows, cards: true, onRow: function (r) { location.hash = '#/nodes/' + r.n.id; }, rowAction: {
         column: 'name', href: function (r) { return '#/nodes/' + r.n.id; }
       }
@@ -372,13 +373,18 @@
   ST.pages.nodeDetail = function (root, params) {
     var n = ST.node(params.id);
     if (!n) { root.appendChild(U.empty(tr('Node not found'), tr('This node does not exist or was removed.'), h('a', { class: 'btn', href: '#/nodes' }, tr('Back to nodes')))); return; }
-    var tab = detailTab[n.id] || 'overview', now = Date.now(), from = now - ST.ranges[ST.settings().range];
+    var write = ST.can.write(), requested = detailTab[n.id] || 'overview';
+    var tab = write || requested !== 'settings' ? requested : 'overview';
+    var now = Date.now(), from = now - ST.ranges[ST.settings().range];
     var last = ST.latest(n.id);
     root.appendChild(U.pageHead(n.name + ' · ' + n.label, tr('Expected {down} down / {up} up', { down: F.speed(n.expectedDown), up: F.speed(n.expectedUp) }),
-      [U.btn(tr(n.enabled ? 'Pause' : 'Resume'), { icon: n.enabled ? 'pause' : 'play', onClick: function () { ST.updateNode(n.id, { enabled: !n.enabled }); U.toast(tr(n.enabled ? '{name} paused' : '{name} resumed', { name: n.name })); } }),
-        U.btn(tr('Run test'), { icon: 'play', variant: 'primary', disabled: !n.enabled, title: n.enabled ? null : tr('Resume the node first'), onClick: function () { U.runTestDialog([n.id]); } })],
+      write ? [U.btn(tr(n.enabled ? 'Pause' : 'Resume'), { icon: n.enabled ? 'pause' : 'play', onClick: function () { ST.updateNode(n.id, { enabled: !n.enabled }); U.toast(tr(n.enabled ? '{name} paused' : '{name} resumed', { name: n.name })); } }),
+        U.btn(tr('Run test'), { icon: 'play', variant: 'primary', disabled: !n.enabled, title: n.enabled ? null : tr('Resume the node first'), onClick: function () { U.runTestDialog([n.id]); } })] : null,
       h('div', { class: 'crumb' }, h('a', { href: '#/nodes' }, tr('Nodes')), ' / ', n.name)));
-    root.appendChild(U.tabs([{ value: 'overview', label: tr('Overview') }, { value: 'settings', label: tr('Settings') }, { value: 'agent', label: tr('Agent') }], tab, function (v) { detailTab[n.id] = v; ST.refresh(); }));
+    var detailTabs = [{ value: 'overview', label: tr('Overview') }];
+    if (write) detailTabs.push({ value: 'settings', label: tr('Settings') });
+    detailTabs.push({ value: 'agent', label: tr('Agent') });
+    root.appendChild(U.tabs(detailTabs, tab, function (v) { detailTab[n.id] = v; ST.refresh(); }));
 
     if (tab === 'overview') {
       var sum = S.nodeSummary(n.id, from, now), prev = S.nodeSummary(n.id, from - (now - from), from);
@@ -507,9 +513,9 @@
       var stateChip = !n.enabled ? U.chip(tr('Paused'), '', 'pause') : n.status === 'offline' ? U.chip(tr('Not reporting'), 'warn', 'alert') : U.chip(tr('Running'), 'good', 'check');
       root.appendChild(U.card(tr('Program on the machine'), null, h('div', { class: 'stack' },
         U.kv([[tr('Machine'), h('span', { class: 'mono' }, n.host || '—')], [tr('Program version'), n.agent ? 'v' + n.agent : '—'], [tr('Last check-in'), n.lastSeen ? F.rel(n.lastSeen) : tr('Never')], [tr('Status'), stateChip]]),
-        n.updateVersion ? h('div', { class: 'row wrap' }, U.btn(tr('Update to v{version}', { version: n.updateVersion }), { icon: 'refresh', onClick: function () {
+        write && n.updateVersion ? h('div', { class: 'row wrap' }, U.btn(tr('Update to v{version}', { version: n.updateVersion }), { icon: 'refresh', onClick: function () {
           Promise.resolve(ST.updateAgent(n.id, n.updateVersion)).then(function () { U.toast(tr('Update queued: the program restarts when it is installed')); }, function (error) { U.toast(error.message, 'error'); });
-        } })) : h('p', { class: 'hint' }, tr('The program is up to date.')))));
+        } })) : (n.updateVersion ? null : h('p', { class: 'hint' }, tr('The program is up to date.'))))));
     } else if (tab === 'agent') {
       var logs = [tr('info  agent started (v{version})', { version: n.agent }), tr('info  connected to {url}', { url: ST.settings().centerUrl }), tr('info  schedule received: every {interval} min, offset +{offset} min', { interval: n.interval, offset: n.offset }), last ? (last.status === 'failed' ? tr('info  last test failed: {error}', { error: last.error }) : tr('info  last test finished: {down} down, {up} up', { down: F.speed(last.down), up: F.speed(last.up) })) : tr('info  waiting for first test'), tr('info  heartbeat ok')];
       var logBox = h('pre', { class: 'code', style: 'min-height:120px' }, logs.join('\n'));

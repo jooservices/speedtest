@@ -63,7 +63,7 @@
     root.appendChild(U.pageHead(tr('Dashboard'), tr('How every connection is performing — {range}.', { range: ST.rangeLabels[s.range].toLowerCase() })));
 
     if (!nodes.length) {
-      root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add your first node to start measuring a connection.'), h('a', { class: 'btn primary', href: '#/nodes' }, tr('Add a node')))));
+      root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add your first node to start measuring a connection.'), ST.can.write() ? h('a', { class: 'btn primary', href: '#/nodes' }, tr('Add a node')) : null)));
       return;
     }
 
@@ -137,12 +137,11 @@
         h('div', { class: 'node-foot' },
           h('span', { class: 'row', style: 'gap:5px;min-width:0' }, U.icon('pin', 13), h('span', { class: 'mono', style: 'overflow:hidden;text-overflow:ellipsis' }, last ? last.ip : '—'), geo ? h('span', { class: 'muted' }, geo.city) : null),
           h('span', { class: 'row', style: 'gap:6px' }, h('span', { class: 'muted' }, last ? F.rel(last.ts) : tr('never')),
-            U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: n.name }), onClick: function () { U.runTestDialog([n.id]); } }))));
+            ST.can.write() ? U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: n.name }), onClick: function () { U.runTestDialog([n.id]); } }) : null)));
       cards.appendChild(card);
     });
-    var addCard = h('a', { class: 'card node-card', href: '#/nodes', style: 'place-items:center;align-content:center;text-align:center;color:var(--text-2);text-decoration:none;min-height:220px;border-style:dashed' },
-      h('div', { class: 'ev-ico info', style: 'width:38px;height:38px;margin:0 auto 8px' }, U.icon('plus', 20)), h('b', null, tr('Add a node')), h('span', { class: 'muted' }, tr('Measure another connection')));
-    cards.appendChild(addCard);
+    if (ST.can.write()) cards.appendChild(h('a', { class: 'card node-card', href: '#/nodes', style: 'place-items:center;align-content:center;text-align:center;color:var(--text-2);text-decoration:none;min-height:220px;border-style:dashed' },
+      h('div', { class: 'ev-ico info', style: 'width:38px;height:38px;margin:0 auto 8px' }, U.icon('plus', 20)), h('b', null, tr('Add a node')), h('span', { class: 'muted' }, tr('Measure another connection'))));
     root.appendChild(cards);
 
     ST.bandwidth.panel(root);
@@ -220,7 +219,7 @@
         : tr(e.resolvedAt ? ' · {time} · resolved' : ' · {time}', { time: when });
       evList.appendChild(h('div', { class: 'list-row' }, h('div', { class: 'ev-ico ' + si.cls }, U.icon(si.icon, 15)),
         h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, e.title), h('div', { class: 'muted' }, meta)),
-        U.btn('', { icon: 'check', size: 'sm', title: tr('Acknowledge'), onClick: function () { ST.ack(e.id); U.toast(tr('Alert acknowledged')); } })));
+        ST.can.write() ? U.btn('', { icon: 'check', size: 'sm', title: tr('Acknowledge'), onClick: function () { ST.ack(e.id); U.toast(tr('Alert acknowledged')); } }) : null));
     });
     root.appendChild(h('div', { class: 'grid cols-main mt' },
       U.card(tr('Latest results'), null, h('div', { style: 'margin:-8px -18px -18px' }, resTable), [h('a', { class: 'btn sm', href: '#/history' }, tr('All results'))]),

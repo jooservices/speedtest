@@ -497,6 +497,7 @@
       try {
         var session = await API.session(options);
         if (!session.data.user) { API.signIn(); throw new Error(tr('Sign in to view your nodes.')); }
+        ST.session.apply(session.data.user);
         var settings = await readSettings(options);
         if (current !== revision) return;
         var range = settings.data.range;
@@ -670,9 +671,16 @@
     ST.twoFactorSetup = function (currentPassword) { return API.request('/api/auth/2fa/setup', { method: 'POST', body: { currentPassword: currentPassword } }).then(function (r) { return r.data; }); };
     ST.twoFactorEnable = function (code) { return API.request('/api/auth/2fa/enable', { method: 'POST', body: { code: code } }).then(function (r) { return r.data.recoveryCodes; }); };
     ST.twoFactorDisable = function (currentPassword, code) { return API.request('/api/auth/2fa/disable', { method: 'POST', body: { currentPassword: currentPassword, code: code } }); };
-    // Changes the owner's password; the center rotates this session, so the owner stays signed in.
+    // Changes the signed-in account's password; the center rotates this session, so the user stays signed in.
     ST.changePassword = function (currentPassword, newPassword) {
       return API.request('/api/auth/password', { method: 'POST', body: { currentPassword: currentPassword, newPassword: newPassword } });
+    };
+    ST.viewers = {
+      list: function () { return API.list('/api/viewers'); },
+      create: function (email, password) {
+        return API.request('/api/viewers', { method: 'POST', body: { email: email, password: password } }).then(function (response) { return response.data; });
+      },
+      remove: function (id) { return API.request('/api/viewers/' + encodeURIComponent(id), { method: 'DELETE' }); }
     };
     ST.saveSchedule = function (id, input) {
       var path = '/api/schedules/' + encodeURIComponent(id);

@@ -22,7 +22,8 @@
     if (!quietDraft || quietDraft.serverStart !== s.quietStart || quietDraft.serverEnd !== s.quietEnd) quietDraft = { start: s.quietStart, end: s.quietEnd, serverStart: s.quietStart, serverEnd: s.quietEnd };
     var byNode = {};
     if (real) info.nodes.forEach(function (x) { byNode[x.nodeId] = x; });
-    root.appendChild(U.pageHead(tr('Schedules'), tr('Decide how often each node measures its connection.'), [U.btn(tr('Run all now'), { icon: 'play', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } })]));
+    var write = ST.can.write();
+    root.appendChild(U.pageHead(tr('Schedules'), tr('Decide how often each node measures its connection.'), write ? [U.btn(tr('Run all now'), { icon: 'play', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } })] : null));
     if (!nodes.length) { root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add a node to schedule tests.')))); return; }
 
     /* ---- global rules ---- */
@@ -31,8 +32,9 @@
       if (select && !select.getAttribute('aria-label')) select.setAttribute('aria-label', title);
       return h('div', { class: 'setting' }, h('div', null, h('div', { style: 'font-weight:600' }, title), h('div', { class: 'hint' }, desc)), h('div', { class: 's-ctl' }, ctl));
     }
-    root.appendChild(U.card(tr('Rules for all nodes'), null, h('div', null,
-      settingRow(tr('Keep tests from overlapping'), tr('Shifts each node by a few minutes so two tests never compete for the same bandwidth. Recommended when one node measures a combination of the others.'), U.toggle(s.stagger, function (v) {
+    var quietText = s.quietStart && s.quietEnd ? s.quietStart + ' – ' + s.quietEnd : '—';
+    root.appendChild(U.card(tr('Rules for all nodes'), null, h('div', null, write ?
+      [settingRow(tr('Keep tests from overlapping'), tr('Shifts each node by a few minutes so two tests never compete for the same bandwidth. Recommended when one node measures a combination of the others.'), U.toggle(s.stagger, function (v) {
         if (real) { ST.saveScheduleRules({ stagger: v }).then(function () { U.toast(v ? tr('Tests are now spread out') : tr('Tests may overlap')); }, failed); return; }
         ST.setSettings({ stagger: v }, true);
         if (v) autoStagger(); else ST.emit('data');
@@ -41,7 +43,10 @@
       settingRow(tr('Maximum tests at the same time'), tr('Used when overlapping is allowed.'), U.select([1, 2, 3, 4, 5].map(function (x) { return { value: x, label: String(x) }; }), s.maxConcurrent, function (v) { if (real) { ST.saveScheduleRules({ maxConcurrent: +v }).then(function () { U.toast(tr('Saved')); }, failed); return; } ST.setSettings({ maxConcurrent: +v }, true); U.toast(tr('Saved')); })),
       settingRow(tr('Pause tests during these hours'), tr('Leave empty to test around the clock.'), h('div', { class: 'row' },
         U.input(quietDraft.start, function (v) { if (!real) ST.setSettings({ quietStart: v }, true); }, { type: 'time', 'aria-label': tr('Pause from'), onChange: function (e) { quiet(e.target.value, undefined); } }), h('span', { class: 'muted' }, tr('to')),
-        U.input(quietDraft.end, function (v) { if (!real) ST.setSettings({ quietEnd: v }, true); }, { type: 'time', 'aria-label': tr('Pause until'), onChange: function (e) { quiet(undefined, e.target.value); } }))))));
+        U.input(quietDraft.end, function (v) { if (!real) ST.setSettings({ quietEnd: v }, true); }, { type: 'time', 'aria-label': tr('Pause until'), onChange: function (e) { quiet(undefined, e.target.value); } })))]
+      : [settingRow(tr('Keep tests from overlapping'), tr('Shifts each node by a few minutes so two tests never compete for the same bandwidth. Recommended when one node measures a combination of the others.'), h('span', null, s.stagger ? tr('On') : tr('Off'))),
+        settingRow(tr('Maximum tests at the same time'), tr('Used when overlapping is allowed.'), h('span', null, String(s.maxConcurrent))),
+        settingRow(tr('Pause tests during these hours'), tr('Leave empty to test around the clock.'), h('span', null, quietText))])));
     // Both ends must be empty or both set; the center refuses anything else, so wait until the pair is complete.
     function quiet(start, end) {
       if (!real) return;
@@ -70,21 +75,22 @@
       select.setAttribute('aria-label', tr('How often for {name}', { name: r.n.name }));
       return select;
     }
-    var table = U.table({
-      columns: [
-        { key: 'n', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
-        { key: 'iv', label: tr('How often'), render: intervalSelect },
-        { key: 'off', label: tr('Starts at minute'), render: function (r) { return h('div', { style: 'width:90px' }, U.input(r.n.offset || 0, function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: r.n.interval - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
+    var columns = [
+      { key: 'n', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
+      { key: 'iv', label: tr('How often'), render: function (r) { return write ? intervalSelect(r) : ivLabel(r.n.interval); } },
+      { key: 'off', label: tr('Starts at minute'), render: function (r) {
+        if (!write) return String(r.n.offset || 0);
+        return h('div', { style: 'width:90px' }, U.input(r.n.offset || 0, function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: r.n.interval - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
           if (!real) { ST.emit('data'); return; }
           var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+e.target.value) || 0));
           ST.saveSchedule(r.n.id, { interval: r.n.interval, offset: x, enabled: byNode[r.n.id] ? byNode[r.n.id].config.enabled : true }).then(function () { U.toast(tr('{name} starts at minute {minute}', { name: r.n.name, minute: x })); }, failed);
-        } })); } },
-        { key: 'next', label: tr('Next test'), render: function (r) { var span = h('span', { class: 'tabnum' }); countdowns.push({ span: span, node: r.n }); return span; } },
-        { key: 'on', label: tr('Active'), render: function (r) { return U.toggle(r.n.enabled, function (v) { ST.updateNode(r.n.id, { enabled: v }); U.toast(tr(v ? '{name} resumed' : '{name} paused', { name: r.n.name })); }, tr('Active: {name}', { name: r.n.name })); } },
-        { key: 'run', label: '', render: function (r) { return U.btn(tr('Run now'), { size: 'sm', icon: 'play', disabled: !r.n.enabled, onClick: function () { U.runTestDialog([r.n.id]); } }); } }],
-      rows: rows
-    });
-    root.appendChild(h('div', { class: 'mt' }, U.card(tr('Per node'), tr('Changes apply right away.'), h('div', { style: 'margin:-8px -18px -18px' }, table), [U.btn(tr('Spread out evenly'), { size: 'sm', onClick: function () { autoStagger(); U.toast(tr('Start times spread out')); } })])));
+        } }));
+      } },
+      { key: 'next', label: tr('Next test'), render: function (r) { var span = h('span', { class: 'tabnum' }); countdowns.push({ span: span, node: r.n }); return span; } },
+      { key: 'on', label: tr('Active'), render: function (r) { return write ? U.toggle(r.n.enabled, function (v) { ST.updateNode(r.n.id, { enabled: v }); U.toast(tr(v ? '{name} resumed' : '{name} paused', { name: r.n.name })); }, tr('Active: {name}', { name: r.n.name })) : U.chip(r.n.enabled ? tr('On') : tr('Off'), r.n.enabled ? 'good' : ''); } }];
+    if (write) columns.push({ key: 'run', label: '', render: function (r) { return U.btn(tr('Run now'), { size: 'sm', icon: 'play', disabled: !r.n.enabled, onClick: function () { U.runTestDialog([r.n.id]); } }); } });
+    var table = U.table({ columns: columns, rows: rows });
+    root.appendChild(h('div', { class: 'mt' }, U.card(tr('Per node'), write ? tr('Changes apply right away.') : null, h('div', { style: 'margin:-8px -18px -18px' }, table), write ? [U.btn(tr('Spread out evenly'), { size: 'sm', onClick: function () { autoStagger(); U.toast(tr('Start times spread out')); } })] : null)));
 
     /* ---- overlap check ---- */
     var active = nodes.filter(function (n) { return n.enabled; }), clashes = [];
@@ -118,7 +124,7 @@
     root.appendChild(h('div', { class: 'grid cols-2 mt' },
       U.card(tr('Coming up'), tr('The next tests across all nodes.'), upList),
       U.card(tr('Data used by tests'), tr('Estimated from recent results. Shorter intervals use more data — check this if your plan has a data cap.'), h('div', { style: 'margin:-8px -18px -18px' }, usageTable))));
-    ST.bandwidth.advicePanel(root);
+    if (write) ST.bandwidth.advicePanel(root);
 
     function tickCountdowns() {
       var t = Date.now();

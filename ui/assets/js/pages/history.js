@@ -94,9 +94,9 @@
     }
 
     root.appendChild(ST.engineSelector());
-    root.appendChild(U.pageHead(tr('Results'), tr('Every speed test, newest first. Click a row for all the details.'), [
-      U.btn(tr('Export CSV'), { icon: 'download', onClick: function () { var rows = filtered(); U.download('speedtest-results-' + new Date().toISOString().slice(0, 10) + '.csv', ST.csv(rows), 'text/csv'); U.toast(tr('Exported {count} results', { count: rows.length })); } }),
-      U.btn(tr('Run tests'), { icon: 'play', variant: 'primary', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } })]));
+    var headActions = [U.btn(tr('Export CSV'), { icon: 'download', onClick: function () { var rows = filtered(); U.download('speedtest-results-' + new Date().toISOString().slice(0, 10) + '.csv', ST.csv(rows), 'text/csv'); U.toast(tr('Exported {count} results', { count: rows.length })); } })];
+    if (ST.can.write()) headActions.push(U.btn(tr('Run tests'), { icon: 'play', variant: 'primary', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } }));
+    root.appendChild(U.pageHead(tr('Results'), tr('Every speed test, newest first. Click a row for all the details.'), headActions));
 
     /* filter bar */
     var nodeBox = h('div', { class: 'legend' });
