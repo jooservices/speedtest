@@ -3,6 +3,8 @@ package db
 import (
 	"context"
 	"embed"
+	"io/fs"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -53,5 +55,26 @@ func TestPoolURLUsesTheConfiguredPoolSize(t *testing.T) {
 		if got := poolURL(cfg); !strings.Contains(got, tc.want) || !strings.Contains(got, "sslmode=require") || strings.Contains(got, "p@ss/word") {
 			t.Errorf("poolURL(max=%d) = %q, want %q and an escaped password", tc.max, got, tc.want)
 		}
+	}
+}
+
+// TestMigrationVersionsAreUnique_AC1 stops two branches from taking the same number: goose refuses to load two files
+// with one version, so the clash would only show once both were merged.
+func TestMigrationVersionsAreUnique_AC1(t *testing.T) {
+	entries, err := fs.ReadDir(migrations.Files, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := map[int]string{}
+	for _, entry := range entries {
+		number, _, found := strings.Cut(entry.Name(), "_")
+		version, err := strconv.Atoi(number)
+		if !found || err != nil {
+			t.Fatalf("migration %q does not start with a version number and an underscore", entry.Name())
+		}
+		if other, taken := owner[version]; taken {
+			t.Errorf("version %d is used by both %s and %s", version, other, entry.Name())
+		}
+		owner[version] = entry.Name()
 	}
 }

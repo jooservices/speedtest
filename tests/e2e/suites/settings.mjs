@@ -464,10 +464,15 @@ export function settingsSuite(T, ctx) {
       await T.tab('Bandwidth');
       const adviceBudgetForm = page.locator('form');
       await adviceBudgetForm.getByLabel('Scope').selectOption('global');
-      await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('10000');
+      await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('1000000');
       await adviceBudgetForm.getByLabel('At 100%').selectOption('pause');
       await adviceBudgetForm.getByRole('button', { name: 'Save budget' }).click();
-      await T.toast('Bandwidth budget saved').waitFor();
+      await T.eventually(() => T.db("select monthly_bytes from usage_budgets where scope_key='global'") === '1073741824000000', 'the large global budget is stored');
+      await adviceBudgetForm.getByLabel('Scope').selectOption('10000000-0000-4000-8000-000000000001');
+      await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('1000000');
+      await adviceBudgetForm.getByLabel('At 100%').selectOption('widen');
+      await adviceBudgetForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.eventually(() => T.db("select monthly_bytes from usage_budgets where scope_key='10000000-0000-4000-8000-000000000001'") === '1073741824000000', 'the large node budget is stored');
       await T.open('#/nodes/10000000-0000-4000-8000-000000000001', /VM1/);
       await T.tab('Settings');
       await T.see('Recommended minimum interval', page);
