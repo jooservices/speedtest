@@ -19,9 +19,17 @@ passwords use argon2id. Every user has a role, `owner` or `viewer`, returned by
 `auth/me` and by login; existing users are owners and the contract has no SSO. The
 owner creates, lists and removes viewer accounts through `/api/viewers` (a signed-in
 session only, never an access token); a duplicate e-mail is rejected with 409, and
-removing a viewer ends all of that viewer's sessions at once. Limiting a viewer
-session to read-only routes is a separate change: until it lands, every
-authenticated session still has the owner's permissions.
+removing a viewer ends all of that viewer's sessions at once. A viewer session
+reads the data of the dashboard, nodes, results, statistics, IP and location,
+ISPs, schedules and alerts, and nothing else: every write route returns 403
+(`Read-only account`) and changes nothing, and so do the reads that reveal
+accounts, tokens, installs or the audit log (`/api/viewers`, `/api/access-tokens`,
+`/api/audit`, `/api/installations/{id}` and its events). Only sign-in, sign-out,
+changing the account's own password and its two-factor settings stay open to a
+viewer. Every write a viewer attempts is recorded in the audit log as
+`role.rejected` with the viewer as the actor. A session whose role is missing is
+treated as a viewer; an API access token keeps the owner's permissions within its
+scope.
 
 The center stores only SHA-256 hashes of the opaque session and CSRF bearer
 values. `csrfToken` is a per-session synchronizer token; the server reissues it

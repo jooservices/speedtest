@@ -3,6 +3,7 @@
 package auth_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/speedtest/internal/center/audit"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db"
+	"github.com/jooservices/speedtest/internal/center/ownerapi"
 	"github.com/jooservices/speedtest/internal/center/server"
 )
 
@@ -174,4 +177,98 @@ func TestOwnerManagesViewersAndRemovalEndsTheirSessionsIntegration(t *testing.T)
 	if len(entries) != 2 || !strings.Contains(strings.Join(entries, ";"), "viewer.create "+viewer.Data.ID) || !strings.Contains(strings.Join(entries, ";"), "viewer.remove "+viewer.Data.ID) {
 		t.Fatalf("the audit log of the owner holds %v, want one create and one remove of the viewer", entries)
 	}
+}
+
+func TestViewerSessionIsReadOnlyOnTheRealDatabaseIntegration(t *testing.T) {
+	pool, ctx := integrationPool(t)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := auth.NewPostgresStore(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := auth.NewService(store, auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: 20, LoginWindow: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	tag := hex.EncodeToString(suffix[:])
+	ownerEmail, viewerEmail := "owner-ro-"+tag+"@example.test", "viewer-ro-"+tag+"@example.test"
+	const password, newPassword = "integration password one", "integration password two"
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SeedAdmin(ctx, ownerEmail, hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.NewViewerService(store).Create(ctx, viewerEmail, password); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE lower(email) IN ($1,$2)`, ownerEmail, viewerEmail)
+		_, _ = pool.Exec(ctx, `DELETE FROM audit_log WHERE actor IN ($1,$2)`, ownerEmail, viewerEmail)
+	})
+	handler := server.NewHandler(server.Options{Auth: service, Viewers: auth.NewViewerService(store), Audit: &audit.Store{DB: pool},
+		OwnerNodes: &ownerapi.Store{DB: pool}})
+	viewer := signIn(t, handler, viewerEmail, password)
+
+	nodesBefore := count(t, ctx, pool, `SELECT count(*) FROM nodes`)
+	read := httptest.NewRecorder()
+	handler.ServeHTTP(read, viewer.request(http.MethodGet, "/api/nodes", ""))
+	if read.Code != http.StatusOK {
+		t.Fatalf("a viewer reading the nodes = %d %s, want 200", read.Code, read.Body.String())
+	}
+	for _, attempt := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/nodes", `{"name":"viewer-made-` + tag + `","expectedDown":300,"expectedUp":100}`},
+		{http.MethodPost, "/api/viewers", fmt.Sprintf(`{"email":"another-%s@example.test","password":%q}`, tag, password)},
+		{http.MethodPost, "/api/settings/enrolment-key", `{}`},
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, viewer.request(attempt.method, attempt.path, attempt.body))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("%s %s as a viewer = %d %s, want 403", attempt.method, attempt.path, response.Code, response.Body.String())
+		}
+	}
+	for _, path := range []string{"/api/viewers", "/api/audit"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, viewer.request(http.MethodGet, path, ""))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("GET %s as a viewer = %d, want 403", path, response.Code)
+		}
+	}
+	if got := count(t, ctx, pool, `SELECT count(*) FROM nodes`); got != nodesBefore {
+		t.Fatalf("a refused viewer write changed the database: %d nodes, was %d", got, nodesBefore)
+	}
+	if got := count(t, ctx, pool, `SELECT count(*) FROM users WHERE email LIKE 'another-%'`); got != 0 {
+		t.Fatalf("a refused viewer write created %d users", got)
+	}
+
+	passwordChange := httptest.NewRecorder()
+	handler.ServeHTTP(passwordChange, viewer.request(http.MethodPost, "/api/auth/password", fmt.Sprintf(`{"currentPassword":%q,"newPassword":%q}`, password, newPassword)))
+	if passwordChange.Code != http.StatusNoContent && passwordChange.Code != http.StatusOK {
+		t.Fatalf("a viewer changing its own password = %d %s", passwordChange.Code, passwordChange.Body.String())
+	}
+	signIn(t, handler, viewerEmail, newPassword)
+
+	rejected := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action='role.rejected'`, viewerEmail)
+	if rejected != 3 {
+		t.Fatalf("the audit log holds %d rejected writes of the viewer, want 3", rejected)
+	}
+	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action <> 'role.rejected' AND action <> 'auth.password'`, viewerEmail); other != 0 {
+		t.Fatalf("the audit log holds %d other entries of the viewer", other)
+	}
+}
+
+func count(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(ctx, query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

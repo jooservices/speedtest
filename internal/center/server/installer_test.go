@@ -84,7 +84,7 @@ func newInstallerHTTPTestHandler(t *testing.T, service InstallerService) http.Ha
 		t.Fatal(err)
 	}
 	store.users["owner@example.test"] = auth.Credential{
-		Identity: auth.Identity{ID: "owner-id", Email: "owner@example.test"}, PasswordHash: hash,
+		Identity: auth.Identity{ID: "owner-id", Email: "owner@example.test", Role: auth.RoleOwner}, PasswordHash: hash,
 	}
 	authService, err := auth.NewService(store, auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: 5, LoginWindow: time.Minute})
 	if err != nil {
@@ -352,7 +352,7 @@ func TestInstallerStreamCredentialValidPreservesSessionChecks(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/api/installations/job/events", nil)
 	r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "valid-session"})
 	service := scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) {
-		return auth.SessionView{Identity: &auth.Identity{ID: "owner"}}, nil
+		return auth.SessionView{Identity: &auth.Identity{ID: "owner", Role: auth.RoleOwner}}, nil
 	}}
 	h := &installerAPI{auth: &serverAuth{service: service}}
 	if !h.streamCredentialValid(r) {
@@ -374,7 +374,7 @@ func TestInstallerSessionRequiresAuthenticatedIdentity(t *testing.T) {
 		err      error
 		want     bool
 	}{
-		{nil, nil, false}, {&auth.Identity{}, nil, false}, {&auth.Identity{ID: "owner"}, nil, true}, {&auth.Identity{ID: "owner"}, errors.New("session unavailable"), false},
+		{nil, nil, false}, {&auth.Identity{}, nil, false}, {&auth.Identity{ID: "owner", Role: auth.RoleOwner}, nil, true}, {&auth.Identity{ID: "owner", Role: auth.RoleOwner}, errors.New("session unavailable"), false},
 	} {
 		h := &installerAPI{auth: &serverAuth{service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) {
 			return auth.SessionView{Identity: tc.identity}, tc.err
@@ -456,7 +456,7 @@ func startInstallerBearerStream(t *testing.T, recheckErr error, withSession bool
 	sessionService := scriptedAuthService{}
 	if withSession {
 		sessionService.session = func(context.Context, string) (auth.SessionView, error) {
-			return auth.SessionView{Identity: &auth.Identity{ID: "session-owner"}}, nil
+			return auth.SessionView{Identity: &auth.Identity{ID: "session-owner", Role: auth.RoleOwner}}, nil
 		}
 	}
 	auth := &serverAuth{service: sessionService, tokens: tokens, tokenLimiter: newNodeRateLimiter(1000, 1000)}

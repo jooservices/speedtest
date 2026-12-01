@@ -35,7 +35,7 @@ type installerAPI struct {
 
 func newInstallerHandler(service InstallerService, auth *serverAuth, perMinute int) http.Handler {
 	h := &installerAPI{service: service, auth: auth, limiter: newNodeRateLimiter(perMinute, defaultAgentBurst)}
-	read := auth.requireSession(http.HandlerFunc(h.serve))
+	read := auth.requireOwnerSession(http.HandlerFunc(h.serve))
 	write := auth.requireOwner(http.HandlerFunc(h.serve))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

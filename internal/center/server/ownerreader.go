@@ -9,6 +9,12 @@ func ownerReader(auth *serverAuth, limiter *nodeRateLimiter, next http.HandlerFu
 	return auth.requireSession(ownerGuards(limiter, next))
 }
 
+// ownerOnlyReader is ownerReader for a route that a viewer session must not read: accounts, tokens, installs and the
+// audit log. The viewer gets 403 from the session check.
+func ownerOnlyReader(auth *serverAuth, limiter *nodeRateLimiter, next http.HandlerFunc) http.Handler {
+	return auth.requireOwnerSession(ownerGuards(limiter, next))
+}
+
 // ownerGuards is the part of ownerReader that runs after the session check: an owner identity must be present in
 // the context, the request is rate limited per owner, and only GET gets through.
 func ownerGuards(limiter *nodeRateLimiter, next http.HandlerFunc) http.HandlerFunc {

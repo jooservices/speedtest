@@ -42,6 +42,15 @@ func writeForbidden(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// writeReadOnlyForbidden refuses a viewer session on a route that changes data or reveals secrets.
+func writeReadOnlyForbidden(w http.ResponseWriter, r *http.Request) {
+	writeProblemResponse(w, http.StatusForbidden, problemResponse{
+		Type: "/problems/forbidden", Title: "Read-only account",
+		Status: http.StatusForbidden, Detail: "This account can read data but cannot change it or see secrets.",
+		TraceID: requestIDFromContext(r.Context()),
+	})
+}
+
 func writeConflict(w http.ResponseWriter, r *http.Request) {
 	writeProblemResponse(w, http.StatusConflict, problemResponse{
 		Type: "/problems/conflict", Title: "Session state conflict", Status: http.StatusConflict,

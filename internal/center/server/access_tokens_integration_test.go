@@ -447,7 +447,7 @@ func (f *accessTokenFixture) streamCredential(t *testing.T, token string, withSe
 	}
 	request = request.WithContext(apitoken.WithPrincipal(request.Context(), principal))
 	service := scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) {
-		return auth.SessionView{Identity: &auth.Identity{ID: "session-owner"}}, nil
+		return auth.SessionView{Identity: &auth.Identity{ID: "session-owner", Role: auth.RoleOwner}}, nil
 	}}
 	return &installerAPI{auth: &serverAuth{service: service, tokens: store}}, request
 }
