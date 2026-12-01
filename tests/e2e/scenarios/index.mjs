@@ -85,6 +85,9 @@ export function scenarios({ T, S }) {
     { id: 'SC-SET-08', area: 'settings', title: 'the activity log lists owner changes without secrets', covers: 'audit log, filter, no secrets', run: S.settings.activityLog },
     { id: 'SC-SET-12', area: 'settings', title: 'AC1/AC2 delivery history filters, pages and exposes safe details accessibly', covers: 'authenticated sent/failed/submitted/uncertain deliveries, newest-first paging, status/channel filters, loading/empty/error states, text-only failure details, keyboard pagination, 390/768 layouts in both themes', run: S.settings.deliveryHistory },
 
+    { id: 'SC-VIEW-01', area: 'viewers', title: 'the owner can add, reject and remove a viewer', covers: 'create viewer, duplicate e-mail 409, remove viewer', run: S.viewers.ownerManagesViewers },
+    { id: 'SC-VIEW-02', area: 'viewers', title: 'a viewer sees data and no control that changes it', covers: 'dashboard, nodes, results, statistics, IP, ISPs, schedules, alerts, password-only settings, signed-in role', run: S.viewers.viewerReadsWithoutWriting },
+
     { id: 'SC-AUTH-02', area: 'auth', title: 'the owner can change the password', covers: 'change password, old password refused, new one works', run: () => S.auth.changePassword('a brand new passphrase 2026') },
     { id: 'SC-AUTH-04', area: 'auth', title: 'two-factor sign-in can be turned on, used and turned off', covers: 'authenticator setup, code at sign-in, recovery code once, turn off', run: () => S.auth.twoFactor(process.env.E2E_ONLY ? undefined : 'a brand new passphrase 2026') },
     { id: 'SC-AUTH-03', area: 'auth', title: 'signing out ends the session', covers: 'sign out, API refuses visitor', run: S.auth.signOutEndsSession },
