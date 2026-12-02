@@ -1,6 +1,7 @@
 package ownerapi
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -70,5 +71,26 @@ func TestResultsRejectBadInputBeforeTouchingTheDatabase(t *testing.T) {
 	}
 	if _, err := s.GetResult(t.Context(), "not-a-uuid"); err != ErrNotFound {
 		t.Fatalf("bad id = %v", err)
+	}
+}
+
+func TestAC3FailureClassIsBound(t *testing.T) {
+	const value = "timeout' OR true --"
+	clause, args, ok := (ResultFilter{AllEngines: true, FailureClass: value, Status: "failed"}).where()
+	if !ok || clause != " WHERE r.status = $1 AND r.status = 'failed' AND r.failure_class = $2" || len(args) != 2 || args[1] != value {
+		t.Fatalf("clause %q args %v ok %v", clause, args, ok)
+	}
+}
+
+func TestEmptyISPSelectionMatchesNothing(t *testing.T) {
+	if _, _, ok := (ResultFilter{ISPsSet: true}).where(); ok {
+		t.Fatal("an explicitly empty ISP list must match nothing")
+	}
+}
+
+func TestResultTotalBytesSaturatesOnOverflow(t *testing.T) {
+	down, up := int64(math.MaxInt64), int64(1)
+	if got := totalBytes(&down, &up); got != int64(math.MaxInt64) {
+		t.Fatalf("overflow total = %v, want %d", got, int64(math.MaxInt64))
 	}
 }

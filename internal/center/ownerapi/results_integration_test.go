@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 type fixture struct {
@@ -208,5 +209,62 @@ func TestExportOfOneHundredThousandRowsStreams(t *testing.T) {
 	t.Logf("exported %d rows in %s; heap grew %d KiB", rows, time.Since(start).Round(time.Millisecond), growth/1024)
 	if growth > 64<<20 {
 		t.Fatalf("heap grew %d MiB while streaming; rows must not be buffered", growth>>20)
+	}
+}
+
+func TestAC1AC2AC4FailureClassListAndExport(t *testing.T) {
+	ctx, pool, fx := seedFixture(t)
+	for i, class := range failureclass.All {
+		for j := 0; j < 2; j++ {
+			n := 100 + i*2 + j
+			seedResult(t, ctx, pool, n, fx.alpha, fx.now.Add(-time.Duration(n)*time.Second), "failed", "203.0.113.7")
+			if _, err := pool.Exec(ctx, `UPDATE results SET failure_class=$1, error='class fixture' WHERE id=$2`, class, uid(1000+n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i, class := range failureclass.All {
+		for _, status := range []string{"", "failed", "ok", "degraded"} {
+			f := ResultFilter{FailureClass: class, Status: status, Query: "class fixture", Sort: "ts", Dir: "asc", NodesSet: true, Nodes: []string{fx.alpha}}
+			first, total, err := fx.store.ListResults(ctx, f, 1, 1)
+			want := 2
+			if status == "ok" || status == "degraded" {
+				want = 0
+			}
+			if err != nil || total != want || len(first) != min(want, 1) {
+				t.Fatalf("%s %s first %v total %d err %v", class, status, ids(first), total, err)
+			}
+			var exported []string
+			if err := fx.store.ExportResults(ctx, f, func(row ResultRow) error { exported = append(exported, row.Result["id"].(string)); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if len(exported) != want {
+				t.Fatalf("%s %s export %v", class, status, exported)
+			}
+			if want == 2 {
+				second, total2, err := fx.store.ListResults(ctx, f, 2, 1)
+				if err != nil || total2 != 2 || len(second) != 1 || exported[0] != uid(1101+i*2) || exported[1] != uid(1100+i*2) || first[0]["id"] != exported[0] || second[0]["id"] != exported[1] {
+					t.Fatalf("%s pages %v %v export %v err %v", class, ids(first), ids(second), exported, err)
+				}
+			}
+		}
+	}
+}
+
+func TestResultDatabaseErrors(t *testing.T) {
+	ctx, _, fx := seedFixture(t)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := fx.store.ListResults(cancelled, ResultFilter{}, 1, 10); err == nil {
+		t.Fatal("canceled count succeeded")
+	}
+	if _, _, err := fx.store.ListResults(ctx, ResultFilter{}, 0, 10); err == nil {
+		t.Fatal("negative offset succeeded")
+	}
+	if _, err := fx.store.GetResult(cancelled, uid(1001)); err == nil {
+		t.Fatal("canceled get succeeded")
+	}
+	if err := fx.store.ExportResults(cancelled, ResultFilter{}, func(ResultRow) error { return nil }); err == nil {
+		t.Fatal("canceled export succeeded")
 	}
 }

@@ -3,8 +3,10 @@
 package server
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -12,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db/dbtest"
 	"github.com/jooservices/speedtest/internal/center/nodes"
 	"github.com/jooservices/speedtest/internal/center/ownerapi"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 // TestOwnerResultsHTTPFlowIntegration reads results through the real HTTP stack and PostgreSQL.
@@ -134,6 +138,7 @@ VALUES ($1,$2,$3,'failed',4,'Too many requests','ookla','rate_limited',0,0,0)`, 
 	if rows, err := csv.NewReader(fullCSV.Body).ReadAll(); fullCSV.Code != http.StatusOK || err != nil || len(rows) != 5 {
 		t.Fatalf("full CSV export = %d %v %v", fullCSV.Code, rows, err)
 	}
+	t.Run("AC1AC2AC4FailureClassHTTP", func(t *testing.T) { checkFailureClassHTTP(t, ctx, pool, node, now, get) })
 	t.Log("PASS: result list, detail exposes failureClass, and CSV/full exports work over HTTP against PostgreSQL")
 }
 
@@ -197,6 +202,76 @@ func TestFullExportStreamsLargeResultSets(t *testing.T) {
 		t.Logf("%s: %d rows' worth of bytes = %d MiB in %s, heap delta %d KiB", path, 30000, w.bytes>>20, time.Since(start).Round(time.Millisecond), growth/1024)
 		if w.status != http.StatusOK || w.bytes < 30000*40 || growth > 48<<20 {
 			t.Fatalf("%s: status %d bytes %d heap growth %d MiB", path, w.status, w.bytes, growth>>20)
+		}
+	}
+}
+
+func checkFailureClassHTTP(t *testing.T, ctx context.Context, pool *pgxpool.Pool, node string, now time.Time, get func(string, bool) *httptest.ResponseRecorder) {
+	t.Helper()
+	for i, class := range failureclass.All {
+		for j := 0; j < 2; j++ {
+			id := fmt.Sprintf("00000000-0000-4000-8000-%012d", 2000+i*2+j)
+			_, err := pool.Exec(ctx, `INSERT INTO results (id,node_id,ts,status,threads,error,engine,failure_class) VALUES ($1,$2,$3,'failed',4,'failure','ookla',$4)`, id, node, now.Add(-time.Duration(100+i*2+j)*time.Second), class)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i, class := range failureclass.All {
+		query := "failureClass=" + class + "&sort=ts&dir=asc&status=failed&q=failure&nodes=" + node
+		var timestamps []string
+		for page := 1; page <= 2; page++ {
+			rec := get(fmt.Sprintf("/api/results?%s&size=1&page=%d", query, page), true)
+			var body struct {
+				Data []map[string]any `json:"data"`
+				Meta struct {
+					Pagination map[string]any `json:"pagination"`
+				} `json:"meta"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || body.Meta.Pagination["total"] != float64(2) || len(body.Data) != 1 {
+				t.Fatalf("%s page %d: %d %s", class, page, rec.Code, rec.Body.String())
+			}
+			wantID := fmt.Sprintf("00000000-0000-4000-8000-%012d", 2000+i*2+2-page)
+			if body.Data[0]["id"] != wantID || body.Data[0]["failureClass"] != class {
+				t.Fatalf("%s page %d: %v", class, page, body.Data)
+			}
+			timestamps = append(timestamps, body.Data[0]["ts"].(string))
+		}
+		rec := get("/api/results/export.csv?"+query, true)
+		rows, err := csv.NewReader(rec.Body).ReadAll()
+		if err != nil || rec.Code != http.StatusOK || len(rows) != 3 || rows[1][0] != timestamps[0] || rows[2][0] != timestamps[1] || rows[1][16] != class || rows[2][16] != class {
+			t.Fatalf("%s CSV: %v %v", class, rows, err)
+		}
+		for _, path := range []string{"/api/results?", "/api/results/export.csv?"} {
+			rec = get(path+"failureClass="+class+"&status=ok", true)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s status=ok: %d", class, rec.Code)
+			}
+			if strings.Contains(path, "export.csv") {
+				rows, err = csv.NewReader(rec.Body).ReadAll()
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("%s empty CSV: %v %v", class, rows, err)
+				}
+			} else if !strings.Contains(rec.Body.String(), `"total":0`) {
+				t.Fatalf("%s status=ok: %s", class, rec.Body.String())
+			}
+		}
+	}
+	for _, path := range []string{"/api/export/results.csv?failureClass=unknown", "/api/export/results.json?failureClass=unknown"} {
+		rec := get(path, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("full export %s: %d", path, rec.Code)
+		}
+		if strings.Contains(path, ".csv") {
+			rows, err := csv.NewReader(rec.Body).ReadAll()
+			if err != nil || len(rows) != 17 {
+				t.Fatalf("full CSV: %d %v", len(rows), err)
+			}
+		} else {
+			var rows []map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil || len(rows) != 16 {
+				t.Fatalf("full JSON: %d %v", len(rows), err)
+			}
 		}
 	}
 }
