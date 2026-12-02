@@ -16,8 +16,18 @@ MUTATIONS = [
 def run(pkg, *, show_failure=False):
     result = subprocess.run(["go", "test", "-count=1", "-p", "1", "-tags", "integration", *pkg.split()], cwd=ROOT, capture_output=True, text=True)
     if show_failure and result.returncode != 0:
-        print(result.stdout, end="")
-        print(result.stderr, end="", file=sys.stderr)
+        output = result.stdout + result.stderr
+        path = ROOT / ".tmp" / "mutation-baseline-failure.log"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(output)
+        lines = output.splitlines()
+        markers = [index for index, line in enumerate(lines) if line.lstrip().startswith(("--- FAIL:", "panic:", "fatal error:"))]
+        print(f"Baseline failure log: {path}", file=sys.stderr)
+        if markers:
+            for index in markers[:5]:
+                print("\n".join(lines[index:index + 12]), file=sys.stderr)
+        else:
+            print("\n".join(lines[-35:]), file=sys.stderr)
     return result.returncode
 
 def main():
