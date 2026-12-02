@@ -13,14 +13,18 @@ MUTATIONS = [
     ("owner same-origin check removed", "internal/center/server/auth_session.go", "if !s.sameOrigin(r) {\n\t\t\twriteForbidden(w, r)\n\t\t\treturn\n\t\t}\n\t\t_, session, ok := s.validSessionAndCSRF(w, r)", "if false && !s.sameOrigin(r) {\n\t\t\twriteForbidden(w, r)\n\t\t\treturn\n\t\t}\n\t\t_, session, ok := s.validSessionAndCSRF(w, r)", "./internal/center/server/..."),
 ]
 
-def run(pkg):
-    return subprocess.run(["go", "test", "-count=1", "-p", "1", "-tags", "integration", *pkg.split()], cwd=ROOT, capture_output=True, text=True).returncode
+def run(pkg, *, show_failure=False):
+    result = subprocess.run(["go", "test", "-count=1", "-p", "1", "-tags", "integration", *pkg.split()], cwd=ROOT, capture_output=True, text=True)
+    if show_failure and result.returncode != 0:
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+    return result.returncode
 
 def main():
     # A mutant only counts as caught when the untouched code passes the same tests: otherwise a missing
     # fixture or database would make every mutant look caught.
     for pkg in sorted({m[4] for m in MUTATIONS}):
-        if run(pkg) != 0:
+        if run(pkg, show_failure=True) != 0:
             print(f"BASELINE FAILS for {pkg}: fix the environment before trusting mutation results"); return 2
     caught = 0
     for name, rel, old, new, pkg in MUTATIONS:
