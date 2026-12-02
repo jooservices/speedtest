@@ -1,9 +1,14 @@
 package ownerapi
 
 import (
+	"context"
+	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestLikePatternEscapesWildcards(t *testing.T) {
@@ -70,5 +75,71 @@ func TestResultsRejectBadInputBeforeTouchingTheDatabase(t *testing.T) {
 	}
 	if _, err := s.GetResult(t.Context(), "not-a-uuid"); err != ErrNotFound {
 		t.Fatalf("bad id = %v", err)
+	}
+}
+
+func TestAC3FailureClassIsBound(t *testing.T) {
+	const value = "timeout' OR true --"
+	clause, args, ok := (ResultFilter{AllEngines: true, FailureClass: value, Status: "failed"}).where()
+	if !ok || clause != " WHERE r.status = $1 AND r.status = 'failed' AND r.failure_class = $2" || len(args) != 2 || args[1] != value {
+		t.Fatalf("clause %q args %v ok %v", clause, args, ok)
+	}
+}
+
+func TestEmptyISPSelectionMatchesNothing(t *testing.T) {
+	if _, _, ok := (ResultFilter{ISPsSet: true}).where(); ok {
+		t.Fatal("an explicitly empty ISP list must match nothing")
+	}
+}
+
+func TestResultTotalBytesSaturatesOnOverflow(t *testing.T) {
+	down, up := int64(math.MaxInt64), int64(1)
+	if got := totalBytes(&down, &up); got != int64(math.MaxInt64) {
+		t.Fatalf("overflow total = %v, want %d", got, int64(math.MaxInt64))
+	}
+}
+
+type resultErrorDB struct {
+	DB
+	rows pgx.Rows
+	err  error
+}
+
+func (d resultErrorDB) QueryRow(context.Context, string, ...any) pgx.Row {
+	return resultCountRow{}
+}
+
+func (d resultErrorDB) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return d.rows, d.err
+}
+
+type resultCountRow struct{}
+
+func (resultCountRow) Scan(dest ...any) error {
+	*dest[0].(*int) = 1
+	return nil
+}
+
+type resultScanErrorRows struct {
+	pgx.Rows
+	err error
+}
+
+func (r resultScanErrorRows) Next() bool        { return true }
+func (r resultScanErrorRows) Scan(...any) error { return r.err }
+func (r resultScanErrorRows) Close()            {}
+
+func TestResultQueryAndScanErrorsPropagate(t *testing.T) {
+	boom := errors.New("result query failed")
+	store := &Store{DB: resultErrorDB{err: boom}}
+	if _, _, err := store.ListResults(t.Context(), ResultFilter{}, 1, 1); !errors.Is(err, boom) {
+		t.Fatalf("list query error = %v", err)
+	}
+	store = &Store{DB: resultErrorDB{rows: resultScanErrorRows{err: boom}}}
+	if _, _, err := store.ListResults(t.Context(), ResultFilter{}, 1, 1); !errors.Is(err, boom) {
+		t.Fatalf("list scan error = %v", err)
+	}
+	if err := store.ExportResults(t.Context(), ResultFilter{}, func(ResultRow) error { return errors.New("unexpected row") }); !errors.Is(err, boom) {
+		t.Fatalf("export scan error = %v", err)
 	}
 }

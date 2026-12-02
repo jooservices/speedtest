@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jooservices/speedtest/internal/center/ownerapi"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 // OwnerResultsStore is the dashboard-side result API. All routes are read-only and need a session.
@@ -278,6 +279,12 @@ func (h *ownerResults) filter(w http.ResponseWriter, r *http.Request) (ownerapi.
 	}
 	if !parseResultStatusFilter(w, r, q, &f) {
 		return f, false
+	}
+	if values, present := q["failureClass"]; present {
+		if len(values) != 1 || !failureclass.Valid(values[0]) {
+			return f, invalid(w, r, "failureClass must be one valid failure class and appear once.")
+		}
+		f.FailureClass = values[0]
 	}
 	if !parseResultQueryFilter(w, r, q, &f) {
 		return f, false

@@ -29,6 +29,8 @@ type ResultFilter struct {
 	From, To time.Time
 	// Status is "", "ok", "degraded" or "failed".
 	Status string
+	// FailureClass limits results to an exact stored failure class.
+	FailureClass string
 	// Query is a case-insensitive substring searched in the IP, server, location, node and error.
 	Query            string
 	MinDown, MaxDown *float64
@@ -89,6 +91,10 @@ func (f ResultFilter) where() (clause string, args []any, ok bool) {
 	}
 	if f.Status != "" && f.Status != "all" {
 		add("r.status = ?", f.Status)
+	}
+	if f.FailureClass != "" {
+		conds = append(conds, "r.status = 'failed'")
+		add("r.failure_class = ?", f.FailureClass)
 	}
 	if f.MinDown != nil {
 		add("r.down_mbps >= ?", *f.MinDown)

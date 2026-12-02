@@ -1620,6 +1620,7 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
         - $ref: "#/components/parameters/Status"
+        - $ref: "#/components/parameters/FailureClass"
         - $ref: "#/components/parameters/Query"
         - $ref: "#/components/parameters/MinDown"
         - $ref: "#/components/parameters/MaxDown"
@@ -1717,6 +1718,7 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
         - $ref: "#/components/parameters/Status"
+        - $ref: "#/components/parameters/FailureClass"
         - $ref: "#/components/parameters/Query"
         - $ref: "#/components/parameters/MinDown"
         - $ref: "#/components/parameters/MaxDown"
@@ -4992,6 +4994,14 @@ components:
         type: string
         minLength: 1
         maxLength: 128
+    FailureClass:
+      name: failureClass
+      in: query
+      required: false
+      description: Exact stored failure class; omit for all classes. Empty, repeated, and unknown values return 422. Combining with status=ok yields no results.
+      schema:
+        type: string
+        enum: [rate_limited, no_network, server_unreachable, engine_missing, timeout, other]
     Status:
       name: status
       in: query

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jooservices/speedtest/internal/center/ownerapi"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 const resultID = "00000000-0000-4000-8000-0000000000b1"
@@ -276,4 +277,27 @@ func TestOwnerResultsJSONExportAbortsOnMidStreamFailure(t *testing.T) {
 	}()
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	t.Fatal("handler returned normally")
+}
+
+func TestAC3FailureClassValidationBeforeStore(t *testing.T) {
+	for _, path := range []string{"/api/results?", "/api/results/export.csv?"} {
+		for _, query := range []string{"failureClass=", "failureClass=unknown", "failureClass=timeout&failureClass=timeout", "failureClass=%20timeout", "failureClass=TIMEOUT"} {
+			store := &fakeOwnerResults{listErr: errors.New("called"), exportErr: errors.New("called")}
+			rec := do(resultsHandlerFor(store), http.MethodGet, path+query, "", ownerRead)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Errorf("%s%s: %d", path, query, rec.Code)
+			}
+		}
+		for _, class := range append([]string{""}, failureclass.All...) {
+			store := &fakeOwnerResults{}
+			query := ""
+			if class != "" {
+				query = "failureClass=" + class
+			}
+			rec := do(resultsHandlerFor(store), http.MethodGet, path+query, "", ownerRead)
+			if rec.Code != http.StatusOK || store.filter.FailureClass != class {
+				t.Errorf("%s%s: %d %+v", path, query, rec.Code, store.filter)
+			}
+		}
+	}
 }
