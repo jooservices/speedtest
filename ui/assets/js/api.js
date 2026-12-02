@@ -54,6 +54,7 @@
       if (error.name === 'AbortError' || (options.signal && options.signal.aborted)) throw error;
       throw problem(0, tr('Cannot reach the command center. Check your connection and retry.'));
     }
+    if (options.signal) options.signal.throwIfAborted();
     // A wrong current password or code also answers 401 here, which is not an expired session: stay on the page.
     if (response.status === 401 && !/^\/api\/auth\/(password|2fa)/.test(path)) API.signIn();
     if (response.status === 204 || response.status === 304) {
@@ -84,6 +85,18 @@
       cache.set(path, { until: Date.now() + ttl, value: structuredClone(result) });
     }
     return result;
+  };
+  API.resultsCSV = async function (query, options) {
+    var response;
+    try {
+      response = await fetch('/api/results/export.csv?' + query, { credentials: 'same-origin', cache: 'no-store', signal: options && options.signal });
+      if (response.status === 401) API.signIn();
+      if (!response.ok || !/^text\/csv(?:;|$)/i.test(response.headers.get('Content-Type') || '')) throw new Error('Invalid CSV response');
+      return await response.blob();
+    } catch (error) {
+      if (error.name === 'AbortError') throw error;
+      throw problem(0, tr('Could not export results. Please retry.'));
+    }
   };
   API.session = function (options) { return API.request('/api/auth/me', options); };
   API.list = async function (path, options) {

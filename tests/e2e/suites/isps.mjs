@@ -151,6 +151,7 @@ export function ispsSuite(T) {
       await T.see('0 results');
       await T.press('Clear filters');
       assert.equal(await page.getByLabel('ISP', { exact: true }).inputValue(), '', 'Clear filters resets the remote ISP selection');
+      await rows.first().waitFor();
       assert.ok(await rows.count() > 0, 'Clear filters restores results from every ISP');
 
       await T.open('#/stats', 'Statistics');

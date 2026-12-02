@@ -202,3 +202,19 @@ test('problem bodies may be missing details; 403 refreshes CSRF before the next 
   await ST.api.request('/api/settings', { method: 'PUT', body: {}, ifMatch: '"fixture-v1"' });
   assert.equal(control.requests.filter(r => r.path === '/api/auth/me').length, 2);
 });
+
+test('AC2 results CSV uses the authenticated same-origin transport and rejects HTTP failures', async () => {
+  const requests = [];
+  let status = 200;
+  const { ST, context } = runtime('http://center.test', { apiOnly: true, fetch: async (url, init) => {
+    requests.push({ url, init });
+    return new Response(status === 200 ? 'time,node\n' : 'failure', { status, headers: { 'Content-Type': status === 200 ? 'text/csv' : 'text/plain' } });
+  } });
+  context.Blob = Blob;
+  const csv = await ST.api.resultsCSV('range=30d&sort=ts&dir=desc');
+  assert.equal(await csv.text(), 'time,node\n');
+  assert.equal(requests[0].url.pathname, '/api/results/export.csv');
+  assert.equal(requests[0].init.credentials, 'same-origin');
+  status = 500;
+  await assert.rejects(ST.api.resultsCSV('range=30d'));
+});

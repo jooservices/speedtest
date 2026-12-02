@@ -34,7 +34,7 @@ export function scenarios({ T, S }) {
     { id: 'SC-NODE-08', area: 'nodes', title: 'a published release enables the agent update action', covers: 'release manifest, owner indicator, update command', run: S.nodes.publishedUpdate },
     { id: 'SC-NODE-04', area: 'nodes', title: 'a node can be paused and resumed', covers: 'pause/resume', run: S.nodes.pauseAndResume },
 
-    { id: 'SC-RES-01', area: 'results', title: 'results can be filtered, opened and exported', covers: 'results filter, detail, CSV export', run: S.results.filterOpenExport },
+    { id: 'SC-RES-01', area: 'results', title: 'results can be filtered, opened and exported', covers: 'results filter, detail, CSV export', run: async () => { await S.results.AC1_AC2_AC3_AC4_pagedHistory(); await S.results.AC3_staleResults(); await S.results.AC3_lateAfterNavigation(); await S.results.AC4_demoParity(); await S.results.filterOpenExport(); } },
     { id: 'SC-RES-02', area: 'results', title: 'results sort, page and filter by node and speed', covers: 'results sorting, paging, chips', run: S.results.sortPageAndChips },
     { id: 'SC-RES-03', area: 'results', title: 'failed results show a short failure-class chip', covers: 'JOOST-73 failureClass reason chip on Results', run: S.results.failureClassChip },
 

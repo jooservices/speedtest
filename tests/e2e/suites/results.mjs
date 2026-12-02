@@ -23,6 +23,7 @@ export function resultsSuite(T) {
       await T.see('0 results');
       await T.fill('Minimum download', '');
       await T.fill('Search results', '');
+      await T.see('1,680 results');
       assert.equal(await page.getByRole('table').count(), 1, 'the results list keeps table semantics');
       const firstResult = page.getByRole('row').nth(1), openResult = firstResult.getByRole('button', { name: /Open result details for/ });
       assert.equal(await openResult.count(), 1, 'the result row exposes its primary action in the accessibility tree');
@@ -35,6 +36,139 @@ export function resultsSuite(T) {
       assert.ok(text.startsWith('time,node,status,download_mbps'), 'CSV header');
       assert.ok(text.startsWith('time,node,status,download_mbps,upload_mbps,ping_ms,jitter_ms,packet_loss_pct,bytes_down,bytes_up,bytes_total'), 'byte usage columns');
       assert.ok(text.split('\n').length > 1000, 'the export holds the rows');
+    },
+
+    async AC1_AC2_AC3_AC4_pagedHistory() {
+      const ids = "id::text LIKE '18600000-0000-4000-8000-%'";
+      T.db(`DELETE FROM results WHERE ${ids};
+        INSERT INTO results(id,node_id,ts,status,threads,error,engine,failure_class,bytes_down,bytes_up,duration_seconds)
+        SELECT ('18600000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid, n.id,
+          CASE WHEN i=26 THEN now()-interval '8 days' ELSE now()-i*interval '1 minute' END,
+          'failed',4,'JOOST-186 fixture ' || i,'ookla','timeout',0,0,0
+        FROM nodes n CROSS JOIN generate_series(1,26) i WHERE n.name='VM1'`);
+      try {
+        await T.open('#/history', 'Results');
+        await page.locator('#view').getByLabel('Time range').selectOption('30d');
+        const search = page.getByRole('searchbox', { name: 'Search results' });
+        await search.fill('JOOST-186 fixture');
+        await T.see('26 results');
+        await page.getByRole('button', { name: 'Next page' }).click();
+        await T.see('Page 2 of 2');
+        const csv = await T.download(() => T.press('Export CSV'));
+        const lines = csv.trim().split('\n');
+        assert.equal(lines.length, 27);
+        assert.match(lines[26], /JOOST-186 fixture 26/);
+        await search.fill('JOOST-186 fixture 26');
+        await T.see('1 results');
+        await T.see('Page 1 of 1');
+        const refuse = route => route.fulfill({ status: 500, body: 'failure' });
+        await page.route('**/api/results/export.csv**', refuse);
+        let downloads = 0;
+        const onDownload = () => downloads++;
+        page.on('download', onDownload);
+        await T.press('Export CSV');
+        await T.see('Could not export results. Please retry.');
+        assert.equal(downloads, 0);
+        page.off('download', onDownload);
+        T.expectRefusal(500);
+        await page.unroute('**/api/results/export.csv**', refuse);
+        assert.match(await T.download(() => T.press('Export CSV')), /JOOST-186 fixture 26/);
+      } finally {
+        T.db(`DELETE FROM results WHERE ${ids}`);
+      }
+    },
+
+    async AC3_staleResults() {
+      for (const status of [200, 500]) {
+        await T.open('#/history', 'Results');
+        await T.settled();
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        let intercepted;
+        const arrived = new Promise(resolve => { intercepted = resolve; });
+        const delayed = async route => {
+          if (new URL(route.request().url()).searchParams.get('q') !== 'old-response') return route.continue();
+          intercepted();
+          await gate;
+          await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ success: true, code: 200, data: [], errors: null, meta: { pagination: { current_page: 1, per_page: 25, total: 0, last_page: 1 } } }) }).catch(() => {});
+        };
+        await page.route('**/api/results?**', delayed);
+        const search = page.getByRole('searchbox', { name: 'Search results' });
+        await search.fill('old-response');
+        await arrived;
+        await search.fill('no-such-result-186');
+        await T.see('No results match');
+        await search.focus();
+        release();
+        await T.settled();
+        assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Search results');
+        assert.equal(await page.getByText('Could not load results').count(), 0);
+        await page.unroute('**/api/results?**', delayed);
+      }
+      const fail = route => route.fulfill({ status: 500, body: 'failure' });
+      await page.route('**/api/results?**', fail);
+      await page.getByRole('searchbox', { name: 'Search results' }).fill('retry-186');
+      await T.see('Could not load results');
+      T.expectRefusal(500);
+      await page.unroute('**/api/results?**', fail);
+      const retry = page.getByRole('button', { name: 'Retry' });
+      await retry.focus();
+      await page.keyboard.press('Enter');
+      await T.see('No results match');
+      for (const width of [390, 768, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        assert.equal(await page.getByRole('button', { name: 'Clear filters' }).isVisible(), true);
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+    },
+
+    async AC3_lateAfterNavigation() {
+      for (const status of [200, 500]) {
+        await T.open('#/history', 'Results');
+        let release, arrived;
+        const gate = new Promise(resolve => { release = resolve; });
+        const pending = new Promise(resolve => { arrived = resolve; });
+        const delayed = async route => {
+          if (new URL(route.request().url()).searchParams.get('q') !== 'navigation-delay-186') return route.continue();
+          arrived();
+          await gate;
+          await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ success: true, code: 200, data: [], errors: null, meta: { pagination: { current_page: 1, per_page: 25, total: 0, last_page: 1 } } }) }).catch(() => {});
+        };
+        await page.route('**/api/results?**', delayed);
+        await page.getByRole('searchbox', { name: 'Search results' }).fill('navigation-delay-186');
+        await pending;
+        await T.open('#/nodes', 'Nodes');
+        const heading = T.heading('Nodes');
+        await heading.waitFor();
+        release();
+        await T.settled();
+        assert.equal(await heading.isVisible(), true);
+        assert.equal(await page.getByText('Could not load results').count(), 0);
+        await page.unroute('**/api/results?**', delayed);
+      }
+    },
+
+    async AC4_demoParity() {
+      const previousDemo = await page.evaluate(() => localStorage.getItem('st.demo.v1'));
+      try {
+        await page.goto(T.url('?demo=1#/history'));
+        await T.heading('Results').waitFor();
+        await T.fill('Search results', 'VM3');
+        await T.see('336 results');
+        await page.getByRole('button', { name: 'Next page' }).click();
+        await T.see('Page 2 of');
+        const csv = await T.download(() => T.press('Export CSV'));
+        assert.equal(csv.trim().split('\n').length, 337);
+        for (const width of [390, 768, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          assert.equal(await page.getByRole('searchbox', { name: 'Search results' }).isVisible(), true);
+        }
+      } finally {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
+        await page.goto(T.url('#/'));
+        await T.heading('Dashboard').waitFor();
+      }
     },
 
     // Column sorting, paging, the node chips and the maximum download filter.
