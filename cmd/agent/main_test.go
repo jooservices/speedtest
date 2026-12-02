@@ -98,6 +98,12 @@ func TestAC2RunVersionJSON(t *testing.T) {
 }
 
 func TestAC4BuiltVersionBinaryAndREADME(t *testing.T) {
+	assertVersionREADME(t)
+	assertBuiltVersionBinary(t)
+}
+
+func assertVersionREADME(t *testing.T) {
+	t.Helper()
 	readme, err := os.ReadFile("../../README.md")
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +120,10 @@ func TestAC4BuiltVersionBinaryAndREADME(t *testing.T) {
 	if !textDocumented || !jsonDocumented {
 		t.Fatal("README must document both agent version commands")
 	}
+}
 
+func assertBuiltVersionBinary(t *testing.T) {
+	t.Helper()
 	binary := filepath.Join(t.TempDir(), "agent")
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
 	if output, err := build.CombinedOutput(); err != nil {
