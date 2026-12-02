@@ -124,6 +124,7 @@ The agent is a single binary with four subcommands:
 agent enroll --center <url> --token <token> --name <name>   # enroll once, store the credential
 agent run                                                   # run as a background service
 agent version                                               # print the version
+agent version --json                                        # print name, version, platform and identifier as JSON
 agent uninstall                                             # remove config and credential
 ```
 

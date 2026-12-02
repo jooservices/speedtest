@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -51,7 +53,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version":
-		return runVersion(stdout)
+		return runVersion(args[1:], stdout, stderr)
 	case "enroll":
 		return runEnroll(ctx, args[1:], stdout, stderr)
 	case "run":
@@ -75,7 +77,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "      enroll this node once and store its credential")
 	_, _ = fmt.Fprintln(w, "  run")
 	_, _ = fmt.Fprintln(w, "      run the node as a background service")
-	_, _ = fmt.Fprintln(w, "  version")
+	_, _ = fmt.Fprintln(w, "  version [--json]")
 	_, _ = fmt.Fprintln(w, "      print the agent version")
 	_, _ = fmt.Fprintln(w, "  update-apply")
 	_, _ = fmt.Fprintln(w, "      install, confirm or roll back a self-update (run by the service unit as root)")
@@ -83,8 +85,31 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "      remove the agent configuration and credential; with --all also the service, binary and state")
 }
 
-func runVersion(stdout io.Writer) int {
-	_, _ = fmt.Fprintf(stdout, "speedtest-agent %s\n", version)
+func runVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOutput := fs.Bool("json", false, "print build identity as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintln(stderr, "agent version: unexpected arguments:", fs.Args())
+		return 2
+	}
+	if !*jsonOutput {
+		_, _ = fmt.Fprintf(stdout, "speedtest-agent %s\n", version)
+		return 0
+	}
+	identity := struct {
+		Name       string `json:"name"`
+		Version    string `json:"version"`
+		Platform   string `json:"platform"`
+		Identifier string `json:"identifier"`
+	}{"speedtest-agent", version, runtime.GOOS + "/" + runtime.GOARCH, agentid.Current(version)}
+	if err := json.NewEncoder(stdout).Encode(identity); err != nil {
+		_, _ = fmt.Fprintln(stderr, "agent version: could not write JSON:", err)
+		return 1
+	}
 	return 0
 }
 

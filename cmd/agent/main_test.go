@@ -7,9 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/jooservices/speedtest/internal/shared/agentid"
 )
 
 func enrollServer(t *testing.T, nodeID, credential string) *httptest.Server {
@@ -61,7 +66,7 @@ func TestRunUnknownCommand(t *testing.T) {
 	}
 }
 
-func TestRunVersion(t *testing.T) {
+func TestAC1RunVersion(t *testing.T) {
 	version = "9.8.7"
 	t.Cleanup(func() { version = "dev" })
 
@@ -69,8 +74,100 @@ func TestRunVersion(t *testing.T) {
 	if code := run(context.Background(), []string{"version"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run() = %d, want 0", code)
 	}
-	if got := strings.TrimSpace(stdout.String()); got != "speedtest-agent 9.8.7" {
+	if got := stdout.String(); got != "speedtest-agent 9.8.7\n" {
 		t.Fatalf("stdout = %q, want speedtest-agent 9.8.7", got)
+	}
+}
+
+func TestAC2RunVersionJSON(t *testing.T) {
+	oldVersion := version
+	version = "9.8.7"
+	t.Cleanup(func() { version = oldVersion })
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"version", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run() = %d, stderr = %q", code, stderr.String())
+	}
+	var got map[string]string
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	want := map[string]string{"name": "speedtest-agent", "version": "9.8.7", "platform": runtime.GOOS + "/" + runtime.GOARCH, "identifier": agentid.Current("9.8.7")}
+	if !reflect.DeepEqual(got, want) || !strings.HasSuffix(stdout.String(), "\n") {
+		t.Fatalf("stdout = %q, want fields %v and newline", stdout.String(), want)
+	}
+}
+
+func TestAC4BuiltVersionBinaryAndREADME(t *testing.T) {
+	assertVersionREADME(t)
+	assertBuiltVersionBinary(t)
+}
+
+func assertVersionREADME(t *testing.T) {
+	t.Helper()
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var textDocumented, jsonDocumented bool
+	for _, line := range strings.Split(string(readme), "\n") {
+		if strings.HasPrefix(line, "agent version ") && !strings.HasPrefix(line, "agent version --json") {
+			textDocumented = true
+		}
+		if strings.HasPrefix(line, "agent version --json ") {
+			jsonDocumented = true
+		}
+	}
+	if !textDocumented || !jsonDocumented {
+		t.Fatal("README must document both agent version commands")
+	}
+}
+
+func assertBuiltVersionBinary(t *testing.T) {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "agent")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v: %s", err, output)
+	}
+	plain := exec.CommandContext(t.Context(), binary, "version")
+	if output, err := plain.Output(); err != nil || string(output) != "speedtest-agent dev\n" {
+		t.Fatalf("built agent text version: %q, %v", output, err)
+	}
+	command := exec.CommandContext(t.Context(), binary, "version", "--json")
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("built agent JSON version: %v", err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatalf("built agent JSON: %v: %q", err, output)
+	}
+	want := map[string]string{"name": "speedtest-agent", "version": "dev", "platform": runtime.GOOS + "/" + runtime.GOARCH, "identifier": agentid.Current("dev")}
+	if !reflect.DeepEqual(got, want) || !bytes.HasSuffix(output, []byte("\n")) {
+		t.Fatalf("built agent JSON = %q, want %v with newline", output, want)
+	}
+}
+
+func TestAC3RunVersionInvalidArguments(t *testing.T) {
+	for _, args := range [][]string{{"--unknown"}, {"extra"}, {"--json=invalid"}, {"--json", "extra"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), append([]string{"version"}, args...), &stdout, &stderr)
+			if code != 2 || stdout.Len() != 0 || stderr.Len() == 0 {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+type versionErrorWriter struct{}
+
+func (versionErrorWriter) Write([]byte) (int, error) { return 0, os.ErrClosed }
+
+func TestAC2RunVersionJSONWriteError(t *testing.T) {
+	var stderr bytes.Buffer
+	if code := run(context.Background(), []string{"version", "--json"}, versionErrorWriter{}, &stderr); code != 1 || !strings.Contains(stderr.String(), "could not write JSON") {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
 	}
 }
 
