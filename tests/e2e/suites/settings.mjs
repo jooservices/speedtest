@@ -389,12 +389,17 @@ export function settingsSuite(T, ctx) {
       await T.open('#/settings', 'Settings');
       await T.tab('Notifications');
       // Migrations seed the normal quiet window, so clear it before testing an incomplete edit.
+      await T.clearToasts();
       await T.fillAndLeave('Hold messages from', '');
       await T.fillAndLeave('Hold messages until', '');
+      await T.toast('Saved').waitFor();
+      await T.eventually(() => T.db("select value #>> '{}' from settings where key='notifyQuietStart'") === '' &&
+        T.db("select value #>> '{}' from settings where key='notifyQuietEnd'") === '', 'the old quiet window is cleared');
       await T.settled();
       await T.fillAndLeave('Hold messages from', '22:00');
       await T.settled();
       assert.notEqual(T.db("select value #>> '{}' from settings where key='notifyQuietStart'"), '22:00', 'a half-typed window is not saved');
+      await T.clearToasts();
       await T.fillAndLeave('Hold messages until', '07:00');
       await T.toast('Saved').waitFor();
       await T.eventually(() => T.db("select value #>> '{}' from settings where key='notifyQuietStart'") === '22:00', 'the quiet window is stored');
