@@ -142,11 +142,17 @@ export function dashboardSuite(T, ctx) {
         assert.equal(zeroBaseline.status, 200, 'the fresh dashboard snapshot is available');
         assert.equal(zeroBaseline.body.data.previous.ips, 0, 'the fresh dashboard snapshot sees zero previous IP changes');
         assert.equal(zeroBaseline.body.data.current.ips, 2, 'the fresh dashboard snapshot sees two current IP changes');
+        // The topbar starts an asynchronous settings save. Reloading before the PUT finishes can restore the old range.
+        const savedRange = page.waitForResponse(response => response.url().includes('/api/settings') && response.request().method() === 'PUT' && response.ok());
         await T.choose(page.locator('#topbar select').first(), '6h');
+        await savedRange;
+        await T.settled();
         await page.reload();
         await T.heading('Dashboard').waitFor();
         await T.settled();
+        assert.equal(await page.locator('#topbar select').first().inputValue(), '6h', 'the saved range survives reload');
         const ipCard = page.locator('.stat').filter({ hasText: 'IP changes' }).first();
+        await T.eventually(async () => (await ipCard.locator('.delta').innerText()).trim() === 'New this period', 'the 6-hour comparison has loaded');
         assert.equal((await ipCard.locator('.stat-value').innerText()).replace(/\s/g, ''), '2changes');
         assert.equal((await ipCard.locator('.delta').innerText()).trim(), 'New this period', 'zero baseline is explained');
       } finally {

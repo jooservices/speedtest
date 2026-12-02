@@ -27,10 +27,13 @@ function view(demo, nodeCount = 1, requestOverride) {
     results: ({ from }) => rows.filter(r => r.ts >= from), server: () => ({}), geo: () => ({}), ispOptions: () => [], engineSelector: () => el('engine'), can: { write: () => false }, csv: rs => rs.map(r => r.error).join('\n'),
     api: { request: async path => { requests.push(path); const p = new URL(path, 'http://localhost').searchParams; const from = Date.now() - (p.get('range') === '30d' ? 2592000000 : 604800000); const filtered = rows.filter(r => r.ts >= from && r.error.includes(p.get('q') || '')); const page = +p.get('page'), size = +p.get('size'); const response = { data: filtered.slice((page - 1) * size, page * size).map(r => ({ ...r, ts: new Date(r.ts).toISOString() })), meta: { pagination: { current_page: page, per_page: size, total: filtered.length, last_page: Math.max(1, Math.ceil(filtered.length / size)) } } }; return requestOverride ? requestOverride(path, response) : response; }, resultsCSV: async q => { requests.push(q); return 'csv'; } } };
   vm.runInNewContext(source, { window: { ST }, URLSearchParams, AbortController, Date });
-  ST.pages.history(el('root'));
-  return { controls, tables, downloads, requests, elements };
+  const root = el('root');
+  ST.pages.history(root);
+  return { controls, tables, downloads, requests, elements, root };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const mounted = (node, predicate) => node && typeof node === 'object' &&
+  (predicate(node) || (node.children || []).some(child => mounted(child, predicate)));
 for (const demo of [true, false]) {
   test(`AC4 Results ${demo ? 'demo' : 'remote'} filters and exports the matching subset`, async () => {
     const p = view(demo); await flush();
@@ -79,6 +82,8 @@ for (const lateError of [false, true]) {
     finishOld();
     await flush();
     assert.equal(p.tables.at(-1), latest);
+    assert.ok(mounted(p.root, element => element.tag === 'table'), 'the latest table remains mounted');
+    assert.equal(mounted(p.root, element => element.attrs?.role === 'alert'), false, 'a stale failure cannot mount an error alert');
   });
 }
 
