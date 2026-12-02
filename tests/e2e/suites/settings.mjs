@@ -446,7 +446,7 @@ export function settingsSuite(T, ctx) {
       await T.choose(form.getByLabel('Scope'), 'global');
       await T.fill('Monthly budget (GiB)', String(amountGiB), form);
       await T.choose(form.getByLabel('At 100%'), 'pause');
-      await form.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', form);
       await T.toast('Bandwidth budget saved').waitFor();
       await T.eventually(() => T.db("select count(*) from usage_budgets where scope_key='global'") === '1', 'the global budget is stored');
       assert.equal(T.db("select action from usage_budgets where scope_key='global'"), 'pause');
@@ -456,7 +456,7 @@ export function settingsSuite(T, ctx) {
       await T.choose(nodeForm.getByLabel('Scope'), '10000000-0000-4000-8000-000000000001');
       await T.fill('Monthly budget (GiB)', String(nodeBudgetGiB), nodeForm);
       await T.choose(nodeForm.getByLabel('At 100%'), 'widen');
-      await nodeForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', nodeForm);
       await T.toast('Bandwidth budget saved').waitFor();
       await T.eventually(() => T.db('select count(*) from usage_budgets') === '2', 'the node budget is stored alongside the global budget');
       assert.equal(T.db("select count(*) from usage_budgets"), '2');
@@ -466,12 +466,14 @@ export function settingsSuite(T, ctx) {
       await adviceBudgetForm.getByLabel('Scope').selectOption('global');
       await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('1000000');
       await adviceBudgetForm.getByLabel('At 100%').selectOption('pause');
-      await adviceBudgetForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', adviceBudgetForm);
+      await T.toast('Bandwidth budget saved').waitFor();
       await T.eventually(() => T.db("select monthly_bytes from usage_budgets where scope_key='global'") === '1073741824000000', 'the large global budget is stored');
       await adviceBudgetForm.getByLabel('Scope').selectOption('10000000-0000-4000-8000-000000000001');
       await adviceBudgetForm.getByLabel('Monthly budget (GiB)').fill('1000000');
       await adviceBudgetForm.getByLabel('At 100%').selectOption('widen');
-      await adviceBudgetForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', adviceBudgetForm);
+      await T.toast('Bandwidth budget saved').waitFor();
       await T.eventually(() => T.db("select monthly_bytes from usage_budgets where scope_key='10000000-0000-4000-8000-000000000001'") === '1073741824000000', 'the large node budget is stored');
       await T.open('#/nodes/10000000-0000-4000-8000-000000000001', /VM1/);
       await T.tab('Settings');
@@ -489,7 +491,7 @@ export function settingsSuite(T, ctx) {
       await warningForm.getByLabel('Scope').selectOption('global');
       await warningForm.getByLabel('Monthly budget (GiB)').fill(String(amountGiB));
       await warningForm.getByLabel('At 100%').selectOption('pause');
-      await warningForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', warningForm);
       await T.toast('Bandwidth budget saved').waitFor();
       await T.open('#/', 'Dashboard');
       await T.see('Monthly bandwidth budget is at least 80% used', page.locator('#view'));
@@ -502,7 +504,7 @@ export function settingsSuite(T, ctx) {
       await T.choose(limitForm.getByLabel('Scope'), 'global');
       await T.fill('Monthly budget (GiB)', String(exhaustedGiB), limitForm);
       await T.choose(limitForm.getByLabel('At 100%'), 'pause');
-      await limitForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', limitForm);
       await T.toast('Bandwidth budget saved').waitFor();
       await T.eventually(() => T.db('select count(*) from engine_schedules where enabled') === '0', 'the global policy pauses every schedule at 100%');
       await T.open('#/', 'Dashboard');
@@ -521,7 +523,7 @@ export function settingsSuite(T, ctx) {
       await maxForm.getByLabel('Scope').selectOption('global');
       await maxForm.getByLabel('Monthly budget (GiB)').fill(String(exhaustedGiB));
       await maxForm.getByLabel('At 100%').selectOption('widen');
-      await maxForm.getByRole('button', { name: 'Save budget' }).click();
+      await T.press('Save budget', maxForm);
       await T.toast('Bandwidth budget saved').waitFor();
       await T.eventually(() => T.db("select count(*) from engine_schedules where node_id='10000000-0000-4000-8000-000000000001' and engine='ookla' and interval_minutes=1440 and not enabled") === '1', 'a maximal schedule is paused when widening cannot increase it');
       await T.open('#/', 'Dashboard');
