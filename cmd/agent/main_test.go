@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -93,6 +94,48 @@ func TestAC2RunVersionJSON(t *testing.T) {
 	want := map[string]string{"name": "speedtest-agent", "version": "9.8.7", "platform": runtime.GOOS + "/" + runtime.GOARCH, "identifier": agentid.Current("9.8.7")}
 	if !reflect.DeepEqual(got, want) || !strings.HasSuffix(stdout.String(), "\n") {
 		t.Fatalf("stdout = %q, want fields %v and newline", stdout.String(), want)
+	}
+}
+
+func TestAC4BuiltVersionBinaryAndREADME(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var textDocumented, jsonDocumented bool
+	for _, line := range strings.Split(string(readme), "\n") {
+		if strings.HasPrefix(line, "agent version ") && !strings.HasPrefix(line, "agent version --json") {
+			textDocumented = true
+		}
+		if strings.HasPrefix(line, "agent version --json ") {
+			jsonDocumented = true
+		}
+	}
+	if !textDocumented || !jsonDocumented {
+		t.Fatal("README must document both agent version commands")
+	}
+
+	binary := filepath.Join(t.TempDir(), "agent")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build agent: %v: %s", err, output)
+	}
+	plain := exec.CommandContext(t.Context(), binary, "version")
+	if output, err := plain.Output(); err != nil || string(output) != "speedtest-agent dev\n" {
+		t.Fatalf("built agent text version: %q, %v", output, err)
+	}
+	command := exec.CommandContext(t.Context(), binary, "version", "--json")
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("built agent JSON version: %v", err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatalf("built agent JSON: %v: %q", err, output)
+	}
+	want := map[string]string{"name": "speedtest-agent", "version": "dev", "platform": runtime.GOOS + "/" + runtime.GOARCH, "identifier": agentid.Current("dev")}
+	if !reflect.DeepEqual(got, want) || !bytes.HasSuffix(output, []byte("\n")) {
+		t.Fatalf("built agent JSON = %q, want %v with newline", output, want)
 	}
 }
 
