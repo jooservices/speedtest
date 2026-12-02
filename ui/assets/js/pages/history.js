@@ -42,9 +42,16 @@
         var meta = response.meta && response.meta.pagination;
         if (!Array.isArray(response.data) || !meta || meta.current_page !== page || meta.per_page !== size ||
             !Number.isInteger(meta.total) || meta.total < 0 || meta.last_page !== Math.max(1, Math.ceil(meta.total / size)) ||
-            response.data.length !== Math.max(0, Math.min(size, meta.total - (page - 1) * size))) throw new Error(tr('Invalid pagination from the command center. Please retry.'));
-        if (page > meta.last_page) { q.page = meta.last_page; draw(); return; }
-        render(response.data.map(function (r) { return Object.assign({}, r, { ts: Date.parse(r.ts) }); }), meta.total);
+            response.data.length > size) throw new Error(tr('Invalid pagination from the command center. Please retry.'));
+        // Count and rows are separate server reads. An agent can add or delete results between them.
+        var expected = Math.max(0, Math.min(size, meta.total - (page - 1) * size));
+        var total = meta.total;
+        if (response.data.length !== expected) {
+          total = response.data.length < size ? (page - 1) * size + response.data.length : Math.max(total, page * size);
+        }
+        var pages = Math.max(1, Math.ceil(total / size));
+        if (page > pages) { q.page = pages; draw(); return; }
+        render(response.data.map(function (r) { return Object.assign({}, r, { ts: Date.parse(r.ts) }); }), total);
       }).catch(function (error) {
         if (!active || current !== revision || error.name === 'AbortError') return;
         countHost.textContent = '';
