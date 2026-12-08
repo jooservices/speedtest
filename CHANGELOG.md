@@ -36,6 +36,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - E2E stability (JOOST-94): the webhook receiver of the E2E harness runs in its own thread so a blocked scenario cannot make a delivery attempt fail, and two sparse-trend fixtures no longer depend on the time of day.
 
 ### Changed
+- JOOST-183: the agent identifier parser tests are split into `TestCurrent` and a table-driven `TestParse` with named subtests that cover supported Linux platforms, the legacy default, and malformed or unsupported suffixes (linux/386, windows/amd64, extra slash, trailing text); test-only, no parser change.
 - JOOST-115: the /api/v1 parity test compares one successful response per resource area with its deprecated alias (status, body with timestamps masked, headers except Deprecation and Sunset), and names an area that cannot succeed with the fixtures.
 - JOOST-134: the end-to-end runner restores the default 1440x900 viewport after every scenario, takes a failure screenshot before that, reports a failed restoration as its own record, and stops with an infrastructure failure instead of starting a scenario under a viewport it could not reset.
 - JOOST-112: the project profile runs the same checks as CI: the lint stage runs `make lint` (golangci-lint and the new-code complexity gate) and a new `e2e-scenarios` stage runs `node scripts/e2e-scenarios.mjs`; a test pins both.
