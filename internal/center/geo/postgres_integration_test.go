@@ -209,16 +209,17 @@ func (b *backfillBatch) LookupBatch(_ context.Context, ips []string, _ budget.Pu
 func TestBackfillResumesWithinTheUTCDayIntegration(t *testing.T) {
 	pool, ctx := integrationPool(t)
 	base := uint64(time.Now().UnixNano())
+	now := time.Date(2026, 11, 10, 2, 0, 0, 0, time.UTC)
 	first := integrationFixtureIP(base)
 	second := integrationFixtureIP(base + 1)
 	for _, ip := range []string{first, second} {
-		if _, err := pool.Exec(ctx, `INSERT INTO ip_addresses(ip,geo,source,looked_up_at) VALUES($1::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',now())`, ip); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO ip_addresses(ip,geo,source,looked_up_at) VALUES($1::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',$2)`, ip, now); err != nil {
 			t.Fatal("could not insert weak cache fixture")
 		}
 	}
 	batch := &backfillBatch{}
 	job := &Backfill{DB: pool, Cache: NewPostgresCache(pool), Batch: batch, MaxPerRun: 1, BatchSize: 1,
-		Now: func() time.Time { return time.Date(2026, 11, 10, 2, 0, 0, 0, time.UTC) }}
+		Now: func() time.Time { return now }}
 	for range 2 {
 		processed, err := job.RunOnce(ctx)
 		if err != nil || processed != 1 {
@@ -240,22 +241,22 @@ func TestBackfillResumesWithinTheUTCDayIntegration(t *testing.T) {
 func TestBackfillTraversesMissingAndWeakNodeAddressesAcrossDaysIntegration(t *testing.T) {
 	pool, ctx := integrationPool(t)
 	addresses := []string{"203.0.113.101", "203.0.113.102", "203.0.113.103", "203.0.113.104"}
+	now := time.Date(2026, 11, 10, 2, 0, 0, 0, time.UTC)
 	if _, err := pool.Exec(ctx, `INSERT INTO ip_addresses(ip,geo,source,looked_up_at) VALUES
-($1::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',now()),
-($2::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',now()),
+($1::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',$5),
+($2::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',$5),
 ($3::inet,'{}'::jsonb,'',NULL),
-($4::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',now())`, addresses[0], addresses[1], addresses[2], addresses[3]); err != nil {
+($4::inet,'{"country":"GB","quality_score":20}'::jsonb,'ipwho',$5)`, addresses[0], addresses[1], addresses[2], addresses[3], now); err != nil {
 		t.Fatal("could not insert weak and missing location fixtures")
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES($1,'backfill node',100,50)`, backfillNodeID); err != nil {
 		t.Fatal("could not insert node fixture")
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO node_ip_addresses(node_id,ip,tests,first_seen,last_seen,speed_tests,down_sum,up_sum)
-VALUES($1,$2::inet,1,now(),now(),1,1,1),($1,$3::inet,1,now(),now(),1,1,1)`, backfillNodeID, addresses[2], addresses[3]); err != nil {
+	VALUES($1,$2::inet,1,$4,$4,1,1,1),($1,$3::inet,1,$4,$4,1,1,1)`, backfillNodeID, addresses[2], addresses[3], now); err != nil {
 		t.Fatal("could not mark node address priority")
 	}
 	batch := &backfillBatch{err: ErrBudgetExhausted, weak: true}
-	now := time.Date(2026, 11, 10, 2, 0, 0, 0, time.UTC)
 	job := &Backfill{DB: pool, Cache: NewPostgresCache(pool), Batch: batch, MaxPerRun: 1, BatchSize: 1,
 		Now: func() time.Time { return now }}
 	if processed, err := job.RunOnce(ctx); err != nil || processed != 1 {

@@ -20,7 +20,7 @@ INSERT INTO ip_addresses (ip,geo,source,looked_up_at,isp_id) VALUES
  ('198.51.100.22','{"city":"Hue","region":"Thua Thien Hue","country":"VN","latitude":16.4637,"longitude":107.5909,"time_zone":"Asia/Ho_Chi_Minh","accuracy_radius":50,"asn":45899,"organisation":"VNPT"}','GeoLite2',now(),'22000000-0000-4000-8000-000000000002'),
  ('203.0.113.99','{"city":"Hanoi","region":"Hanoi","country":"VN","latitude":21.0285,"longitude":105.8542,"time_zone":"Asia/Ho_Chi_Minh","accuracy_radius":20,"asn":4294967295,"organisation":"Boundary Network Ltd."}','GeoLite2',now(),'22000000-0000-4000-8000-000000000003');
 INSERT INTO results (id,node_id,ts,status,down_mbps,up_mbps,ping_ms,jitter_ms,loss_percent,server_id,server,ip,threads,bytes_down,bytes_up,duration_seconds,error,engine_isp,isp_id)
-SELECT gen_random_uuid(), n.id, now() - (g * interval '30 minutes') - (n.color_slot * interval '1 minute'),
+SELECT gen_random_uuid(), n.id, now() - (g * interval '30 minutes') - (CASE WHEN g=0 THEN interval '0 minutes' ELSE n.color_slot * interval '1 minute' END),
   CASE WHEN g % 97 = 0 THEN 'failed' WHEN g % 41 = 0 THEN 'degraded' ELSE 'ok' END,
   CASE WHEN g % 97 = 0 THEN NULL WHEN n.color_slot = 5 THEN 123.4 ELSE n.expected_down_mbps * (0.62 + 0.33 * abs(sin(g / 7.0 + n.color_slot))) END,
   CASE WHEN g % 97 = 0 THEN NULL WHEN n.color_slot = 5 THEN 45.6 ELSE n.expected_up_mbps * (0.6 + 0.35 * abs(cos(g / 9.0 + n.color_slot))) END,
