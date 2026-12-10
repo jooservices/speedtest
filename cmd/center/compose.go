@@ -81,10 +81,12 @@ func newAuthService(store auth.Store, cfg config.CenterConfig) (*auth.Service, e
 
 func newOperationalStores(pool *pgxpool.Pool, cfg config.CenterConfig, logger *slog.Logger, notifications *notify.Store, operational *telemetry.Telemetry) (*telemetry.Telemetry, *alerts.Store, *jobs.Retention) {
 	operational.RegisterDatabase(pool)
+	var channelReadiness alerts.ChannelReadiness
 	if notifications != nil {
+		channelReadiness = notifications
 		notifications.ObserveRun = func(ok bool) { operational.Job("notification", ok) }
 	}
-	alertStore := &alerts.Store{DB: pool, AppKey: cfg.AppKey, Logger: logger, ObserveRun: func(ok bool) { operational.Job("alerts", ok) }}
+	alertStore := &alerts.Store{DB: pool, AppKey: cfg.AppKey, ChannelReadiness: channelReadiness, Logger: logger, ObserveRun: func(ok bool) { operational.Job("alerts", ok) }}
 	retention := &jobs.Retention{DB: pool, Logger: logger, ObserveRun: func(ok bool) { operational.Job("retention", ok) }}
 	return operational, alertStore, retention
 }

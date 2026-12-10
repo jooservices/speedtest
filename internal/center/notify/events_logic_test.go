@@ -63,6 +63,18 @@ func TestAC2DigestChannelSelectionUsesOnlyEnabledConfiguredDestinations(t *testi
 	}
 }
 
+func TestConfiguredChannelsUsesCurrentChannelReadiness(t *testing.T) {
+	view := settings.Settings{}
+	view.Notify.Email = settings.ChannelConfig{On: true, To: "owner@example.test"}
+	view.Notify.Telegram = settings.ChannelConfig{On: true, To: "10001"}
+	store := &Store{Settings: digestPreferencesFixture{view: view}}
+
+	got, err := store.ConfiguredChannels(t.Context(), nil, []string{"email", "telegram"})
+	if err != nil || !slices.Equal(got, []string{"email"}) {
+		t.Fatalf("ConfiguredChannels() = %v, %v; want [email]", got, err)
+	}
+}
+
 func TestMergeAndValidateEventWrite(t *testing.T) {
 	base, ok := catalog.LookupEvent("test.success")
 	if !ok {

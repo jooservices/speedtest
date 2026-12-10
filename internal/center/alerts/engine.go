@@ -381,7 +381,8 @@ func (s *Store) insertEvent(ctx context.Context, tx pgx.Tx, rule Rule, node stri
 	}
 	send := config.Enabled && allowDelivery && eventDeliveryAllowed(config, rule.Severity, payload, ts)
 	if send {
-		if err = s.enqueueNotification(ctx, tx, created, channels); err != nil {
+		send, err = s.enqueueNotification(ctx, tx, created, channels)
+		if err != nil {
 			return "", false, err
 		}
 	}
@@ -426,9 +427,19 @@ func (s *Store) rulePayload(ctx context.Context, tx pgx.Tx, eventKey string, rul
 	return BuildPayload(eventKey, nodeName, url, rule.Severity, result, expectedDown, expectedUp, limits, extra), nil
 }
 
-func (s *Store) enqueueNotification(ctx context.Context, tx pgx.Tx, eventID string, selected []string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO alert_notification_outbox(event_id,channels) VALUES ($1,$2) ON CONFLICT(event_id) DO NOTHING`, eventID, selected)
-	return err
+func (s *Store) enqueueNotification(ctx context.Context, tx pgx.Tx, eventID string, selected []string) (bool, error) {
+	if s.ChannelReadiness == nil {
+		return false, nil
+	}
+	channels, err := s.ChannelReadiness.ConfiguredChannels(ctx, tx, selected)
+	if err != nil {
+		return false, err
+	}
+	if len(channels) == 0 {
+		return false, nil
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO alert_notification_outbox(event_id,channels) VALUES ($1,$2) ON CONFLICT(event_id) DO NOTHING`, eventID, channels)
+	return err == nil, err
 }
 
 func (s *Store) consumeResultSignal(ctx context.Context, tx pgx.Tx, resultID string) error {

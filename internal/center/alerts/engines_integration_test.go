@@ -15,7 +15,7 @@ func TestMeasurementRulesKeepEngineStreaksIndependent(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	addNode(t, ctx, pool, testNodeID, "engines", now, 30)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	primary := addRule(t, ctx, store, "primary", alerts.RuleInput{Name: "Primary failures", Metric: "failed", Op: "=", Value: 1, ForTests: 2, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true})
 	libre := addRule(t, ctx, store, "libre", alerts.RuleInput{Engine: "librespeed", Name: "Libre failures", Metric: "failed", Op: "=", Value: 1, ForTests: 2, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true})
 	agent := &agentapi.Postgres{Pool: pool, Hook: store}
