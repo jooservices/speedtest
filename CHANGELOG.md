@@ -9,6 +9,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-140: indexed, locally stored E2E screenshots for all eleven page types and scenario failures, with secret masking, partial-run coverage metadata, per-run limits and an evidence gate.
 - JOOST-120: the owner manages viewers from Settings > Access, and a viewer sees the dashboard read-only with the signed-in role shown and no control that changes data.
 - JOOST-119: a viewer session is read-only: every write route and every read that reveals accounts, tokens, installs or the audit log returns 403, the one write left open is the account's own sign-in and password, and each refused write is recorded in the audit log as `role.rejected` with the viewer as actor.
 - JOOST-100: the whole browser UI is available in Vietnamese through the translation layer (1,195 dictionary entries in `ui/assets/js/i18n-vi.js`), with named placeholders and the owner's own data unchanged; English output is unchanged.

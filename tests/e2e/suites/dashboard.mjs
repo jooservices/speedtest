@@ -1,6 +1,3 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-
 const KPI_IP = '203.0.113.82';
 
 function refuseManualRun(route) {
@@ -155,13 +152,18 @@ export function dashboardSuite(T, ctx) {
         await T.eventually(async () => (await ipCard.locator('.delta').innerText()).trim() === 'New this period', 'the 6-hour comparison has loaded');
         assert.equal((await ipCard.locator('.stat-value').innerText()).replace(/\s/g, ''), '2changes');
         assert.equal((await ipCard.locator('.delta').innerText()).trim(), 'New this period', 'zero baseline is explained');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        cleanupKpiFixture(T);
-        await page.goto(T.url('#/'));
-        await T.heading('Dashboard').waitFor();
-        await T.choose(page.getByLabel('Engine', { exact: true }), '');
-        await T.settled();
-        await T.choose(page.locator('#topbar select').first(), '7d');
+        await T.evidence?.cleanup(async () => {
+          cleanupKpiFixture(T);
+          await page.goto(T.url('#/'));
+          await T.heading('Dashboard').waitFor();
+          await T.choose(page.getByLabel('Engine', { exact: true }), '');
+          await T.settled();
+          await T.choose(page.locator('#topbar select').first(), '7d');
+        });
       }
     },
 
@@ -223,10 +225,15 @@ export function dashboardSuite(T, ctx) {
         assert.ok((await legend.getAttribute('class') || '').includes('off'), 'a clicked node is hidden from the chart');
         await card.locator('.legend button').first().click();
         assert.ok(!((await card.locator('.legend button').first().getAttribute('class')) || '').includes('off'), 'and shown again');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
-        await page.goto(T.url('#/'));
-        await T.heading('Dashboard').waitFor();
+        await T.evidence?.cleanup(async () => {
+          await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
+          await page.goto(T.url('#/'));
+          await T.heading('Dashboard').waitFor();
+        });
       }
     },
 
@@ -254,10 +261,15 @@ export function dashboardSuite(T, ctx) {
         await acknowledge.waitFor();
         await acknowledge.click();
         await T.toast('Alert acknowledged').waitFor();
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
-        await page.goto(T.url('#/'));
-        await T.heading('Dashboard').waitFor();
+        await T.evidence?.cleanup(async () => {
+          await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
+          await page.goto(T.url('#/'));
+          await T.heading('Dashboard').waitFor();
+        });
       }
     },
 
@@ -316,8 +328,9 @@ export function dashboardSuite(T, ctx) {
     async rateLimitedCount() {
       const saved = 'joost73_saved_result_times';
       const ids = ['73000000-0000-4000-8000-000000000001', '73000000-0000-4000-8000-000000000002', '73000000-0000-4000-8000-000000000003'];
-      const imageDir = new URL('../../../.tmp/e2e/shots/', import.meta.url).pathname;
-      mkdirSync(imageDir, { recursive: true });
+      const originalViewport = page.viewportSize();
+      const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+      let originalRange = '7d';
       T.db(`CREATE TABLE ${saved} AS SELECT id,ts FROM results WHERE ts >= now()-interval '6 hours';
         UPDATE results SET ts=now()-interval '7 hours' WHERE ts >= now()-interval '6 hours';
         INSERT INTO results(id,node_id,ts,status,threads,error,engine,failure_class,bytes_down,bytes_up,duration_seconds)
@@ -327,6 +340,7 @@ export function dashboardSuite(T, ctx) {
       try {
         assert.equal(T.db("SELECT count(*) FROM results WHERE ts >= now()-interval '6 hours'"), '3', 'the fixture range contains only the three rate-limited results');
         await T.open('#/', 'Dashboard');
+        originalRange = await page.locator('#topbar select').first().inputValue();
         await T.choose(page.locator('#topbar select').first(), '6h');
         await T.settled();
         await T.expectNoLoadError();
@@ -380,17 +394,16 @@ export function dashboardSuite(T, ctx) {
           await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
           for (const width of [390, 768, 1440]) {
             await page.setViewportSize({ width, height: 900 });
-            await page.waitForTimeout(220);
             assert.equal(await page.locator('#sidebar').evaluate(element => element.classList.contains('open')), false, `mobile navigation stays closed at ${width}px`);
             await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
             assert.ok(await hint.isVisible(), `rate-limit count hidden at ${width}px in ${theme} theme`);
             const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
             assert.ok(overflow <= 1, `rate-limit card overflows by ${overflow}px at ${width}px in ${theme} theme`);
-            await page.screenshot({ path: join(imageDir, `rate-limited-${theme}-${width}.png`) });
+            if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
           }
         }
         await page.setViewportSize({ width: 390, height: 900 });
-        await page.waitForTimeout(220);
+        await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
         await page.getByRole('button', { name: 'Open menu' }).focus();
         await page.keyboard.press('Enter');
         await page.locator('#sidebar.open').waitFor();
@@ -401,8 +414,9 @@ export function dashboardSuite(T, ctx) {
 
         const touchContext = await browser.newContext({ viewport: { width: 390, height: 900 }, hasTouch: true,
           storageState: await page.context().storageState() });
+        let touchPage;
         try {
-          const touchPage = await touchContext.newPage();
+          touchPage = await touchContext.newPage();
           await touchPage.goto(stack.origin);
           const touchHint = touchPage.locator('.stat-hint');
           await touchHint.waitFor();
@@ -412,16 +426,24 @@ export function dashboardSuite(T, ctx) {
           await touchPage.getByRole('link', { name: 'Dashboard' }).tap();
           await touchPage.waitForFunction(() => !document.querySelector('#sidebar').classList.contains('open'));
           assert.ok(await touchHint.isVisible(), 'touch navigation leaves the rate-limit explanation visible');
+        } catch (error) {
+          await T.evidence?.captureFailure(touchPage || page);
+          throw error;
         } finally {
-          await touchContext.close();
+          await T.evidence?.cleanup(async () => { await touchContext.close(); });
         }
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        T.db(`DELETE FROM results WHERE id IN (${ids.map(id => `'${id}'`).join(',')});
-          UPDATE results r SET ts=s.ts FROM ${saved} s WHERE r.id=s.id;
-          DROP TABLE IF EXISTS ${saved}`);
-        await page.locator('#topbar select').first().selectOption('7d').catch(() => {});
-        await page.setViewportSize({ width: 1440, height: 900 });
-        await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+        await T.evidence?.cleanup(async () => {
+          T.db(`DELETE FROM results WHERE id IN (${ids.map(id => `'${id}'`).join(',')});
+            UPDATE results r SET ts=s.ts FROM ${saved} s WHERE r.id=s.id;
+            DROP TABLE IF EXISTS ${saved}`);
+          await page.locator('#topbar select').first().selectOption(originalRange).catch(() => {});
+          await page.setViewportSize(originalViewport);
+          await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
+        });
       }
     },
   };
