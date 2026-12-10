@@ -200,9 +200,10 @@ func TestMonthlyReportBoundsCurrentDowntimeIntegration(t *testing.T) {
 
 func TestMonthlyReportMailerRecoversExpiredLeaseOutsideWindowIntegration(t *testing.T) {
 	pool, ctx := openPool(t)
-	mustExec(t, ctx, pool, `INSERT INTO monthly_report_runs(month,lease_id,lease_until,attempt_count,next_attempt_at)
-		VALUES ('2026-11',gen_random_uuid(),now()-interval '1 minute',1,now()-interval '1 minute')`)
 	now := time.Date(2026, 12, 4, 2, 0, 0, 0, time.UTC)
+	expiredAt := now.Add(-time.Minute)
+	mustExec(t, ctx, pool, `INSERT INTO monthly_report_runs(month,lease_id,lease_until,attempt_count,next_attempt_at)
+		VALUES ('2026-11',gen_random_uuid(),$1,1,$2)`, expiredAt, expiredAt)
 	var sends atomic.Int32
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	mailer := &report.Mailer{Reports: &report.Store{DB: pool, Now: func() time.Time { return now }}, DB: pool, Now: func() time.Time { return now },
