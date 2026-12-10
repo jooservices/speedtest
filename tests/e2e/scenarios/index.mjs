@@ -67,6 +67,9 @@ export function scenarios({ T, S }) {
 
     { id: 'SC-SET-01', area: 'settings', title: 'preferences are saved and survive a reload', covers: 'decimals, units, time zone, 12-hour, range, theme', run: S.settings.preferences },
     { id: 'SC-I18N-01', area: 'settings', title: 'AC1/AC3 language selection persists across reload and restores after a failed save', covers: 'saved language, document language, Vietnamese bandwidth date and number, translated save failure', run: S.settings.languagePreference },
+    { id: 'SC-I18N-02', area: 'settings', title: 'AC1 Vietnamese is selected, survives a reload and leaves no English on any page', covers: 'saved language after reload, every page and settings tab without visible text, aria-label, title or placeholder left in English', run: S.i18n.noEnglishLeft },
+    { id: 'SC-I18N-03', area: 'settings', title: 'AC2 no axe WCAG 2.2 AA violation on any page in English or Vietnamese', covers: 'axe on every page and settings tab in both languages', run: S.i18n.axeInBothLanguages },
+    { id: 'SC-I18N-04', area: 'settings', title: 'AC1 owner data is shown and stored unchanged in Vietnamese', covers: 'node name and label with English words stay verbatim on every page that shows them and in the center', run: S.i18n.ownerDataUnchanged },
     { id: 'SC-SET-02', area: 'settings', title: 'speed test and location settings are kept; provider budgets are visible and keys stay write-only', covers: 'engine, location, provider enabled state and daily usage', run: S.settings.engineAndLocation },
     { id: 'SC-SET-03', area: 'settings', title: 'notification secrets are write-only and encrypted', covers: 'secrets', run: S.settings.notificationSecrets },
     { id: 'SC-SET-04', area: 'settings', title: 'a test notification reaches the configured channel', covers: 'webhook test, unset channel refused, shared Telegram uncertain outcome shown without claiming failure', run: S.settings.notificationTest },

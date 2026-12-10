@@ -3,9 +3,16 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { vi } from '../../lib/vi.mjs';
+import { vi, viEntries } from '../../lib/vi.mjs';
 
 export const OWNER = { email: 'jooservices@gmail.com', password: 'password' };
+
+// Every page of the dashboard, with the settings tabs: [hash, English title, settings tab].
+export const PAGES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'], ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'],
+  ...['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'].map(tab => ['#/settings', 'Settings', tab])];
+
+// Names and words that are owner data, proper nouns or units: they stay as they are in Vietnamese, so a check for left-over English skips them.
+export const ENGLISH_ALLOWED = ['Speedtest', 'Ookla', 'LibreSpeed', 'Telegram', 'Slack', 'Webhook', 'Mbps', 'Gbps', 'Kbps', 'ms', 'KB', 'MB', 'GB', 'TB', 'UTC'];
 
 export function coreSteps(ctx) {
   const { page, stack, query, problems } = ctx;
@@ -52,6 +59,83 @@ export function coreSteps(ctx) {
       await page.getByRole('button', { name: 'Sign in' }).click();
     },
     async signOut() { await page.getByRole('button', { name: 'Sign out' }).click(); await T.heading('Sign in').waitFor(); },
+
+    // ---- languages and pages ----
+    // Runs a check with the interface in Vietnamese: the language is chosen in Settings, stored and read back after a reload.
+    // The language is set back to English (in the database and on the page) even when the check fails.
+    async inVietnamese(check) {
+      try {
+        await T.open('#/settings', 'Settings');
+        await T.tab('General');
+        await T.chooseLanguage('vi');
+        await T.eventually(() => T.savedLanguage() === 'vi', 'Vietnamese language is stored');
+        await T.reloadSettings('vi');
+        assert.equal(await T.documentLanguage(), 'vi', 'the document language follows the saved setting');
+        await check();
+      } finally {
+        T.db(`UPDATE settings SET value = jsonb_set(value, '{language}', '"en"') WHERE key='display'`);
+        await page.reload();
+        await T.settled();
+      }
+    },
+    // Visits every page, and every settings tab, in the given language and calls visit(label) once the page is drawn.
+    async eachPage(language, visit) {
+      const word = text => language === 'vi' ? vi(text) : text;
+      for (const [hash, title, tab] of PAGES) {
+        await T.open(hash, word(title));
+        if (tab) await T.tab(word(tab));
+        await T.settled();
+        await visit(`${title}${tab ? ' / ' + tab : ''} (${language})`);
+      }
+    },
+    // The WCAG 2.2 A and AA violations axe finds on the page that is open.
+    async axeViolations() {
+      await page.addScriptTag({ url: new URL('/__e2e_axe.js', page.url()).href });
+      return page.evaluate(async () => {
+        const result = await window.axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } });
+        return result.violations.map(rule => ({ id: rule.id, help: rule.help, targets: rule.nodes.map(node => ({ target: node.target, summary: node.failureSummary })) }));
+      });
+    },
+    // The visible texts, aria-labels, titles and placeholders of the page that still read as English: each one is, or contains, an English text
+    // that has a different Vietnamese entry in the dictionary. A text is cut at the owner data (names the owner typed, fetched from the center)
+    // and at ENGLISH_ALLOWED before it is compared; single words must match the whole text, longer phrases may sit inside a longer text, and a phrase with {placeholders} needs two literal words to count.
+    async leftOverEnglish(ownerData = []) {
+      const phrases = viEntries().filter(([english, vietnamese]) => english.trim() && english !== vietnamese).map(([english]) => english);
+      return page.evaluate(({ phrases, allowed }) => {
+        const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const exact = new Set(), inside = [];
+        for (const phrase of phrases) {
+          const text = phrase.trim().replace(/\s+/g, ' ');
+          if (/\{[A-Za-z]/.test(text)) {
+            if ((text.replace(/\{[^}]*\}/g, ' ').match(/[A-Za-z]{2,}/g) || []).length >= 2) exact.add(new RegExp('^' + escape(text).replace(/\\\{[A-Za-z][A-Za-z0-9_]*\\\}/g, '.+?') + '$'));
+          } else if (text.includes(' ') && /[A-Za-z]{3}/.test(text)) {
+            inside.push(text); exact.add(text);
+          } else exact.add(text);
+        }
+        const cut = text => allowed.reduce((rest, item) => rest.split(item).join(' '), text).replace(/\s+/g, ' ').trim();
+        const english = raw => {
+          const text = cut(raw);
+          if (!text) return false;
+          for (const item of exact) if (typeof item === 'string' ? item === text : item.test(text)) return true;
+          return inside.some(item => text.includes(item));
+        };
+        const shown = element => element.checkVisibility({ visibilityProperty: true }) && !element.closest('.leaflet-container, script, style, noscript');
+        const found = [];
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const element = node.parentElement;
+          if (element && node.textContent.trim() && shown(element) && english(node.textContent)) found.push(`text "${node.textContent.trim()}"`);
+        }
+        for (const element of document.body.querySelectorAll('[aria-label], [title], [placeholder]')) {
+          if (!shown(element)) continue;
+          for (const name of ['aria-label', 'title', 'placeholder']) {
+            const value = element.getAttribute(name);
+            if (value && english(value)) found.push(`${name} "${value}"`);
+          }
+        }
+        return [...new Set(found)];
+      }, { phrases, allowed: [...ownerData, ...ENGLISH_ALLOWED].filter(Boolean).sort((a, b) => b.length - a.length) });
+    },
 
     // ---- waiting ----
     // Every request has finished and the page has redrawn twice: use before typing into a page that just reloaded data.
