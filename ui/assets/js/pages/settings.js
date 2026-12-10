@@ -133,7 +133,8 @@
       body.appendChild(catalog);
       ST.notificationEvents().then(function (events) {
         U.clear(catalog); catalog.removeAttribute('aria-busy');
-        events.forEach(function (ev) { catalog.appendChild(eventCard(ev)); });
+        // The center names its events in English; the card shows and labels each one with the title in the language of the page.
+        events.forEach(function (ev) { catalog.appendChild(eventCard(Object.assign({}, ev, { title: tr(ev.title) }))); });
       }, function (error) {
         U.clear(catalog); catalog.removeAttribute('aria-busy');
         catalog.appendChild(U.callout(error.message || tr('Could not load notification events.'), 'crit', 'alert'));
