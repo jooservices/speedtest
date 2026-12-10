@@ -396,6 +396,7 @@ export function dashboardSuite(T, ctx) {
             await page.setViewportSize({ width, height: 900 });
             assert.equal(await page.locator('#sidebar').evaluate(element => element.classList.contains('open')), false, `mobile navigation stays closed at ${width}px`);
             await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+            await hint.waitFor({ state: 'visible' });
             assert.ok(await hint.isVisible(), `rate-limit count hidden at ${width}px in ${theme} theme`);
             const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
             assert.ok(overflow <= 1, `rate-limit card overflows by ${overflow}px at ${width}px in ${theme} theme`);
