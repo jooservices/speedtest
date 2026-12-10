@@ -112,7 +112,7 @@ func TestAlertDatabaseFailuresArePropagatedIntegration(t *testing.T) {
 	p, ctx := integrationDB(t)
 	now := time.Now().UTC()
 	addNode(t, ctx, p, testNodeID, "fault-node", now.Add(-24*time.Hour), 30)
-	s := &alerts.Store{DB: p, AppKey: []byte(appKey)}
+	s := integrationAlertStore(t, p)
 	input := alerts.RuleInput{Name: "failure", Metric: "failed", Op: "=", Value: 1, ForTests: 1, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true}
 	id := addRule(t, ctx, s, "fault-baseline", input)
 	_, etag, err := s.GetRule(ctx, id)
@@ -192,7 +192,7 @@ func TestAlertDatabaseFailuresArePropagatedIntegration(t *testing.T) {
 					t.Fatal(err)
 				}
 				f := &faultDB{Tx: tx, at: at}
-				store := &alerts.Store{DB: f, AppKey: []byte(appKey)}
+				store := &alerts.Store{DB: f, AppKey: []byte(appKey), ChannelReadiness: allIntegrationChannelsReady{}}
 				err = op(store)
 				_ = tx.Rollback(ctx)
 				if f.calls < at {

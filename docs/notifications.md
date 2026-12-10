@@ -156,10 +156,12 @@ responses.
 When `APP_KEY` enables Settings, the center starts the notification worker. It
 drains up to 100 outbox/delivery pairs, then waits one second. Workers may run
 concurrently; row locks with `SKIP LOCKED` prevent simultaneous claims. Alert
-rules snapshot their selected channels into `alert_notification_outbox`.
-Catalog events create an `alert_events` history row and use the same durable
-outbox. Disabled or cooldown-suppressed events remain in history without an
-outbox delivery. One logical delivery is created per event and channel.
+rules snapshot only currently configured selected channels into
+`alert_notification_outbox`. If none are configured, the alert event remains in
+history without an outbox or delivery row. Catalog events create an
+`alert_events` history row and use the same durable outbox. Disabled or
+cooldown-suppressed events remain in history without an outbox delivery. One
+logical delivery is created per event and channel.
 
 For direct transports, each retry reads current channel enablement and credentials,
 so an operator can repair Settings before retry. Pending deliveries retry after

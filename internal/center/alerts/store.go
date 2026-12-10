@@ -25,15 +25,21 @@ type DB interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
+// ChannelReadiness filters alert channels to those currently configured for delivery.
+type ChannelReadiness interface {
+	ConfiguredChannels(context.Context, pgx.Tx, []string) ([]string, error)
+}
+
 // Store owns alert rule/event reads and writes and the incremental evaluator.
 type Store struct {
 	// ObserveRun reports pass success without changing worker behavior.
-	ObserveRun func(bool)
-	DB         DB
-	AppKey     []byte
-	Now        func() time.Time
-	Random     io.Reader
-	Logger     *slog.Logger
+	ObserveRun       func(bool)
+	DB               DB
+	AppKey           []byte
+	ChannelReadiness ChannelReadiness
+	Now              func() time.Time
+	Random           io.Reader
+	Logger           *slog.Logger
 }
 
 func (s *Store) now() time.Time {
