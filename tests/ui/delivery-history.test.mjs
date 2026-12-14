@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { chromium } from 'playwright';
+import { startServer } from '../ui-fixtures/server.mjs';
 import { runtime } from './runtime.mjs';
 
 function deliveryView() {
@@ -56,4 +58,137 @@ test('AC3 shared Telegram service states never claim accepted is sent', () => {
   const uncertain = rowView({ channel: 'telegram', status: 'uncertain', error: 'shared notification delivery outcome uncertain' });
   assert.equal(uncertain.statusLabel, 'Outcome uncertain');
   assert.equal(uncertain.detail, 'shared notification delivery outcome uncertain');
+});
+
+// Browser tests: the delivery list is answered by a router whose responses can be held and released in any order.
+const deliveryRows = Array.from({ length: 12 }, (_, index) => {
+  const number = index + 1;
+  const status = ['pending', 'sent', 'failed'][index % 3];
+  return { id: `delivery-${number}`, channel: ['email', 'telegram', 'slack', 'webhook'][number % 4], status, attempts: number,
+    createdAt: `2026-11-18T00:${String(number).padStart(2, '0')}:00Z`, error: status === 'failed' ? `failure-${number}` : null };
+});
+
+async function deliveryPage(t, rows) {
+  const server = await startServer();
+  server.data.settings.notify.webhook = { on: true, to: 'http://127.0.0.1/fake-webhook', configured: true };
+  t.after(server.close);
+  const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
+    : await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ?
+      { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const holds = [];
+  await page.route('**/api/notifications/deliveries?**', async route => {
+    const url = new URL(route.request().url());
+    const query = { page: Number(url.searchParams.get('page')), status: url.searchParams.get('status') || '', channel: url.searchParams.get('channel') || '' };
+    const hold = holds.find(item => !item.used && Object.keys(item.match).every(key => item.match[key] === query[key]));
+    if (hold) { hold.used = true; hold.begin(); await hold.released; }
+    const matching = rows().filter(row => (!query.status || row.status === query.status) && (!query.channel || row.channel === query.channel)).reverse();
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, code: 200, message: 'OK',
+      data: matching.slice((query.page - 1) * 10, query.page * 10),
+      meta: { pagination: { current_page: query.page, per_page: 10, total: matching.length, last_page: Math.max(1, Math.ceil(matching.length / 10)) } }, errors: null }) });
+  });
+  const router = {
+    // Holds the first request that matches; started resolves when it reaches the router, release answers it.
+    hold(match) {
+      const item = { match, used: false };
+      item.released = new Promise(resolve => { item.release = resolve; });
+      item.started = new Promise(resolve => { item.begin = resolve; });
+      holds.push(item);
+      return item;
+    }
+  };
+  await page.goto(`${server.origin}/#/settings`);
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  // A list call counts as settled once the page has run every handler of its response (a macrotask after the promise resolves).
+  await page.evaluate(() => {
+    window.settledLists = 0;
+    const list = ST.api.deliveries.list;
+    ST.api.deliveries.list = function (query) {
+      return list.call(this, query).finally(() => setTimeout(() => { window.settledLists++; }, 0));
+    };
+  });
+  const settle = async action => {
+    const before = await page.evaluate(() => window.settledLists);
+    await action();
+    await page.waitForFunction(count => window.settledLists > count, before);
+  };
+  const status = () => page.getByRole('status').filter({ hasText: /^Page \d+ of / });
+  const results = page.getByTestId('delivery-history-results');
+  await page.getByRole('tab', { name: 'Delivery history' }).click();
+  await results.getByRole('row').nth(1).waitFor();
+  return { page, router, settle, status, results };
+}
+
+test('JOOST-128 AC1 an older slow delivery history response cannot replace a newer filter or page', async t => {
+  const { page, router, settle, status, results } = await deliveryPage(t, () => deliveryRows);
+  const statusSelect = page.getByLabel('Status', { exact: true });
+
+  const slowFilter = router.hold({ status: 'failed', page: 1 });
+  await statusSelect.selectOption('failed');
+  await slowFilter.started;
+  await statusSelect.selectOption('sent');
+  await results.getByRole('row').nth(1).getByText('Sent', { exact: true }).waitFor();
+  await settle(async () => slowFilter.release());
+  assert.equal(await statusSelect.inputValue(), 'sent', 'the latest status stays selected');
+  assert.ok((await results.getByRole('row').allInnerTexts()).slice(1).every(row => row.includes('Sent')), 'rows still match the latest filter');
+
+  await statusSelect.selectOption('');
+  await status().waitFor();
+  const slowPage = router.hold({ page: 2, status: '', channel: '' });
+  await page.getByRole('button', { name: 'Next delivery history page' }).click();
+  await slowPage.started;
+  await page.getByRole('button', { name: 'Previous delivery history page' }).click();
+  await results.getByText('failure-12', { exact: true }).waitFor();
+  await settle(async () => slowPage.release());
+  assert.match(await status().innerText(), /^Page 1 of 2/);
+  assert.equal(await results.getByText('failure-12', { exact: true }).count(), 1, 'the newer first page keeps its rows');
+});
+
+test('JOOST-128 AC2 a test send completing while the history is open refreshes it and keeps the selection', async t => {
+  let tests = 0;
+  const { page, status, results } = await deliveryPage(t, () => deliveryRows.concat(Array.from({ length: tests }, (_, index) => ({
+    id: `test-${index}`, channel: 'webhook', status: 'sent', attempts: 90 + index, createdAt: `2026-11-19T00:0${index}:00Z`, error: null }))));
+  const statusSelect = page.getByLabel('Status', { exact: true });
+  const channelSelect = page.getByLabel('Channel', { exact: true });
+  // The test message is only accepted once the owner has moved on to the history, so its outcome arrives while the history is open.
+  const heldSends = [];
+  await page.route('**/api/notifications/test/webhook', async route => {
+    const send = heldSends.shift();
+    send.posted();
+    await send.released;
+    tests++;
+    await route.continue();
+  });
+  const startHeldSend = async () => {
+    const send = {};
+    send.postedPromise = new Promise(resolve => { send.posted = resolve; });
+    send.released = new Promise(resolve => { send.release = resolve; });
+    heldSends.push(send);
+    await page.getByRole('tab', { name: 'Notifications' }).click();
+    await page.locator('.setting').filter({ hasText: 'Webhook' }).getByRole('button', { name: 'Send a test' }).click();
+    await send.postedPromise;
+    await page.getByRole('tab', { name: 'Delivery history' }).click();
+    return send;
+  };
+
+  const first = await startHeldSend();
+  await statusSelect.selectOption('sent');
+  await channelSelect.selectOption('webhook');
+  await status().waitFor();
+  assert.equal(await results.getByText('90', { exact: true }).count(), 0, 'the test delivery does not exist before the send is accepted');
+  first.release();
+  await results.getByText('90', { exact: true }).waitFor();
+  assert.equal(await statusSelect.inputValue(), 'sent', 'the selected status survives the refresh');
+  assert.equal(await channelSelect.inputValue(), 'webhook', 'the selected channel survives the refresh');
+
+  const second = await startHeldSend();
+  await statusSelect.selectOption('');
+  await channelSelect.selectOption('');
+  await page.getByRole('button', { name: 'Next delivery history page' }).click();
+  await page.getByRole('status').filter({ hasText: /^Page 2 of 2 · 13 deliveries/ }).waitFor();
+  second.release();
+  await page.getByRole('status').filter({ hasText: /^Page 2 of 2 · 14 deliveries/ }).waitFor();
+  assert.equal(await statusSelect.inputValue(), '', 'all statuses stay selected');
+  assert.equal(await channelSelect.inputValue(), '', 'all channels stay selected');
 });

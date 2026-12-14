@@ -29,6 +29,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - Fixed failure classes on test results; Ookla rate limits use capped exponential backoff, and rate-limited tests are counted separately from success rates and ignored by failure alerts.
 
 ### Fixed
+- JOOST-128: the Delivery history in Settings ignores a slower, older response once a newer filter or page was chosen, keeps the chosen filters and page when the page redraws, and reloads after a test message finishes so its outcome shows under the current filters; filters and pagination stay usable while a page loads.
 - Alert-rule notifications (JOOST-187): unconfigured selected channels are removed before outbox enqueue; when none remain, no delivery row is created.
 - JOOST-188: monthly report lease, geolocation backfill and E2E bandwidth fixtures share deterministic clock references across calendar boundaries.
 - Viewer accounts (JOOST-120): `createdAt` is UTC and ends with `Z`, matching the API timestamp format.
