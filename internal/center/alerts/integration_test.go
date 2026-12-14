@@ -15,6 +15,7 @@ import (
 
 	"github.com/jooservices/speedtest/internal/shared/testenv"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 	"github.com/jooservices/speedtest/internal/center/agentapi"
@@ -24,6 +25,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/geo"
 	"github.com/jooservices/speedtest/internal/center/ipwatch"
 	"github.com/jooservices/speedtest/internal/center/notify"
+	"github.com/jooservices/speedtest/internal/center/settings"
 	"github.com/jooservices/speedtest/internal/shared/config"
 )
 
@@ -97,6 +99,62 @@ func addRule(t *testing.T, ctx context.Context, store *alerts.Store, key string,
 	return created.ID
 }
 
+type integrationNotificationPreferences struct {
+	view    settings.Settings
+	secrets map[string]string
+}
+
+func (p integrationNotificationPreferences) NotificationConfig(_ context.Context, _ pgx.Tx, channel string) (settings.Settings, string, error) {
+	return p.view, p.secrets[channel], nil
+}
+
+type integrationNotificationSender func(context.Context, string, string, string, string) error
+
+func (s integrationNotificationSender) Send(ctx context.Context, channel, to, secret, message string) error {
+	return s(ctx, channel, to, secret, message)
+}
+
+func integrationAlertStores(t *testing.T, pool *pgxpool.Pool, configured []string, sender notify.Sender) (*alerts.Store, *notify.Store) {
+	t.Helper()
+	view := settings.Settings{CenterURL: "https://speedtest.example.test", NotifyQuietCritical: true}
+	secrets := make(map[string]string, len(configured))
+	for _, channel := range configured {
+		switch channel {
+		case "email":
+			view.Notify.Email = settings.ChannelConfig{On: true, To: "owner@example.test"}
+		case "telegram":
+			view.Notify.Telegram = settings.ChannelConfig{On: true, To: "10001"}
+			secrets[channel] = "test-bot-token"
+		case "slack":
+			view.Notify.Slack = settings.ChannelConfig{On: true}
+			secrets[channel] = "https://example.test/slack"
+		case "webhook":
+			view.Notify.Webhook = settings.ChannelConfig{On: true}
+			secrets[channel] = "https://example.test/webhook"
+		default:
+			t.Fatalf("unknown integration notification channel %q", channel)
+		}
+	}
+	notifications := &notify.Store{
+		DB: pool, Settings: integrationNotificationPreferences{view: view, secrets: secrets}, Sender: sender,
+	}
+	alertsStore := &alerts.Store{
+		DB: pool, AppKey: []byte(appKey), ChannelReadiness: notifications,
+	}
+	return alertsStore, notifications
+}
+
+func integrationAlertStore(t *testing.T, pool *pgxpool.Pool) *alerts.Store {
+	store, _ := integrationAlertStores(t, pool, []string{"email", "telegram", "slack", "webhook"}, nil)
+	return store
+}
+
+type allIntegrationChannelsReady struct{}
+
+func (allIntegrationChannelsReady) ConfiguredChannels(_ context.Context, _ pgx.Tx, channels []string) ([]string, error) {
+	return channels, nil
+}
+
 func scalar(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) int {
 	t.Helper()
 	var count int
@@ -123,7 +181,7 @@ func assertAlertActive(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ru
 func TestRateLimitedResultsPreserveMeasurementAlertStateIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	addNode(t, ctx, pool, testNodeID, "alert-rate-limit", time.Now().UTC().Add(-time.Hour), 30)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	failRule := addRule(t, ctx, store, "rate-fail", alerts.RuleInput{Name: "Failures", Metric: "failed", Op: ">=", Value: 1, ForTests: 2, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true})
 	pingRule := addRule(t, ctx, store, "rate-ping", alerts.RuleInput{Name: "High ping", Metric: "ping", Op: ">", Value: 50, ForTests: 2, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true})
 	agent := &agentapi.Postgres{Pool: pool, Hook: store}
@@ -178,7 +236,7 @@ func TestRateLimitedResultsPreserveMeasurementAlertStateIntegration(t *testing.T
 func TestFailedMeasurementsDoNotRecoverQualityAlertsIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	addNode(t, ctx, pool, testNodeID, "quality-failure-edge", time.Now().UTC().Add(-time.Hour), 30)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	agent := &agentapi.Postgres{Pool: pool, Hook: store}
 	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	for index := 0; index < 2; index++ {
@@ -218,7 +276,7 @@ func TestFailedMeasurementsDoNotRecoverQualityAlertsIntegration(t *testing.T) {
 func TestBandwidthBudgetEventUsesMonthlyResultBytesIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	addNode(t, ctx, pool, testNodeID, "bandwidth-budget", time.Now().UTC().Add(-time.Hour), 30)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	if _, err := (&notify.EventStore{DB: pool}).UpdateEvent(ctx, "bandwidth.budget_80", notify.EventPatch{
 		Thresholds: map[string]float64{"monthly_gb": 100},
 	}); err != nil {
@@ -251,7 +309,7 @@ func TestTestSuccessCooldownSuppressesDeliveryButKeepsHistoryIntegration(t *test
 	if _, err := (&notify.EventStore{DB: pool}).UpdateEvent(ctx, "test.success", notify.EventPatch{CooldownSeconds: &cooldown}); err != nil {
 		t.Fatal("configure success cooldown:", err)
 	}
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	agent := &agentapi.Postgres{Pool: pool, Hook: store}
 	base := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
 	for index := 0; index < 2; index++ {
@@ -285,7 +343,7 @@ func TestEventThresholdScopesEditsAndEnginePayloadIntegration(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE nodes SET installed_engines=ARRAY['ookla','librespeed'] WHERE id=$1`, testNodeID); err != nil {
 		t.Fatal(err)
 	}
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	settings := &notify.EventStore{DB: pool}
 	_, err := settings.UpdateEvent(ctx, "quality.download_low", notify.EventPatch{Thresholds: map[string]float64{"down_pct": 70.5, "for_tests": 3}})
 	if err != nil {
@@ -385,7 +443,8 @@ func testResult(id string, ts time.Time, status string, ip *string, down float64
 func TestIncrementalStreakRestartResolutionAndRuleLifecycleIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	addNode(t, ctx, pool, testNodeID, "alert-edge", time.Now().UTC().Add(-time.Hour), 30)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey), Now: func() time.Time { return time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC) }}
+	store := integrationAlertStore(t, pool)
+	store.Now = func() time.Time { return time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC) }
 	in := alerts.RuleInput{Name: "Two failures", Metric: "failed", Op: ">=", Value: 1, ForTests: 2,
 		AllNodes: true, Severity: "crit", Channels: []string{"email", "webhook"}, Enabled: true}
 	id := addRule(t, ctx, store, "rule-create-1", in)
@@ -433,7 +492,8 @@ func TestIncrementalStreakRestartResolutionAndRuleLifecycleIntegration(t *testin
 	}
 	// A new store instance represents a center restart; the persisted active event
 	// and streak must continue without reopening or duplicating the notification.
-	restarted := &alerts.Store{DB: pool, AppKey: []byte(appKey), Now: store.Now}
+	restarted := integrationAlertStore(t, pool)
+	restarted.Now = store.Now
 	agent.Hook = restarted
 	if duplicate, err := agent.SaveResult(ctx, testNodeID, third); err != nil || duplicate {
 		t.Fatalf("post-restart result = duplicate %t, %v", duplicate, err)
@@ -546,7 +606,7 @@ func TestObservedNetworkAndMedianEventsIntegration(t *testing.T) {
 		('quality.drop_vs_median',true,'warn',ARRAY['email'],'{"drop_pct":30}')`); err != nil {
 		t.Fatal(err)
 	}
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	start := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
 	ip := "203.0.113.30"
 	for i := 0; i < 3; i++ {
@@ -583,7 +643,7 @@ func (fixedGeo) Lookup(context.Context, string) (geo.Location, error) {
 func TestIPSignalDeduplicationAndRestartDrainIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	addNode(t, ctx, pool, testNodeID, "ip-edge", time.Now().UTC().Add(-time.Hour), 30)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	ruleID := addRule(t, ctx, store, "ip-rule", alerts.RuleInput{Name: "IP changed", Metric: "ip_changed", Op: "=", Value: 1,
 		ForTests: 1, AllNodes: true, Severity: "info", Channels: []string{"email"}, Enabled: true})
 	watcher := &ipwatch.Watcher{Offline: fixedGeo{}}
@@ -612,7 +672,7 @@ func TestIPSignalDeduplicationAndRestartDrainIntegration(t *testing.T) {
 	if scalar(t, ctx, pool, `SELECT count(*) FROM ip_change_signals WHERE consumed_at IS NULL`) != 1 {
 		t.Fatal("test did not leave one durable signal for restart recovery")
 	}
-	restarted := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	restarted := integrationAlertStore(t, pool)
 	if drained, err := restarted.DrainSignals(ctx); err != nil || drained != 1 {
 		t.Fatalf("restart signal drain = %d, %v", drained, err)
 	}
@@ -647,7 +707,8 @@ func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 		t.Fatal("seed event-time result:", err)
 	}
 	now := old.Add(16 * time.Minute)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey), Now: func() time.Time { return now }}
+	store := integrationAlertStore(t, pool)
+	store.Now = func() time.Time { return now }
 	ruleID := addRule(t, ctx, store, "offline-rule", alerts.RuleInput{Name: "Node offline", Metric: "offline", Op: "=", Value: 1,
 		ForTests: 1, AllNodes: true, Severity: "crit", Channels: []string{"email"}, Enabled: true})
 	if err := store.EvaluateOffline(ctx); err != nil {
@@ -704,7 +765,8 @@ func TestOfflineCooldownRepeatsAndRebreachesRemainTrackedIntegration(t *testing.
 		t.Fatal(err)
 	}
 	now := base.Add(16 * time.Minute)
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey), Now: func() time.Time { return now }}
+	store := integrationAlertStore(t, pool)
+	store.Now = func() time.Time { return now }
 	agentOfflineCheck(t, store, ctx)
 	now = now.Add(61 * time.Second)
 	agentOfflineCheck(t, store, ctx)
@@ -879,7 +941,7 @@ func TestThirtyDayReplayMatchesApprovedUIPreviewIntegration(t *testing.T) {
 			t.Fatal("set preview schedule state")
 		}
 	}
-	store := &alerts.Store{DB: pool, AppKey: []byte(appKey)}
+	store := integrationAlertStore(t, pool)
 	ruleIDs := make(map[string]string, len(fixture.Rules))
 	for i, rule := range fixture.Rules {
 		input := alerts.RuleInput{Name: rule.Name, Metric: rule.Metric, Op: rule.Op, Value: rule.Value, ForTests: rule.ForTests,

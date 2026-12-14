@@ -116,18 +116,19 @@ func TestUpdateDBIPFailuresKeepTheOldFiles(t *testing.T) {
 	for _, mode := range []string{"status", "bad-gzip", "bad-mmdb", "empty", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			r, logs := reader(t, true)
-			old := time.Now().Add(-60 * 24 * time.Hour)
+			now := time.Now().UTC()
+			old := now.Add(-60 * 24 * time.Hour)
 			for _, p := range []string{r.cfg.CityPath, r.cfg.ASNPath} {
 				if err := os.Chtimes(p, old, old); err != nil {
 					t.Fatal(err)
 				}
 			}
-			months := []string{"2026-11", "2026-10"}
+			months := []string{now.Format("2006-01"), now.AddDate(0, -1, 0).Format("2006-01")}
 			if mode == "missing" {
 				months = nil
 			}
 			server, _ := dbipServer(t, months, mode)
-			err := r.UpdateDBIP(context.Background(), DBIPConfig{Enabled: true, URL: server.URL, Now: fixedClock("2026-11-10")})
+			err := r.UpdateDBIP(context.Background(), DBIPConfig{Enabled: true, URL: server.URL, Now: func() time.Time { return now }})
 			if err == nil {
 				t.Fatal("expected an error")
 			}
