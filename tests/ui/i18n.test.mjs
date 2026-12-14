@@ -746,6 +746,9 @@ test('AC1 the translation calls whose key is not one plain literal are exactly t
     ['pages/settings.js', 'c.to), name: channelLabel }) }));'],
     ['pages/settings.js', "c.secretHint)), 'aria-label': tr('{field"],
     ['pages/settings.js', 'c.secret), name: channelLabel }) }));'],
+    // ev.title is the title of a notification event the center offers; every one of the 35 Title values in
+    // internal/center/catalog/events.go has an entry in i18n-vi.js, so the key always exists.
+    ['pages/settings.js', 'ev.title) }))); });'],
     // The capitalised channel name: telegram, email, slack and webhook become the literal channel names.
     ['pages/settings.js', 'name.charAt(0).toUpperCase() + name.slic'],
     // The next five are c.name from the same literal channel table.
