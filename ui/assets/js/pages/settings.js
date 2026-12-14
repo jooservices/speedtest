@@ -169,7 +169,7 @@
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
           U.toast(delivery.status === 'sent' ? tr('Test message delivered') : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
-        }, fail).finally(function () { if (request === loadSequence) testButton.disabled = false; });
+        }, fail).finally(function () { ST.deliveryHistory.refresh(); if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
         if (!nodeInput) return;
@@ -337,7 +337,7 @@
       return notify;
     }
     function sendTest(c) {
-      flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
+      return flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
         if (delivery.status === 'sent') U.toast(tr('Test message sent to {name}', { name: tr(c.name) }));
         else if (delivery.status === 'submitted') U.toast(tr('Test submitted to service. Check Delivery history for the final result.'), 'warn');
         else if (delivery.status === 'uncertain') U.toast(tr('Test outcome uncertain. Check Delivery history before retrying.'), 'warn');
@@ -345,7 +345,7 @@
         else U.toast(delivery.error ? tr('The test to {name} did not go through: {error}', { name: tr(c.name), error: delivery.error }) : tr('The test to {name} did not go through.', { name: tr(c.name) }), 'error');
       }, function (error) {
         U.toast(error.status === 422 ? tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: tr(c.name) }) : error.message, 'error');
-      });
+      }).finally(function () { ST.deliveryHistory.refresh(); });
     }
     function realData() {
       body.appendChild(row(tr('Keep results for'), tr('Older results are removed automatically every night.'), U.select([{ value: 30, label: tr('30 days') }, { value: 90, label: tr('90 days') }, { value: 365, label: tr('1 year') }, { value: 1095, label: tr('3 years') }, { value: 0, label: tr('Forever') }], s.retentionDays, function (v) { set({ retentionDays: +v }); })));

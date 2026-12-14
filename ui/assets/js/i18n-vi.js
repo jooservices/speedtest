@@ -472,6 +472,7 @@
     'Loading comparison…': 'Đang tải so sánh…',
     'Loading data': 'Đang tải dữ liệu',
     'Loading delivery history…': 'Đang tải lịch sử gửi…',
+    'Loading page {page}…': 'Đang tải trang {page}…',
     'Loading events…': 'Đang tải sự kiện…',
     'Loading provider status…': 'Đang tải trạng thái nhà cung cấp…',
     'Loading report…': 'Đang tải báo cáo…',

@@ -186,3 +186,8 @@ func configuredChannels(ctx context.Context, store *Store, tx pgx.Tx, channels, 
 	}
 	return selected, nil
 }
+
+// ConfiguredChannels filters a requested channel list against current settings.
+func (s *Store) ConfiguredChannels(ctx context.Context, tx pgx.Tx, channels []string) ([]string, error) {
+	return configuredChannels(ctx, s, tx, channels, channels)
+}

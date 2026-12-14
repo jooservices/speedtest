@@ -639,11 +639,11 @@ export function settingsSuite(T, ctx) {
         await Promise.all([deliveryHistory.retry(), retryRequest]);
         await deliveryHistory.loadingState().waitFor();
         assert.match(await deliveryHistory.loadingState().innerText(), /Loading delivery history/);
-        assert.equal(await deliveryHistory.statusDisabled(), 'true', 'filters expose their loading state accessibly');
+        assert.equal(await deliveryHistory.results().getAttribute('aria-busy'), 'true', 'the results expose their loading state accessibly');
         assert.equal(await deliveryHistory.pageStatus().count(), 0, 'SC-SET-12 loading state does not present stale page counts');
         await loadingGate.release();
         await page.getByText('safe failure detail 12', { exact: true }).waitFor();
-        assert.equal(await deliveryHistory.statusDisabled(), 'false', 'filters become available after loading');
+        assert.equal(await deliveryHistory.results().getAttribute('aria-busy'), 'false', 'the results are no longer busy after loading');
         await deliveryHistory.waitForPage(1);
         assert.equal(await deliveryHistory.rows().count(), 11, 'page one shows ten deliveries plus its header');
         assert.match(await deliveryHistory.rows().nth(1).innerText(), /safe failure detail 12/, 'newest delivery appears first');
