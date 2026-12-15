@@ -28,11 +28,12 @@ func statisticsLatency(run func() error, now func() time.Time) (time.Duration, t
 }
 
 // The budget the product documents is the typical latency of a statistics query: a median under 300 ms on a
-// one-year dataset. The slowest of five runs is a different thing and needs its own limit, because with five
-// samples the slowest IS the ninety-fifth percentile, so holding it to the median's budget makes one
-// scheduling hiccup on a shared machine fail the whole gate. Measured on 2026-12-15 (JOOST-200): healthy runs
-// had medians of 190 to 240 ms with a slowest sample of 373 ms, so the slowest is allowed twice the median's
-// budget, which still catches a query that is genuinely slow throughout.
+// one-year dataset. The slowest of the five samples is a different measurement and needs its own limit. It
+// used to be called p95 and held to the median's budget, which made one scheduling hiccup on a shared
+// machine fail the whole gate; it is a maximum, not a percentile, and the product's own percentiles are
+// interpolated anyway (summarizeValues gives p95 48 for 10, 20, 30, 40, 50, not 50). Measured on 2026-12-15
+// (JOOST-200): healthy runs had medians of 190 to 240 ms with a slowest sample of 373 ms, so the slowest is
+// allowed twice the median's budget, which still catches a query that is slow in every run.
 const (
 	medianLatencyBudget  = 300 * time.Millisecond
 	slowestLatencyBudget = 600 * time.Millisecond
@@ -45,7 +46,7 @@ func latencyBudgetFailure(name string, median, slowest time.Duration) string {
 	case median >= medianLatencyBudget:
 		return fmt.Sprintf("%s median=%s must stay under %s: the typical query is too slow", name, median, medianLatencyBudget)
 	case slowest >= slowestLatencyBudget:
-		return fmt.Sprintf("%s slowest of 5 runs=%s must stay under %s while the median %s is within %s: every run is slow, not one of them",
+		return fmt.Sprintf("%s slowest of 5 runs=%s must stay under %s; the median %s is within %s",
 			name, slowest, slowestLatencyBudget, median, medianLatencyBudget)
 	default:
 		return ""
@@ -123,5 +124,11 @@ func TestLatencyBudgetFailureNamesWhichMeasurementMissed(t *testing.T) {
 	slowTail := latencyBudgetFailure("events", 200*ms, 700*ms)
 	if !strings.Contains(slowTail, "slowest of 5") || !strings.Contains(slowTail, "median 200ms") {
 		t.Fatalf("a slow tail must be reported as the slowest run and say the median was fine: %q", slowTail)
+	}
+	// One slow sample among healthy ones is exactly this branch, so the message must not claim the opposite.
+	for _, wrong := range []string{"every run is slow", "percentile", "p95"} {
+		if strings.Contains(slowTail, wrong) {
+			t.Fatalf("the slowest-run message must not say %q: %q", wrong, slowTail)
+		}
 	}
 }
