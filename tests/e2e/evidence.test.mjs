@@ -307,15 +307,19 @@ test('AC4 a page-state read that never answers times out instead of holding the 
 
 test('AC4 a run that exceeds its overhead only during finalization persists the corrected result', async () => {
   const root = await fixtureRoot();
-  // A clock that advances 60 ms on every read: the run is inside its 100 ms budget when the summary is
-  // serialized and over it by the time finalization is measured, which is the case this test exists for.
+  // A clock that advances 60 ms on every read. Initialization and the capture spend 120 ms, so the run is
+  // INSIDE its 150 ms budget when the summary is serialized, and the 60 ms that finalization itself costs
+  // takes it to 180 ms and over. Only the correction can make the record on disk agree with the result, so
+  // the test fails against an implementation that writes the summary and stops.
   let tick = 0;
-  const evidence = await createEvidence({ root, sourceCommit, partial: true, limits: { overheadMs: 100 }, now: () => (tick += 60) });
+  const evidence = await createEvidence({ root, sourceCommit, partial: true, limits: { overheadMs: 150 }, now: () => (tick += 60) });
   await evidence.capturePage(fakePage());
   const summary = await evidence.finish();
   assert.equal(summary.ok, false);
   assert.ok(summary.failures.includes('run-overhead-limit'));
   const terminal = (await rows(evidence.directory)).filter(row => row.scenario === 'run');
+  assert.equal(terminal.length, 2, 'the first summary was written while the run was still inside its budget');
+  assert.equal(terminal[0].ok, true, 'the first summary records the state as it was when it was serialized');
   assert.equal(terminal.at(-1).ok, false, 'the last terminal record on disk agrees with the returned result');
   assert.ok(terminal.at(-1).failures.includes('run-overhead-limit'));
 });
