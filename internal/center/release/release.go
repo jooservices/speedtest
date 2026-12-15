@@ -4,6 +4,7 @@ package release
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -17,7 +18,13 @@ import (
 
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$`)
 var hashPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-var filePattern = regexp.MustCompile(`^(speedtest-agent-linux-(amd64|arm64)|speedtest-(center|migrate)-linux-amd64|speedtest-agent\.service)$`)
+
+// The artifacts the center serves to a node, named once: the manifest may list more, and the deployment
+// deliberately ships only these (deploy/prod/prod.sh), so only these have to exist on disk.
+const servedArtifacts = `speedtest-agent-linux-(amd64|arm64)|speedtest-agent\.service`
+
+var servedPattern = regexp.MustCompile(`^(` + servedArtifacts + `)$`)
+var filePattern = regexp.MustCompile(`^(` + servedArtifacts + `|speedtest-(center|migrate)-linux-amd64)$`)
 
 type manifest struct {
 	Version string            `json:"version"`
@@ -61,16 +68,35 @@ func load(dir string) (*manifest, error) {
 	if json.Unmarshal(data, &m) != nil || !validVersion(m.Version) || m.Commit == "" || m.BuiltAt.IsZero() || len(m.Files) == 0 {
 		return nil, errors.New("invalid release metadata")
 	}
-	for name, hash := range m.Files {
+	if err = validateFiles(dir, m.Files); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// validateFiles checks every manifest entry. The center serves only the agent
+// binaries and unit, so only those must be regular files. Center and migrator
+// binaries stay in the release record and are not required on disk.
+func validateFiles(dir string, files map[string]string) error {
+	served := false
+	for name, hash := range files {
 		if !filePattern.MatchString(name) || !hashPattern.MatchString(hash) {
-			return nil, errors.New("invalid release artifact")
+			return errors.New("invalid release artifact")
+		}
+		if !servedPattern.MatchString(name) {
+			continue
 		}
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil || !info.Mode().IsRegular() {
-			return nil, errors.New("missing release artifact")
+			// The operator has to know which file to publish, so the warning this error becomes names it.
+			return fmt.Errorf("missing release artifact %s", name)
 		}
+		served = true
 	}
-	return &m, nil
+	if !served {
+		return errors.New("missing release artifact: the manifest lists none that the center serves")
+	}
+	return nil
 }
 
 // Advertisement returns the release for this node's platform, or nil when unavailable.
