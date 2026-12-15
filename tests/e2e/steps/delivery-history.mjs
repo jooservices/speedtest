@@ -37,7 +37,6 @@ export function deliveryHistorySteps(T) {
     pageStatus() { return page.getByRole('status').filter({ hasText: /^Page / }); },
     async waitForPage(number) { await page.getByRole('status').filter({ hasText: new RegExp(`^Page ${number} of `) }).waitFor(); },
     async status(value) { await page.getByLabel('Status', { exact: true }).selectOption(value); },
-    async statusDisabled() { return page.getByLabel('Status', { exact: true }).getAttribute('aria-disabled'); },
     async channel(value) { await page.getByLabel('Channel', { exact: true }).selectOption(value); },
     async previous() { await page.getByRole('button', { name: 'Previous delivery history page' }).click(); },
     async clearFilters() { await page.getByRole('button', { name: 'Clear filters' }).click(); },
