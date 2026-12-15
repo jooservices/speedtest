@@ -87,38 +87,49 @@ func TestStatisticsLatencyStopsOnQueryError(t *testing.T) {
 	}
 }
 
+// One function per acceptance criterion: the matrix reads the identifier from the name, and four criteria in
+// one function pushed its cyclomatic complexity to 14, over the project's limit of 10.
+
+func TestLatencyBudgetAC1MedianIsTheGate(t *testing.T) {
+	const ms = time.Millisecond
+	if latencyBudgetFailure("events", 300*ms, 300*ms) == "" {
+		t.Fatal("a median at the budget must fail")
+	}
+	if latencyBudgetFailure("events", 299*ms, 599*ms) != "" {
+		t.Fatal("a median inside the budget must pass")
+	}
+}
+
+func TestLatencyBudgetAC2OneSlowSampleDoesNotFailTheStage(t *testing.T) {
+	const ms = time.Millisecond
+	// The real run of 2026-12-15: samples 230, 189, 237, 242 and 373 ms.
+	if failure := latencyBudgetFailure("events (600 linked alerts)", 237*ms, 373*ms); failure != "" {
+		t.Fatalf("one slow run is not a regression: %q", failure)
+	}
+}
+
+func TestLatencyBudgetAC3SlowInEveryRunStillFails(t *testing.T) {
+	const ms = time.Millisecond
+	failure := latencyBudgetFailure("events (600 linked alerts)", 450*ms, 500*ms)
+	if failure == "" || !strings.Contains(failure, "events (600 linked alerts)") {
+		t.Fatalf("a slow query must fail and name itself: %q", failure)
+	}
+}
+
+func TestLatencyBudgetAC4MessageNamesTheMeasurementAndItsLimit(t *testing.T) {
+	const ms = time.Millisecond
+	slowMedian := latencyBudgetFailure("events", 400*ms, 410*ms)
+	if !strings.Contains(slowMedian, "median") || !strings.Contains(slowMedian, "300ms") {
+		t.Fatalf("a slow median must name the median and its limit: %q", slowMedian)
+	}
+	slowTail := latencyBudgetFailure("events", 200*ms, 700*ms)
+	if !strings.Contains(slowTail, "slowest of 5") || !strings.Contains(slowTail, "600ms") {
+		t.Fatalf("a slow tail must name the slowest run and its limit: %q", slowTail)
+	}
+}
+
 func TestLatencyBudgetFailure(t *testing.T) {
 	const ms = time.Millisecond
-	t.Run("AC1 the median is the gate at 300 ms", func(t *testing.T) {
-		if latencyBudgetFailure("events", 300*ms, 300*ms) == "" {
-			t.Fatal("a median at the budget must fail")
-		}
-		if latencyBudgetFailure("events", 299*ms, 599*ms) != "" {
-			t.Fatal("a median inside the budget must pass")
-		}
-	})
-	t.Run("AC2 one slow sample among healthy ones does not fail the stage", func(t *testing.T) {
-		// The real run of 2026-12-15: samples 230, 189, 237, 242 and 373 ms.
-		if failure := latencyBudgetFailure("events (600 linked alerts)", 237*ms, 373*ms); failure != "" {
-			t.Fatalf("one slow run is not a regression: %q", failure)
-		}
-	})
-	t.Run("AC3 a query that is slow in every run still fails and names itself", func(t *testing.T) {
-		failure := latencyBudgetFailure("events (600 linked alerts)", 450*ms, 500*ms)
-		if failure == "" || !strings.Contains(failure, "events (600 linked alerts)") {
-			t.Fatalf("a slow query must fail and name itself: %q", failure)
-		}
-	})
-	t.Run("AC4 the message says which measurement missed and against which limit", func(t *testing.T) {
-		slowMedian := latencyBudgetFailure("events", 400*ms, 410*ms)
-		if !strings.Contains(slowMedian, "median") || !strings.Contains(slowMedian, "300ms") {
-			t.Fatalf("a slow median must name the median and its limit: %q", slowMedian)
-		}
-		slowTail := latencyBudgetFailure("events", 200*ms, 700*ms)
-		if !strings.Contains(slowTail, "slowest of 5") || !strings.Contains(slowTail, "600ms") {
-			t.Fatalf("a slow tail must name the slowest run and its limit: %q", slowTail)
-		}
-	})
 	tests := []struct {
 		name            string
 		median, slowest time.Duration
