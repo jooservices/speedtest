@@ -61,16 +61,34 @@ func load(dir string) (*manifest, error) {
 	if json.Unmarshal(data, &m) != nil || !validVersion(m.Version) || m.Commit == "" || m.BuiltAt.IsZero() || len(m.Files) == 0 {
 		return nil, errors.New("invalid release metadata")
 	}
-	for name, hash := range m.Files {
-		if !filePattern.MatchString(name) || !hashPattern.MatchString(hash) {
-			return nil, errors.New("invalid release artifact")
-		}
-		info, err := os.Lstat(filepath.Join(dir, name))
-		if err != nil || !info.Mode().IsRegular() {
-			return nil, errors.New("missing release artifact")
-		}
+	if err = validateFiles(dir, m.Files); err != nil {
+		return nil, err
 	}
 	return &m, nil
+}
+
+// validateFiles checks every manifest entry. The center serves only the agent
+// binaries and unit, so only those must be regular files. Center and migrator
+// binaries stay in the release record and are not required on disk.
+func validateFiles(dir string, files map[string]string) error {
+	served := false
+	for name, hash := range files {
+		if !filePattern.MatchString(name) || !hashPattern.MatchString(hash) {
+			return errors.New("invalid release artifact")
+		}
+		switch name {
+		case "speedtest-agent-linux-amd64", "speedtest-agent-linux-arm64", "speedtest-agent.service":
+			info, err := os.Lstat(filepath.Join(dir, name))
+			if err != nil || !info.Mode().IsRegular() {
+				return errors.New("missing release artifact")
+			}
+			served = true
+		}
+	}
+	if !served {
+		return errors.New("missing release artifact")
+	}
+	return nil
 }
 
 // Advertisement returns the release for this node's platform, or nil when unavailable.
