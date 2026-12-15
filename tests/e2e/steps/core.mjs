@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { vi, viEntries } from '../../lib/vi.mjs';
+import { byLength, findLeftOverEnglish } from '../../lib/left-over-english.mjs';
 
 export const OWNER = { email: 'jooservices@gmail.com', password: 'password' };
 
@@ -103,49 +104,29 @@ export function coreSteps(ctx) {
         return result.violations.map(rule => ({ id: rule.id, help: rule.help, targets: rule.nodes.map(node => ({ target: node.target, summary: node.failureSummary })) }));
       });
     },
-    // The visible texts, aria-labels, titles and placeholders of the page that still read as English: each one is, or contains, an English text
-    // that has a different Vietnamese entry in the dictionary. A text is cut at the owner data (names the owner typed, fetched from the center)
-    // and at ENGLISH_ALLOWED before it is compared; single words must match the whole text, longer phrases may sit inside a longer text, and a phrase with {placeholders} needs two literal words to count.
+    // The visible texts, aria-labels, titles and placeholders of the page that still read as English. The browser
+    // only collects the candidates; the rule that decides which of them is English lives in
+    // tests/lib/left-over-english.mjs, where it is unit tested, because an acceptance criterion depends on it.
     async leftOverEnglish(ownerData = []) {
       const phrases = viEntries().filter(([english, vietnamese]) => english.trim() && english !== vietnamese).map(([english]) => english);
-      return page.evaluate(({ phrases, allowed }) => {
-        const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        // The same cut is applied to the dictionary phrases and to the candidate text. Cutting only one side made a
-        // phrase that contains an allowed term (17 entries do, for example "Day (UTC)") impossible to match, so an
-        // untranslated sentence of that shape was never reported.
-        const cut = text => allowed.reduce((rest, item) => rest.split(item).join(' '), text).replace(/\s+/g, ' ').trim();
-        const exact = new Set(), inside = [];
-        for (const phrase of phrases) {
-          const text = cut(phrase.trim().replace(/\s+/g, ' '));
-          if (!text) continue;
-          if (/\{[A-Za-z]/.test(text)) {
-            if ((text.replace(/\{[^}]*\}/g, ' ').match(/[A-Za-z]{2,}/g) || []).length >= 2) exact.add(new RegExp('^' + escape(text).replace(/\\\{[A-Za-z][A-Za-z0-9_]*\\\}/g, '.+?') + '$'));
-          } else if (text.includes(' ') && /[A-Za-z]{3}/.test(text)) {
-            inside.push(text); exact.add(text);
-          } else exact.add(text);
-        }
-        const english = raw => {
-          const text = cut(raw);
-          if (!text) return false;
-          for (const item of exact) if (typeof item === 'string' ? item === text : item.test(text)) return true;
-          return inside.some(item => text.includes(item));
-        };
+      const candidates = await page.evaluate(() => {
         const shown = element => element.checkVisibility({ visibilityProperty: true }) && !element.closest('.leaflet-container, script, style, noscript');
         const found = [];
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
           const element = node.parentElement;
-          if (element && node.textContent.trim() && shown(element) && english(node.textContent)) found.push(`text "${node.textContent.trim()}"`);
+          if (element && node.textContent.trim() && shown(element)) found.push({ kind: 'text', value: node.textContent });
         }
         for (const element of document.body.querySelectorAll('[aria-label], [title], [placeholder]')) {
           if (!shown(element)) continue;
           for (const name of ['aria-label', 'title', 'placeholder']) {
             const value = element.getAttribute(name);
-            if (value && english(value)) found.push(`${name} "${value}"`);
+            if (value) found.push({ kind: name, value });
           }
         }
-        return [...new Set(found)];
-      }, { phrases, allowed: [...ownerData, ...ENGLISH_ALLOWED].filter(Boolean).sort((a, b) => b.length - a.length) });
+        return found;
+      });
+      return findLeftOverEnglish(candidates, phrases, { allowed: byLength([...ownerData, ...ENGLISH_ALLOWED]), units: byLength(ENGLISH_ALLOWED) });
     },
 
     // ---- waiting ----
