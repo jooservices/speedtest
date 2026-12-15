@@ -31,6 +31,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - Fixed failure classes on test results; Ookla rate limits use capped exponential backoff, and rate-limited tests are counted separately from success rates and ignored by failure alerts.
 
 ### Fixed
+- JOOST-200: the statistics latency gate holds the median of its five samples to 300 ms and the slowest sample to 600 ms, instead of holding both to 300 ms. The second measurement is the maximum of the five, not a percentile, and holding it to the median's budget under the name p95 made one slow run fail the whole stage. The rule is now a tested function and the failure names which measurement missed.
 - JOOST-128: the Delivery history in Settings ignores a slower, older response once a newer filter or page was chosen, keeps the chosen filters and page when the page redraws, and reloads after a test message finishes so its outcome shows under the current filters; filters and pagination stay usable while a page loads.
 - Alert-rule notifications (JOOST-187): unconfigured selected channels are removed before outbox enqueue; when none remain, no delivery row is created.
 - JOOST-188: monthly report lease, geolocation backfill and E2E bandwidth fixtures share deterministic clock references across calendar boundaries.

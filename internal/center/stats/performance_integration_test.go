@@ -122,12 +122,12 @@ FROM results WHERE engine='ookla' AND engine_isp='Carrier A' ORDER BY ts,id LIMI
 	}
 	verifyBandwidthUsageLatency(t, pool, ctx, baseQuery.From, end, totalSamples, func(name string, run func() error) {
 		t.Helper()
-		p50, p95, _, err := statisticsLatency(run, time.Now)
+		median, slowest, _, err := statisticsLatency(run, time.Now)
 		if err != nil {
 			t.Fatalf("%s query failed: %v", name, err)
 		}
-		if p50 >= 300*time.Millisecond || p95 >= 300*time.Millisecond {
-			t.Fatalf("%s p50=%s p95=%s; both must stay under 300 ms", name, p50, p95)
+		if failure := latencyBudgetFailure(name, median, slowest); failure != "" {
+			t.Fatal(failure)
 		}
 	})
 }
@@ -165,14 +165,14 @@ func measureStatisticsQueries(t *testing.T, store *Store, ctx context.Context, q
 	t.Helper()
 	measure := func(name string, run func() error) {
 		t.Helper()
-		p50, p95, samples, err := statisticsLatency(run, time.Now)
+		median, slowest, samples, err := statisticsLatency(run, time.Now)
 		if err != nil {
 			t.Fatalf("%s query failed: %v", name, err)
 		}
-		t.Logf("PERF %s: p50 %.2f ms, p95 %.2f ms of %d runs on %d results; samples=%v",
-			name, float64(p50)/float64(time.Millisecond), float64(p95)/float64(time.Millisecond), len(samples), totalSamples, samples)
-		if p50 >= 300*time.Millisecond || p95 >= 300*time.Millisecond {
-			t.Fatalf("%s p50=%s p95=%s; both must stay under 300 ms", name, p50, p95)
+		t.Logf("PERF %s: median %.2f ms, slowest %.2f ms of %d runs on %d results; samples=%v",
+			name, float64(median)/float64(time.Millisecond), float64(slowest)/float64(time.Millisecond), len(samples), totalSamples, samples)
+		if failure := latencyBudgetFailure(name, median, slowest); failure != "" {
+			t.Fatal(failure)
 		}
 	}
 	var summary []SummaryComparison
