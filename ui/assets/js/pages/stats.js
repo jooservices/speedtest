@@ -298,7 +298,10 @@
     var eventRows = data.events.items.map(function (event) {
       var node = ST.node(event.nodeId), type = tr(event.type.replace('_', ' ')), eventTS = typeof event.ts === 'number' ? event.ts : Date.parse(event.ts);
       return h('li', { class: 'stats-event ' + event.type }, h('time', { dateTime: new Date(eventTS).toISOString() }, F.date(eventTS, 'full')),
-        h('b', null, node ? node.name : event.nodeId), h('span', { class: 'tag' }, type), h('span', { class: 'stats-event-label' }, eventLabel(event.label)));
+        h('b', null, node ? node.name : event.nodeId), h('span', { class: 'tag' }, type),
+        // Only an alert mark can carry the English suffix (stats/events.go appends it to unlinked_alert_marks alone).
+        // An IP or ISP event label ends in owner data, so it is shown as the center wrote it and never translated.
+        h('span', { class: 'stats-event-label' }, event.type === 'alert' ? eventLabel(event.label) : event.label));
     });
     var eventContent = h('div', { class: 'stats-events-content' });
     if (data.events.truncated) eventContent.appendChild(h('p', { class: 'stats-truncated', role: 'status' }, tr('Showing the newest 500 events. Older events are omitted.')));

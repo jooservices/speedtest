@@ -7,8 +7,15 @@ import { vi, viEntries } from '../../lib/vi.mjs';
 
 export const OWNER = { email: 'jooservices@gmail.com', password: 'password' };
 
-// Every page of the dashboard, with the settings tabs: [hash, English title, settings tab].
-export const PAGES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'], ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'],
+// The node whose detail page the traversal opens; its name is owner data, so it reads the same in both languages.
+export const SEEDED_NODE = { id: '10000000-0000-4000-8000-000000000001', name: 'VM1' };
+
+// Every page of the dashboard, with the node detail tabs and the settings tabs: [hash, English title, tab].
+// Node detail is its own page (app.js routes nodes/<id> to nodeDetail), so a defect confined to it has to be
+// reachable here or "every page" is not what the traversal checks.
+export const PAGES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'],
+  ...['Overview', 'Settings'].map(tab => [`#/nodes/${SEEDED_NODE.id}`, SEEDED_NODE.name, tab]),
+  ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'],
   ...['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'].map(tab => ['#/settings', 'Settings', tab])];
 
 // Names and words that are owner data, proper nouns or units: they stay as they are in Vietnamese, so a check for left-over English skips them.
@@ -103,16 +110,20 @@ export function coreSteps(ctx) {
       const phrases = viEntries().filter(([english, vietnamese]) => english.trim() && english !== vietnamese).map(([english]) => english);
       return page.evaluate(({ phrases, allowed }) => {
         const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        // The same cut is applied to the dictionary phrases and to the candidate text. Cutting only one side made a
+        // phrase that contains an allowed term (17 entries do, for example "Day (UTC)") impossible to match, so an
+        // untranslated sentence of that shape was never reported.
+        const cut = text => allowed.reduce((rest, item) => rest.split(item).join(' '), text).replace(/\s+/g, ' ').trim();
         const exact = new Set(), inside = [];
         for (const phrase of phrases) {
-          const text = phrase.trim().replace(/\s+/g, ' ');
+          const text = cut(phrase.trim().replace(/\s+/g, ' '));
+          if (!text) continue;
           if (/\{[A-Za-z]/.test(text)) {
             if ((text.replace(/\{[^}]*\}/g, ' ').match(/[A-Za-z]{2,}/g) || []).length >= 2) exact.add(new RegExp('^' + escape(text).replace(/\\\{[A-Za-z][A-Za-z0-9_]*\\\}/g, '.+?') + '$'));
           } else if (text.includes(' ') && /[A-Za-z]{3}/.test(text)) {
             inside.push(text); exact.add(text);
           } else exact.add(text);
         }
-        const cut = text => allowed.reduce((rest, item) => rest.split(item).join(' '), text).replace(/\s+/g, ' ').trim();
         const english = raw => {
           const text = cut(raw);
           if (!text) return false;
