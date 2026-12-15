@@ -4,6 +4,7 @@ package release
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -87,12 +88,13 @@ func validateFiles(dir string, files map[string]string) error {
 		}
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil || !info.Mode().IsRegular() {
-			return errors.New("missing release artifact")
+			// The operator has to know which file to publish, so the warning this error becomes names it.
+			return fmt.Errorf("missing release artifact %s", name)
 		}
 		served = true
 	}
 	if !served {
-		return errors.New("missing release artifact")
+		return errors.New("missing release artifact: the manifest lists none that the center serves")
 	}
 	return nil
 }

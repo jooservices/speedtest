@@ -179,8 +179,53 @@ func TestMissingAgentBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := load(dir)
-	if err == nil || err.Error() != "missing release artifact" {
+	if err == nil || err.Error() != "missing release artifact speedtest-agent-linux-amd64" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// AC1: a manifest that lists a served artifact which is not on disk warns once per quiet period, and the
+// warning names the file, because the operator has to know which one to publish.
+func TestAC1MissingServedArtifactWarnsOnceNamingTheFile(t *testing.T) {
+	dir, _ := fixture(t)
+	if err := os.Remove(filepath.Join(dir, "speedtest-agent-linux-amd64")); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
+	if c.Advertisement("speedtest-agent/1.0.0") != nil {
+		t.Fatal("a missing served artifact must advertise nothing")
+	}
+	first := strings.Count(logs.String(), "agent release manifest unavailable")
+	if first != 1 || !strings.Contains(logs.String(), "speedtest-agent-linux-amd64") {
+		t.Fatalf("want one warning naming the missing file, got %d in %s", first, logs.String())
+	}
+	now = now.Add(30 * time.Second)
+	if c.Advertisement("speedtest-agent/1.0.0") != nil {
+		t.Fatal("still nothing to advertise")
+	}
+	if strings.Count(logs.String(), "agent release manifest unavailable") != 1 {
+		t.Fatalf("the quiet period must suppress the second warning: %s", logs.String())
+	}
+	now = now.Add(time.Minute)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if strings.Count(logs.String(), "agent release manifest unavailable") != 2 {
+		t.Fatalf("the next quiet period must warn again: %s", logs.String())
+	}
+}
+
+// AC3: a complete release directory advertises the version, the URL and the hash, and logs nothing at all.
+func TestAC3CompleteDirectoryAdvertisesAndLogsNothing(t *testing.T) {
+	dir, _ := fixture(t)
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	a := c.Advertisement("speedtest-agent/1.0.0")
+	if a == nil || a["version"] != "2.0.0" || a["url"] != "https://center.test/download/speedtest-agent-linux-amd64" || a["sha256"] != strings.Repeat("a", 64) {
+		t.Fatalf("got %v", a)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("a complete directory must log nothing: %s", logs.String())
 	}
 }
 
@@ -217,7 +262,7 @@ func TestManifestWithoutServedArtifact(t *testing.T) {
 	}
 	publish(t, dir, manifest{Version: "2.0.0", Commit: "abc123", BuiltAt: time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC), Files: files})
 	_, err := load(dir)
-	if err == nil || err.Error() != "missing release artifact" {
+	if err == nil || err.Error() != "missing release artifact: the manifest lists none that the center serves" {
 		t.Fatalf("got %v", err)
 	}
 	var logs bytes.Buffer
