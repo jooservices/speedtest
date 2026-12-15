@@ -50,7 +50,7 @@ what the page shows; put the change back (or order the scenario last) when it al
 
 ## Scenarios
 
-Scenarios cover auth, dashboard, nodes, results, statistics, IP, schedules, alerts, settings and quality, including axe WCAG checks,
+Scenarios cover auth, dashboard, nodes, results, statistics, IP, schedules, alerts, settings and quality, including axe WCAG checks in English and Vietnamese (`SC-QA-03`, `SC-I18N-03`) and the language switch (`SC-I18N-01`..`SC-I18N-04`),
 keyboard focus, layout, themes and UI improvements: see [e2e-scenarios.md](e2e-scenarios.md).
 
 The SSH install wizard (host-key confirmation, live progress, failure) is covered against the contract fixture by

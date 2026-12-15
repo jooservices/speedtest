@@ -107,6 +107,7 @@ export function settingsSuite(T, ctx) {
     async languagePreference() {
       try {
         await T.open('#/settings', 'Settings');
+        await T.tab('General'); // the language selector is on General, and an earlier scenario may have left another tab open
         await T.chooseLanguage('vi');
         await T.toast(vi('Saved')).waitFor();
         await T.eventually(() => T.savedLanguage() === 'vi', 'Vietnamese language is stored');

@@ -11,3 +11,6 @@ vm.runInContext(source, vm.createContext({ window: { ST: { i18n: { add: (_langua
 export function vi(key, values = {}) {
   return (entries[key] ?? key).replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (placeholder, name) => (name in values ? String(values[name]) : placeholder));
 }
+
+// viEntries returns the English text and the Vietnamese text of every dictionary entry, for a check that no English is left on a page.
+export function viEntries() { return Object.entries(entries); }

@@ -101,11 +101,7 @@ export function qualitySuite(T) {
         await T.open(hash, title);
         if (tab) await T.tab(tab);
         await page.waitForLoadState('networkidle');
-        await page.addScriptTag({ url: new URL('/__e2e_axe.js', T.url(hash)).href });
-        const violations = await page.evaluate(async () => {
-          const result = await window.axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } });
-          return result.violations.map(rule => ({ id: rule.id, help: rule.help, targets: rule.nodes.map(node => ({ target: node.target, summary: node.failureSummary })) }));
-        });
+        const violations = await T.axeViolations();
         assert.deepEqual(violations, [], `${title}: axe WCAG 2.2 AA violations`);
         const found = await page.evaluate(() => {
           const out = [];
