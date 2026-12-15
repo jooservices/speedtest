@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/center/audit"
 	"github.com/jooservices/speedtest/internal/center/auth"
 )
 
@@ -103,7 +104,7 @@ func (s *authMemoryStore) DeleteSession(_ context.Context, hash string) error {
 	return nil
 }
 
-func (s *authMemoryStore) ChangePassword(_ context.Context, userID, oldHash, newHash, oldSession, newSession, csrfHash string, expires time.Time) error {
+func (s *authMemoryStore) ChangePassword(_ context.Context, userID, _, _ string, oldHash, newHash, oldSession, newSession, csrfHash string, expires time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var updated bool
@@ -555,7 +556,7 @@ type scriptedAuthService struct {
 	session   func(context.Context, string) (auth.SessionView, error)
 	login     func(context.Context, string, string, string, string) (auth.SessionView, error)
 	logout    func(context.Context, string) error
-	password  func(context.Context, string, string, string) (auth.SessionView, error)
+	password  func(context.Context, string, string, string, string) (auth.SessionView, error)
 	// loginCode sees the second-factor code; login (without it) is used when unset.
 	loginCode func(context.Context, string, string, string, string, string) (auth.SessionView, error)
 	status    func(context.Context, string) (auth.TwoFactorStatus, error)
@@ -623,9 +624,9 @@ func (s scriptedAuthService) Logout(ctx context.Context, token string) error {
 	return nil
 }
 
-func (s scriptedAuthService) ChangePassword(ctx context.Context, token, current, next string) (auth.SessionView, error) {
+func (s scriptedAuthService) ChangePassword(ctx context.Context, token, current, next, remote string) (auth.SessionView, error) {
 	if s.password != nil {
-		return s.password(ctx, token, current, next)
+		return s.password(ctx, token, current, next, remote)
 	}
 	return testSessionView(), nil
 }
@@ -697,16 +698,16 @@ func TestAuthRoutesMapServiceErrors(t *testing.T) {
 		{name: "invalid session during logout", method: http.MethodPost, path: "/api/auth/logout", service: scriptedAuthService{logout: func(context.Context, string) error { return auth.ErrInvalidSession }}, cookie: true, want: http.StatusUnauthorized},
 		{name: "logout storage error", method: http.MethodPost, path: "/api/auth/logout", service: scriptedAuthService{logout: func(context.Context, string) error { return internal }}, cookie: true, want: http.StatusInternalServerError},
 		{name: "anonymous password change", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, cookie: true, want: http.StatusUnauthorized},
-		{name: "invalid session during password change", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string) (auth.SessionView, error) {
+		{name: "invalid session during password change", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string, string) (auth.SessionView, error) {
 			return auth.SessionView{}, auth.ErrInvalidSession
 		}}, cookie: true, want: http.StatusUnauthorized},
-		{name: "wrong current password", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string) (auth.SessionView, error) {
+		{name: "wrong current password", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string, string) (auth.SessionView, error) {
 			return auth.SessionView{}, auth.ErrInvalidCurrentPass
 		}}, cookie: true, want: http.StatusUnauthorized},
-		{name: "password policy", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string) (auth.SessionView, error) {
+		{name: "password policy", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string, string) (auth.SessionView, error) {
 			return auth.SessionView{}, auth.ErrPasswordPolicy
 		}}, cookie: true, want: http.StatusUnprocessableEntity},
-		{name: "password storage error", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string) (auth.SessionView, error) {
+		{name: "password storage error", method: http.MethodPost, path: "/api/auth/password", body: `{"currentPassword":"current password","newPassword":"new valid password"}`, service: scriptedAuthService{session: func(context.Context, string) (auth.SessionView, error) { return identifiedSession, nil }, password: func(context.Context, string, string, string, string) (auth.SessionView, error) {
 			return auth.SessionView{}, internal
 		}}, cookie: true, want: http.StatusInternalServerError},
 	}
@@ -898,7 +899,7 @@ func TestAuthSuccessfulPasswordRotationAndRetryDuration(t *testing.T) {
 			view.Identity = identity
 			return view, nil
 		},
-		password: func(context.Context, string, string, string) (auth.SessionView, error) {
+		password: func(context.Context, string, string, string, string) (auth.SessionView, error) {
 			view := testSessionView()
 			view.Identity = identity
 			return view, nil
@@ -916,6 +917,36 @@ func TestAuthSuccessfulPasswordRotationAndRetryDuration(t *testing.T) {
 	login := serveAuthTestRequest(loginService, http.MethodPost, "/api/auth/login", `{"email":"owner@example.com","password":"valid password"}`, true)
 	if login.Code != http.StatusTooManyRequests || login.Header().Get("Retry-After") != "4" {
 		t.Fatalf("rate-limit response = %d Retry-After=%q, want 429/4", login.Code, login.Header().Get("Retry-After"))
+	}
+}
+
+func TestPasswordChangeUsesItsTransactionalAuditEntry(t *testing.T) {
+	identity := &auth.Identity{ID: "owner-id", Email: "owner@example.com", Role: auth.RoleOwner}
+	current := testSessionView()
+	current.Identity = identity
+	rotated := testSessionView()
+	rotated.Identity = identity
+	store := &fakeAudit{}
+	service := scriptedAuthService{
+		session: func(context.Context, string) (auth.SessionView, error) { return current, nil },
+		password: func(ctx context.Context, _, _, _, _ string) (auth.SessionView, error) {
+			if err := store.Record(ctx, audit.Entry{Actor: identity.Email, Action: "auth.credentials_reset"}); err != nil {
+				return auth.SessionView{}, err
+			}
+			return rotated, nil
+		},
+	}
+	controller := &serverAuth{service: service}
+	handler := withAudit(http.HandlerFunc(controller.changePassword), store, controller, nil, nil)
+	request := httptest.NewRequest(http.MethodPost, "http://speedtest.local/api/auth/password",
+		strings.NewReader(`{"currentPassword":"old password","newPassword":"new secure password"}`))
+	request.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "current-token"})
+	request.Header.Set("Origin", "http://speedtest.local")
+	request.Header.Set("X-CSRF-Token", "test-csrf")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent || store.count() != 1 || store.entries[0].Action != "auth.credentials_reset" {
+		t.Fatalf("password change response=%d audit entries=%+v", response.Code, store.entries)
 	}
 }
 

@@ -89,8 +89,9 @@ credential limited to local/test data.
    and CSRF token and returns the authenticated `Session`.
 3. Every UI write, including login/logout, requires the session-bound CSRF header
    and same-origin Origin validation. An expired/revoked cookie returns 401, including on
-   `auth/me`; clear it and bootstrap again. Password changes invalidate other
-   sessions; fetch `auth/me` for the rotated CSRF token. Logout expires the cookie.
+   `auth/me`; clear it and bootstrap again. Password changes revoke the account's
+   active API access tokens and invalidate its other sessions while rotating the
+   current session; fetch `auth/me` for the rotated CSRF token. Logout expires the cookie.
 
 Agents never use sessions. `POST /api/nodes` creates a node and discloses a
 single-use enrollment token, expiring in 24 hours. `POST /api/agent/enroll`

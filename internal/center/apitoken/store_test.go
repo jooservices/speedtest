@@ -215,6 +215,28 @@ func TestStoreAuthenticateChecksHashExpiryAndLastUse(t *testing.T) {
 	}
 }
 
+func TestStoreAuthenticateRejectsRevokedTokensAtLookup(t *testing.T) {
+	_, raw, _, err := issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &fakeDB{
+		row: func(query string, _ ...any) pgx.Row {
+			if !strings.Contains(query, "t.revoked_at IS NULL") {
+				t.Fatalf("authentication lookup does not exclude revoked tokens: %q", query)
+			}
+			return scanRow(func(...any) error { return pgx.ErrNoRows })
+		},
+		exec: func(string, ...any) (pgconn.CommandTag, error) {
+			t.Fatal("revoked token reached the last-used update")
+			return pgconn.CommandTag{}, nil
+		},
+	}
+	if _, err := (&Store{DB: db}).Authenticate(context.Background(), raw); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("revoked token error = %v, want ErrInvalidToken", err)
+	}
+}
+
 func TestStoreCreateAndListDatabaseFailures(t *testing.T) {
 	store := &Store{DB: &fakeDB{row: func(string, ...any) pgx.Row {
 		return scanRow(func(...any) error { return errors.New("insert failed") })

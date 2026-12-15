@@ -8,6 +8,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+- JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
+
 ### Added
 - JOOST-120: the owner manages viewers from Settings > Access, and a viewer sees the dashboard read-only with the signed-in role shown and no control that changes data.
 - JOOST-119: a viewer session is read-only: every write route and every read that reveals accounts, tokens, installs or the audit log returns 403, the one write left open is the account's own sign-in and password, and each refused write is recorded in the audit log as `role.rejected` with the viewer as actor.
