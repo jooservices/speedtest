@@ -17,7 +17,12 @@ import (
 
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$`)
 var hashPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-var filePattern = regexp.MustCompile(`^(speedtest-agent-linux-(amd64|arm64)|speedtest-(center|migrate)-linux-amd64|speedtest-agent\.service)$`)
+// The artifacts the center serves to a node, named once: the manifest may list more, and the deployment
+// deliberately ships only these (deploy/prod/prod.sh), so only these have to exist on disk.
+const servedArtifacts = `speedtest-agent-linux-(amd64|arm64)|speedtest-agent\.service`
+
+var servedPattern = regexp.MustCompile(`^(` + servedArtifacts + `)$`)
+var filePattern = regexp.MustCompile(`^(` + servedArtifacts + `|speedtest-(center|migrate)-linux-amd64)$`)
 
 type manifest struct {
 	Version string            `json:"version"`
@@ -76,14 +81,14 @@ func validateFiles(dir string, files map[string]string) error {
 		if !filePattern.MatchString(name) || !hashPattern.MatchString(hash) {
 			return errors.New("invalid release artifact")
 		}
-		switch name {
-		case "speedtest-agent-linux-amd64", "speedtest-agent-linux-arm64", "speedtest-agent.service":
-			info, err := os.Lstat(filepath.Join(dir, name))
-			if err != nil || !info.Mode().IsRegular() {
-				return errors.New("missing release artifact")
-			}
-			served = true
+		if !servedPattern.MatchString(name) {
+			continue
 		}
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New("missing release artifact")
+		}
+		served = true
 	}
 	if !served {
 		return errors.New("missing release artifact")
