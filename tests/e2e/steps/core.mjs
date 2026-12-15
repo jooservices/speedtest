@@ -59,6 +59,10 @@ export function coreSteps(ctx) {
     async open(hash, title) {
       await page.goto(T.url(hash));
       await T.heading(title).waitFor({ timeout: 45000 }); // a loaded machine can take far longer than 15 s to draw a page
+      // A filtered run takes its page evidence here, so it waits for the data first: the heading is visible
+      // while a page is still loading, and the first image of a page wins, so a loading state captured here
+      // could never be replaced.
+      if (T.evidence?.partial) { await T.settled(); await T.evidence.capturePage(page); }
     },
     async signIn(email = OWNER.email, password = OWNER.password) {
       await page.goto(T.url('#/signin'));
