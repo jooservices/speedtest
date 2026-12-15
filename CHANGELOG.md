@@ -9,6 +9,8 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-102: end-to-end scenarios SC-I18N-02 (Vietnamese survives a reload and no English is left on any page or settings tab), SC-I18N-03 (no axe WCAG 2.2 AA violation on any page in English or Vietnamese) and SC-I18N-04 (owner data stays verbatim in Vietnamese), the Vietnamese titles of the notification events, and a node card whose status chip wraps instead of covering the next card in Vietnamese.
+- JOOST-101: a unit test (`tests/ui/i18n.test.mjs`, scanner in `tests/lib/dictionary-coverage.mjs`) fails and names the key when a string passed to a translation helper under `ui/assets/js` has no Vietnamese entry; the guard proves itself against fixture strings.
 - JOOST-120: the owner manages viewers from Settings > Access, and a viewer sees the dashboard read-only with the signed-in role shown and no control that changes data.
 - JOOST-119: a viewer session is read-only: every write route and every read that reveals accounts, tokens, installs or the audit log returns 403, the one write left open is the account's own sign-in and password, and each refused write is recorded in the audit log as `role.rejected` with the viewer as actor.
 - JOOST-100: the whole browser UI is available in Vietnamese through the translation layer (1,195 dictionary entries in `ui/assets/js/i18n-vi.js`), with named placeholders and the owner's own data unchanged; English output is unchanged.
@@ -30,6 +32,7 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Fixed
 - JOOST-200: the statistics latency gate holds the median of its five samples to 300 ms and the slowest to 600 ms, instead of holding both to 300 ms; with five samples the slowest is the ninety-fifth percentile, so one slow run used to fail the whole stage. The rule is now a tested function and the failure names which measurement missed.
+- JOOST-128: the Delivery history in Settings ignores a slower, older response once a newer filter or page was chosen, keeps the chosen filters and page when the page redraws, and reloads after a test message finishes so its outcome shows under the current filters; filters and pagination stay usable while a page loads.
 - Alert-rule notifications (JOOST-187): unconfigured selected channels are removed before outbox enqueue; when none remain, no delivery row is created.
 - JOOST-188: monthly report lease, geolocation backfill and E2E bandwidth fixtures share deterministic clock references across calendar boundaries.
 - Viewer accounts (JOOST-120): `createdAt` is UTC and ends with `Z`, matching the API timestamp format.
