@@ -8,7 +8,14 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
 ### Added
+- Scoped API access tokens and an MCP server built from the OpenAPI document, so another program can read the installation through the same contract as the UI (JOOST-87).
+- ISP management: ISP entities derived from ASN and organisation, results and public IP addresses linked to them, per-ISP statistics, comparison, history and plans, and an ISPs page (JOOST-74).
+- A choice of speed-test engine per node, Ookla and LibreSpeed, with the engine recorded on every result (JOOST-71).
+- An interface language setting in the settings API, validated against the languages the UI carries (JOOST-98).
+- `speedtest-agent version --json` prints the agent name, version, platform and identifier as JSON, so a script can read them without parsing text (JOOST-184).
 - JOOST-140: indexed, locally stored E2E screenshots for all eleven page types and scenario failures, with secret masking, partial-run coverage metadata, per-run limits and an evidence gate.
 - JOOST-102: end-to-end scenarios SC-I18N-02 (Vietnamese survives a reload and no English is left on any page or settings tab), SC-I18N-03 (no axe WCAG 2.2 AA violation on any page in English or Vietnamese) and SC-I18N-04 (owner data stays verbatim in Vietnamese), the Vietnamese titles of the notification events, and a node card whose status chip wraps instead of covering the next card in Vietnamese.
 - JOOST-101: a unit test (`tests/ui/i18n.test.mjs`, scanner in `tests/lib/dictionary-coverage.mjs`) fails and names the key when a string passed to a translation helper under `ui/assets/js` has no Vietnamese entry; the guard proves itself against fixture strings.
@@ -41,6 +48,8 @@ All notable changes to Speedtest are recorded here. The format follows
 - Statistics events (JOOST-94): the events query computes the ISP and IP changes in one ordered pass, about 40% faster on a one-year dataset, with identical results; the bandwidth usage latency check no longer assumes five node-engine pairs.
 - Bandwidth usage (JOOST-94): the usage query aggregates results before joining nodes and ISPs, about 35% faster on a one-year dataset, with identical results; the UI fixture server answers the monthly report and the dashboard scenario waits for the cached snapshot to refresh.
 - E2E stability (JOOST-94): the webhook receiver of the E2E harness runs in its own thread so a blocked scenario cannot make a delivery attempt fail, and two sparse-trend fixtures no longer depend on the time of day.
+- Installation event streams revalidate the bearer token that opened them, so expiry and revocation stop the stream at its next 10-second check.
+- Statistics trend markers render numeric demo timestamps; IP transitions are scoped to known results for the selected engine.
 
 ### Changed
 - JOOST-115: the /api/v1 parity test compares one successful response per resource area with its deprecated alias (status, body with timestamps masked, headers except Deprecation and Sunset), and names an area that cannot succeed with the fixtures.
@@ -56,10 +65,6 @@ All notable changes to Speedtest are recorded here. The format follows
 ### Deprecated
 - JOOST-109: the spec marks every `/api` operation `deprecated: true` and names its `/api/v1` form in `x-canonical-path`; `docs/api-standard.md` states the REST API rules.
 - JOOST-108: the released `/api` paths are deprecated aliases of `/api/v1`. Their responses carry `Deprecation` and `Sunset` headers; the Sunset date is still a placeholder.
-
-### Fixed
-- Installation event streams revalidate the bearer token that opened them, so expiry and revocation stop the stream at its next 10-second check.
-- Statistics trend markers render numeric demo timestamps; IP transitions are scoped to known results for the selected engine.
 
 ## [1.0.0] - 2026-11-06
 
