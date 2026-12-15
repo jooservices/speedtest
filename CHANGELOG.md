@@ -11,6 +11,11 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [1.1.0] - 2026-12-16
 
 ### Added
+- Scoped API access tokens and an MCP server built from the OpenAPI document, so another program can read the installation through the same contract as the UI (JOOST-87).
+- ISP management: ISP entities derived from ASN and organisation, results and public IP addresses linked to them, per-ISP statistics, comparison, history and plans, and an ISPs page (JOOST-74).
+- A choice of speed-test engine per node, Ookla and LibreSpeed, with the engine recorded on every result (JOOST-71).
+- An interface language setting in the settings API, validated against the languages the UI carries (JOOST-98).
+- `speedtest-agent version --json` prints the agent name, version, platform and identifier as JSON, so a script can read them without parsing text (JOOST-184).
 - JOOST-140: indexed, locally stored E2E screenshots for all eleven page types and scenario failures, with secret masking, partial-run coverage metadata, per-run limits and an evidence gate.
 - JOOST-102: end-to-end scenarios SC-I18N-02 (Vietnamese survives a reload and no English is left on any page or settings tab), SC-I18N-03 (no axe WCAG 2.2 AA violation on any page in English or Vietnamese) and SC-I18N-04 (owner data stays verbatim in Vietnamese), the Vietnamese titles of the notification events, and a node card whose status chip wraps instead of covering the next card in Vietnamese.
 - JOOST-101: a unit test (`tests/ui/i18n.test.mjs`, scanner in `tests/lib/dictionary-coverage.mjs`) fails and names the key when a string passed to a translation helper under `ui/assets/js` has no Vietnamese entry; the guard proves itself against fixture strings.
