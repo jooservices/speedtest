@@ -11,6 +11,9 @@ const sourceCommit = 'a'.repeat(40);
 const roots = [];
 
 async function fixtureRoot() {
+  // A clean checkout has no .tmp directory, so mkdtemp inside it fails with ENOENT; the UI coverage
+  // runner creates it the same way (tests/ui/coverage.mjs).
+  await fs.mkdir(join(process.cwd(), '.tmp'), { recursive: true });
   const root = await fs.mkdtemp(join(process.cwd(), '.tmp', 'joost-140-evidence-'));
   roots.push(root);
   return root;
