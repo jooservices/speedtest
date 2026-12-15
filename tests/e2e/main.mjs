@@ -1,7 +1,8 @@
 // Browser end-to-end scenarios against a real command center, real agents and a seeded database.
 // Run with `make e2e` (needs a worktree .env, psql, Go and a Chromium; see docs/e2e.md).
 import { chromium } from 'playwright';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { startStack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, stopAll, query, root } from './lib.mjs';
@@ -24,12 +25,27 @@ import { scenarios as buildScenarios } from './scenarios/index.mjs';
 import { recordContract } from './contract.mjs';
 import { trackCoverage } from '../lib/v8cov.mjs';
 import { DEFAULT_VIEWPORT, runScenarios } from './runner.mjs';
+import { createEvidence } from './evidence.mjs';
 
-const shots = join(root, '.tmp', 'e2e', 'shots');
-mkdirSync(shots, { recursive: true });
+const only = process.env.E2E_ONLY;
+let browser;
+let interrupted = false;
+const evidence = await createEvidence({
+  root: join(root, '.tmp', 'e2e', 'evidence'),
+  sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  partial: Boolean(only),
+});
+const handleInterrupt = signal => {
+  if (interrupted) return;
+  interrupted = true;
+  void evidence.interrupt(signal);
+  void browser?.close().catch(() => {});
+};
+process.on('SIGINT', handleInterrupt);
+process.on('SIGTERM', handleInterrupt);
 const axeSource = readFileSync(join(root, 'node_modules', 'axe-core', 'axe.min.js'), 'utf8');
 const stack = await startStack();
-const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
+browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
   : await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
 const context = await browser.newContext({ viewport: DEFAULT_VIEWPORT, acceptDownloads: true });
 const page = await context.newPage();
@@ -55,21 +71,34 @@ const ctx = { page, stack, startAgent, fetchAgentConfig, submitScheduledResult, 
 const T = coreSteps(ctx);
 const S = { engines: enginesSuite(T, ctx), auth: authSuite(T, ctx), dashboard: dashboardSuite(T, ctx), nodes: nodesSuite(T, ctx), results: resultsSuite(T, ctx), statistics: statisticsSuite(T, ctx),
   network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), viewers: viewersSuite(T), quality: qualitySuite(T, ctx), i18n: i18nSuite(T) };
+T.evidence = evidence;
 const scenarios = buildScenarios({ T, S });
-if (process.env.E2E_TRACE) page.on('response', r => {  if (r.url().includes('/api/') && r.request().method() !== 'GET') console.log('  ', r.request().method(), r.url().replace(stack.browserOrigin, ''), r.status(), process.env.E2E_BODY ? (r.request().postData() || '') : ''); });
-const only = process.env.E2E_ONLY;
+if (process.env.E2E_TRACE) page.on('response', r => {
+  if (r.url().includes('/api/') && r.request().method() !== 'GET') console.log('  ', r.request().method(), new URL(r.url()).pathname, r.status());
+});
 // E2E_ONLY filters by scenario id, area or words of the title (comma separated); sign-in always runs first.
 const wanted = only ? only.split(',').map(x => x.trim().toLowerCase()) : null;
 const selected = sc => !wanted || sc.id === 'SC-AUTH-01' || wanted.some(w => sc.id.toLowerCase() === w || sc.area === w || sc.title.toLowerCase().includes(w));
-const { results, failed: scenarioFailures } = await runScenarios({ scenarios, page, problems, shotsDir: shots, selected });
+const { results, failed: scenarioFailures } = interrupted
+  ? { results: [], failed: 0 }
+  : await runScenarios({ scenarios, page, problems, evidence, selected });
+if (interrupted && !results.length) console.error('E2E interrupted before scenario execution');
 let failed = scenarioFailures;
 console.log(`scenarios: ${results.filter(r => r.ok).length}/${results.length} passed`);
-await coverage.finish('e2e');
+try { await coverage.finish('e2e'); }
+catch { failed++; console.error('TEARDOWN coverage failed'); }
 const contractResult = contractRecorder.check();
 console.log(`contract: ${contractResult.responses} responses checked against docs/openapi.yaml, ${contractResult.violations.length} violations`);
 for (const v of contractResult.violations) console.log('  CONTRACT ' + v);
 if (contractResult.violations.length && !only) failed++;
-await browser.close();
+const evidenceResult = await evidence.finish();
+console.log(`evidence: ${evidenceResult.coverage} ${evidenceResult.ok ? 'PASS' : 'FAIL'} images=${evidenceResult.pages.length}/${evidenceResult.coverage === 'full' ? 11 : 'visited'} bytes=${evidenceResult.totalBytes} overhead=${(evidenceResult.overheadMs / 1000).toFixed(3)}s ${evidence.directory}`);
+for (const issue of evidenceResult.failures) console.error(`EVIDENCE FAILURE ${issue}`);
+failed += evidenceResult.ok ? 0 : 1;
+try { await browser.close(); }
+catch { failed++; console.error('TEARDOWN browser close failed'); }
+process.off('SIGINT', handleInterrupt);
+process.off('SIGTERM', handleInterrupt);
 receiverWorker.postMessage('close');
 stopAll();
 void query;

@@ -1,50 +1,63 @@
-import { readFileSync } from 'node:fs';
-
 const ROUTES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'], ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'], ['#/settings', 'Settings']];
 
 export function qualitySuite(T) {
   const { page, assert } = T;
   return {
     async everyPageDraws() {
-      for (const [hash, title] of ROUTES.slice(1)) {
+      for (const [hash, title] of ROUTES) {
         await T.open(hash, title);
         await page.waitForLoadState('networkidle');
         await T.expectNoLoadError();
+        await T.evidence?.capturePage(page);
       }
+      await T.open('#/nodes/10000000-0000-4000-8000-000000000001', /VM1/);
+      await page.waitForLoadState('networkidle');
+      await T.expectNoLoadError();
+      await T.evidence?.capturePage(page);
     },
 
     // Every page, both themes, phone/tablet/desktop width: nothing overflows the viewport or leaves a console error.
     async layoutHolds() {
       const original = page.viewportSize();
-      for (const theme of ['dark', 'light']) {
-        await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
-        for (const width of [390, 768, 1440]) {
-          await page.setViewportSize({ width, height: 900 });
-          for (const [hash, title] of ROUTES) {
-            await T.open(hash, title);
-            await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
-            await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-            if (process.env.E2E_SHOTS) { await page.evaluate(() => new Promise(r => setTimeout(r, 700))); await page.screenshot({ path: `${process.env.E2E_SHOTS}/${theme}-${width}-${title.replaceAll(/\W+/g, '_')}.png`, fullPage: false }); }
-            const overflow = await page.evaluate(() => {
-              const wide = [];
-              for (const el of document.querySelectorAll('.content *')) {
-                const box = el.getBoundingClientRect();
-                if (box.width && box.right > document.documentElement.clientWidth + 1 && !el.closest('.table-wrap, .tabs, .seg, pre, .legend, .leaflet-container')) wide.push(el.tagName + '.' + el.className);
-              }
-              return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth, wide: wide.slice(0, 3) };
-            });
-            assert.ok(overflow.page <= 1, `${title} overflows the page by ${overflow.page}px at ${width}px (${theme}): ${overflow.wide.join(', ')}`);
-            assert.deepEqual(overflow.wide, [], `${title} has elements outside the viewport at ${width}px (${theme})`);
+      const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+      try {
+        for (const theme of ['dark', 'light']) {
+          await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
+          for (const width of [390, 768, 1440]) {
+            await page.setViewportSize({ width, height: 900 });
+            for (const [hash, title] of ROUTES) {
+              await T.open(hash, title);
+              await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
+              await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+              if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
+              const overflow = await page.evaluate(() => {
+                const wide = [];
+                for (const el of document.querySelectorAll('.content *')) {
+                  const box = el.getBoundingClientRect();
+                  if (box.width && box.right > document.documentElement.clientWidth + 1 && !el.closest('.table-wrap, .tabs, .seg, pre, .legend, .leaflet-container')) wide.push(el.tagName + '.' + el.className);
+                }
+                return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth, wide: wide.slice(0, 3) };
+              });
+              assert.ok(overflow.page <= 1, `${title} overflows the page by ${overflow.page}px at ${width}px (${theme}): ${overflow.wide.join(', ')}`);
+              assert.deepEqual(overflow.wide, [], `${title} has elements outside the viewport at ${width}px (${theme})`);
+            }
           }
         }
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
+      } finally {
+        await T.evidence?.cleanup(async () => {
+          await page.setViewportSize(original);
+          await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
+        });
       }
-      await page.setViewportSize(original);
-      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
     },
 
     // On a phone the top bar stays one row and the menu carries status, theme and account actions.
     async phoneTopBar() {
       const original = page.viewportSize();
+      const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
       try {
         await page.setViewportSize({ width: 390, height: 844 });
         await T.open('#/', 'Dashboard');
@@ -72,8 +85,14 @@ export function qualitySuite(T) {
         await T.open('#/history', 'Results');
         const path = await page.getByRole('button', { name: 'Export CSV' }).locator('svg path').first().getAttribute('d');
         assert.ok(path.startsWith('M12 3v12'), `Export CSV must use the download icon (path was ${path})`);
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await page.setViewportSize(original);
+        await T.evidence?.cleanup(async () => {
+          await page.setViewportSize(original);
+          await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
+        });
       }
     },
 
@@ -137,8 +156,13 @@ export function qualitySuite(T) {
       try {
         await page.getByRole('button', { name: 'Copy', exact: true }).last().click();
         await T.toast('Copied to clipboard').waitFor();
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await page.evaluate(() => { delete navigator.clipboard; });
+        await T.evidence?.cleanup(async () => {
+          await page.evaluate(() => { delete navigator.clipboard; });
+        });
       }
       await page.evaluate(() => ST.ui.modal({ title: 'Coverage modal', body: 'Close this modal with its named control.' }));
       await page.getByRole('dialog', { name: 'Coverage modal' }).getByRole('button', { name: 'Close' }).click();
