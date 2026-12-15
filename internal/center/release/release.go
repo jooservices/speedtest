@@ -17,6 +17,7 @@ import (
 
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?(\+([0-9A-Za-z-]+\.)*[0-9A-Za-z-]+)?$`)
 var hashPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
 // The artifacts the center serves to a node, named once: the manifest may list more, and the deployment
 // deliberately ships only these (deploy/prod/prod.sh), so only these have to exist on disk.
 const servedArtifacts = `speedtest-agent-linux-(amd64|arm64)|speedtest-agent\.service`
