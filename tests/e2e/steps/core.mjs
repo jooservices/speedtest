@@ -3,9 +3,24 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { vi } from '../../lib/vi.mjs';
+import { vi, viEntries } from '../../lib/vi.mjs';
+import { byLength, findLeftOverEnglish } from '../../lib/left-over-english.mjs';
 
 export const OWNER = { email: 'jooservices@gmail.com', password: 'password' };
+
+// The node whose detail page the traversal opens; its name is owner data, so it reads the same in both languages.
+export const SEEDED_NODE = { id: '10000000-0000-4000-8000-000000000001', name: 'VM1' };
+
+// Every page of the dashboard, with the node detail tabs and the settings tabs: [hash, English title, tab].
+// Node detail is its own page (app.js routes nodes/<id> to nodeDetail), so a defect confined to it has to be
+// reachable here or "every page" is not what the traversal checks.
+export const PAGES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'],
+  ...['Overview', 'Settings'].map(tab => [`#/nodes/${SEEDED_NODE.id}`, SEEDED_NODE.name, tab]),
+  ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'],
+  ...['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'].map(tab => ['#/settings', 'Settings', tab])];
+
+// Names and words that are owner data, proper nouns or units: they stay as they are in Vietnamese, so a check for left-over English skips them.
+export const ENGLISH_ALLOWED = ['Speedtest', 'Ookla', 'LibreSpeed', 'Telegram', 'Slack', 'Webhook', 'Mbps', 'Gbps', 'Kbps', 'ms', 'KB', 'MB', 'GB', 'TB', 'UTC'];
 
 export function coreSteps(ctx) {
   const { page, stack, query, problems } = ctx;
@@ -53,6 +68,67 @@ export function coreSteps(ctx) {
       await page.getByRole('button', { name: 'Sign in' }).click();
     },
     async signOut() { await page.getByRole('button', { name: 'Sign out' }).click(); await T.heading('Sign in').waitFor(); },
+
+    // ---- languages and pages ----
+    // Runs a check with the interface in Vietnamese: the language is chosen in Settings, stored and read back after a reload.
+    // The language is set back to English (in the database and on the page) even when the check fails.
+    async inVietnamese(check) {
+      try {
+        await T.open('#/settings', 'Settings');
+        await T.tab('General');
+        await T.chooseLanguage('vi');
+        await T.eventually(() => T.savedLanguage() === 'vi', 'Vietnamese language is stored');
+        await T.reloadSettings('vi');
+        assert.equal(await T.documentLanguage(), 'vi', 'the document language follows the saved setting');
+        await check();
+      } finally {
+        T.db(`UPDATE settings SET value = jsonb_set(value, '{language}', '"en"') WHERE key='display'`);
+        await page.reload();
+        await T.settled();
+      }
+    },
+    // Visits every page, and every settings tab, in the given language and calls visit(label) once the page is drawn.
+    async eachPage(language, visit) {
+      const word = text => language === 'vi' ? vi(text) : text;
+      for (const [hash, title, tab] of PAGES) {
+        await T.open(hash, word(title));
+        if (tab) await T.tab(word(tab));
+        await T.settled();
+        await visit(`${title}${tab ? ' / ' + tab : ''} (${language})`);
+      }
+    },
+    // The WCAG 2.2 A and AA violations axe finds on the page that is open.
+    async axeViolations() {
+      await page.addScriptTag({ url: new URL('/__e2e_axe.js', page.url()).href });
+      return page.evaluate(async () => {
+        const result = await window.axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] } });
+        return result.violations.map(rule => ({ id: rule.id, help: rule.help, targets: rule.nodes.map(node => ({ target: node.target, summary: node.failureSummary })) }));
+      });
+    },
+    // The visible texts, aria-labels, titles and placeholders of the page that still read as English. The browser
+    // only collects the candidates; the rule that decides which of them is English lives in
+    // tests/lib/left-over-english.mjs, where it is unit tested, because an acceptance criterion depends on it.
+    async leftOverEnglish(ownerData = []) {
+      const phrases = viEntries().filter(([english, vietnamese]) => english.trim() && english !== vietnamese).map(([english]) => english);
+      const candidates = await page.evaluate(() => {
+        const shown = element => element.checkVisibility({ visibilityProperty: true }) && !element.closest('.leaflet-container, script, style, noscript');
+        const found = [];
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const element = node.parentElement;
+          if (element && node.textContent.trim() && shown(element)) found.push({ kind: 'text', value: node.textContent });
+        }
+        for (const element of document.body.querySelectorAll('[aria-label], [title], [placeholder]')) {
+          if (!shown(element)) continue;
+          for (const name of ['aria-label', 'title', 'placeholder']) {
+            const value = element.getAttribute(name);
+            if (value) found.push({ kind: name, value });
+          }
+        }
+        return found;
+      });
+      return findLeftOverEnglish(candidates, phrases, { allowed: byLength([...ownerData, ...ENGLISH_ALLOWED]), units: byLength(ENGLISH_ALLOWED) });
+    },
 
     // ---- waiting ----
     // Every request has finished and the page has redrawn twice: use before typing into a page that just reloaded data.

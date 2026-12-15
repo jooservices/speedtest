@@ -13,6 +13,12 @@
     uncertain: { label: 'Outcome uncertain', kind: 'warn' }
   };
 
+  // The selection lives outside mount(): the settings page is redrawn on every data refresh, and the owner's filters and page must survive that.
+  // Every load takes a new request number, so a response that is not the newest request is ignored.
+  var state = { page: 1, status: '', channel: '', rows: [], pagination: { current_page: 1, per_page: PAGE_SIZE, total: 0, last_page: 1 }, loading: false, error: false };
+  var requestNumber = 0;
+  var activeView = null;
+
   function deliveryTime(value) {
     var timestamp = typeof value === 'string' ? Date.parse(value) : NaN;
     return Number.isFinite(timestamp) ? F.date(timestamp, 'full') : '—';
@@ -39,7 +45,6 @@
 
   function mount(root) {
     var U = ST.ui, h = U.h;
-    var state = { page: 1, status: '', channel: '', rows: [], pagination: { current_page: 1, per_page: PAGE_SIZE, total: 0, last_page: 1 }, loading: false, error: false };
     var results = h('div', { id: 'delivery-history-results', 'aria-busy': 'true', 'data-testid': 'delivery-history-results' });
     var pageStatus = h('span', { class: 'hint', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
     var previous = U.btn(tr('Previous'), { size: 'sm', aria: tr('Previous delivery history page'), onClick: function () { changePage(state.page - 1, previous); } });
@@ -70,14 +75,12 @@
     function render() {
       U.clear(results);
       results.setAttribute('aria-busy', state.loading ? 'true' : 'false');
-      statusSelect.setAttribute('aria-disabled', state.loading ? 'true' : 'false');
-      channelSelect.setAttribute('aria-disabled', state.loading ? 'true' : 'false');
       previous.disabled = state.page <= 1;
       next.disabled = state.page >= state.pagination.last_page;
-      pagination.hidden = state.loading || state.error;
+      pagination.hidden = state.error;
       pagination.style.display = pagination.hidden ? 'none' : '';
-      pageStatus.textContent = state.loading || state.error
-        ? ''
+      pageStatus.textContent = state.error ? '' : state.loading
+        ? tr('Loading page {page}…', { page: F.count(state.page) })
         : tr('Page {page} of {pages} · {count} deliveries', { page: F.count(state.page), pages: F.count(state.pagination.last_page), count: F.count(state.pagination.total) });
       if (state.loading) {
         results.appendChild(h('p', { class: 'hint', role: 'status', 'aria-live': 'polite' }, tr('Loading delivery history…')));
@@ -125,33 +128,38 @@
       table.setAttribute('tabindex', '0');
       results.appendChild(table);
     }
-    function request() {
-      return ST.api.deliveries.list({ page: state.page, size: PAGE_SIZE, status: state.status, channel: state.channel });
-    }
+    // Resolves true when this request was the newest one and drew its result, false when a newer request replaced it.
     function load() {
-      if (state.loading) return Promise.resolve();
+      var number = ++requestNumber;
+      var query = { page: state.page, size: PAGE_SIZE, status: state.status, channel: state.channel };
       state.loading = true;
       state.error = false;
       render();
-      return request().then(function (response) {
-        if (state.page > response.meta.pagination.last_page) {
+      return ST.api.deliveries.list(query).then(function (response) {
+        if (number !== requestNumber) return false;
+        if (query.page > response.meta.pagination.last_page) {
           state.page = response.meta.pagination.last_page;
-          state.loading = false;
           return load();
         }
         state.rows = response.data;
         state.pagination = response.meta.pagination;
-      }, function () { state.error = true; }).then(function () {
         state.loading = false;
         render();
+        return true;
+      }, function () {
+        if (number !== requestNumber) return false;
+        state.error = true;
+        state.loading = false;
+        render();
+        return true;
       });
     }
     function changePage(page, activatedButton) {
-      if (state.loading || page < 1 || page > state.pagination.last_page) return;
+      if (page < 1 || page > state.pagination.last_page) return;
       var restoreFocus = document.activeElement === activatedButton;
       state.page = page;
-      return load().then(function () {
-        if (!restoreFocus || !root.isConnected ||
+      return load().then(function (isCurrent) {
+        if (!isCurrent || !restoreFocus || !root.isConnected ||
             (document.activeElement !== document.body && document.activeElement !== activatedButton)) return;
         if (state.error) {
           results.querySelector('button').focus();
@@ -165,13 +173,11 @@
       });
     }
     function changeStatus(value) {
-      if (state.loading) { statusSelect.value = state.status; return; }
       state.status = value;
       state.page = 1;
       load();
     }
     function changeChannel(value) {
-      if (state.loading) { channelSelect.value = state.channel; return; }
       state.channel = value;
       state.page = 1;
       load();
@@ -186,9 +192,16 @@
       load();
     }
 
+    activeView = { root: root, load: load };
     load();
     return { refresh: load };
   }
 
-  ST.deliveryHistory = { mount: mount, rowView: rowView };
+  // Reloads the view that is on screen with its current filters and page; nothing happens while the history is not open.
+  function refresh() {
+    if (!activeView || !activeView.root.isConnected) return Promise.resolve(false);
+    return activeView.load();
+  }
+
+  ST.deliveryHistory = { mount: mount, rowView: rowView, refresh: refresh };
 })();

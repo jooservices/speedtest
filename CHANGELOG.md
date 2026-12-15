@@ -10,6 +10,8 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Added
 - JOOST-140: indexed, locally stored E2E screenshots for all eleven page types and scenario failures, with secret masking, partial-run coverage metadata, per-run limits and an evidence gate.
+- JOOST-102: end-to-end scenarios SC-I18N-02 (Vietnamese survives a reload and no English is left on any page or settings tab), SC-I18N-03 (no axe WCAG 2.2 AA violation on any page in English or Vietnamese) and SC-I18N-04 (owner data stays verbatim in Vietnamese), the Vietnamese titles of the notification events, and a node card whose status chip wraps instead of covering the next card in Vietnamese.
+- JOOST-101: a unit test (`tests/ui/i18n.test.mjs`, scanner in `tests/lib/dictionary-coverage.mjs`) fails and names the key when a string passed to a translation helper under `ui/assets/js` has no Vietnamese entry; the guard proves itself against fixture strings.
 - JOOST-120: the owner manages viewers from Settings > Access, and a viewer sees the dashboard read-only with the signed-in role shown and no control that changes data.
 - JOOST-119: a viewer session is read-only: every write route and every read that reveals accounts, tokens, installs or the audit log returns 403, the one write left open is the account's own sign-in and password, and each refused write is recorded in the audit log as `role.rejected` with the viewer as actor.
 - JOOST-100: the whole browser UI is available in Vietnamese through the translation layer (1,195 dictionary entries in `ui/assets/js/i18n-vi.js`), with named placeholders and the owner's own data unchanged; English output is unchanged.
@@ -30,6 +32,9 @@ All notable changes to Speedtest are recorded here. The format follows
 - Fixed failure classes on test results; Ookla rate limits use capped exponential backoff, and rate-limited tests are counted separately from success rates and ignored by failure alerts.
 
 ### Fixed
+- JOOST-128: the Delivery history in Settings ignores a slower, older response once a newer filter or page was chosen, keeps the chosen filters and page when the page redraws, and reloads after a test message finishes so its outcome shows under the current filters; filters and pagination stay usable while a page loads.
+- Alert-rule notifications (JOOST-187): unconfigured selected channels are removed before outbox enqueue; when none remain, no delivery row is created.
+- JOOST-188: monthly report lease, geolocation backfill and E2E bandwidth fixtures share deterministic clock references across calendar boundaries.
 - Viewer accounts (JOOST-120): `createdAt` is UTC and ends with `Z`, matching the API timestamp format.
 - OpenAPI (JOOST-94): `/api/stats/events` answers with the statistics-events schema and `getUsageResponse` carries the usage schema again, so the UI contract test passes.
 - Statistics events (JOOST-94): the events query computes the ISP and IP changes in one ordered pass, about 40% faster on a one-year dataset, with identical results; the bandwidth usage latency check no longer assumes five node-engine pairs.

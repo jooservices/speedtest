@@ -193,7 +193,8 @@
   }
 
   U.table = function (o) {
-    var wrap = h('div', { class: 'table-wrap' }), t = h('table', { class: 'data' + (o.cards ? ' cards' : '') });
+    // A table that scrolls sideways needs a way in for the keyboard: a table with clickable or action rows already has focusable rows, any other is focusable itself.
+    var wrap = h('div', { class: 'table-wrap', tabindex: o.onRow || o.rowAction ? null : 0 }), t = h('table', { class: 'data' + (o.cards ? ' cards' : '') });
     var thead = h('thead'), tr = h('tr');
     o.columns.forEach(function (c) {
       var th = h('th', { class: (c.num ? 'num ' : '') + (c.sort ? 'sortable' : ''), scope: 'col', 'aria-sort': o.sortKey === c.key ? (o.sortDir === 'asc' ? 'ascending' : 'descending') : null,

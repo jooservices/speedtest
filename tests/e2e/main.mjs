@@ -20,6 +20,7 @@ import { alertsSuite } from './suites/alerts.mjs';
 import { settingsSuite } from './suites/settings.mjs';
 import { viewersSuite } from './suites/viewers.mjs';
 import { qualitySuite } from './suites/quality.mjs';
+import { i18nSuite } from './suites/i18n.mjs';
 import { scenarios as buildScenarios } from './scenarios/index.mjs';
 import { recordContract } from './contract.mjs';
 import { trackCoverage } from '../lib/v8cov.mjs';
@@ -69,7 +70,7 @@ await new Promise(resolve => receiverWorker.on('message', function onMessage(mes
 const ctx = { page, stack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, query, problems, receiver, browser };
 const T = coreSteps(ctx);
 const S = { engines: enginesSuite(T, ctx), auth: authSuite(T, ctx), dashboard: dashboardSuite(T, ctx), nodes: nodesSuite(T, ctx), results: resultsSuite(T, ctx), statistics: statisticsSuite(T, ctx),
-  network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), viewers: viewersSuite(T), quality: qualitySuite(T, ctx) };
+  network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), viewers: viewersSuite(T), quality: qualitySuite(T, ctx), i18n: i18nSuite(T) };
 T.evidence = evidence;
 const scenarios = buildScenarios({ T, S });
 if (process.env.E2E_TRACE) page.on('response', r => {
