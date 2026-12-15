@@ -21,7 +21,7 @@ async function fixtureRoot() {
 
 function fakePage({
   url = 'http://example.test/#/', theme = 'dark', viewport = { width: 1440, height: 900 },
-  image = Buffer.from('masked-image'), screenshot, closed = false,
+  image = Buffer.from('masked-image'), screenshot, closed = false, evaluate,
 } = {}) {
   const calls = [];
   return {
@@ -29,7 +29,7 @@ function fakePage({
     url() { if (closed) throw new Error('closed'); return url; },
     isClosed() { return closed; },
     viewportSize() { if (closed) throw new Error('closed'); return viewport; },
-    async evaluate() { if (closed) throw new Error('closed'); return theme; },
+    async evaluate() { if (closed) throw new Error('closed'); if (evaluate) return evaluate(); return theme; },
     locator(selector) { return { selector }; },
     async screenshot(options) {
       calls.push(options);
@@ -37,6 +37,7 @@ function fakePage({
       return image;
     },
     async goto(nextUrl) { url = nextUrl; },
+    async waitForLoadState() {},
     getByRole() { return { waitFor: async () => {} }; },
     async setViewportSize(next) { viewport = { ...next }; },
   };
@@ -285,6 +286,38 @@ test('AC4 manifest reservations enforce the run bound and a full run lists all m
   assert.equal(missingResult.ok, false);
   assert.equal(missingResult.failures.includes('missing-required-pages'), true);
   assert.deepEqual(missingResult.missing, PAGE_TYPES.map(item => item.id));
+});
+
+test('AC4 a page-state read that never answers times out instead of holding the capture chain', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const root = await fixtureRoot();
+  const evidence = await createEvidence({ root, sourceCommit, partial: true, limits: { captureMs: 10 } });
+  // The renderer stops answering: evaluate never settles. The capture must still resolve, because the
+  // runner awaits it before it logs the failure and restores the viewport, and finish() waits for the chain.
+  const page = fakePage({ evaluate: () => new Promise(() => {}) });
+  const pending = evidence.captureFailure(page);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(10);
+  const result = await pending;
+  assert.equal(result.diagnostic, 'capture-timeout');
+  assert.equal(page.calls.length, 0, 'no screenshot is attempted once the page state could not be read');
+  const summary = await evidence.finish();
+  assert.equal(summary.ok, false);
+});
+
+test('AC4 a run that exceeds its overhead only during finalization persists the corrected result', async () => {
+  const root = await fixtureRoot();
+  // A clock that advances 60 ms on every read: the run is inside its 100 ms budget when the summary is
+  // serialized and over it by the time finalization is measured, which is the case this test exists for.
+  let tick = 0;
+  const evidence = await createEvidence({ root, sourceCommit, partial: true, limits: { overheadMs: 100 }, now: () => (tick += 60) });
+  await evidence.capturePage(fakePage());
+  const summary = await evidence.finish();
+  assert.equal(summary.ok, false);
+  assert.ok(summary.failures.includes('run-overhead-limit'));
+  const terminal = (await rows(evidence.directory)).filter(row => row.scenario === 'run');
+  assert.equal(terminal.at(-1).ok, false, 'the last terminal record on disk agrees with the returned result');
+  assert.ok(terminal.at(-1).failures.includes('run-overhead-limit'));
 });
 
 test('AC4 records screenshot timeout, closed page and unavailable page diagnostics', async t => {

@@ -96,16 +96,14 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
     return task;
   }
 
-  async function screenshotBuffer(page) {
+  // Every read from the page is bounded by the same capture deadline. A renderer that stops answering must
+  // not hold the chain: captureFailure is awaited by the runner before it logs the failure and restores the
+  // viewport, later captures queue behind it, and finish() waits for the chain to write its summary.
+  async function withCaptureDeadline(task) {
     let timer;
     try {
-      const capture = page.screenshot({
-        fullPage: false,
-        timeout: limits.captureMs,
-        mask: [page.locator(SENSITIVE_SELECTOR)],
-      });
       return await Promise.race([
-        capture,
+        task,
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(Object.assign(new Error('capture timeout'), { code: 'CAPTURE_TIMEOUT' })), limits.captureMs);
         }),
@@ -113,6 +111,14 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function screenshotBuffer(page) {
+    return withCaptureDeadline(page.screenshot({
+      fullPage: false,
+      timeout: limits.captureMs,
+      mask: [page.locator(SENSITIVE_SELECTOR)],
+    }));
   }
 
   async function captureSerial(page, kind, explicitPage) {
@@ -132,10 +138,11 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       const size = page.viewportSize();
       if (!size) throw Object.assign(new Error('viewport unavailable'), { code: 'PAGE_STATE_UNAVAILABLE' });
       viewport = { width: size.width, height: size.height };
-      const themeValue = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+      const themeValue = await withCaptureDeadline(page.evaluate(() => document.documentElement.getAttribute('data-theme')));
       if (themeValue === 'dark' || themeValue === 'light') theme = themeValue;
-    } catch {
-      diagnostic = page.isClosed() ? 'page-closed' : 'page-state-unavailable';
+    } catch (error) {
+      diagnostic = error?.code === 'CAPTURE_TIMEOUT' || error?.name === 'TimeoutError' ? 'capture-timeout'
+        : page.isClosed() ? 'page-closed' : 'page-state-unavailable';
     }
 
     if (!diagnostic && !item && kind === 'baseline') diagnostic = 'page-not-in-inventory';
@@ -273,6 +280,10 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       if (finalOverheadMs > limits.overheadMs) {
         failed = true;
         failures.add('run-overhead-limit');
+        // The summary was serialized before this check, so the line already on disk still says ok. Write a
+        // corrected terminal record, otherwise the manifest disagrees with the result the gate returns.
+        summary = { ...summary, overheadMs: finalOverheadMs, failures: [...failures].sort(), ok: false };
+        if (!await append(summary)) console.error('EVIDENCE summary-correction-write-failed');
       }
       if (!summaryRecorded) console.error('EVIDENCE summary-write-failed');
       return {
