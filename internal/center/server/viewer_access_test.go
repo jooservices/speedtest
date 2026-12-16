@@ -237,7 +237,7 @@ func TestTheOwnerStillWritesAndReadsEverythingAViewerCannot(t *testing.T) {
 
 func TestAViewerMayChangeItsOwnPassword(t *testing.T) {
 	changed := ""
-	service := roleTestAuth{scriptedAuthService{password: func(_ context.Context, token, current, next string) (auth.SessionView, error) {
+	service := roleTestAuth{scriptedAuthService{password: func(_ context.Context, token, current, next, _ string) (auth.SessionView, error) {
 		changed = token
 		return auth.SessionView{Token: "new-token", Identity: &auth.Identity{ID: "viewer-id", Email: "viewer@example.test", Role: auth.RoleViewer}, CSRFToken: "csrf-value", ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}}}
