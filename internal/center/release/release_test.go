@@ -106,7 +106,7 @@ func TestValidation(t *testing.T) {
 		{"empty", func(m *manifest) { m.Files = nil }},
 		{"hash", func(m *manifest) { m.Files["speedtest-agent-linux-amd64"] = "oops" }},
 		{"traversal", func(m *manifest) { m.Files["../escape"] = strings.Repeat("a", 64) }},
-		{"missing", func(m *manifest) { m.Files["speedtest-center-linux-amd64"] = strings.Repeat("a", 64) }},
+		{"missing", func(m *manifest) { m.Files["speedtest-agent.service"] = strings.Repeat("c", 64) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, m := fixture(t)
@@ -132,6 +132,146 @@ func TestValidation(t *testing.T) {
 		t.Fatal("bad JSON accepted")
 	}
 }
+
+func TestServedArtifactsLoadWithoutCenterBinaries(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"speedtest-agent-linux-amd64":   strings.Repeat("a", 64),
+		"speedtest-agent-linux-arm64":   strings.Repeat("b", 64),
+		"speedtest-agent.service":       strings.Repeat("c", 64),
+		"speedtest-center-linux-amd64":  strings.Repeat("d", 64),
+		"speedtest-migrate-linux-amd64": strings.Repeat("e", 64),
+	}
+	for _, name := range []string{"speedtest-agent-linux-amd64", "speedtest-agent-linux-arm64", "speedtest-agent.service"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("binary"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(t, dir, manifest{Version: "2.0.0", Commit: "abc123", BuiltAt: time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC), Files: files})
+	loaded, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Files) != 5 {
+		t.Fatal(loaded.Files)
+	}
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/"}
+	got := c.Advertisement("speedtest-agent/1.0.0")
+	if got["version"] != "2.0.0" || got["url"] != "https://center.test/download/speedtest-agent-linux-amd64" || got["sha256"] != strings.Repeat("a", 64) {
+		t.Fatal(got)
+	}
+}
+
+func TestAdvertisementUsesDefaultLogger(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	c := &Catalog{Dir: t.TempDir(), PublicURL: "https://center.test"}
+	if c.Advertisement("speedtest-agent/1.0.0") != nil || !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "agent release manifest unavailable") {
+		t.Fatal(logs.String())
+	}
+}
+
+func TestMissingAgentBinary(t *testing.T) {
+	dir, _ := fixture(t)
+	if err := os.Remove(filepath.Join(dir, "speedtest-agent-linux-amd64")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := load(dir)
+	if err == nil || err.Error() != "missing release artifact speedtest-agent-linux-amd64" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// AC1: a manifest that lists a served artifact which is not on disk warns once per quiet period, and the
+// warning names the file, because the operator has to know which one to publish.
+func TestAC1MissingServedArtifactWarnsOnceNamingTheFile(t *testing.T) {
+	dir, _ := fixture(t)
+	if err := os.Remove(filepath.Join(dir, "speedtest-agent-linux-amd64")); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
+	if c.Advertisement("speedtest-agent/1.0.0") != nil {
+		t.Fatal("a missing served artifact must advertise nothing")
+	}
+	first := strings.Count(logs.String(), "agent release manifest unavailable")
+	if first != 1 || !strings.Contains(logs.String(), "speedtest-agent-linux-amd64") {
+		t.Fatalf("want one warning naming the missing file, got %d in %s", first, logs.String())
+	}
+	now = now.Add(30 * time.Second)
+	if c.Advertisement("speedtest-agent/1.0.0") != nil {
+		t.Fatal("still nothing to advertise")
+	}
+	if strings.Count(logs.String(), "agent release manifest unavailable") != 1 {
+		t.Fatalf("the quiet period must suppress the second warning: %s", logs.String())
+	}
+	now = now.Add(time.Minute)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if strings.Count(logs.String(), "agent release manifest unavailable") != 2 {
+		t.Fatalf("the next quiet period must warn again: %s", logs.String())
+	}
+}
+
+// AC3: a complete release directory advertises the version, the URL and the hash, and logs nothing at all.
+func TestAC3CompleteDirectoryAdvertisesAndLogsNothing(t *testing.T) {
+	dir, _ := fixture(t)
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	a := c.Advertisement("speedtest-agent/1.0.0")
+	if a == nil || a["version"] != "2.0.0" || a["url"] != "https://center.test/download/speedtest-agent-linux-amd64" || a["sha256"] != strings.Repeat("a", 64) {
+		t.Fatalf("got %v", a)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("a complete directory must log nothing: %s", logs.String())
+	}
+}
+
+func TestInvalidReleaseArtifact(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*manifest)
+	}{
+		{"name", func(m *manifest) { m.Files["speedtest-center-linux-arm64"] = strings.Repeat("a", 64) }},
+		{"hash", func(m *manifest) { m.Files["speedtest-migrate-linux-amd64"] = "not-a-sha256" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, m := fixture(t)
+			tc.change(&m)
+			publish(t, dir, m)
+			_, err := load(dir)
+			if err == nil || err.Error() != "invalid release artifact" {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
+func TestManifestWithoutServedArtifact(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"speedtest-center-linux-amd64":  strings.Repeat("d", 64),
+		"speedtest-migrate-linux-amd64": strings.Repeat("e", 64),
+	}
+	for name := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("binary"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(t, dir, manifest{Version: "2.0.0", Commit: "abc123", BuiltAt: time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC), Files: files})
+	_, err := load(dir)
+	if err == nil || err.Error() != "missing release artifact: the manifest lists none that the center serves" {
+		t.Fatalf("got %v", err)
+	}
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test", Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	if c.Advertisement("speedtest-agent/1.0.0") != nil || !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "missing release artifact") {
+		t.Fatal(logs.String())
+	}
+}
+
 func TestUpdateVersion(t *testing.T) {
 	for _, tc := range []struct {
 		current, target string

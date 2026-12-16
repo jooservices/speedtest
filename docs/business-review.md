@@ -42,7 +42,7 @@ connections around the clock, is told when something degrades, and can prove it 
    The owner chose to accept that for now.
 
 7. **No way to change the password from the UI** (only the API had it). Added Settings > Access > Change password
-   (current password, new password twice, at least 12 characters, other sessions end), covered by SC-AUTH-02.
+   (current password, new password twice, at least 12 characters, other sessions end, active API access tokens are revoked, and the current session rotates), covered by SC-AUTH-02.
 8. **Acknowledged alerts disappeared from the UI** (it loaded open alerts only), so "All" and "Reopen" never worked.
    The store now loads all alerts (SC-ALR-03).
 

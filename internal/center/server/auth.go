@@ -125,7 +125,7 @@ type AuthService interface {
 	Session(context.Context, string) (auth.SessionView, error)
 	LoginWithCode(context.Context, string, string, string, string, string) (auth.SessionView, error)
 	Logout(context.Context, string) error
-	ChangePassword(context.Context, string, string, string) (auth.SessionView, error)
+	ChangePassword(context.Context, string, string, string, string) (auth.SessionView, error)
 	TwoFactorService
 }
 
@@ -270,7 +270,8 @@ func (s *serverAuth) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeValidation(w, r, "Current and new passwords are required.")
 		return
 	}
-	rotated, err := s.service.ChangePassword(r.Context(), token, input.CurrentPassword, input.NewPassword)
+	remote := remoteIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), s.trustedProxyCIDRs)
+	rotated, err := s.service.ChangePassword(r.Context(), token, input.CurrentPassword, input.NewPassword, remote)
 	if errors.Is(err, auth.ErrInvalidSession) {
 		s.clearCookie(w, r)
 		writeUnauthorized(w, r)
@@ -292,6 +293,7 @@ func (s *serverAuth) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setCookie(w, r, rotated)
+	markAuditRecorded(r.Context())
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
