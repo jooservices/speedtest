@@ -99,7 +99,14 @@ expected="$(awk -v f="$binary" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA25
 [ -n "$expected" ] || die "no checksum listed for $binary"
 actual="$(sha256sum "$tmp/$binary" | awk '{ print $1 }')"
 [ "$expected" = "$actual" ] || die "checksum mismatch for $binary; nothing was installed"
-printf 'Checksum verified.\n'
+printf 'Checksum verified for %s.\n' "$binary"
+
+unit="speedtest-agent.service"
+expected="$(awk -v f="$unit" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")"
+[ -n "$expected" ] || die "no checksum listed for $unit"
+actual="$(sha256sum "$tmp/$unit" | awk '{ print $1 }')"
+[ "$expected" = "$actual" ] || die "checksum mismatch for $unit; nothing was installed"
+printf 'Checksum verified for %s.\n' "$unit"
 
 # Verify LibreSpeed before installing either executable.
 libre_version="${SPEEDTEST_LIBRESPEED_INSTALL_VERSION:-1.0.14}"
@@ -111,6 +118,7 @@ fetch "$libre_base/checksums.txt" "$tmp/libre-checksums" || die "could not downl
 expected="$(awk -v f="$libre_archive" '$2 == f || $2 == "*" f { print $1 }' "$tmp/libre-checksums")"
 actual="$(sha256sum "$tmp/$libre_archive" | awk '{ print $1 }')"
 if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then die "checksum mismatch for LibreSpeed; nothing was installed"; fi
+printf 'Checksum verified for librespeed-cli (from checksummed archive %s).\n' "$libre_archive"
 tar -xOzf "$tmp/$libre_archive" librespeed-cli >"$tmp/librespeed-cli" || die "invalid LibreSpeed archive"
 [ -s "$tmp/librespeed-cli" ] || die "empty LibreSpeed executable"
 

@@ -8,6 +8,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- JOOST-206: the installer verifies the downloaded systemd unit against SHA256SUMS before installing any artifacts, rejects missing or mismatched entries, and reports checksum verification for the agent, unit, and LibreSpeed payload.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added
