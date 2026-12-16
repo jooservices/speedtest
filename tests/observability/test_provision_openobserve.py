@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import threading
 import unittest
@@ -44,6 +45,31 @@ class AlertTests(unittest.TestCase):
         for a in provision.ALERTS:
             anchor = a["description"].split("docs/operations.md#")[1].split()[0].rstrip(".")
             self.assertIn(f"### {anchor}", runbook, f"{a['name']} points at a missing runbook entry")
+
+    def test_every_reported_job_has_exactly_one_stale_rule(self):
+        """The job list is read from the product, so a loop added there without a rule fails here.
+
+        Measured on the installation on 2026-12-16 through its PromQL endpoint: one 900-second threshold over
+        every loop reported geo_backfill stale by 12394 seconds, because it runs once a day, while retention
+        was quiet only because the rule excluded it by name. Splitting the rule by cadence leaves both quiet
+        on a healthy installation and needs no exclusion.
+        """
+        source = pathlib.Path(__file__).resolve().parents[2] / "internal/center/telemetry/telemetry.go"
+        listed = re.search(r'for _, job := range \[\]string\{([^}]*)\}', source.read_text(encoding="utf-8"))
+        self.assertIsNotNone(listed, "the telemetry job list moved; this test reads it from the product")
+        jobs = {name.strip().strip('"') for name in listed.group(1).split(",") if name.strip()}
+        self.assertTrue(jobs, "no loop names were read from the product")
+        covered = {}
+        for alert in provision.ALERTS:
+            if not alert["name"].endswith("job-stale"):
+                continue
+            self.assertNotIn("!=", alert["promql"], f"{alert['name']} excludes a loop by name")
+            for job in jobs:
+                if re.search(rf'\b{re.escape(job)}\b', alert["promql"]):
+                    covered.setdefault(job, []).append(alert["name"])
+        self.assertEqual(sorted(covered), sorted(jobs), f"loops with no stale rule: {sorted(jobs - set(covered))}")
+        for job, rules in covered.items():
+            self.assertEqual(len(rules), 1, f"{job} is watched by more than one rule: {rules}")
 
     def test_promql_and_sql_bodies(self):
         promql = next(a for a in provision.ALERTS if a["kind"] == "promql")

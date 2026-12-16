@@ -8,6 +8,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- JOOST-213: the stale-loop alert is split by how often a loop runs, so the nightly geolocation backfill and the retention loop are judged against 26 hours instead of 15 minutes. One threshold over every loop reported the backfill as stale for about 23 hours of every day, and retention was quiet only because the rule excluded it by name; nothing is excluded now, and a loop added to the product without a rule fails a test.
+
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
