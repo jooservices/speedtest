@@ -71,7 +71,7 @@ args="$(cat "$work/root/etc/speedtest-agent/enroll-args")"
 [ -f "$work/root/etc/speedtest-agent/credential" ] || fail "credential not written"
 grep -q "^SPEEDTEST_AGENT_CENTER=" "$work/root/etc/speedtest-agent/.env" || fail "center address not written for the service"
 grep -q "^name: " "$work/root/etc/speedtest-agent/config.yaml" || fail "node name not written"
-printf 'ok: install on amd64\n'
+printf 'ok: AC2 install on amd64\n'
 
 # LibreSpeed integrity is checked before either binary is installed.
 rm -rf "$work/root"
@@ -101,7 +101,7 @@ grep -q "checksum mismatch for speedtest-agent.service" "$work/unit-tamper.log" 
 [ ! -e "$work/root/etc/systemd/system/speedtest-agent.service" ] || fail "service unit installed after checksum failure"
 [ ! -e "$work/root/etc/systemd/system/multi-user.target.wants/speedtest-agent.service" ] || fail "service enabled after checksum failure"
 cp "$work/service-original" "$rel/speedtest-agent.service"
-printf 'ok: tampered service unit refused before install\n'
+printf 'ok: AC1 tampered service unit refused before install\n'
 
 # A missing service unit checksum is refused before installation.
 awk '$2 != "speedtest-agent.service" && $2 != "*speedtest-agent.service"' "$work/SHA256SUMS-original" >"$work/SHA256SUMS-without-unit"
@@ -118,16 +118,17 @@ grep -q "no checksum listed for speedtest-agent.service" "$work/unit-missing-che
 [ ! -e "$work/root/etc/systemd/system/speedtest-agent.service" ] || fail "service unit installed without checksum"
 [ ! -e "$work/root/etc/systemd/system/multi-user.target.wants/speedtest-agent.service" ] || fail "service enabled without service unit checksum"
 cp "$work/SHA256SUMS-original" "$rel/SHA256SUMS"
-printf 'ok: service unit without checksum refused before install\n'
+printf 'ok: AC3 service unit without checksum refused before install\n'
 
 grep -q "Checksum verified for speedtest-agent-linux-amd64." "$work/out1.log" || fail "no agent checksum confirmation printed"
 grep -q "Checksum verified for speedtest-agent.service." "$work/out1.log" || fail "no service unit checksum confirmation printed"
 grep -q "Checksum verified for librespeed-cli (from checksummed archive" "$work/out1.log" || fail "no LibreSpeed checksum confirmation printed"
+printf 'ok: AC4 the installer names each verified file\n'
 
 # 2. arm64 picks the arm64 binary.
 rm -rf "$work/root"
 run_install SPEEDTEST_INSTALL_UNAME_M=aarch64 sh "$work/install.sh" --token t --name n >/dev/null 2>&1 || fail "arm64 install failed"
-printf 'ok: install on arm64\n'
+printf 'ok: AC2 install on arm64\n'
 
 # 3. A tampered download is refused and nothing is installed.
 rm -rf "$work/root"
