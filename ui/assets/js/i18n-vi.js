@@ -153,7 +153,7 @@
     'Choose at least one node.': 'Hãy chọn ít nhất một node.',
     'Choose at least one way to be notified.': 'Hãy chọn ít nhất một cách nhận thông báo.',
     'Choose the closest automatically': 'Tự chọn máy chủ gần nhất',
-    'Choose the language used for dates and numbers.': 'Chọn ngôn ngữ dùng cho ngày và số.',
+    'Choose the language for the whole interface, including dates and numbers.': 'Chọn ngôn ngữ cho toàn bộ giao diện, bao gồm ngày tháng và số.',
     'City': 'Thành phố',
     'Clear ISP filter': 'Xóa bộ lọc nhà mạng',
     'Clear filters': 'Xóa bộ lọc',
