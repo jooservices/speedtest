@@ -16,6 +16,37 @@ provision = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(provision)
 
 
+def stale_rules() -> list[dict]:
+    """The rules that watch a background loop's last success."""
+    return [alert for alert in provision.ALERTS if alert["name"].endswith("job-stale")]
+
+
+def rule_jobs(rule: dict) -> set[str]:
+    """The job names a rule's own selector covers."""
+    return set(re.search(r'job=~"([^"]+)"', rule["promql"]).group(1).split("|"))
+
+
+def evaluate_stale_rule(rule: dict, samples: dict[str, float], now: float) -> dict[str, float]:
+    """The age each sample reports to the rule, for the samples the rule holds on.
+
+    This follows the rule's own selector, its "> 0" filter and its operator and threshold, which is
+    what "the rule holds" means for this expression; it is not a PromQL engine. The expressions
+    themselves were evaluated against the installation through its PromQL endpoint and the result is
+    recorded on JOOST-213.
+    """
+    operators = {">": lambda left, right: left > right, ">=": lambda left, right: left >= right}
+    held = {}
+    for job, timestamp in samples.items():
+        if job not in rule_jobs(rule):
+            continue
+        if "> 0" in rule["promql"] and timestamp <= 0:
+            continue
+        age = now - timestamp
+        if operators[rule["operator"]](age, rule["threshold"]):
+            held[job] = age
+    return held
+
+
 class DashboardTests(unittest.TestCase):
     def test_every_panel_has_a_unique_id_a_query_and_a_place(self):
         panels = provision.dashboard()["tabs"][0]["panels"]
@@ -46,7 +77,7 @@ class AlertTests(unittest.TestCase):
             anchor = a["description"].split("docs/operations.md#")[1].split()[0].rstrip(".")
             self.assertIn(f"### {anchor}", runbook, f"{a['name']} points at a missing runbook entry")
 
-    def test_every_reported_job_has_exactly_one_stale_rule(self):
+    def test_AC3_every_reported_job_has_exactly_one_stale_rule_and_none_is_excluded(self):
         """The job list is read from the product, so a loop added there without a rule fails here.
 
         Measured on the installation on 2026-12-16 through its PromQL endpoint: one 900-second threshold over
@@ -73,6 +104,58 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(sorted(covered), sorted(jobs), f"loops with no stale rule: {sorted(jobs - set(covered))}")
         for job, rules in covered.items():
             self.assertEqual(len(rules), 1, f"{job} is watched by more than one rule: {rules}")
+
+    def test_AC1_a_job_whose_last_success_is_zero_does_not_hold(self):
+        """A loop reads zero until it first succeeds, and telemetry.go resets it to zero at startup.
+
+        The filter is what makes the rule quiet there, so the same samples are evaluated against the
+        rule as written and against the rule with its filter removed: the first must hold nothing, the
+        second must hold both jobs, which is this criterion's before-and-after in one test.
+        """
+        now = 1797386400
+        samples = {"alerts": 0, "notification": 0, "retention": 0, "geo_backfill": 0}
+        for rule in stale_rules():
+            self.assertEqual(evaluate_stale_rule(rule, samples, now), {}, f"{rule['name']} held on an unset timestamp")
+            unfiltered = dict(rule, promql=rule["promql"].replace(" > 0", ""))
+            held = evaluate_stale_rule(unfiltered, samples, now)
+            self.assertEqual(sorted(held), sorted(rule_jobs(rule)), f"{rule['name']} without the filter must hold every job")
+            for age in held.values():
+                self.assertGreater(age, 1_000_000_000, "an unfiltered subtraction reports the time since the epoch")
+
+    def test_AC2_a_job_older_than_the_threshold_holds_and_names_the_job(self):
+        now = 1797386400
+        for rule in stale_rules():
+            for job in rule_jobs(rule):
+                late = {job: now - rule["threshold"] - 60}
+                self.assertEqual(sorted(evaluate_stale_rule(rule, late, now)), [job])
+                fresh = {job: now - rule["threshold"] + 60}
+                self.assertEqual(evaluate_stale_rule(rule, fresh, now), {}, f"{rule['name']} held inside its threshold")
+
+    def test_AC2_a_daily_loop_measured_at_its_own_cadence_is_quiet(self):
+        """Measured on the installation on 2026-12-16: geo_backfill last succeeded 12394 seconds ago,
+        which a 900-second threshold calls stale and its own 26-hour threshold does not."""
+        now, age = 1797386400, 12394
+        daily = next(r for r in stale_rules() if r["name"] == "speedtest-daily-job-stale")
+        continuous = next(r for r in stale_rules() if r["name"] == "speedtest-job-stale")
+        samples = {"geo_backfill": now - age}
+        self.assertEqual(evaluate_stale_rule(daily, samples, now), {})
+        at_continuous_threshold = dict(daily, threshold=continuous["threshold"])
+        self.assertEqual(sorted(evaluate_stale_rule(at_continuous_threshold, samples, now)), ["geo_backfill"])
+
+    def test_AC4_every_rule_is_provisioned_with_the_destination_that_reaches_the_owner(self):
+        """AC4's first half: a provisioned rule carries the owner's destination and not the placeholder.
+        The hour of silence after provisioning is operational and is recorded on the ticket."""
+        bodies = [provision.alert_body(alert, ["speedtest-telegram"]) for alert in provision.ALERTS]
+        # The count is read from the script, not pinned here: splitting the stale rule by cadence made
+        # it fourteen, and the documentation states the same number (asserted below).
+        self.assertEqual(len(bodies), len(provision.ALERTS))
+        self.assertGreaterEqual(len(bodies), 14)
+        documentation = (pathlib.Path(__file__).resolve().parents[2] / "docs/observability.md").read_text(encoding="utf-8")
+        self.assertIn(f"{len(provision.ALERTS)} alert rules", documentation, "the documented rule count differs from the script")
+        for body in bodies:
+            self.assertEqual(body["destinations"], ["speedtest-telegram"])
+            self.assertNotIn("speedtest-unrouted", body["destinations"])
+            self.assertTrue(body["enabled"])
 
     def test_promql_and_sql_bodies(self):
         promql = next(a for a in provision.ALERTS if a["kind"] == "promql")
