@@ -214,7 +214,10 @@ def _with_routing(c: "Client", row: dict) -> dict:
         return row
     try:
         full = c.call("GET", f"/api/v2/{c.org}/alerts/{alert_id}")
-    except Exception:
+    except (SystemExit, Exception):
+        # Client.call raises SystemExit for an HTTP error or an unreachable host, which Exception alone does
+        # not catch, so one failed detail read would stop the whole verification instead of reporting the
+        # differences it had already found.
         return row
     return {**row, **full} if isinstance(full, dict) else row
 

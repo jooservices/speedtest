@@ -94,6 +94,7 @@ class FakeOpenObserve:
         self.templates = []
         self.destinations = []
         self.alerts = []
+        self.detail_failures = set()
         self.dashboards = []
         self.streams = {"logs": [], "metrics": []}
         self.requests = []
@@ -216,6 +217,8 @@ class FakeOpenObserve:
             return 200, self.alerts_body
         if method == "GET" and len(extra) == 1:
             alert_id = urllib.parse.unquote(extra[0])
+            if alert_id in self.detail_failures:
+                return 500, {"error": "detail read failed", "alert_id": alert_id}
             for item in self.alerts:
                 if isinstance(item, dict) and item.get("alert_id") == alert_id:
                     return 200, dict(item)
@@ -447,6 +450,22 @@ class InstallationTests(unittest.TestCase):
         code, out = self.cli("--verify")
         self.assertEqual(code, 1)
         self.assertEqual(out, f"missing: {missing}\n")
+
+    def test_verify_continues_when_a_detail_read_fails(self):
+        """Client.call raises SystemExit, which Exception alone does not catch, so one failed detail read
+        used to stop the whole verification instead of falling back to the list row."""
+        missing = provision.ALERTS[-1]["name"]
+        broken = provision.ALERTS[0]["name"]
+        self.env()
+        self.seed_destination()
+        self.seed_alerts(skip={missing})
+        self.fake.detail_failures.add(f"id-{broken}")
+        code, out = self.cli("--verify")
+        self.assertEqual(code, 1)
+        # The rule whose detail read failed falls back to its list row, which carries no routing.
+        self.assertIn(f"destination does not exist: {broken}", out)
+        # And the verification still reaches and reports the genuinely missing rule after it.
+        self.assertIn(f"missing: {missing}", out)
 
     def test_verify_reports_a_disabled_rule(self):
         disabled = provision.ALERTS[1]["name"]
