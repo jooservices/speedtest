@@ -73,8 +73,11 @@ export function resultsSuite(T) {
         T.expectRefusal(500);
         await page.unroute('**/api/results/export.csv**', refuse);
         assert.match(await T.download(() => T.press('Export CSV')), /JOOST-186 fixture 26/);
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        T.db(`DELETE FROM results WHERE ${ids}`);
+        await T.evidence?.cleanup(async () => { T.db(`DELETE FROM results WHERE ${ids}`); });
       }
     },
 
@@ -163,11 +166,16 @@ export function resultsSuite(T) {
           await page.setViewportSize({ width, height: 900 });
           assert.equal(await page.getByRole('searchbox', { name: 'Search results' }).isVisible(), true);
         }
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await page.setViewportSize({ width: 1440, height: 900 });
-        await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
-        await page.goto(T.url('#/'));
-        await T.heading('Dashboard').waitFor();
+        await T.evidence?.cleanup(async () => {
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
+          await page.goto(T.url('#/'));
+          await T.heading('Dashboard').waitFor();
+        });
       }
     },
 
@@ -234,10 +242,15 @@ export function resultsSuite(T) {
           const labels = (await chips.allTextContents()).map(label => label.trim());
           assert.deepEqual(labels, ['Failed', fixtures[index][2]], `failureClass ${fixtures[index][1]} maps to the exact Results chip`);
         }
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        T.db(`DELETE FROM results WHERE id IN (${ids})`);
-        await search.fill('').catch(() => {});
-        await status.selectOption('all').catch(() => {});
+        await T.evidence?.cleanup(async () => {
+          T.db(`DELETE FROM results WHERE id IN (${ids})`);
+          await search.fill('').catch(() => {});
+          await status.selectOption('all').catch(() => {});
+        });
       }
     },
   };

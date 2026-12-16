@@ -307,7 +307,8 @@ ticket's verification comment.
 one year of half-hourly results (87,600 rows), both engines and two ISPs, plus
 600 linked alerts, in the guarded test database. It measures summary, trend,
 hour-of-day, heatmap, distribution and bounded events. Each store operation runs
-five times; its fastest complete call must remain strictly below 300 ms. All
+five times; the median of those five must remain strictly below 300 ms and the
+slowest below 600 ms (see operations.md for why the two budgets differ). All
 five durations are logged, and any query error fails immediately. The summary
 and events `EXPLAIN (ANALYZE, BUFFERS)` plans are diagnostic alongside the
 store-call budget.

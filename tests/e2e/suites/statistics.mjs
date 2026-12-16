@@ -1,5 +1,3 @@
-import { mkdirSync } from 'node:fs';
-
 function demoNode() {
   return { id: 'demo73', name: 'Review fixture', label: 'Backoff review', provider: 'Fixture', plan: 'Test', colorSlot: 1,
     expectedDown: 100, expectedUp: 50, interval: 60, offset: 0, threads: 4, server: 'auto', primaryEngine: 'ookla',
@@ -204,13 +202,12 @@ export function statisticsSuite(T) {
         assert.ok(Number.isFinite(marker.x1) && marker.x1 > 52 && marker.x1 < viewBoxWidth - 14, `event marker has an in-range x coordinate: ${marker.x1}`);
         assert.equal(marker.x1, marker.x2, 'event marker is vertical at its calculated timestamp position');
       }
-      const shotDir = '.tmp/e2e/joost-81'; mkdirSync(shotDir, { recursive: true });
       for (const theme of ['dark', 'light']) {
         if ((await page.locator('html').getAttribute('data-theme')) !== theme) await page.locator('.sidebar-actions').getByRole('button', { name: /^(Light|Dark) theme$/ }).click();
         for (const width of [390, 768, 1440]) {
           await page.setViewportSize({ width, height: 1000 }); await T.settled();
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), `statistics overflows at ${width}px in ${theme} theme`);
-          await page.screenshot({ path: `${shotDir}/stats-${theme}-${width}.png`, fullPage: true });
+          if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
         }
       }
       await page.setViewportSize({ width: 1440, height: 1000 });

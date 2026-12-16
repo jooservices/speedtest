@@ -89,8 +89,11 @@ export function viewersSuite(T) {
         await T.press('Remove', dialog);
         await T.eventually(() => viewerCount() === '0', 'the viewer account is removed');
         await T.see('No viewers yet');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await restoreOwner();
+        await T.evidence?.cleanup(async () => { await restoreOwner(); });
       }
     },
 
@@ -167,8 +170,11 @@ export function viewersSuite(T) {
         assert.ok(narrow <= 1, `the dashboard scrolls sideways by ${narrow}px at 390`);
         await page.getByRole('button', { name: 'Open menu' }).click();
         await page.locator('.sidebar.open').getByText('Role: Viewer').waitFor();
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await restoreOwner();
+        await T.evidence?.cleanup(async () => { await restoreOwner(); });
       }
     }
   };

@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { request as apiRequest } from 'playwright';
-import { join } from 'node:path';
 import { deliveryHistorySteps } from '../steps/delivery-history.mjs';
 import { vi } from '../../lib/vi.mjs';
 
@@ -12,7 +11,8 @@ function localizedBytes(value) {
   return new Intl.NumberFormat('vi-VN', { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount) + ' ' + units[unit];
 }
 
-async function checkLocationSettingsLayout(page, assert) {
+async function checkLocationSettingsLayout(T) {
+	const { page, assert } = T;
 	const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme') || 'dark');
 	const originalViewport = page.viewportSize();
 	if (process.env.E2E_SHOTS) {
@@ -27,7 +27,6 @@ async function checkLocationSettingsLayout(page, assert) {
 					await page.waitForFunction(() => document.getElementById('sidebar').getBoundingClientRect().right <= 1);
 				}
 				await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), theme);
-				await page.waitForTimeout(220);
 				await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
 				const overflow = await page.evaluate(() => {
 					const sidebar = document.getElementById('sidebar').getBoundingClientRect();
@@ -44,13 +43,18 @@ async function checkLocationSettingsLayout(page, assert) {
 				assert.ok(width > 900 || overflow.sidebarRight <= 1, `Location settings menu covers the page at ${width}px (${theme}): ${JSON.stringify(overflow)}`);
 				assert.deepEqual(overflow.wide, [], `Location settings elements overflow at ${width}px (${theme}): ${overflow.wide.join(', ')}`);
 				if (process.env.E2E_SHOTS) {
-					await page.screenshot({ path: join(process.env.E2E_SHOTS, `${theme}-${width}-settings-location.png`), fullPage: true });
+					await T.evidence?.captureOptional(page);
 				}
 			}
 		}
+	} catch (error) {
+		await T.evidence?.captureFailure(page);
+		throw error;
 	} finally {
-		await page.setViewportSize(originalViewport);
-		await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), originalTheme);
+		await T.evidence?.cleanup(async () => {
+			await page.setViewportSize(originalViewport);
+			await page.evaluate(t => document.documentElement.setAttribute('data-theme', t), originalTheme);
+		});
 	}
 }
 
@@ -107,6 +111,7 @@ export function settingsSuite(T, ctx) {
     async languagePreference() {
       try {
         await T.open('#/settings', 'Settings');
+        await T.tab('General'); // the language selector is on General, and an earlier scenario may have left another tab open
         await T.chooseLanguage('vi');
         await T.toast(vi('Saved')).waitFor();
         await T.eventually(() => T.savedLanguage() === 'vi', 'Vietnamese language is stored');
@@ -142,16 +147,22 @@ export function settingsSuite(T, ctx) {
           assert.equal(await T.languageSelector().inputValue(), 'vi', 'a failed save restores the previous language');
           assert.equal(T.savedLanguage(), 'vi', 'a failed save leaves the stored language unchanged');
         } finally {
-          await T.allowLanguageSaves();
+          await T.evidence?.cleanup(async () => { await T.allowLanguageSaves(); });
         }
 
         await T.chooseLanguage('en');
         await T.toast('Saved').waitFor();
         await T.eventually(() => T.savedLanguage() === 'en', 'English is restored for later scenarios');
         assert.equal(await T.documentLanguage(), 'en');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        // A failure above must not leave the other scenarios on a Vietnamese page.
-        T.db(`UPDATE settings SET value = jsonb_set(value, '{language}', '"en"') WHERE key='display'`);
+        await T.evidence?.cleanup(async () => {
+          T.db(`UPDATE settings SET value = jsonb_set(value, '{language}', '"en"') WHERE key='display'`);
+          await page.reload();
+          await page.waitForFunction(() => document.documentElement.lang === 'en');
+        });
       }
     },
 
@@ -201,7 +212,7 @@ export function settingsSuite(T, ctx) {
       await T.see('Provider budgets');
       await setting('Provider budgets').getByText('IPinfo Lite', { exact: true }).waitFor();
 		await page.locator('#sidebar').evaluate(sidebar => sidebar.classList.add('open'));
-		await checkLocationSettingsLayout(page, assert);
+		await checkLocationSettingsLayout(T);
       const providers = await T.api('/api/ip/providers');
       assert.ok(Array.isArray(providers.body.data) && providers.body.data.some(p => p.name === 'ipwho' && Number.isInteger(p.requestsToday)), 'provider switches and persisted usage are visible');
       assert.ok(!providers.text.toLowerCase().includes('token'), 'provider status never returns a credential');
@@ -244,8 +255,11 @@ export function settingsSuite(T, ctx) {
         const read = (await T.api('/api/settings')).text;
         assert.ok(!read.includes('e2e-secret-path'), 'secrets are never returned');
         assert.ok(Number(T.db('select count(*) from settings where secret_ciphertext is not null')) >= 1, 'the secret is stored encrypted');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        page.off('response', countTemplateRead);
+        await T.evidence?.cleanup(async () => { page.off('response', countTemplateRead); });
       }
     },
 
@@ -294,14 +308,19 @@ export function settingsSuite(T, ctx) {
 				await T.press('Send a test', setting('Telegram'));
 				await T.toast('Test outcome uncertain. Check Delivery history before retrying.').waitFor();
 				assert.equal(T.db(`SELECT status FROM notification_deliveries WHERE id='${testID}'`), 'uncertain', 'the real center stores the uncertain result');
+			} catch (error) {
+				await T.evidence?.captureFailure(page);
+				throw error;
 			} finally {
-				if (intercept) await page.unroute('**/api/notifications/test/telegram', intercept);
-				await page.getByLabel('Enable Telegram').uncheck({ force: true });
-				await T.eventually(async () => !(await T.api('/api/settings')).body.data.notify.telegram.on, 'Telegram test channel is disabled');
-				await T.fillAndLeave('Chat ID for Telegram', '');
-				await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.to === '', 'Telegram test chat ID is cleared');
-				T.db("DELETE FROM settings WHERE key='notify.telegram.secret'");
-				await page.reload();
+				await T.evidence?.cleanup(async () => {
+					if (intercept) await page.unroute('**/api/notifications/test/telegram', intercept);
+					await page.getByLabel('Enable Telegram').uncheck({ force: true });
+					await T.eventually(async () => !(await T.api('/api/settings')).body.data.notify.telegram.on, 'Telegram test channel is disabled');
+					await T.fillAndLeave('Chat ID for Telegram', '');
+					await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.telegram.to === '', 'Telegram test chat ID is cleared');
+					T.db("DELETE FROM settings WHERE key='notify.telegram.secret'");
+					await page.reload();
+				});
 			}
     },
 
@@ -489,7 +508,7 @@ export function settingsSuite(T, ctx) {
       await T.see('This budget cannot be met even at a 24-hour interval.', page);
       await T.fillAndLeave('VM1 Ookla proposed monthly budget in GiB', '1000', page);
       await T.see('Recommended minimum interval', page);
-      await page.screenshot({ path: '.tmp/e2e/shots/JOOST-80-node-bandwidth-advice.png', fullPage: true });
+      if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
       await T.open('#/settings', 'Settings');
       await T.tab('Bandwidth');
       const warningForm = page.locator('form');
@@ -501,7 +520,7 @@ export function settingsSuite(T, ctx) {
       await T.open('#/', 'Dashboard');
       await T.see('Monthly bandwidth budget is at least 80% used', page.locator('#view'));
       await T.see('The configured schedule policy applies when the budget is reached.', page.locator('#view'));
-      await page.screenshot({ path: '.tmp/e2e/shots/JOOST-80-dashboard-budget-warning.png', fullPage: true });
+      if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
       await T.open('#/settings', 'Settings');
       await T.tab('Bandwidth');
       const limitForm = page.locator('form');
@@ -515,7 +534,7 @@ export function settingsSuite(T, ctx) {
       await T.open('#/', 'Dashboard');
       await T.see('Monthly bandwidth budget reached', page.locator('#view'));
       await T.see('Tests are paused until the budget resets.', page.locator('#view'));
-      await page.screenshot({ path: '.tmp/e2e/shots/JOOST-80-dashboard-budget-limit.png', fullPage: true });
+      if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
       assert.ok(Number(T.db("select count(*) from audit_log where action='usage_budget.tests_paused'")) > 0, 'the automatic pause is audited');
       await T.open('#/settings', 'Settings');
       await T.tab('Bandwidth');
@@ -586,8 +605,11 @@ export function settingsSuite(T, ctx) {
         await demoPage.getByRole('dialog', { name: 'Reset demo data?' }).getByRole('button', { name: 'Reset' }).click();
         await demoPage.getByRole('heading', { name: 'Settings', level: 1 }).waitFor();
         assert.equal(await demoPage.evaluate(() => localStorage.getItem('st.demo.v1')), null, 'reset clears saved demo budgets with the rest of demo state');
+      } catch (error) {
+        await T.evidence?.captureFailure(demoPage);
+        throw error;
       } finally {
-        await demoContext.close();
+        await T.evidence?.cleanup(async () => { await demoContext.close(); });
       }
     },
 
@@ -638,11 +660,11 @@ export function settingsSuite(T, ctx) {
         await Promise.all([deliveryHistory.retry(), retryRequest]);
         await deliveryHistory.loadingState().waitFor();
         assert.match(await deliveryHistory.loadingState().innerText(), /Loading delivery history/);
-        assert.equal(await deliveryHistory.statusDisabled(), 'true', 'filters expose their loading state accessibly');
+        assert.equal(await deliveryHistory.results().getAttribute('aria-busy'), 'true', 'the results expose their loading state accessibly');
         assert.equal(await deliveryHistory.pageStatus().count(), 0, 'SC-SET-12 loading state does not present stale page counts');
         await loadingGate.release();
         await page.getByText('safe failure detail 12', { exact: true }).waitFor();
-        assert.equal(await deliveryHistory.statusDisabled(), 'false', 'filters become available after loading');
+        assert.equal(await deliveryHistory.results().getAttribute('aria-busy'), 'false', 'the results are no longer busy after loading');
         await deliveryHistory.waitForPage(1);
         assert.equal(await deliveryHistory.rows().count(), 11, 'page one shows ten deliveries plus its header');
         assert.match(await deliveryHistory.rows().nth(1).innerText(), /safe failure detail 12/, 'newest delivery appears first');
@@ -847,15 +869,20 @@ export function settingsSuite(T, ctx) {
 			await deliveryHistory.results().getByText('Outcome uncertain', { exact: true }).waitFor();
 			assert.equal(await deliveryHistory.rows().count(), 2, 'uncertain outcome has a separate filter');
 			assert.ok(!(await page.content()).includes('private message canary'), 'service payload remains absent from the delivery UI');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        if (loadingGate) await loadingGate.remove();
-        if (removeFailure) await removeFailure();
-        if (injectedMarkup) await injectedMarkup.remove();
-        if (emptyLaterHandler) await page.unroute('**/api/notifications/deliveries**', emptyLaterHandler);
-        if (clampHandler) await page.unroute('**/api/notifications/deliveries**', clampHandler);
-        await deliveryHistory.restoreViewport();
-        await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), originalTheme);
-        deliveryHistory.cleanup();
+        await T.evidence?.cleanup(async () => {
+          if (loadingGate) await loadingGate.remove();
+          if (removeFailure) await removeFailure();
+          if (injectedMarkup) await injectedMarkup.remove();
+          if (emptyLaterHandler) await page.unroute('**/api/notifications/deliveries**', emptyLaterHandler);
+          if (clampHandler) await page.unroute('**/api/notifications/deliveries**', clampHandler);
+          await deliveryHistory.restoreViewport();
+          await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), originalTheme);
+          deliveryHistory.cleanup();
+        });
       }
     },
 
