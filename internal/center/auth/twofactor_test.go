@@ -429,3 +429,51 @@ func TestTwoFactorStoreErrorsAndThrottle(t *testing.T) {
 		t.Errorf("enable should be limited too: %v", err)
 	}
 }
+
+// AC2 of JOOST-203: with two-factor enabled, a valid authenticator code and a recovery code are both
+// accepted and a wrong code is refused. The three presentations are asserted together here because
+// the ticket changes the primitive they all rest on: the SHA-1 HMAC that RFC 6238 fixes, and the
+// step counter whose conversion is now guarded. The criterion is labelled integration on the ticket
+// and is met at this level because the presentation logic touches no database; the store's own
+// persistence is covered by TestTwoFactorPostgresStore in the integration build.
+func TestAC2ValidRecoveryAndWrongCodePresentations(t *testing.T) {
+	secretB32, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := secretEncoding.DecodeString(secretB32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1797386400, 0)
+	step := now.Unix() / totpPeriod
+
+	valid := totpAt(secret, step)
+	matched, ok := verifyTOTP(secretB32, valid, now, 0)
+	if !ok || matched != step {
+		t.Fatalf("a valid code was refused: step=%d ok=%v", matched, ok)
+	}
+
+	codes, hashes, err := newRecoveryCodes(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hashRecoveryCode(codes[0]); got != hashes[0] {
+		t.Fatalf("a recovery code did not match its stored digest: %q", got)
+	}
+	if hashRecoveryCode(codes[1]) == hashes[0] {
+		t.Fatal("two recovery codes share a digest")
+	}
+
+	for _, wrong := range []string{"123456", "000000", strings.Repeat("9", 6)} {
+		if wrong == valid {
+			continue
+		}
+		if _, ok := verifyTOTP(secretB32, wrong, now, 0); ok {
+			t.Fatalf("a wrong code %q was accepted", wrong)
+		}
+	}
+	if _, ok := verifyTOTP(secretB32, valid, now, step); ok {
+		t.Fatal("a code was accepted twice at the same step")
+	}
+}
