@@ -248,17 +248,23 @@ cat "$SERVER_LIST_OUTPUT"
 }
 
 func TestServerListCommandFailures(t *testing.T) {
+	// The timeout sits next to the class it belongs to. A classification waits
+	// long enough for a loaded machine to start a child and let it exit. A
+	// timeout stays shorter than the child, so the case fails when the engine
+	// stops enforcing it. Cases that assert different classes do not share a
+	// timeout.
 	for _, tc := range []struct {
-		name string
-		bin  string
-		want ErrorClass
+		name    string
+		bin     string
+		timeout time.Duration
+		want    ErrorClass
 	}{
-		{name: "missing", bin: filepath.Join(t.TempDir(), "missing"), want: BinaryMissing},
-		{name: "unreachable", bin: script(t, "echo 'specified server unavailable' >&2\nexit 1\n"), want: ServerUnavailable},
-		{name: "invalid options", bin: "unused", want: InvalidOptions},
+		{name: "missing", bin: filepath.Join(t.TempDir(), "missing"), timeout: 5 * time.Second, want: BinaryMissing},
+		{name: "unreachable", bin: script(t, "echo 'specified server unavailable' >&2\nexit 1\n"), timeout: 10 * time.Second, want: ServerUnavailable},
+		{name: "invalid options", bin: "unused", timeout: 15 * time.Second, want: InvalidOptions},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, err := NewOokla(Config{Binary: tc.bin, Timeout: 20 * time.Millisecond})
+			e, err := NewOokla(Config{Binary: tc.bin, Timeout: tc.timeout})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -277,16 +283,17 @@ func TestServerListCommandFailures(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-		bin  string
-		want ErrorClass
+		name    string
+		ctx     context.Context
+		bin     string
+		timeout time.Duration
+		want    ErrorClass
 	}{
-		{name: "timeout", ctx: context.Background(), bin: script(t, "sleep 1\n"), want: Timeout},
-		{name: "canceled", ctx: canceledServerListContext(), bin: script(t, "sleep 1\n"), want: Canceled},
+		{name: "timeout", ctx: context.Background(), bin: script(t, "sleep 1\n"), timeout: 20 * time.Millisecond, want: Timeout},
+		{name: "canceled", ctx: canceledServerListContext(), bin: script(t, "sleep 1\n"), timeout: 2 * time.Second, want: Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runServerListCommand(tc.ctx, tc.bin, nil, 20*time.Millisecond)
+			_, err := runServerListCommand(tc.ctx, tc.bin, nil, tc.timeout)
 			var runErr *RunError
 			if !errors.As(err, &runErr) || runErr.Class != tc.want {
 				t.Fatalf("error = %v, want %s", err, tc.want)
