@@ -11,13 +11,14 @@ All notable changes to Speedtest are recorded here. The format follows
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
+### Changed
+- JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
+
 ### Fixed
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
+- JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
 - JOOST-209: every Makefile check target is run by a CI job or a declared stage, or it is gone. The systemd installer test runs with the other installer checks and fails when the Docker CLI is missing. The per-package timing budget runs in the Go tests workflow. The UI job and the `unit-ui` stage run `make test-ui`, and the observability job runs `make test-observability`. The dashboard load recorded on staging on 2026-11-03 is a measurement. `test-db` and `integration-e2e` are removed; the integration suite staying out of CI remains JOOST-207. `scripts/check-target-runners.py` fails when a later check target has no runner.
-
-### Changed
-- JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 
 ## [1.1.0] - 2026-12-16
 
