@@ -127,13 +127,27 @@ func (s *memoryStore) DeleteSession(_ context.Context, hash string) error {
 	return nil
 }
 
-func (s *memoryStore) ChangePassword(_ context.Context, userID, oldHash, newHash, oldSession, newSession, csrfHash string, expires time.Time) error {
+func (s *memoryStore) ChangePassword(_ context.Context, userID, _, _ string, oldHash, newHash, oldSession, newSession, csrfHash string, expires time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.changeErr != nil {
 		return s.changeErr
 	}
-	var found bool
+	if !s.replacePassword(userID, oldHash, newHash) {
+		return ErrInvalidCurrentPass
+	}
+	current, ok := s.passwordChangeSession(oldSession, userID)
+	if !ok {
+		return ErrInvalidSession
+	}
+	s.endOtherUserSessions(userID, oldSession)
+	delete(s.sessions, oldSession)
+	s.sessions[newSession] = SessionRecord{Identity: current.Identity, CSRFTokenHash: csrfHash, ExpiresAt: expires}
+	return nil
+}
+
+func (s *memoryStore) replacePassword(userID, oldHash, newHash string) bool {
+	found := false
 	for key, user := range s.users {
 		if user.ID == userID && user.PasswordHash == oldHash {
 			user.PasswordHash = newHash
@@ -141,21 +155,23 @@ func (s *memoryStore) ChangePassword(_ context.Context, userID, oldHash, newHash
 			found = true
 		}
 	}
-	if !found {
-		return ErrInvalidCurrentPass
-	}
+	return found
+}
+
+func (s *memoryStore) passwordChangeSession(oldSession, userID string) (SessionRecord, bool) {
 	current, ok := s.sessions[oldSession]
 	if !ok || current.Identity == nil || current.Identity.ID != userID {
-		return ErrInvalidSession
+		return SessionRecord{}, false
 	}
+	return current, true
+}
+
+func (s *memoryStore) endOtherUserSessions(userID, oldSession string) {
 	for key, record := range s.sessions {
 		if record.Identity != nil && record.Identity.ID == userID && key != oldSession {
 			delete(s.sessions, key)
 		}
 	}
-	delete(s.sessions, oldSession)
-	s.sessions[newSession] = SessionRecord{Identity: current.Identity, CSRFTokenHash: csrfHash, ExpiresAt: expires}
-	return nil
 }
 
 func (s *memoryStore) SeedAdmin(_ context.Context, email, hash string) error {
@@ -309,10 +325,10 @@ func TestPasswordChangeRotatesSessionAndInvalidatesOthers(t *testing.T) {
 	if err := store.CreateSession(context.Background(), tokenHash(otherToken), &user.ID, tokenHash(otherCSRF), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ChangePassword(context.Background(), current.Token, "incorrect current password", "a new secure password"); !errors.Is(err, ErrInvalidCurrentPass) {
+	if _, err := service.ChangePassword(context.Background(), current.Token, "incorrect current password", "a new secure password", ""); !errors.Is(err, ErrInvalidCurrentPass) {
 		t.Fatalf("wrong current password error = %v", err)
 	}
-	rotated, err := service.ChangePassword(context.Background(), current.Token, "the old owner password", "a new secure password")
+	rotated, err := service.ChangePassword(context.Background(), current.Token, "the old owner password", "a new secure password", "")
 	if err != nil || rotated.Token == current.Token {
 		t.Fatalf("ChangePassword() = %+v, %v", rotated, err)
 	}
@@ -326,7 +342,7 @@ func TestPasswordChangeRotatesSessionAndInvalidatesOthers(t *testing.T) {
 	if !VerifyPassword("a new secure password", credential.PasswordHash) || VerifyPassword("the old owner password", credential.PasswordHash) {
 		t.Fatal("password change did not replace the stored Argon2id hash")
 	}
-	if _, err := service.ChangePassword(context.Background(), rotated.Token, "a new secure password", "short"); !errors.Is(err, ErrPasswordPolicy) {
+	if _, err := service.ChangePassword(context.Background(), rotated.Token, "a new secure password", "short", ""); !errors.Is(err, ErrPasswordPolicy) {
 		t.Fatalf("short new password error = %v, want policy error", err)
 	}
 }
@@ -380,11 +396,11 @@ func TestAuthServicePropagatesStoreErrorsAndRejectsInvalidCSRF(t *testing.T) {
 	if _, err := service.Login(context.Background(), anonymous.Token, "owner@example.com", "a valid password", "192.0.2.3"); !errors.Is(err, failure) {
 		t.Fatalf("Login() session lookup error = %v, want store error", err)
 	}
-	if _, err := service.ChangePassword(context.Background(), anonymous.Token, "current password", "a new secure password"); !errors.Is(err, failure) {
+	if _, err := service.ChangePassword(context.Background(), anonymous.Token, "current password", "a new secure password", ""); !errors.Is(err, failure) {
 		t.Fatalf("ChangePassword() session lookup error = %v, want store error", err)
 	}
 	store.getErr = nil
-	if _, err := service.ChangePassword(context.Background(), anonymous.Token, "current password", "a new secure password"); !errors.Is(err, ErrInvalidSession) {
+	if _, err := service.ChangePassword(context.Background(), anonymous.Token, "current password", "a new secure password", ""); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("ChangePassword(anonymous session) error = %v, want invalid session", err)
 	}
 	store.getErr = failure
@@ -419,12 +435,12 @@ func TestAuthServicePropagatesStoreErrorsAndRejectsInvalidCSRF(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.findIDErr = failure
-	if _, err := service.ChangePassword(context.Background(), current.Token, "a valid owner password", "a new secure owner password"); !errors.Is(err, failure) {
+	if _, err := service.ChangePassword(context.Background(), current.Token, "a valid owner password", "a new secure owner password", ""); !errors.Is(err, failure) {
 		t.Fatalf("ChangePassword() lookup error = %v, want store error", err)
 	}
 	store.findIDErr = nil
 	store.changeErr = failure
-	if _, err := service.ChangePassword(context.Background(), current.Token, "a valid owner password", "a new secure owner password"); !errors.Is(err, failure) {
+	if _, err := service.ChangePassword(context.Background(), current.Token, "a valid owner password", "a new secure owner password", ""); !errors.Is(err, failure) {
 		t.Fatalf("ChangePassword() update error = %v, want store error", err)
 	}
 	store.changeErr = nil
@@ -507,11 +523,11 @@ func TestRandomSourceFailuresAreReported(t *testing.T) {
 		t.Fatal("Login() accepted an unavailable random source")
 	}
 	rand.Reader = failingRandomReader{}
-	if _, err := roundTripService.ChangePassword(context.Background(), current.Token, "a valid owner password", "another newly changed owner password"); err == nil {
+	if _, err := roundTripService.ChangePassword(context.Background(), current.Token, "a valid owner password", "another newly changed owner password", ""); err == nil {
 		t.Fatal("ChangePassword() accepted an unavailable random source while hashing")
 	}
 	rand.Reader = bytes.NewReader(make([]byte, passwordSaltBytes))
-	if _, err := roundTripService.ChangePassword(context.Background(), current.Token, "a valid owner password", "a newly changed owner password"); err == nil {
+	if _, err := roundTripService.ChangePassword(context.Background(), current.Token, "a valid owner password", "a newly changed owner password", ""); err == nil {
 		t.Fatal("ChangePassword() accepted an unavailable random source after hashing")
 	}
 }
@@ -591,7 +607,7 @@ func TestPostgresStoreHandlesClosedPoolAndNilInput(t *testing.T) {
 	if err := store.DeleteSession(ctx, "token"); err == nil {
 		t.Fatal("DeleteSession() succeeded with a closed pool")
 	}
-	if err := store.ChangePassword(ctx, "user", "old", "new", "session", "rotated", "csrf", time.Now().Add(time.Hour)); err == nil {
+	if err := store.ChangePassword(ctx, "user", "user@example.com", "", "old", "new", "session", "rotated", "csrf", time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("ChangePassword() succeeded with a closed pool")
 	}
 	if err := store.SeedAdmin(ctx, DefaultAdminEmail, "hash"); err == nil {

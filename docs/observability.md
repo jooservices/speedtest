@@ -188,17 +188,25 @@ channel. The center logs `error tracking is on` (never the DSN) at startup, or `
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
 | Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `status`, `down` |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 13 alert rules; dry run by default, `--apply` to write; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 13 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
 sg docker -c "deploy/observability/observe.sh up"
 sg docker -c "deploy/observability/observe.sh probe"
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --apply
+python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --verify
 ```
 
-OpenObserve only accepts an alert on a stream that already exists, so run the provisioning again a few minutes after the first data
-arrives; it lists the alerts it had to skip.
+OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
+every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
+it still has to skip, creates the rules that were waiting, and updates a rule whose definition changed instead of adding a second copy.
+A second run does not create a duplicate rule, destination or template.
+
+`--verify` compares the installation with the `ALERTS` list in `provision_openobserve.py` (it does not keep a second list). It prints
+every rule that is missing, disabled, pointed at a destination that does not exist, or still on `speedtest-unrouted`. The command exits
+non-zero when any of those is true, and zero when every defined rule is present, enabled and routed to a destination that exists. It
+only reads.
 
 ### Alerts
 
@@ -224,4 +232,5 @@ Thirteen rules, each linked to a runbook entry in [operations.md](operations.md#
 `SPEEDTEST_ALERT_WEBHOOK_URL`) to the provisioning script and run it again: it creates the destination and points every rule at it. Until
 then the rules use the placeholder destination `speedtest-unrouted` (a public address that ignores the call, because OpenObserve refuses
 private hosts): they are evaluated and their state shows in OpenObserve, but nothing reaches a person. The script prints a warning in
-that case. Sentry issue alerts are configured in Sentry (see above) and are independent of this.
+that case, and `--verify` exits non-zero while any rule still points there. Sentry issue alerts are configured in Sentry (see above)
+and are independent of this.

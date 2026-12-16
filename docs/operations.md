@@ -30,7 +30,7 @@ Settings > Access. It needs `APP_KEY`: the secret is stored AES-GCM encrypted wi
 - **Turn off** needs the password and a code (`POST /api/auth/2fa/disable`). Turning it on or off is written to the activity log.
 - **Lost phone and recovery codes**: on the center host run `[SPEEDTEST_OWNER_EMAIL=you@example.com] speedtest-center disable-2fa`
   (container: `sudo docker exec speedtest-center speedtest-center disable-2fa`). It removes the second factor and signs every
-  session out; the password still protects the account. Whoever can run it already controls the host.
+  account session out and revokes its active API access tokens; the password still protects the account. Whoever can run it already controls the host.
 - `rotate-app-key` also re-encrypts the stored two-factor secret, so rotating the key does not lock the owner out. A key changed without it makes the secret unreadable: run `disable-2fa`. New-login notifications are part of the notification catalog (JOOST-78).
 
 ## Monitoring
@@ -251,10 +251,12 @@ HMAC invalidation (including failure rollback), cleared counts and retained hist
 
 Every successful owner change (adding, editing or removing a node, schedules, alert rules and acknowledgements, settings, enrolment key,
 test notifications, password change) is recorded in `audit_log` with who (the signed-in e-mail), what (a plain sentence plus an action
-code such as `node.update`), the item id and the address it came from. Request bodies, passwords, keys and message contents are never
-stored. Read it in Settings > Activity log or with `GET /api/audit?action=node.`. Entries follow the results retention period and are
-removed by the same nightly job; with retention set to "keep everything" they are kept. A failure to write an entry is logged and never
-blocks the change itself. Sign-ins and sign-outs are not recorded (they carry no change).
+code such as `node.update`), the item id and the address it came from. Credential-reset entries also name how many sessions ended and
+API access tokens were revoked. Request bodies, passwords, keys, token values and token hashes are never stored. Read it in Settings >
+Activity log or with `GET /api/audit?action=node.`. Entries follow the results retention period and are removed by the same nightly job;
+with retention set to "keep everything" they are kept. Password changes and operator recovery commands write their credential-reset
+entry in the same transaction, so an audit failure rolls the reset back. Other route audit failures are logged and never block their
+change. Sign-ins and sign-outs are not recorded (they carry no change).
 
 ## Runbook
 

@@ -259,7 +259,13 @@ func TestViewerSessionIsReadOnlyOnTheRealDatabaseIntegration(t *testing.T) {
 	if rejected != 3 {
 		t.Fatalf("the audit log holds %d rejected writes of the viewer, want 3", rejected)
 	}
-	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action <> 'role.rejected' AND action <> 'auth.password'`, viewerEmail); other != 0 {
+	// A viewer changing its own password is a credential change, so JOOST-192 revokes its API tokens, ends its
+	// other sessions and records one entry for it. The entry is named here rather than allowed by a looser
+	// filter, so a different action appearing in a viewer's audit log still fails this test.
+	if reset := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action='auth.credentials_reset'`, viewerEmail); reset != 1 {
+		t.Fatalf("the audit log holds %d credential-reset entries of the viewer, want 1", reset)
+	}
+	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action NOT IN ('role.rejected', 'auth.password', 'auth.credentials_reset')`, viewerEmail); other != 0 {
 		t.Fatalf("the audit log holds %d other entries of the viewer", other)
 	}
 }
