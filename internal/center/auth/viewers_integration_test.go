@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/speedtest/internal/center/apitoken"
 	"github.com/jooservices/speedtest/internal/center/audit"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db"
@@ -277,4 +278,98 @@ func count(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, 
 		t.Fatal(err)
 	}
 	return n
+}
+
+// AC1 of JOOST-192, on the real database: an owner with two API access tokens, one of them with no expiry,
+// and two sessions. After the password is changed through the service the API uses, both tokens read as
+// revoked and authentication with either is refused, while the caller's own rotated session still works.
+func TestAC1PasswordChangeRevokesEveryTokenIntegration(t *testing.T) {
+	pool, ctx := integrationPool(t)
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := auth.NewPostgresStore(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := auth.NewService(store, auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: 20, LoginWindow: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	ownerEmail := "owner-ac1-" + hex.EncodeToString(suffix[:]) + "@example.test"
+	const password, newPassword = "integration password one", "integration password two"
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SeedAdmin(ctx, ownerEmail, hash); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE lower(email)=$1`, ownerEmail)
+		_, _ = pool.Exec(ctx, `DELETE FROM audit_log WHERE actor=$1`, ownerEmail)
+	})
+
+	// A sign-in replaces an anonymous session, so each one starts from its own.
+	anonymousFirst, err := service.Bootstrap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.Login(ctx, anonymousFirst.Token, ownerEmail, password, "203.0.113.5")
+	if err != nil || first.Identity == nil {
+		t.Fatalf("first sign-in: %v", err)
+	}
+	anonymousSecond, err := service.Bootstrap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.Login(ctx, anonymousSecond.Token, ownerEmail, password, "203.0.113.6")
+	if err != nil || second.Identity == nil {
+		t.Fatalf("second sign-in: %v", err)
+	}
+	userID := first.Identity.ID
+
+	tokens := &apitoken.Store{DB: pool}
+	_, rawEndless, err := tokens.Create(ctx, userID, apitoken.CreateInput{Name: "no expiry", Scope: apitoken.Full})
+	if err != nil {
+		t.Fatalf("token without an expiry: %v", err)
+	}
+	expiry := time.Now().Add(24 * time.Hour)
+	_, rawExpiring, err := tokens.Create(ctx, userID, apitoken.CreateInput{Name: "with expiry", Scope: apitoken.Full, ExpiresAt: &expiry})
+	if err != nil {
+		t.Fatalf("token with an expiry: %v", err)
+	}
+	for name, raw := range map[string]string{"no expiry": rawEndless, "with expiry": rawExpiring} {
+		if _, err := tokens.Authenticate(ctx, raw); err != nil {
+			t.Fatalf("the %s token must work before the password changes: %v", name, err)
+		}
+	}
+
+	rotated, err := service.ChangePassword(ctx, first.Token, password, newPassword, "203.0.113.5")
+	if err != nil {
+		t.Fatalf("change password: %v", err)
+	}
+
+	var live int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM api_access_tokens WHERE user_id=$1 AND revoked_at IS NULL`, userID).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live != 0 {
+		t.Fatalf("%d tokens are still unrevoked after the password changed", live)
+	}
+	for name, raw := range map[string]string{"no expiry": rawEndless, "with expiry": rawExpiring} {
+		if _, err := tokens.Authenticate(ctx, raw); err == nil {
+			t.Fatalf("the %s token still authenticates after the password changed", name)
+		}
+	}
+	if view, err := service.Session(ctx, rotated.Token); err != nil || view.Identity == nil {
+		t.Fatalf("the caller's own rotated session must still work: %v", err)
+	}
+	if _, err := service.Session(ctx, second.Token); err == nil {
+		t.Fatal("the other session must be gone after the password changed")
+	}
 }

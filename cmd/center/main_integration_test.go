@@ -379,6 +379,18 @@ func TestResetOwnerPasswordIntegration(t *testing.T) {
 	if after == before || ownerSessions != 0 || otherSessions != 1 {
 		t.Fatalf("password changed=%v owner sessions=%d other account sessions=%d", after != before, ownerSessions, otherSessions)
 	}
+	t.Run("AC2 no session and no unrevoked token is left for that user", func(t *testing.T) {
+		var live, sessions int
+		if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM api_access_tokens WHERE user_id=$1 AND revoked_at IS NULL`, ownerID).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM sessions WHERE user_id=$1`, ownerID).Scan(&sessions); err != nil {
+			t.Fatal(err)
+		}
+		if live != 0 || sessions != 0 {
+			t.Fatalf("after reset-owner-password: %d unrevoked tokens, %d sessions", live, sessions)
+		}
+	})
 	var revokedAt *time.Time
 	if err := pool.QueryRow(t.Context(), `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, tokenID).Scan(&revokedAt); err != nil || revokedAt == nil {
 		t.Fatalf("reset-owner-password did not preserve and revoke the API token: revokedAt=%v err=%v", revokedAt, err)
@@ -398,6 +410,20 @@ func TestResetOwnerPasswordIntegration(t *testing.T) {
 	if auditCount != 1 || !strings.Contains(auditSummary, "sessions=1") || !strings.Contains(auditSummary, "tokens=1") {
 		t.Fatalf("credential reset audit count=%d summary=%q", auditCount, auditSummary)
 	}
+	t.Run("AC4 one audit entry with the counts and no secret", func(t *testing.T) {
+		if auditCount != 1 {
+			t.Fatalf("want one auth.credentials_reset entry, got %d", auditCount)
+		}
+		// The summary must carry what was revoked, never the credential that was set.
+		for _, secret := range []string{"a long unique passphrase 42", "first long passphrase 41", "passphrase"} {
+			if strings.Contains(strings.ToLower(auditSummary), strings.ToLower(secret)) {
+				t.Fatalf("the audit summary carries a secret: %q", auditSummary)
+			}
+		}
+		if !strings.Contains(auditSummary, "sessions=") || !strings.Contains(auditSummary, "tokens=") {
+			t.Fatalf("the audit summary must carry the counts: %q", auditSummary)
+		}
+	})
 	if err := runResetOwnerPassword(t.Context(), []string{"x"}, strings.NewReader("a long unique passphrase 42\n"), io.Discard); err == nil {
 		t.Fatal("arguments accepted")
 	}

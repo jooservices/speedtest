@@ -237,6 +237,74 @@ func TestStoreAuthenticateRejectsRevokedTokensAtLookup(t *testing.T) {
 	}
 }
 
+// AC3 of JOOST-192: a revoked token is refused exactly as an unknown one - the same error, with no hint
+// that it ever existed - while the list still reports it so the owner can see it was revoked.
+func TestAC3RevokedTokenIsRefusedLikeAnUnknownOneAndStillListed(t *testing.T) {
+	assertRefusedAlike(t)
+	assertRevokedStillListed(t)
+}
+
+// A revoked token and an unknown one both find no row, and must come back as the same refusal, with nothing
+// that tells the caller which of the two it presented.
+func assertRefusedAlike(t *testing.T) {
+	t.Helper()
+	_, revoked, _, err := issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, unknown, _, err := issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &fakeDB{
+		row: func(query string, _ ...any) pgx.Row {
+			if !strings.Contains(query, "t.revoked_at IS NULL") {
+				t.Fatalf("authentication lookup does not exclude revoked tokens: %q", query)
+			}
+			return scanRow(func(...any) error { return pgx.ErrNoRows })
+		},
+		exec: func(string, ...any) (pgconn.CommandTag, error) {
+			t.Fatal("a refused token reached the last-used update")
+			return pgconn.CommandTag{}, nil
+		},
+	}
+	_, revokedErr := (&Store{DB: db}).Authenticate(context.Background(), revoked)
+	_, unknownErr := (&Store{DB: db}).Authenticate(context.Background(), unknown)
+	if !errors.Is(revokedErr, ErrInvalidToken) || !errors.Is(unknownErr, ErrInvalidToken) {
+		t.Fatalf("revoked=%v unknown=%v, want ErrInvalidToken for both", revokedErr, unknownErr)
+	}
+	if revokedErr.Error() != unknownErr.Error() {
+		t.Fatalf("a revoked token is distinguishable from an unknown one: %q against %q", revokedErr, unknownErr)
+	}
+}
+
+// The listing must not hide a revoked token: the owner has to see that it was revoked and when.
+func assertRevokedStillListed(t *testing.T) {
+	t.Helper()
+	when := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	db := &fakeDB{
+		row: func(string, ...any) pgx.Row {
+			return scanRow(func(dest ...any) error { *dest[0].(*int) = 1; return nil })
+		},
+		rows: func(query string, _ ...any) (pgx.Rows, error) {
+			if strings.Contains(query, "revoked_at IS NULL") {
+				t.Fatalf("the listing hides revoked tokens: %q", query)
+			}
+			if !strings.Contains(query, "revoked_at") {
+				t.Fatalf("the listing does not report revoked_at: %q", query)
+			}
+			return &fakeRows{rows: [][]any{{"token-id", "automation", ReadOnly, when, nil, nil, &when}}}, nil
+		},
+	}
+	items, _, err := (&Store{DB: db}).List(context.Background(), "owner", 1, 10)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(items) != 1 || items[0].RevokedAt == nil {
+		t.Fatalf("the listing must still report the revoked token with its revoked_at: %#v", items)
+	}
+}
+
 func TestStoreCreateAndListDatabaseFailures(t *testing.T) {
 	store := &Store{DB: &fakeDB{row: func(string, ...any) pgx.Row {
 		return scanRow(func(...any) error { return errors.New("insert failed") })
