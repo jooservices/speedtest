@@ -107,6 +107,60 @@ export function settingsSuite(T, ctx) {
     }
   }
   return {
+    // The strip signals whichever edge still has hidden tabs, in both themes.
+    async tabsShowOverflow() {
+      const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme') || 'dark');
+      const originalViewport = page.viewportSize();
+      try {
+        await T.open('#/settings', 'Settings');
+        await T.tab('General');
+        for (const theme of ['dark', 'light']) {
+          await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
+          for (const width of [390, 1440]) {
+            await page.setViewportSize({ width, height: 900 });
+            if (width <= 900) {
+              await page.locator('#sidebar').evaluate(sidebar => sidebar.classList.remove('open'));
+              await page.waitForFunction(() => document.getElementById('sidebar').getBoundingClientRect().right <= 1);
+            }
+            if (width === 390) {
+              await page.waitForFunction(() => document.querySelector('.tabs-scroll')?.classList.contains('has-overflow-end'));
+            } else {
+              await page.waitForFunction(() => {
+                const frame = document.querySelector('.tabs-scroll');
+                return frame && !frame.classList.contains('has-overflow-start') && !frame.classList.contains('has-overflow-end');
+              });
+            }
+            const overflow = await page.evaluate(() => {
+              const frame = document.querySelector('.tabs-scroll');
+              const tabs = frame.querySelector('.tabs');
+              return { scrollWidth: tabs.scrollWidth, clientWidth: tabs.clientWidth,
+                startFade: getComputedStyle(frame, '::before').display,
+                endFade: getComputedStyle(frame, '::after').display,
+                hasMoreAtStart: frame.classList.contains('has-overflow-start'),
+                hasMoreAtEnd: frame.classList.contains('has-overflow-end') };
+            });
+            if (width === 390) {
+              assert.ok(overflow.scrollWidth > overflow.clientWidth, `${theme} Settings tabs overflow at 390px`);
+              assert.equal(overflow.endFade, 'block', `${theme} Settings tabs show the continuing edge at 390px`);
+              assert.equal(overflow.hasMoreAtEnd, true);
+            } else {
+              assert.ok(overflow.scrollWidth <= overflow.clientWidth, `${theme} Settings tabs fit at 1440px`);
+              assert.equal(overflow.startFade, 'none');
+              assert.equal(overflow.endFade, 'none', `${theme} Settings tabs hide the fade at 1440px`);
+            }
+          }
+        }
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
+      } finally {
+        await T.evidence?.cleanup(async () => {
+          await page.setViewportSize(originalViewport);
+          await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
+        });
+      }
+    },
+
     // Language: the saved preference survives reload and a failed update restores it in the active locale.
     async languagePreference() {
       try {

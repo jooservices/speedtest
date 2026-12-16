@@ -8,6 +8,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added
