@@ -64,6 +64,9 @@ class AlertTests(unittest.TestCase):
             if not alert["name"].endswith("job-stale"):
                 continue
             self.assertNotIn("!=", alert["promql"], f"{alert['name']} excludes a loop by name")
+            # telemetry.go sets every loop's timestamp to 0 at startup and a daily loop does not run until its
+            # hour, so an unfiltered subtraction reports time since the epoch for up to a day after a restart.
+            self.assertIn("> 0", alert["promql"], f"{alert['name']} does not exclude an unset timestamp")
             for job in jobs:
                 if re.search(rf'\b{re.escape(job)}\b', alert["promql"]):
                     covered.setdefault(job, []).append(alert["name"])
