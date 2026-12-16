@@ -31,6 +31,14 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      # The notification end-to-end test asserts that the email channel really delivers, against the
+      # development Mailpit on 127.0.0.1:11025 (.env.example:182). Without it the test waits five
+      # seconds for "sent" and fails, which is what this job caught on its first run: the suite had
+      # never run in CI, so nothing had noticed that it needs an SMTP listener there.
+      mailpit:
+        image: axllent/mailpit:v1.21
+        ports:
+          - 11025:1025
     steps:
       - name: Checkout
         uses: actions/checkout@v7

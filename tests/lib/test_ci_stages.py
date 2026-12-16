@@ -58,6 +58,11 @@ class CiStageTests(unittest.TestCase):
         self.assertIn("Database ownership marker missing", workflow)
         self.assertIn("workspaces-project:speedtest", workflow)
         self.assertIn("exit 1", workflow)
+        # The notification end-to-end test delivers a real message to the development Mailpit listener on
+        # 11025, so the job has to provide one; without it the suite fails after a five-second wait, which
+        # is how this job's first CI run found that the suite had never run there.
+        self.assertIn("axllent/mailpit", workflow)
+        self.assertIn("11025:1025", workflow)
 
     def test_AC4_quality_documentation_matches_pull_request_and_push_suites(self):
         quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")
