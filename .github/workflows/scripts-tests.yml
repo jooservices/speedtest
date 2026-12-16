@@ -27,7 +27,7 @@ jobs:
   scripts:
     name: Python, installer and staging scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -39,7 +39,7 @@ jobs:
         run: make python-tests
 
       - name: Installer and staging script tests
-        run: make test-install test-docker-staging
+        run: make test-install test-docker-staging test-install-systemd
 
   api-matrix:
     name: Every API operation has a test
@@ -71,10 +71,5 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Dashboard and alert definitions
-        run: python3 -m unittest discover -s tests/observability
-
-      - name: Vector configuration
-        run: |
-          docker run --rm -e OPENOBSERVE_URL=http://127.0.0.1:5080 -e OPENOBSERVE_USER=u -e OPENOBSERVE_PASSWORD=p \
-            -v "$PWD/deploy/observability/vector.yaml":/etc/vector/vector.yaml:ro timberio/vector:0.43.1-alpine test /etc/vector/vector.yaml
+      - name: Observability tooling
+        run: make test-observability

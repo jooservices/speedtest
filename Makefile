@@ -1,7 +1,7 @@
 GO ?= go
 BASE ?= origin/develop
 
-.PHONY: build test vet lint lint-new-code ci run-center run-agent release test-install test-docker-staging test-staging-deploy shellcheck typecheck test-timing python-tests
+.PHONY: build test vet lint lint-new-code ci run-center run-agent release test-install test-docker-staging test-staging-deploy test-install-systemd shellcheck typecheck test-timing python-tests
 
 ## build compiles every package.
 build:
@@ -44,7 +44,7 @@ run-center:
 run-agent:
 	$(GO) run ./cmd/agent run
 
-.PHONY: migrate migrate-down test-db
+.PHONY: migrate migrate-down
 
 ## migrate applies all pending embedded migrations using .env.
 migrate:
@@ -53,10 +53,6 @@ migrate:
 ## migrate-down rolls back the latest migration (destructive; verify DB first).
 migrate-down:
 	$(GO) run ./internal/center/db/cmd/migrate down
-
-## test-db exercises migrations and constraints on a verified non-live database.
-test-db:
-	$(GO) test -p 1 -tags integration ./cmd/center ./internal/center/db/... ./internal/center/geo ./internal/center/ipwatch ./internal/center/nodes ./internal/center/server -count=1 -v
 
 ## shellcheck lints the shell scripts shipped or used by the project.
 shellcheck:
@@ -130,11 +126,6 @@ lint-ui:
 e2e:
 	node tests/e2e/main.mjs
 
-.PHONY: perf
-## perf runs the dashboard load test (10 users, 50 nodes, ~70k results) against a real center; needs .env and psql.
-perf:
-	node tests/perf/dashboard.mjs
-
 .PHONY: test-matrix
 ## test-matrix fails when an operation of docs/openapi.yaml has no test or docs/test-matrix.md is stale.
 test-matrix:
@@ -143,14 +134,6 @@ test-matrix:
 .PHONY: mutation-check
 ## mutation-check applies five deliberate breakages and requires the suite to catch each (needs .env).
 mutation-check:
-	python3 scripts/mutation-check.py
-
-.PHONY: integration-e2e
-## integration-e2e runs the serial integration suite, the real-center browser E2E (with OpenAPI conformance of every response) and the mutation checks.
-integration-e2e:
-	python3 scripts/geo-test-fixtures.py
-	$(GO) test -race -p 1 -tags integration ./...
-	node tests/e2e/main.mjs
 	python3 scripts/mutation-check.py
 
 .PHONY: ui-coverage

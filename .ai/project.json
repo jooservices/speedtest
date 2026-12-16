@@ -103,6 +103,23 @@
       "requiresServices": []
     },
     {
+      "name": "check-targets",
+      "group": "static",
+      "order": 1,
+      "cmd": "python3 scripts/check-target-runners.py",
+      "changedCmd": "python3 scripts/check-target-runners.py",
+      "cwd": ".",
+      "when": [
+        "Makefile",
+        ".github/workflows/**",
+        ".ai/project.json",
+        "scripts/check-target-runners.py"
+      ],
+      "parallel": "static",
+      "expectedSeconds": 5,
+      "requiresServices": []
+    },
+    {
       "name": "secrets",
       "group": "static",
       "order": 1,
@@ -133,8 +150,8 @@
       "name": "unit-ui",
       "group": "test",
       "order": 2,
-      "cmd": "npm test",
-      "changedCmd": "npm test",
+      "cmd": "make test-ui",
+      "changedCmd": "make test-ui",
       "cwd": ".",
       "when": [
         "ui/**/*.js",

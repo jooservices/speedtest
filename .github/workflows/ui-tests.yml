@@ -49,11 +49,8 @@ jobs:
       - name: Install Chromium (some UI unit tests drive a real browser)
         run: npx playwright install --with-deps chromium
 
-      - name: UI unit tests
-        run: npm test
-
-      - name: UI coverage
-        run: npm run test:coverage
+      - name: UI unit tests and coverage
+        run: make test-ui
 
       - name: Dependency audit
         run: npm audit

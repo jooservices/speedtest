@@ -102,10 +102,10 @@ database. A rollback is a code rollback; no database migration is involved.
 
 ## Capacity
 
-`make perf` (tests/perf/dashboard.mjs) runs a real center with 50 nodes and about
+`tests/perf/dashboard.mjs` runs a real center with 50 nodes and about
 70,000 results and drives 10 concurrent users through the dashboard's API calls
-for 30 s. Result on 2026-11-03: 1,470 requests, p50 16 ms, p95 262 ms, center CPU
-18% of one core, no errors; gate is p95 < 300 ms and CPU < 50%. The dashboard
+for 30 s. Measurement on staging, 2026-11-03: 1,470 requests, p50 16 ms, p95 262 ms, center CPU
+18% of one core, no errors. That is a measurement of that machine on that date. The dashboard
 snapshot is shared for 5 s between requests (`dashboard.Cached`), so extra tabs do
 not multiply the fleet aggregation. Agent ingestion at 1,000 results/min is
 covered by the Go load test; the 5% CPU gate measures the center process during
@@ -280,7 +280,7 @@ database with the center's settings: is PostgreSQL up, is the password still val
 ### slow-requests
 p95 above 1 s. 1) Dashboard: is the database pool saturated, is CPU high? 2) The statistics and dashboard queries are the heaviest;
 check the data volume (`SELECT count(*) FROM results`) and the retention period (Settings > Data). 3) `EXPLAIN ANALYZE` the query named
-in the slow log line; `make perf` reproduces the load.
+in the slow log line. The staging measurement in the capacity section used this load (`tests/perf/dashboard.mjs`).
 
 ### no-results
 No node reported for two hours. 1) Nodes page: are all nodes offline (center or network problem) or one (see nodes-offline)? 2) Is the

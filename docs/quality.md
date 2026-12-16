@@ -39,7 +39,7 @@ CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen
 
 ## Installer under systemd
 
-`make test-install-systemd` builds an Ubuntu 24.04 image with systemd as PID 1, serves fake release files inside the container, and runs the normal root install path. It checks that `speedtest-agent.service` is installed, enabled, and active, then runs `internal/center/installer/uninstall_remote.sh` and checks the service and installed files are removed. This test is separate from `make ci` because it needs Docker. It prints a clear `SKIP` and exits successfully only when the Docker CLI is missing. If the Docker daemon denies the current group, the script retries through `sg docker -c`.
+`make test-install-systemd` builds an Ubuntu 24.04 image with systemd as PID 1, serves fake release files inside the container, and runs the normal root install path. It checks that `speedtest-agent.service` is installed, enabled, and active, then runs `internal/center/installer/uninstall_remote.sh` and checks the service and installed files are removed. The Script tests workflow and the `scripts` stage run it in the same command as the other installer checks. It stays out of `make ci` because it needs Docker. If the Docker CLI is missing, it prints `FAIL: Docker CLI is required for the systemd installer test` and exits non-zero. If the Docker daemon denies the current group, the script retries through `sg docker -c`.
 
 ## UI JavaScript types
 
@@ -47,8 +47,20 @@ CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen
 
 ## Unit-test timing
 
-`make test-timing` first runs the Python unit tests for the budget checker, then runs `go test -json ./...` without integration tags. `docs/test-budget.json` sets a 60-second default per package and a 20-second budget for `internal/center/auth`, based on the 8.74-second maximum observed in the 2026-11-12 baseline run. The script reports packages over budget and exits nonzero; update an override only after measuring a real run.
+`make test-timing` first runs the Python unit tests for the budget checker, then runs `go test -json ./...` without integration tags. `docs/test-budget.json` sets a 60-second default per package and a 20-second budget for `internal/center/auth`, based on the 8.74-second maximum observed in the 2026-11-12 baseline run. The script reports packages over budget and exits nonzero; update an override only after measuring a real run. The Go tests workflow runs it on every push to `develop` and `master`, and on a pull request that changes Go code, modules, migrations, the Makefile, `docs/test-budget.json` or `scripts/test-timing.py`.
 
 ## Flaky-test record
 
 Known timing-sensitive tests and their mitigations are tracked in [flaky-tests.md](flaky-tests.md). Add an entry when an intermittent failure is understood; do not weaken a test threshold to hide machine-load noise.
+
+## Check targets
+
+A Makefile target whose name begins with `test-`, or which is named `perf`, `lint`, `check` or `integration-e2e`, is a check target. `scripts/check-target-runners.py` reads the Makefile, every `run` step under `.github/workflows/`, and the `cmd` and `changedCmd` of each stage in `.ai/project.json`. It exits non-zero and prints the name of any check target that is not a `make` goal in one of those places. A longer goal does not count for a shorter one, and a word inside another field (the commit-message pattern includes `perf`) is not a goal. The Lint workflow runs this check on every pull request and on every push to `develop` and `master`. The `check-targets` stage runs the same command.
+
+`make test-ui` is the UI unit-test job and the `unit-ui` stage. `make test-observability` is the observability job. `make lint` is the `lint` stage.
+
+`test-db` and `integration-e2e` are not targets. `test-db` repeated a subset of the integration suite. `integration-e2e` chained that suite with the browser end-to-end run and the mutation check, which already have their own targets (`make e2e`, `make ui-coverage`, `make mutation-check`). CI does not run the integration suite; that is JOOST-207.
+
+## Dashboard load
+
+`tests/perf/dashboard.mjs` is a measurement. No CI job and no project stage runs it. Measurement on staging, 2026-11-03: 1,470 requests, p50 16 ms, p95 262 ms, center CPU 18% of one core, no errors.

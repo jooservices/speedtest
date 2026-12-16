@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Fail when a Makefile check target has no CI job and no declared stage.
+
+A check target's name starts with ``test-``, or is ``perf``, ``lint``, ``check``
+or ``integration-e2e``. ``integration-e2e`` does not match that prefix rule.
+JOOST-209 treats the composite as a check target, so putting it back with no
+runner has to fail here.
+
+A runner is a ``make`` goal in a workflow ``run`` script, or in a stage ``cmd``
+or ``changedCmd`` in ``.ai/project.json``. A goal counts only as itself:
+``make test-install-systemd`` does not run ``test-install``, and the word
+``perf`` inside the commit-message regex is not a runner. A prerequisite of
+another Makefile target is not a runner either.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import sys
+from pathlib import Path
+
+
+# integration-e2e is the composite JOOST-209 names alongside the prefix rule.
+EXACT_CHECK_TARGETS = frozenset({"perf", "lint", "check", "integration-e2e"})
+MAKE_GOAL = re.compile(r"(?:^|[;&|(`])\s*(?:make|\$\(MAKE\))\b(.*)$", re.MULTILINE)
+OPTION_WITH_VALUE = frozenset({
+    "-C", "-f", "-o", "-I", "-W",
+    "--directory", "--file", "--makefile", "--include-dir", "--assume-old", "--assume-new", "--old-file", "--new-file",
+})
+
+
+def is_check_target(name: str) -> bool:
+    return name.startswith("test-") or name in EXACT_CHECK_TARGETS
+
+
+def makefile_targets(text: str) -> list[str]:
+    """Target names in source order, skipping pattern rules and assignments."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        if not line or line[0] in " \t#":
+            continue
+        match = re.match(r"^([^:#=]+):(?!=)", line)
+        if not match:
+            continue
+        for name in match.group(1).split():
+            if name.startswith(".") or "%" in name or name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def check_target_names(text: str) -> list[str]:
+    return [name for name in makefile_targets(text) if is_check_target(name)]
+
+
+def _strip_shell_comment(line: str) -> str:
+    quote = ""
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            continue
+        if char == "#":
+            return line[:index]
+    return line
+
+
+def _join_continuations(script: str) -> str:
+    lines: list[str] = []
+    pending = ""
+    for raw in script.splitlines():
+        stripped = _strip_shell_comment(raw).rstrip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        lines.append(pending + stripped)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    return "\n".join(lines)
+
+
+def make_goals(script: str) -> set[str]:
+    """Goals passed to make or $(MAKE) in one shell script."""
+    goals: set[str] = set()
+    for match in MAKE_GOAL.finditer(_join_continuations(script)):
+        try:
+            tokens = shlex.split(match.group(1), posix=True)
+        except ValueError:
+            continue
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in OPTION_WITH_VALUE:
+                index += 2
+                continue
+            if token.startswith("-"):
+                index += 1
+                continue
+            if "=" in token:
+                index += 1
+                continue
+            goals.add(token)
+            index += 1
+    return goals
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def run_scripts(text: str) -> list[str]:
+    """Shell text of every workflow ``run`` step."""
+    scripts: list[str] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        match = re.match(r"^(\s*)(?:-\s+)?run:\s*(.*)$", lines[index])
+        if not match:
+            index += 1
+            continue
+        indent = len(match.group(1))
+        rest = match.group(2).strip()
+        index += 1
+        if rest in {"|", ">", "|-", ">-", "|+", ">+"}:
+            block: list[str] = []
+            while index < len(lines):
+                current = lines[index]
+                if current.strip() == "":
+                    block.append("")
+                    index += 1
+                    continue
+                if len(current) - len(current.lstrip(" \t")) <= indent:
+                    break
+                block.append(current.strip())
+                index += 1
+            scripts.append("\n".join(block))
+            continue
+        scripts.append(_unquote(rest))
+    return scripts
+
+
+def stage_scripts(project: object) -> list[str]:
+    if not isinstance(project, dict):
+        return []
+    stages = project.get("stages", [])
+    if not isinstance(stages, list):
+        return []
+    scripts: list[str] = []
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        for key in ("cmd", "changedCmd"):
+            value = stage.get(key)
+            if isinstance(value, str):
+                scripts.append(value)
+    return scripts
+
+
+def invoked_targets(workflow_texts: list[str], project: object) -> set[str]:
+    scripts = [script for text in workflow_texts for script in run_scripts(text)]
+    scripts.extend(stage_scripts(project))
+    goals: set[str] = set()
+    for script in scripts:
+        goals.update(make_goals(script))
+    return goals
+
+
+def workflow_texts(root: Path) -> list[str]:
+    directory = root / ".github" / "workflows"
+    if not directory.is_dir():
+        return []
+    paths = sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")])
+    return [path.read_text(encoding="utf-8") for path in paths]
+
+
+def load_project(root: Path) -> object:
+    path = root / ".ai" / "project.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def orphan_check_targets(root: Path) -> tuple[list[str], list[str]]:
+    """Return (orphan names, every check target) for the repository at root."""
+    makefile = root / "Makefile"
+    if not makefile.is_file():
+        raise FileNotFoundError(makefile)
+    targets = check_target_names(makefile.read_text(encoding="utf-8"))
+    invoked = invoked_targets(workflow_texts(root), load_project(root))
+    missing = [name for name in targets if name not in invoked]
+    return missing, targets
+
+
+def report(missing: list[str], total: int) -> str:
+    if missing:
+        lines = [f"orphan check targets ({len(missing)}):", *(f"  {name}" for name in missing)]
+        return "\n".join(lines) + "\n"
+    return f"check targets: all {total} have a runner\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    root = Path(args[0]) if args else Path(__file__).resolve().parents[1]
+    try:
+        missing, targets = orphan_check_targets(root)
+    except (OSError, json.JSONDecodeError, UnicodeError, FileNotFoundError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    sys.stdout.write(report(missing, len(targets)))
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

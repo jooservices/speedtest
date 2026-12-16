@@ -8,6 +8,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- JOOST-209: every Makefile check target is run by a CI job or a declared stage, or it is gone. The systemd installer test runs with the other installer checks and fails when the Docker CLI is missing. The per-package timing budget runs in the Go tests workflow. The UI job and the `unit-ui` stage run `make test-ui`, and the observability job runs `make test-observability`. The dashboard load recorded on staging on 2026-11-03 is a measurement. `test-db` and `integration-e2e` are removed; the integration suite staying out of CI remains JOOST-207. `scripts/check-target-runners.py` fails when a later check target has no runner.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

@@ -1,0 +1,167 @@
+import importlib.util
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "check-target-runners.py"
+SPEC = importlib.util.spec_from_file_location("check_target_runners", SCRIPT)
+assert SPEC and SPEC.loader
+check_target_runners = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(check_target_runners)
+
+
+def write_repo(root: Path, makefile: str, workflows: dict[str, str] | None = None, project: dict | None = None) -> None:
+    (root / "Makefile").write_text(makefile, encoding="utf-8")
+    workflow_dir = root / ".github" / "workflows"
+    workflow_dir.mkdir(parents=True)
+    for name, text in (workflows or {}).items():
+        (workflow_dir / name).write_text(text, encoding="utf-8")
+    project_dir = root / ".ai"
+    project_dir.mkdir()
+    (project_dir / "project.json").write_text(json.dumps(project or {"stages": []}), encoding="utf-8")
+
+
+class CheckTargetRunnerTests(unittest.TestCase):
+    def test_AC2_the_five_unrun_targets_fail_and_are_named(self):
+        makefile = "\n".join(
+            [
+                "test-install-systemd:",
+                "\tbash tests/install-systemd/run.sh",
+                "perf:",
+                "\tnode tests/perf/dashboard.mjs",
+                "test-timing:",
+                "\tpython3 scripts/test-timing.py",
+                "test-db:",
+                "\tgo test ./internal/center/db",
+                "integration-e2e:",
+                "\tgo test -tags integration ./...",
+                "",
+            ]
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile)
+            missing, targets = check_target_runners.orphan_check_targets(root)
+
+        self.assertEqual(
+            targets,
+            ["test-install-systemd", "perf", "test-timing", "test-db", "integration-e2e"],
+        )
+        self.assertEqual(missing, targets)
+
+    def test_AC2_a_check_target_added_with_no_runner_is_named(self):
+        makefile = "test-kept:\n\techo kept\n\ntest-added:\n\techo added\n"
+        workflow = "jobs:\n  tests:\n    steps:\n      - name: Kept\n        run: make test-kept\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"tests.yml": workflow})
+            missing, _ = check_target_runners.orphan_check_targets(root)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = check_target_runners.main([str(root)])
+
+        self.assertEqual(missing, ["test-added"])
+        self.assertEqual(code, 1)
+        self.assertIn("test-added", stdout.getvalue())
+
+    def test_a_longer_goal_does_not_run_the_shorter_target(self):
+        makefile = "test-install:\n\techo short\n\ntest-install-systemd:\n\techo long\n"
+        workflow = "jobs:\n  tests:\n    steps:\n      - run: make test-install-systemd\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"tests.yml": workflow})
+            missing, _ = check_target_runners.orphan_check_targets(root)
+
+        self.assertEqual(missing, ["test-install"])
+
+    def test_perf_in_the_commit_regex_is_not_a_runner(self):
+        makefile = "perf:\n\techo load\n\nlint:\n\techo lint\n"
+        project = {
+            "commitMessage": {"regex": "feat|perf|test"},
+            "stages": [{"name": "lint", "cmd": "make lint", "changedCmd": "make lint"}],
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, project=project)
+            missing, _ = check_target_runners.orphan_check_targets(root)
+
+        self.assertEqual(missing, ["perf"])
+
+    def test_a_makefile_dependency_is_not_a_runner(self):
+        makefile = "ci: test-orphan\n\ntest-orphan:\n\techo no\n"
+        workflow = "jobs:\n  tests:\n    steps:\n      - run: make ci\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"tests.yml": workflow})
+            missing, _ = check_target_runners.orphan_check_targets(root)
+
+        self.assertEqual(missing, ["test-orphan"])
+
+    def test_a_multiline_run_and_a_stage_command_are_runners(self):
+        makefile = "test-matrix:\n\techo matrix\n\ntest-timing:\n\techo timing\n"
+        workflow = "jobs:\n  tests:\n    steps:\n      - run: |\n          make test-matrix\n          node scripts/e2e-scenarios.mjs\n"
+        project = {"stages": [{"name": "timing", "cmd": "make test-timing"}]}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"tests.yml": workflow}, project)
+            missing, targets = check_target_runners.orphan_check_targets(root)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = check_target_runners.main([str(root)])
+
+        self.assertEqual(targets, ["test-matrix", "test-timing"])
+        self.assertEqual(missing, [])
+        self.assertEqual(code, 0)
+        self.assertIn("all 2 have a runner", stdout.getvalue())
+
+    def test_AC1_repository_check_targets_have_a_runner_or_do_not_exist(self):
+        missing, targets = check_target_runners.orphan_check_targets(ROOT)
+        self.assertEqual(missing, [])
+        for name in ("test-db", "perf", "integration-e2e"):
+            self.assertNotIn(name, targets)
+        for name in ("test-install-systemd", "test-timing", "test-ui", "test-observability", "lint"):
+            self.assertIn(name, targets)
+
+    def test_AC1_systemd_installer_and_timing_run_where_their_cost_fits(self):
+        workflows = "\n".join(check_target_runners.workflow_texts(ROOT))
+        profile = json.loads((ROOT / ".ai" / "project.json").read_text(encoding="utf-8"))
+        scripts = next(stage for stage in profile["stages"] if stage["name"] == "scripts")
+        command = "make test-install test-docker-staging test-install-systemd"
+        self.assertEqual(scripts["cmd"], command)
+        self.assertIn(command, workflows)
+        self.assertIn("make test-timing", workflows)
+        self.assertIn("python3 scripts/check-target-runners.py", workflows)
+        check_targets = next(stage for stage in profile["stages"] if stage["name"] == "check-targets")
+        self.assertEqual(check_targets["cmd"], "python3 scripts/check-target-runners.py")
+
+    def test_AC4_dashboard_load_is_a_dated_measurement(self):
+        quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")
+        operations = (ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("Measurement on staging, 2026-11-03", quality)
+        self.assertIn("1,470 requests", quality)
+        self.assertNotRegex(makefile, r"(?m)^perf:")
+        self.assertNotIn("make perf", operations)
+        self.assertNotIn("gate is p95 < 300 ms", operations)
+        self.assertNotIn("CPU < 50%", operations)
+
+    def test_AC4_package_timing_budget_stays_and_ci_runs_it(self):
+        quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")
+        workflows = "\n".join(check_target_runners.workflow_texts(ROOT))
+        self.assertIn("60-second", quality)
+        self.assertIn("20-second", quality)
+        self.assertIn("make test-timing", workflows)
+
+    def test_AC3_quality_doc_names_the_docker_cli_failure(self):
+        quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")
+        self.assertIn("FAIL: Docker CLI is required for the systemd installer test", quality)
+        self.assertNotIn("SKIP", quality)
+
+
+if __name__ == "__main__":
+    unittest.main()

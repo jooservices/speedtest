@@ -1,4 +1,4 @@
-# Go build and unit tests. On a pull request it runs only when Go code, modules or migrations change; a push to develop or master always runs it.
+# Go build, unit tests and the per-package timing budget. On a pull request it runs only when Go code, modules, migrations, the timing budget or the timing script change; a push to develop or master always runs it.
 name: Go tests
 
 on:
@@ -12,6 +12,8 @@ on:
       - migrations/**
       - Makefile
       - scripts/geo-test-fixtures.py
+      - scripts/test-timing.py
+      - docs/test-budget.json
       - .github/workflows/go-tests.yml
 
 concurrency:
@@ -25,7 +27,7 @@ jobs:
   go:
     name: Build and unit tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -41,3 +43,6 @@ jobs:
 
       - name: Go unit tests
         run: make test
+
+      - name: Per-package timing budget
+        run: make test-timing

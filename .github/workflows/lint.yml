@@ -25,6 +25,9 @@ jobs:
           # The secrets stage scans the whole git history, so the clone must not be shallow.
           fetch-depth: 0
 
+      - name: Makefile check targets have a runner
+        run: python3 scripts/check-target-runners.py
+
       - name: Make sure ShellCheck is installed
         run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
 
