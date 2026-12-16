@@ -91,7 +91,7 @@ make lint         # golangci-lint run
 make ci           # vet + test + build + lint
 make migrate      # apply embedded PostgreSQL migrations using .env
 make migrate-down # roll back latest migration (deletes version 1 data)
-make test-db      # migration/constraint integration tests on a verified test DB
+go test -race -p 1 -tags integration -count=1 ./...  # integration tests on the verified test DB in .env
 make run-center   # start the command center
 go run ./cmd/center seed-admin # create the default administrator in local/test only
 make run-agent    # start a node agent
@@ -110,8 +110,8 @@ password. The local/test default login is documented in
 Seeding runs only when `APP_ENV` is `local` or `test`; the program uses the database
 named by `SPEEDTEST_DB_*` as given.
 Read [the migration runbook](migrations/README.md) and verify the non-live
-database before any migration or database test. `make test-db` checks that `APP_ENV` is `local` or `test`, resets the application tables and migration
-journal of the configured database, and runs self-contained suites serially.
+database before any migration or database test. Each integration suite checks that `APP_ENV` is `local` or `test` and resets the application tables and
+migration journal of the configured database; `-p 1` runs those suites serially.
 Use only a disposable test/worktree database; never run integration suites
 concurrently against the same database. For API tokens and MCP clients, see
 [`docs/mcp.md`](docs/mcp.md).

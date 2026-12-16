@@ -138,7 +138,7 @@ make vet      # go vet ./...
 make build    # go build ./...
 make lint     # golangci-lint run
 make ci       # vet + test + build + lint, the same checks as CI
-go test -p 1 -tags integration ./...  # integration tests on the database in .env
+go test -count=1 -p 1 -tags integration ./...  # integration tests on the database in .env
 
 ```
 
@@ -313,7 +313,7 @@ five durations are logged, and any query error fails immediately. The summary
 and events `EXPLAIN (ANALYZE, BUFFERS)` plans are diagnostic alongside the
 store-call budget.
 
-Run it with `go test -tags integration ./internal/center/stats -run
+Run it with `go test -count=1 -tags integration ./internal/center/stats -run
 TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset -count=1 -v` using only a
 configured disposable database with `APP_ENV=test`. This test-only change does
 not introduce a user flow or change the API.

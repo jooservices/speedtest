@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import re
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -161,6 +162,59 @@ class CheckTargetRunnerTests(unittest.TestCase):
         self.assertIn("60-second", quality)
         self.assertIn("20-second", quality)
         self.assertIn("make test-timing", workflows)
+
+    def test_AC2_a_continued_rule_header_still_enters_the_inventory(self):
+        # A header written over two lines defines both targets, and make's own continuation rule is
+        # the only reason the second line is indented. Reading the lines separately found neither,
+        # so both could be added later with no runner while the check reported success.
+        makefile = "test-one \\\n\ttest-two:\n\techo both\n"
+        self.assertEqual(check_target_runners.check_target_names(makefile), ["test-one", "test-two"])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"ci.yml": "jobs:\n  t:\n    steps:\n      - run: make test-one\n"})
+            missing, targets = check_target_runners.orphan_check_targets(root)
+        self.assertEqual(targets, ["test-one", "test-two"])
+        self.assertEqual(missing, ["test-two"])
+
+    def test_AC2_a_goal_of_another_command_is_not_a_runner(self):
+        # Only the goals of make's own command count. A word after a separator belongs to the next
+        # program, so a target named there is still an orphan.
+        self.assertEqual(check_target_runners.make_goals("make lint && echo test-added"), {"lint"})
+        self.assertEqual(check_target_runners.make_goals("make lint; echo ok"), {"lint"})
+        self.assertEqual(check_target_runners.make_goals("make test-matrix | tee log"), {"test-matrix"})
+        self.assertEqual(check_target_runners.make_goals("make lint test-added"), {"lint", "test-added"})
+        makefile = "test-added:\n\techo added\n"
+        workflow = "jobs:\n  t:\n    steps:\n      - run: make lint && echo test-added\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"ci.yml": workflow})
+            missing, _ = check_target_runners.orphan_check_targets(root)
+        self.assertEqual(missing, ["test-added"])
+
+    def test_AC2_a_redirection_does_not_hide_the_goals_after_it(self):
+        # The shell gives make everything but the redirection and its operand, so a target named
+        # after one is run and must not be reported as an orphan.
+        self.assertEqual(check_target_runners.make_goals("make > /tmp/check.log test-added"), {"test-added"})
+        makefile = "test-added:\n\techo added\n"
+        workflow = "jobs:\n  t:\n    steps:\n      - run: make > /tmp/check.log test-added\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile, {"ci.yml": workflow})
+            missing, _ = check_target_runners.orphan_check_targets(root)
+        self.assertEqual(missing, [])
+
+    def test_AC1_every_documented_make_command_exists(self):
+        # A document that names a retired target sends a developer to "No rule to make target".
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        defined = set(check_target_runners.makefile_targets(makefile))
+        documented: dict[str, list[str]] = {}
+        for relative in ("README.md", "docs/development.md", "docs/quality.md", "docs/operations.md",
+                         "migrations/README.md", "tests/perf/dashboard.mjs"):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            for match in re.finditer(r"make ([a-z][a-z0-9-]*)", text):
+                documented.setdefault(match.group(1), []).append(relative)
+        unknown = {name: sorted(set(files)) for name, files in documented.items() if name not in defined}
+        self.assertEqual(unknown, {})
 
     def test_AC3_quality_doc_names_the_docker_cli_failure(self):
         quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")

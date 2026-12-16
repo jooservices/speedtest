@@ -35,11 +35,39 @@ def is_check_target(name: str) -> bool:
     return name.startswith("test-") or name in EXACT_CHECK_TARGETS
 
 
+def rule_header_lines(text: str) -> list[str]:
+    """Makefile lines with every backslash-continued rule header joined into one.
+
+    A header may be written over several lines (``test-one \\`` then ``\ttest-two:``).
+    Only the first line of such a header can start a rule, so a continuation is joined
+    onto it; a recipe line, which make requires to start with a tab, never starts a join.
+    """
+    lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        stripped = raw.rstrip()
+        if pending:
+            joined = pending + " " + stripped.strip()
+            if joined.endswith("\\"):
+                pending = joined[:-1].rstrip()
+                continue
+            lines.append(joined)
+            pending = ""
+            continue
+        if raw[:1] not in ("", " ", "\t", "#") and stripped.endswith("\\"):
+            pending = stripped[:-1].rstrip()
+            continue
+        lines.append(raw)
+    if pending:
+        lines.append(pending)
+    return lines
+
+
 def makefile_targets(text: str) -> list[str]:
     """Target names in source order, skipping pattern rules and assignments."""
     names: list[str] = []
     seen: set[str] = set()
-    for line in text.splitlines():
+    for line in rule_header_lines(text):
         if not line or line[0] in " \t#":
             continue
         match = re.match(r"^([^:#=]+):(?!=)", line)
@@ -87,7 +115,23 @@ def _join_continuations(script: str) -> str:
     return "\n".join(lines)
 
 
-SHELL_OPERATORS = {"&&", "||", ";", "|", "&", ">", ">>", "<"}
+# A separator ends make's own command, so what follows belongs to another program; a
+# redirection takes its operand with it and make's goals continue after it.
+COMMAND_SEPARATORS = frozenset({"&&", "||", ";", ";;", "|", "|&", "&", "(", ")"})
+REDIRECTIONS = frozenset({">", ">>", "<", "<<", "<<<", "<>", ">|", ">&", "<&"})
+
+
+def shell_tokens(command: str) -> list[str]:
+    """Tokens of one shell command, with the separators and redirections split off.
+
+    ``shlex.split`` leaves ``lint;`` as one word, so a goal would be read as ``lint;``
+    and ``echo ok`` after it as two more goals. ``punctuation_chars`` makes the lexer
+    return ``;`` and ``>>`` as tokens of their own, which is what tells make's own
+    arguments from the next command's.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    return list(lexer)
 
 
 def make_goals(script: str) -> set[str]:
@@ -95,21 +139,18 @@ def make_goals(script: str) -> set[str]:
     goals: set[str] = set()
     for match in MAKE_GOAL.finditer(_join_continuations(script)):
         try:
-            tokens = shlex.split(match.group(1), posix=True)
+            tokens = shell_tokens(match.group(1))
         except ValueError:
             continue
         index = 0
         while index < len(tokens):
             token = tokens[index]
-            if token in OPTION_WITH_VALUE:
+            if token in COMMAND_SEPARATORS:
+                break
+            if token in REDIRECTIONS or token in OPTION_WITH_VALUE:
                 index += 2
                 continue
-            if token.startswith("-"):
-                index += 1
-                continue
-            if token in SHELL_OPERATORS:
-                break
-            if "=" in token:
+            if token.startswith("-") or "=" in token:
                 index += 1
                 continue
             goals.add(token)
