@@ -3,15 +3,16 @@
 
   provision_openobserve.py                dry run: print what would be created
   provision_openobserve.py --apply        create or update everything
+  provision_openobserve.py --verify       compare the defined alerts with the installation
 
 Settings (environment, or --env-file with KEY=VALUE lines such as deploy/observability/vector.env):
   OPENOBSERVE_URL        default http://127.0.0.1:15080
   OPENOBSERVE_ORG        default "default"
-  OPENOBSERVE_USER / OPENOBSERVE_PASSWORD   required with --apply (never printed)
+  OPENOBSERVE_USER / OPENOBSERVE_PASSWORD   required with --apply and --verify (never printed)
   SPEEDTEST_ALERT_WEBHOOK_URL               optional generic webhook destination (Slack-compatible JSON)
   TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID     optional; when both are set a Telegram destination is created and
-                                            every alert uses it, otherwise alerts are created without a destination
-                                            (visible in OpenObserve, not delivered) and the script says so.
+                                            every alert uses it. Otherwise the alerts use the placeholder
+                                            destination speedtest-unrouted (evaluated, not delivered) and the script says so.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ from pathlib import Path
 
 DASHBOARD_TITLE = "Speedtest overview"
 FOLDER = "default"
+UNROUTED_DESTINATION = "speedtest-unrouted"
 
 
 def read_env_file(path: str | None) -> None:
@@ -162,9 +164,94 @@ def alert_body(a: dict, destinations: list[str]) -> dict:
                                   "frequency": 1, "cron": "", "frequency_type": "minutes", "silence": a["silence"]}}
 
 
+def _records(payload) -> list:
+    """Alerts come back as {"list": [...]}; destinations come back as a list. Both shapes are accepted."""
+    if isinstance(payload, list):
+        rows = payload
+    elif isinstance(payload, dict) and isinstance(payload.get("list"), list):
+        rows = payload["list"]
+    else:
+        rows = []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def verify_installation(c: "Client") -> int:
+    """Compare ALERTS with the installation. Print each difference and return 1, or 0 when every rule matches.
+
+    A match means each defined rule is present, enabled, and pointed only at destinations that exist and are
+    not the placeholder. The comparison reads ALERTS at call time.
+    """
+    found = {}
+    for row in _records(c.call("GET", f"/api/v2/{c.org}/alerts")):
+        name = row.get("name")
+        if name:
+            found[name] = _with_routing(c, row)
+    known = set()
+    for row in _records(c.call("GET", f"/api/{c.org}/alerts/destinations")):
+        name = row.get("name")
+        if name:
+            known.add(name)
+    problems = 0
+    for alert in ALERTS:
+        problems += _report_rule(alert["name"], found.get(alert["name"]), known)
+    if problems:
+        return 1
+    print(f"alerts match ({len(ALERTS)})")
+    return 0
+
+
+def _with_routing(c: "Client", row: dict) -> dict:
+    """Return the row with its destinations.
+
+    Measured against the installation this script provisions: the alert list omits `destinations` entirely
+    (its rows carry alert_id, enabled, stream_name and the trigger, and nothing about routing), while the
+    per-alert route returns it. Reading routing from the list row therefore reports every rule as unrouted on
+    a correct installation, so each alert is fetched by its id. A row without an id, or a fetch that fails,
+    keeps whatever the list gave so the caller still reports the difference rather than crashing.
+    """
+    alert_id = row.get("alert_id") or row.get("id")
+    if not alert_id:
+        return row
+    try:
+        full = c.call("GET", f"/api/v2/{c.org}/alerts/{alert_id}")
+    except (SystemExit, Exception):
+        # Client.call raises SystemExit for an HTTP error or an unreachable host, which Exception alone does
+        # not catch, so one failed detail read would stop the whole verification instead of reporting the
+        # differences it had already found.
+        return row
+    return {**row, **full} if isinstance(full, dict) else row
+
+
+def _report_rule(name: str, current: dict | None, known: set[str]) -> int:
+    if current is None:
+        print(f"missing: {name}")
+        return 1
+    problems = 0
+    if current.get("enabled") is not True:
+        print(f"disabled: {name}")
+        problems += 1
+    raw = current.get("destinations")
+    if not isinstance(raw, list):
+        print(f"destination does not exist: {name}")
+        return problems + 1
+    destinations = [item for item in raw if isinstance(item, str)]
+    if not destinations:
+        print(f"destination does not exist: {name}")
+        return problems + 1
+    if UNROUTED_DESTINATION in destinations:
+        print(f"unrouted: {name}")
+        problems += 1
+    for dest in destinations:
+        if dest not in known:
+            print(f"destination does not exist: {name} -> {dest}")
+            problems += 1
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--verify", action="store_true", help="compare the defined alerts with the installation and exit non-zero when they differ")
     ap.add_argument("--env-file")
     ap.add_argument("--dashboard-only", action="store_true", help="skip destinations and alerts (production alerts run in Prometheus/Alertmanager)")
     args = ap.parse_args()
@@ -173,7 +260,9 @@ def main() -> int:
     org = os.environ.get("OPENOBSERVE_ORG", "default")
     webhook = os.environ.get("SPEEDTEST_ALERT_WEBHOOK_URL", "")
     bot, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
-    if not args.apply:
+    if args.verify and (args.apply or args.dashboard_only):
+        sys.exit("--verify only reads the installation; do not combine it with --apply or --dashboard-only.")
+    if not args.apply and not args.verify:
         print(f"dry run against {url} org {org}")
         print(f"dashboard: {DASHBOARD_TITLE} ({len(dashboard()['tabs'][0]['panels'])} panels)")
         print(f"destinations: webhook={'yes' if webhook else 'no'} telegram={'yes' if bot and chat else 'no (token not supplied)'}")
@@ -182,8 +271,12 @@ def main() -> int:
         return 0
     user, password = os.environ.get("OPENOBSERVE_USER", ""), os.environ.get("OPENOBSERVE_PASSWORD", "")
     if not user or not password:
+        if args.verify:
+            sys.exit("OPENOBSERVE_USER and OPENOBSERVE_PASSWORD are required with --verify (they are never printed).")
         sys.exit("OPENOBSERVE_USER and OPENOBSERVE_PASSWORD are required with --apply (they are never printed).")
     c = Client(url, org, user, password)
+    if args.verify:
+        return verify_installation(c)
 
     # Dashboard: replace the one with our title.
     existing = c.call("GET", f"/api/{org}/dashboards") or {}
@@ -215,7 +308,7 @@ def main() -> int:
         # destination that cannot deliver: they evaluate and show their state in OpenObserve, nothing reaches a person.
         # OpenObserve's SSRF guard rejects private and unresolvable hosts, so the placeholder is a public address that
         # ignores the call; the body carries no alert text.
-        destination("speedtest-unrouted", "https://example.com/", json.dumps({"alert": "unrouted"}))
+        destination(UNROUTED_DESTINATION, "https://example.com/", json.dumps({"alert": "unrouted"}))
         print("WARNING: no real destination configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, or SPEEDTEST_ALERT_WEBHOOK_URL, and run again): alerts are evaluated but delivered nowhere")
 
     # Alerts.
