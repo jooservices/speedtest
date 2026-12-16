@@ -50,15 +50,40 @@ what the page shows; put the change back (or order the scenario last) when it al
 
 ## Scenarios
 
-Scenarios cover auth, dashboard, nodes, results, statistics, IP, schedules, alerts, settings and quality, including axe WCAG checks,
+Scenarios cover auth, dashboard, nodes, results, statistics, IP, schedules, alerts, settings and quality, including axe WCAG checks in English and Vietnamese (`SC-QA-03`, `SC-I18N-03`) and the language switch (`SC-I18N-01`..`SC-I18N-04`),
 keyboard focus, layout, themes and UI improvements: see [e2e-scenarios.md](e2e-scenarios.md).
 
 The SSH install wizard (host-key confirmation, live progress, failure) is covered against the contract fixture by
 `npm run test:wizard`; the SSH, sudo, scripts and PostgreSQL side is covered by the installer integration tests
 (see [ssh-installer.md](ssh-installer.md)).
 
-Set `E2E_ONLY=SC-NODE-03,stats` (scenario IDs, areas or words of a title, comma separated) to run some scenarios (sign-in always runs first) and `E2E_TRACE=1` to print every write the browser makes.
-Failure screenshots land in `.tmp/e2e/shots`.
+Set `E2E_ONLY=SC-NODE-03,stats` (scenario IDs, areas or words of a title, comma separated) to run some scenarios (sign-in always runs first) and `E2E_TRACE=1` to print every write the browser makes. A filtered run records only the recognized pages it visits and marks its evidence `partial`.
+
+## Screenshot evidence (JOOST-140)
+
+Every full run records one baseline image for each of the eleven page types: Sign in, Dashboard, Nodes, Node detail, Results, Statistics,
+IP & location, ISPs, Schedules, Alerts and Settings. The quality suite visits all eleven. Filtered runs capture each recognized page the
+selected scenarios visit; missing page types are listed in the manifest and do not fail a run explicitly marked `partial`. Optional layout
+shots enabled by `E2E_SHOTS=1` use the same recorder, masking and limits.
+
+Images and `manifest.jsonl` are written locally under
+`.tmp/e2e/evidence/<run UUID>/<worker UUID-pid-thread>/`. Remote Chromium returns screenshot buffers to the local recorder, so the
+files remain in the worktree. The manifest records the source commit, run and worker IDs, scenario, normalized route and page type, theme,
+viewport, timestamp, relative image path, status, image and manifest byte counts, coverage, missing page types, added capture time and
+gate failures. URL query strings and node IDs are never written. Each worker has a unique directory; files use exclusive creation. Runs
+and their evidence are kept until manually removed.
+
+Scenario failures are captured before runner viewport cleanup. Fixtures that change browser state capture a failing state before their
+own restore step. The original scenario error stays the scenario failure if capture fails. A failed capture or cleanup has a separate safe
+diagnostic in the manifest and fails the evidence gate. Password inputs, textareas, code blocks, one-time tokens and recovery codes,
+two-factor keys, canvases and authenticator QR images are masked on every saved screenshot. If the masked capture fails there is no
+unmasked retry. Interruption writes a failure entry and leaves the run summary marked failed when the process can complete its teardown.
+
+The limits are 5 seconds per capture, 8 MiB per image, 256 MiB for images plus manifest per run, and 60 seconds of recorder setup and
+capture overhead. The complete run fails its evidence gate if any of these bounds is exceeded, a required page is missing, an image or
+manifest write fails, the page closes or is unavailable, or the manifest cannot be finalized. Evidence is test output only; runs never
+perform cleanup actions. `tests/e2e/evidence.test.mjs` covers the page inventory, partial coverage, secret masking, parallel output,
+failure-state capture, interruption, write errors and limits.
 
 The test process, center and agents run natively in this worktree. When using the Workspaces remote browser, tunnel the fixed
 local port to vm-tools and provide the remote Playwright server through `PW_TEST_CONNECT_WS_ENDPOINT`; the vm-tools browser

@@ -12,6 +12,26 @@
     });
     return h('div', { class: 'setting' }, h('div', null, h('div', { style: 'font-weight:600' }, title), desc ? h('div', { class: 'hint' }, desc) : null), control);
   }
+  function watchTabsOverflow(frame, tabs) {
+    var observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+    function update() {
+      var remaining = tabs.scrollWidth - tabs.clientWidth - tabs.scrollLeft;
+      frame.classList.toggle('has-overflow-start', tabs.scrollLeft > 1);
+      frame.classList.toggle('has-overflow-end', remaining > 1);
+    }
+    tabs.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    if (observer) {
+      observer.observe(tabs);
+      Array.prototype.forEach.call(tabs.children, function (button) { observer.observe(button); });
+    }
+    update();
+    return function () {
+      tabs.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      if (observer) observer.disconnect();
+    };
+  }
   var real = !ST.demo, pending = {};
   function saved() { if (!real) U.toast(tr('Saved')); }
   function saveLanguage(select, language) {
@@ -85,11 +105,13 @@
     if (!ST.can.write()) return viewerSettings(root);
     var s = ST.settings();
     root.appendChild(U.pageHead(tr('Settings'), tr('Preferences for this dashboard and for every node.')));
-    root.appendChild(U.tabs([
+    var settingsTabs = U.tabs([
       { value: 'general', label: tr('General') }, { value: 'engine', label: tr('Speed test') }, { value: 'geo', label: tr('Location') },
       { value: 'notify', label: tr('Notifications') }, { value: 'data', label: tr('Data') }, { value: 'bandwidth', label: tr('Bandwidth') }, { value: 'access', label: tr('Access') }].concat(real ? [
       { value: 'activity', label: tr('Activity log') }, { value: 'delivery-history', label: tr('Delivery history') }
-    ] : []), tab, function (v) { tab = v; ST.refresh(); }));
+    ] : []), tab, function (v) { tab = v; ST.refresh(); });
+    var tabsFrame = h('div', { class: 'tabs-scroll' }, settingsTabs);
+    root.appendChild(tabsFrame);
     var body = h('div', { class: 'card card-pad', style: 'max-width:860px' });
     if (real) body.addEventListener('change', function () { flush(); });
     root.appendChild(body);
@@ -133,7 +155,8 @@
       body.appendChild(catalog);
       ST.notificationEvents().then(function (events) {
         U.clear(catalog); catalog.removeAttribute('aria-busy');
-        events.forEach(function (ev) { catalog.appendChild(eventCard(ev)); });
+        // The center names its events in English; the card shows and labels each one with the title in the language of the page.
+        events.forEach(function (ev) { catalog.appendChild(eventCard(Object.assign({}, ev, { title: tr(ev.title) }))); });
       }, function (error) {
         U.clear(catalog); catalog.removeAttribute('aria-busy');
         catalog.appendChild(U.callout(error.message || tr('Could not load notification events.'), 'crit', 'alert'));
@@ -168,7 +191,7 @@
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
           U.toast(delivery.status === 'sent' ? tr('Test message delivered') : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
-        }, fail).finally(function () { if (request === loadSequence) testButton.disabled = false; });
+        }, fail).finally(function () { ST.deliveryHistory.refresh(); if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
         if (!nodeInput) return;
@@ -336,7 +359,7 @@
       return notify;
     }
     function sendTest(c) {
-      flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
+      return flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
         if (delivery.status === 'sent') U.toast(tr('Test message sent to {name}', { name: tr(c.name) }));
         else if (delivery.status === 'submitted') U.toast(tr('Test submitted to service. Check Delivery history for the final result.'), 'warn');
         else if (delivery.status === 'uncertain') U.toast(tr('Test outcome uncertain. Check Delivery history before retrying.'), 'warn');
@@ -344,7 +367,7 @@
         else U.toast(delivery.error ? tr('The test to {name} did not go through: {error}', { name: tr(c.name), error: delivery.error }) : tr('The test to {name} did not go through.', { name: tr(c.name) }), 'error');
       }, function (error) {
         U.toast(error.status === 422 ? tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: tr(c.name) }) : error.message, 'error');
-      });
+      }).finally(function () { ST.deliveryHistory.refresh(); });
     }
     function realData() {
       body.appendChild(row(tr('Keep results for'), tr('Older results are removed automatically every night.'), U.select([{ value: 30, label: tr('30 days') }, { value: 90, label: tr('90 days') }, { value: 365, label: tr('1 year') }, { value: 1095, label: tr('3 years') }, { value: 0, label: tr('Forever') }], s.retentionDays, function (v) { set({ retentionDays: +v }); })));
@@ -613,7 +636,7 @@
     if (tab === 'general') {
       var tzs = [{ value: 'browser', label: tr('This device ({zone})', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone }) }, { value: 'UTC', label: 'UTC' }, { value: 'Asia/Ho_Chi_Minh', label: tr('Ho Chi Minh City') }, { value: 'Asia/Singapore', label: tr('Singapore') }, { value: 'Europe/London', label: tr('London') }, { value: 'America/New_York', label: tr('New York') }];
       var languageSelect = U.select([{ value: 'en', label: tr('English') }, { value: 'vi', label: tr('Tiếng Việt') }], s.language || 'en', function (value) { saveLanguage(languageSelect, value); });
-      body.appendChild(row(tr('Language'), tr('Choose the language used for dates and numbers.'), languageSelect));
+      body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), languageSelect));
       body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), U.seg([{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }], s.theme === 'light' ? 'light' : 'dark', function (v) { set({ theme: v }); })));
       body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); })));
       body.appendChild(row(tr('Decimal places'), null, U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); })));
@@ -708,5 +731,6 @@
       drawToken();
       body.appendChild(U.callout(tr('Sign-in and user accounts arrive with the real application. This preview has no login.'), null, 'info'));
     }
+    return watchTabsOverflow(tabsFrame, settingsTabs);
   };
 })();

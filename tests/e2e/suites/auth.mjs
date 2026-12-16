@@ -20,6 +20,7 @@ export function authSuite(T) {
     async signInRules() {
       await page.goto(T.url('#/signin'));
       await T.heading('Sign in').waitFor();
+      await T.evidence?.capturePage(page, 'sign-in');
       assert.equal(await page.locator('.sidebar').isVisible(), false, 'the menu must be hidden before sign-in');
       await T.press('Sign in');
       await T.see('Enter your email and password.');

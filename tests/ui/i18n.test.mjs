@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { runtime } from './runtime.mjs';
 import { startServer } from '../ui-fixtures/server.mjs';
+import { fileURLToPath } from 'node:url';
+import { scanSources, scanUiDirectory } from '../lib/dictionary-coverage.mjs';
 
 async function openBrowserPage(t, options = {}) {
   const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
@@ -73,6 +75,70 @@ test('AC1 remote language save uses settings API and applies only a successful r
   await assert.rejects(ST.saveLanguage('en'), { status: 500 });
   assert.equal(ST.settings().language, 'vi');
   assert.equal(ST.i18n.lang(), 'vi');
+});
+
+test('JOOST-212 the Language description names the whole interface in English and Vietnamese', async t => {
+  const server = await startServer();
+  t.after(server.close);
+  const page = await openBrowserPage(t);
+  await page.goto(`${server.origin}/#/settings`);
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+
+  const englishRow = page.locator('.setting').filter({ hasText: 'Language' }).first();
+  assert.equal(await englishRow.locator('.hint').textContent(), 'Choose the language for the whole interface, including dates and numbers.');
+
+  await languageField(page).selectOption('vi');
+  await page.getByText('Đã lưu', { exact: true }).waitFor();
+  await page.waitForFunction(() => document.documentElement.lang === 'vi');
+  const vietnameseRow = page.locator('.setting').filter({ hasText: 'Ngôn ngữ' }).first();
+  assert.equal(await vietnameseRow.locator('.hint').textContent(), 'Chọn ngôn ngữ cho toàn bộ giao diện, bao gồm ngày tháng và số.');
+});
+
+test('JOOST-212 Settings tabs show the fade only at an overflowing edge', async t => {
+  const server = await startServer();
+  t.after(server.close);
+  const page = await openBrowserPage(t, { viewport: { width: 390, height: 844 } });
+  await page.goto(`${server.origin}/#/settings`);
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+
+  async function measureTabs() {
+    return page.evaluate(() => {
+      const frame = document.querySelector('.tabs-scroll');
+      const tabs = frame.querySelector('.tabs');
+      return {
+        scrollWidth: tabs.scrollWidth,
+        clientWidth: tabs.clientWidth,
+        startFade: getComputedStyle(frame, '::before').display,
+        endFade: getComputedStyle(frame, '::after').display,
+        hasMoreAtStart: frame.classList.contains('has-overflow-start'),
+        hasMoreAtEnd: frame.classList.contains('has-overflow-end'),
+      };
+    });
+  }
+
+  for (const language of ['en', 'vi']) {
+    if (language === 'vi') {
+      await languageField(page).selectOption('vi');
+      await page.getByText('Đã lưu', { exact: true }).waitFor();
+      await page.waitForFunction(() => document.documentElement.lang === 'vi');
+    }
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForFunction(() => document.querySelector('.tabs-scroll')?.classList.contains('has-overflow-end'));
+      const narrow = await measureTabs();
+      assert.ok(narrow.scrollWidth > narrow.clientWidth, `${language}/${theme} tabs overflow at 390px`);
+      assert.equal(narrow.endFade, 'block', `${language}/${theme} shows a fade where more tabs remain`);
+      assert.equal(narrow.hasMoreAtEnd, true);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.waitForFunction(() => !document.querySelector('.tabs-scroll')?.classList.contains('has-overflow-end'));
+      const wide = await measureTabs();
+      assert.ok(wide.scrollWidth <= wide.clientWidth, `${language}/${theme} tabs fit at 1440px`);
+      assert.equal(wide.endFade, 'none', `${language}/${theme} hides the fade when every tab fits`);
+      assert.equal(wide.startFade, 'none');
+    }
+  }
 });
 
 test('AC3 a successful language write falls back to its saved value when reconciliation read fails', async t => {
@@ -696,4 +762,129 @@ test('AC2 the dictionary of a language takes entries with named placeholders and
   ST.i18n.setLanguage('en');
   assert.equal(ST.i18n.t('Run {node} now', { node: 'VM1' }), 'Run VM1 now');
   assert.throws(() => ST.i18n.add('fr', {}), error => error.name === 'RangeError');
+});
+
+// JOOST-101 dictionary coverage guard: every string the UI passes to a translation helper has a Vietnamese entry.
+const uiScriptDirectory = fileURLToPath(new URL('../../ui/assets/js', import.meta.url));
+
+test('AC1 AC2 every string passed to a translation helper under ui/assets/js has a Vietnamese entry', () => {
+  const report = scanUiDirectory(uiScriptDirectory);
+  assert.equal(report.message, '', report.message);
+  assert.deepEqual(report.missing, []);
+  // A scan that finds almost nothing would pass for the wrong reason, so the scanned volume is bounded from below.
+  assert.ok(report.files >= 20, `scanned ${report.files} files`);
+  assert.ok(report.calls >= 1500, `scanned ${report.calls} translation calls`);
+});
+
+test('AC1 the translation calls whose key is not one plain literal are exactly the reviewed list', () => {
+  // A new dynamic call cannot be judged statically: it fails here until its source is reviewed and listed with a reason.
+  // Every row is [file, text after the opening parenthesis]; the comment above it says why its keys are covered.
+  const reviewed = [
+    // The wrapper in api.js passes its own parameter through; its callers are scanned as literals.
+    ['api.js', 'key, values); };'],
+    // Navigation labels are the literal label: fields of the nav table in app.js.
+    ['app.js', "n.label), n.badge && open ? h('span', {"],
+    // ST.rangeLabels getters in store.js return tr() of four literals.
+    ['app.js', 'ST.rangeLabels[s.range])));'],
+    // Page title: the page name capitalised into the literal nav labels.
+    ['app.js', "current.page.replace(/([A-Z])/g, ' $1')."],
+    // Alert channel names Email, Telegram, Slack and Webhook are literals in a table in the same file.
+    ['pages/alerts.js', "{ email: 'Email', telegram: 'Telegram',"],
+    // A ternary between two literal toast texts.
+    ['pages/alerts.js', "v ? '{name} turned on' : '{name} turned"],
+    // limitedKey is one of four literal strings assigned just above the call.
+    ['pages/dashboard.js', 'limitedKey, { count: F.num(cur.rateLimit'],
+    // Two ternaries between literal strings.
+    ['pages/dashboard.js', "e.resolvedAt ? '{name} · {time} · resolv"],
+    ['pages/dashboard.js', "e.resolvedAt ? ' · {time} · resolved' :"],
+    // Values of the CHANNELS and STATUSES tables, which hold literal English labels.
+    ['pages/delivery-history.js', "CHANNELS[value]) : tr('Other'); }"],
+    ['pages/delivery-history.js', "status.label) : tr('Unknown'),"],
+    // Ternaries between literal strings.
+    ['pages/nodes.js', "n.enabled ? 'Pause' : 'Resume'), { icon:"],
+    ['pages/nodes.js', "n.enabled ? '{name} paused' : '{name} re"],
+    ['pages/nodes.js', "n.agent !== '1.4.2' ? 'v{version} (updat"],
+    ['pages/schedules.js', "v ? '{name} resumed' : '{name} paused',"],
+    // c.name, c.to, c.secret and c.secretHint come from the literal channel table in settings.js.
+    ['pages/settings.js', 'c.name);'],
+    ['pages/settings.js', 'c.to), name: channelLabel }) }));'],
+    ['pages/settings.js', "c.secretHint)), 'aria-label': tr('{field"],
+    ['pages/settings.js', 'c.secret), name: channelLabel }) }));'],
+    // ev.title is the title of a notification event the center offers; every one of the 35 Title values in
+    // internal/center/catalog/events.go has an entry in i18n-vi.js, so the key always exists.
+    ['pages/settings.js', 'ev.title) }))); });'],
+    // The capitalised channel name: telegram, email, slack and webhook become the literal channel names.
+    ['pages/settings.js', 'name.charAt(0).toUpperCase() + name.slic'],
+    // The next five are c.name from the same literal channel table.
+    ['pages/settings.js', 'c.name) }));'],
+    ['pages/settings.js', "c.name), error: delivery.error }) : tr('"],
+    ['pages/settings.js', "c.name) }), 'error');"],
+    ['pages/settings.js', "c.name) }) : error.message, 'error');"],
+    // c[1] and c[2] are the literal columns of the demo channel table in settings.js.
+    ['pages/settings.js', "c[1]), null, h('div', { class: 'stack',"],
+    ['pages/settings.js', 'c[1]) }))),'],
+    ['pages/settings.js', 'c[2]), name: tr(c[1]) }) }),'],
+    ['pages/settings.js', 'c[1]) }) }),'],
+    ['pages/settings.js', 'c[1]) })); } }))));'],
+    // Ternaries between literal strings; the argument starts on the next line.
+    ['pages/stats.js', 'hourly'],
+    ['pages/stats.js', 'hi'],
+    ['pages/stats.js', "hourly ? 'Hourly average of {metric}' :"],
+    // The event types ip_change, isp_change and alert become the literals "ip change", "isp change" and "alert".
+    ['pages/stats.js', "event.type.replace('_', ' ')), eventTS ="],
+    // DAYS is the literal list Mon to Sun at the top of the file.
+    ['pages/stats.js', 'day); }), cols: Array.apply(null, Array('],
+    // The wrapper in session.js passes its own parameter through; its callers are scanned as literals.
+    ['session.js', 'key, values); };'],
+    // The failure classes are the literal values of the lookup object in the argument.
+    ['ui.js', "({ rate_limited: 'Rate limited', no_netw"],
+    // A ternary between two literal strings.
+    ['ui.js', "d > 0 ? 'Up {percent}% compared with the"]
+  ];
+  const found = scanUiDirectory(uiScriptDirectory).dynamic.map(call => [call.file, call.snippet]);
+  assert.deepEqual(found, reviewed);
+});
+
+test('AC2 the scanner names a key that the dictionary lacks, with its file and line', () => {
+  const dictionary = { 'Known text': 'Văn bản đã biết', 'Known {name}': 'Đã biết {name}' };
+  const source = [
+    "var tr = ST.i18n.t;",
+    "tr('Known text');",
+    "tr('Known {name}', { name: 'x' });",
+    "tr('Missing via tr');",
+    "ST.i18n.t(\"Missing via namespace\");",
+    "translate(`Missing in a template`);",
+    "U.btn(tr('Missing inside a button'), onClick);",
+    "// tr('Missing in a comment');",
+    "/* tr('Missing in a block comment'); */",
+    "var note = \"tr('Missing in a string') // not a comment\";",
+    "tr('Missing after a string // not a comment');"
+  ].join('\n');
+  const report = scanSources([{ name: 'fixture.js', text: source }], dictionary);
+  assert.deepEqual(report.missing, [
+    { file: 'fixture.js', line: 4, key: 'Missing via tr' },
+    { file: 'fixture.js', line: 5, key: 'Missing via namespace' },
+    { file: 'fixture.js', line: 6, key: 'Missing in a template' },
+    { file: 'fixture.js', line: 7, key: 'Missing inside a button' },
+    { file: 'fixture.js', line: 11, key: 'Missing after a string // not a comment' }
+  ]);
+  assert.equal(report.calls, 7);
+  assert.match(report.message, /"Missing via tr" \(fixture\.js:4\)/);
+  assert.match(report.message, /"Missing inside a button" \(fixture\.js:7\)/);
+});
+
+test('AC2 the scanner reports nothing for a fixture whose keys are all in the dictionary', () => {
+  const report = scanSources([{ name: 'fixture.js', text: "var tr = ST.i18n.t;\ntr('Known text');\ntr('It\\'s');\n" }],
+    { 'Known text': 'x', "It's": 'y' });
+  assert.equal(report.calls, 2);
+  assert.equal(report.message, '');
+  assert.deepEqual(report.missing, []);
+  assert.deepEqual(report.dynamic, []);
+});
+
+test('AC1 the scanner reports a new call whose key is not one plain literal as dynamic', () => {
+  const source = "tr(key);\ntr('a' + b);\ntr(`x ${y}`);\ntr('Known text');\n";
+  const report = scanSources([{ name: 'fixture.js', text: source }], { 'Known text': 'x' });
+  assert.deepEqual(report.dynamic.map(call => [call.file, call.line]), [['fixture.js', 1], ['fixture.js', 2], ['fixture.js', 3]]);
+  assert.deepEqual(report.missing, []);
 });

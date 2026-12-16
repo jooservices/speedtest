@@ -246,36 +246,45 @@ export function nodesSuite(T, ctx) {
 
   async function checkServerPickerResponsive(libre) {
     const original = page.viewportSize();
-    for (const theme of ['dark', 'light']) {
-      await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
-      for (const width of [390, 768, 1440]) {
-        await page.setViewportSize({ width, height: 900 });
-        await libre.waitFor({ state: 'visible' });
-        await page.evaluate(() => window.scrollTo(0, 0));
-        await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-        const overflow = await page.evaluate(() => {
-          const wide = [];
-          for (const el of document.querySelectorAll('.content *')) {
-            const box = el.getBoundingClientRect();
-            if (box.width && box.right > document.documentElement.clientWidth + 1 && !el.closest('.table-wrap, .tabs, .seg, pre, .legend')) wide.push(`${el.tagName}.${el.className} ${Math.round(box.left)}-${Math.round(box.right)} width=${Math.round(box.width)} min=${getComputedStyle(el).minWidth}`);
+    const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    try {
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
+        for (const width of [390, 768, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          await libre.waitFor({ state: 'visible' });
+          await page.evaluate(() => window.scrollTo(0, 0));
+          await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+          const overflow = await page.evaluate(() => {
+            const wide = [];
+            for (const el of document.querySelectorAll('.content *')) {
+              const box = el.getBoundingClientRect();
+              if (box.width && box.right > document.documentElement.clientWidth + 1 && !el.closest('.table-wrap, .tabs, .seg, pre, .legend')) wide.push(`${el.tagName}.${el.className} ${Math.round(box.left)}-${Math.round(box.right)} width=${Math.round(box.width)} min=${getComputedStyle(el).minWidth}`);
+            }
+            return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth, x: scrollX, wide: wide.slice(0, 5) };
+          });
+          assert.ok(overflow.page <= 1, `node server settings overflow at ${width}px (${theme}): ${JSON.stringify(overflow)}`);
+          assert.deepEqual(overflow.wide, [], `node server settings elements overflow at ${width}px (${theme})`);
+          if (width >= 768) await assertPickerTableFits(libre, 'LibreSpeed');
+          if (width <= 900) {
+            // Poll the measured layout after a viewport change instead of reading it before responsive layout settles.
+            await T.eventually(async () => {
+              const menu = await page.locator('.menu-btn').boundingBox();
+              return Boolean(menu && menu.x >= 0 && menu.x + menu.width <= width);
+            }, `the mobile menu is inside the viewport at ${width}px (${theme})`);
           }
-          return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth, x: scrollX, wide: wide.slice(0, 5) };
-        });
-        assert.ok(overflow.page <= 1, `node server settings overflow at ${width}px (${theme}): ${JSON.stringify(overflow)}`);
-        assert.deepEqual(overflow.wide, [], `node server settings elements overflow at ${width}px (${theme})`);
-        if (width >= 768) await assertPickerTableFits(libre, 'LibreSpeed');
-        if (width <= 900) {
-          // The box is measured after a viewport change, so poll until the layout has settled instead of reading it once.
-          await T.eventually(async () => {
-            const menu = await page.locator('.menu-btn').boundingBox();
-            return Boolean(menu && menu.x >= 0 && menu.x + menu.width <= width);
-          }, `the mobile menu is inside the viewport at ${width}px (${theme})`);
+          if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
         }
-        if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/server-selection-${theme}-${width}.png`, fullPage: true });
       }
+    } catch (error) {
+      await T.evidence?.captureFailure(page);
+      throw error;
+    } finally {
+      await T.evidence?.cleanup(async () => {
+        await page.setViewportSize(original);
+        await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
+      });
     }
-    await page.setViewportSize(original);
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
   }
 
   async function assertPickerTableFits(section, label) {
@@ -293,12 +302,15 @@ export function nodesSuite(T, ctx) {
         await T.row('VM3').click();
         await T.tab('Agent');
         await page.getByRole('button', { name: 'Update to v2.0.0' }).waitFor();
-        if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/published-agent-update.png` });
+        if (process.env.E2E_SHOTS) await T.evidence?.captureOptional(page);
         await T.press('Update to v2.0.0');
         await T.toast('Update queued').waitFor();
         assert.equal(T.db("select count(*) from agent_commands c join nodes n on n.id=c.node_id where n.name='VM3' and c.type='update_agent' and c.version='2.0.0'"), '1');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        T.db("update nodes set agent='speedtest-agent/2.0.0' where name='VM3'");
+        await T.evidence?.cleanup(async () => { T.db("update nodes set agent='speedtest-agent/2.0.0' where name='VM3'"); });
       }
     },
     async listSortsAndOpens() {
@@ -351,8 +363,11 @@ export function nodesSuite(T, ctx) {
         assert.equal((await row.locator('td').nth(3).innerText()).trim(), '120 Mbps (30%)', 'download is 120/400 Mbps = 30%');
         assert.equal((await row.locator('td').nth(4).innerText()).trim(), '30 Mbps (40%)', 'upload is 30/75 Mbps = 40%');
         await T.expectNoLoadError();
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        cleanupUploadFixture(T);
+        await T.evidence?.cleanup(async () => { cleanupUploadFixture(T); });
       }
     },
 
@@ -389,11 +404,16 @@ export function nodesSuite(T, ctx) {
         await checkNodeChartReferences(T, '10000000-0000-4000-8000-000000000001', 'VM1', true);
         await checkNodeChartReferences(T, '10000000-0000-4000-8000-000000000003', 'VM3', true);
         await checkNodeChartReferences(T, '10000000-0000-4000-8000-000000000004', 'VM4', false);
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        cleanupSparseTrendFixture(T);
-        await page.goto(T.url('#/'));
-        await page.reload();
-        await T.heading('Dashboard').waitFor();
+        await T.evidence?.cleanup(async () => {
+          cleanupSparseTrendFixture(T);
+          await page.goto(T.url('#/'));
+          await page.reload();
+          await T.heading('Dashboard').waitFor();
+        });
       }
     },
     async sparseWarningsCountBuckets() {
@@ -447,11 +467,16 @@ export function nodesSuite(T, ctx) {
         const bounds = await cell.boundingBox();
         await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
         await heatmap.locator('.tooltip.show').waitFor();
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
-        cleanupSparseBuckets(T);
-        await page.goto(T.url('#/'));
-        await T.heading('Dashboard').waitFor();
+        await T.evidence?.cleanup(async () => {
+          await page.evaluate(value => { if (value == null) localStorage.removeItem('st.demo.v1'); else localStorage.setItem('st.demo.v1', value); }, previousDemo);
+          cleanupSparseBuckets(T);
+          await page.goto(T.url('#/'));
+          await T.heading('Dashboard').waitFor();
+        });
       }
     },
     async sparseChartShowsReference() {
@@ -470,8 +495,11 @@ export function nodesSuite(T, ctx) {
         await T.see('Expected download');
         await T.see('Expected upload');
         await T.expectNoLoadError();
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
       } finally {
-        T.db(`DELETE FROM nodes WHERE id='${node}'`);
+        await T.evidence?.cleanup(async () => { T.db(`DELETE FROM nodes WHERE id='${node}'`); });
       }
     },
 
