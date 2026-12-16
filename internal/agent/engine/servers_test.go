@@ -248,17 +248,23 @@ cat "$SERVER_LIST_OUTPUT"
 }
 
 func TestServerListCommandFailures(t *testing.T) {
+	// The timeout sits next to the class it belongs to. A classification waits
+	// long enough for a loaded machine to start a child and let it exit. A
+	// timeout stays shorter than the child, so the case fails when the engine
+	// stops enforcing it. Cases that assert different classes do not share a
+	// timeout.
 	for _, tc := range []struct {
-		name string
-		bin  string
-		want ErrorClass
+		name    string
+		bin     string
+		timeout time.Duration
+		want    ErrorClass
 	}{
-		{name: "missing", bin: filepath.Join(t.TempDir(), "missing"), want: BinaryMissing},
-		{name: "unreachable", bin: script(t, "echo 'specified server unavailable' >&2\nexit 1\n"), want: ServerUnavailable},
-		{name: "invalid options", bin: "unused", want: InvalidOptions},
+		{name: "missing", bin: filepath.Join(t.TempDir(), "missing"), timeout: 5 * time.Second, want: BinaryMissing},
+		{name: "unreachable", bin: script(t, "echo 'specified server unavailable' >&2\nexit 1\n"), timeout: 10 * time.Second, want: ServerUnavailable},
+		{name: "invalid options", bin: "unused", timeout: 15 * time.Second, want: InvalidOptions},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, err := NewOokla(Config{Binary: tc.bin, Timeout: 20 * time.Millisecond})
+			e, err := NewOokla(Config{Binary: tc.bin, Timeout: tc.timeout})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -277,16 +283,17 @@ func TestServerListCommandFailures(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-		bin  string
-		want ErrorClass
+		name    string
+		ctx     context.Context
+		bin     string
+		timeout time.Duration
+		want    ErrorClass
 	}{
-		{name: "timeout", ctx: context.Background(), bin: script(t, "sleep 1\n"), want: Timeout},
-		{name: "canceled", ctx: canceledServerListContext(), bin: script(t, "sleep 1\n"), want: Canceled},
+		{name: "timeout", ctx: context.Background(), bin: script(t, "sleep 1\n"), timeout: 20 * time.Millisecond, want: Timeout},
+		{name: "canceled", ctx: canceledServerListContext(), bin: script(t, "sleep 1\n"), timeout: 2 * time.Second, want: Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runServerListCommand(tc.ctx, tc.bin, nil, 20*time.Millisecond)
+			_, err := runServerListCommand(tc.ctx, tc.bin, nil, tc.timeout)
 			var runErr *RunError
 			if !errors.As(err, &runErr) || runErr.Class != tc.want {
 				t.Fatalf("error = %v, want %s", err, tc.want)
@@ -310,6 +317,71 @@ func TestServerListCaptureFailsClosed(t *testing.T) {
 	}
 	if serverListFailure().Error() != "speedtest: server list unavailable" {
 		t.Fatal("server list failure message changed")
+	}
+}
+
+// AC1: the case that used to fail about once in five runs on a loaded machine now survives repetition.
+// It is the unreachable one, which has to start a child, let it write to stderr and let it exit.
+func TestAC1UnreachableCaseSurvivesRepeatedRuns(t *testing.T) {
+	bin := script(t, "echo 'specified server unavailable' >&2\nexit 1\n")
+	for attempt := range 20 {
+		e, err := NewOokla(Config{Binary: bin, Timeout: 10 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = e.ListServers(context.Background(), Options{})
+		var runErr *RunError
+		if !errors.As(err, &runErr) || runErr.Class != ServerUnavailable {
+			t.Fatalf("attempt %d: error = %v, want %s", attempt+1, err, ServerUnavailable)
+		}
+	}
+}
+
+// AC2: a case that asserts a classification carries its own budget, large enough to start a child process
+// and let it exit. The 20 ms every case once shared is what made a loaded machine report a timeout instead.
+func TestAC2ClassificationCasesCarryTheirOwnBudget(t *testing.T) {
+	const smallestClassificationBudget = time.Second
+	for _, tc := range []struct {
+		name    string
+		script  string
+		timeout time.Duration
+		want    ErrorClass
+	}{
+		{name: "unreachable", script: "echo 'specified server unavailable' >&2\nexit 1\n", timeout: 10 * time.Second, want: ServerUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.timeout < smallestClassificationBudget {
+				t.Fatalf("%s asserts a classification with a %s budget: a loaded machine cannot start a child in that", tc.name, tc.timeout)
+			}
+			e, err := NewOokla(Config{Binary: script(t, tc.script), Timeout: tc.timeout})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = e.ListServers(context.Background(), Options{})
+			var runErr *RunError
+			if !errors.As(err, &runErr) || runErr.Class != tc.want {
+				t.Fatalf("error = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// AC3: the case that asserts a timeout depends on the deadline being enforced. Given the same child and a
+// budget longer than it needs, the run must NOT report a timeout; if it still did, the case could never fail.
+func TestAC3TimeoutCaseDependsOnTheDeadline(t *testing.T) {
+	child := script(t, "sleep 1\n")
+	if _, err := runServerListCommand(context.Background(), child, nil, 20*time.Millisecond); err == nil {
+		t.Fatal("a 20 ms budget must stop a child that sleeps a second")
+	} else {
+		var runErr *RunError
+		if !errors.As(err, &runErr) || runErr.Class != Timeout {
+			t.Fatalf("error = %v, want %s", err, Timeout)
+		}
+	}
+	_, err := runServerListCommand(context.Background(), child, nil, 10*time.Second)
+	var runErr *RunError
+	if errors.As(err, &runErr) && runErr.Class == Timeout {
+		t.Fatal("a budget longer than the child still reported a timeout: the case cannot fail when the deadline stops being enforced")
 	}
 }
 
