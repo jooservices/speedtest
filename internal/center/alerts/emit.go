@@ -108,6 +108,7 @@ type effectiveEventSettings struct {
 func resolveEventSettings(ctx context.Context, q notificationQuerier, key, node, fallbackSeverity string, fallbackChannels []string) (effectiveEventSettings, error) {
 	event, ok := catalog.LookupEvent(key)
 	if !ok {
+		// Keep emission independent of catalog membership by retaining the emitter's defaults.
 		return effectiveEventSettings{Enabled: true, Severity: fallbackSeverity, Channels: append([]string(nil), fallbackChannels...)}, nil
 	}
 	settings := effectiveEventSettings{Enabled: event.Enabled, Severity: event.Severity, Channels: append([]string(nil), event.Channels...),
@@ -270,29 +271,6 @@ func (s *Store) eventChannels(ctx context.Context, tx pgx.Tx, key string, fallba
 		return append([]string(nil), fallback...), nil
 	}
 	return channels, nil
-}
-
-func (s *Store) catalogEnabled(ctx context.Context, tx pgx.Tx, key, nodeID string) (bool, error) {
-	e, ok := catalog.LookupEvent(key)
-	if !ok {
-		return false, nil
-	}
-	enabled := e.Enabled
-	var override bool
-	err := tx.QueryRow(ctx, `SELECT enabled FROM notification_event_settings WHERE event_key=$1`, key).Scan(&override)
-	if err == nil {
-		enabled = override
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return false, err
-	}
-	if !enabled || !e.NodeScoped {
-		return enabled, nil
-	}
-	err = tx.QueryRow(ctx, `SELECT enabled FROM notification_event_node_settings WHERE event_key=$1 AND node_id=$2`, key, nodeID).Scan(&override)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
-	}
-	return override, err
 }
 
 func (s *Store) insertCatalogEvent(ctx context.Context, tx pgx.Tx, key, nodeID, severity, title, detail, resultID string, channels []string, payload map[string]string, ts time.Time) (string, error) {
