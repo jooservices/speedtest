@@ -100,13 +100,13 @@ func TestByteHelpersAndComparison(t *testing.T) {
 	}
 }
 
-func TestStoreClockAndEmptyFilters(t *testing.T) {
+func TestAC4StoreClockAndLiveUsageFilters(t *testing.T) {
 	start := time.Now().UTC()
 	if got := (&Store{}).now(); got.Before(start) {
 		t.Fatalf("default store clock = %s, before %s", got, start)
 	}
-	where, args := usageFilters(Query{}, false)
-	if where != "" || len(args) != 0 {
-		t.Fatalf("empty usage filters = %q, %v", where, args)
+	conditions, args := usageFilterConditions(Query{}, "r", false)
+	if len(conditions) != 0 || len(args) != 0 {
+		t.Fatalf("empty usage filter conditions = %q, %v", conditions, args)
 	}
 }

@@ -45,7 +45,7 @@ func (e *serverListingEngine) ListServers(_ context.Context, options engine.Opti
 	return e.servers, e.err
 }
 
-func TestPinnedServerFailureRetriesAutomaticallyWithWarning(t *testing.T) {
+func TestAC4PinnedServerFailureRetriesAutomaticallyWithWarning(t *testing.T) {
 	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"ip":"198.51.100.7"}}`))
@@ -56,7 +56,7 @@ func TestPinnedServerFailureRetriesAutomaticallyWithWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := runWithServerFallback(t.Context(), runner, 54321)
+	result, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, engine.DefaultTimeout, true)
 	if err != nil || len(measurement.calls) != 2 || measurement.calls[0].ServerID != 54321 || measurement.calls[1].ServerID != 0 {
 		t.Fatalf("fallback calls=%+v err=%v", measurement.calls, err)
 	}
@@ -83,7 +83,7 @@ func (endpointFallbackEngine) ListServers(context.Context, engine.Options) ([]en
 	}, nil
 }
 
-func TestPinnedFallbackResolvesServerByFullEndpoint(t *testing.T) {
+func TestAC4PinnedFallbackResolvesServerByFullEndpoint(t *testing.T) {
 	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"ip":"198.51.100.7"}}`))
@@ -93,7 +93,7 @@ func TestPinnedFallbackResolvesServerByFullEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := runWithServerFallback(t.Context(), runner, 99)
+	out, err := runWithServerFallbackForEngine(t.Context(), runner, 99, engine.DefaultTimeout, true)
 	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 52 || out.Measurement.Server.Endpoint != "https://shared.example.test/b" {
 		t.Fatalf("fallback identity=%+v err=%v", out.Measurement.Server, err)
 	}
@@ -120,7 +120,7 @@ func TestPinnedServerFallbackIsLimitedToUnavailableFailures(t *testing.T) {
 	}
 }
 
-func TestPinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
+func TestAC4PinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 	fixture, err := filepath.Abs("../engine/testdata/legacy.json")
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ func TestPinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) echo 'Operation timed out' >&2; exit 1;;\n*) cat " + shellQuote(fixture) + ";;\nesac\n"
 	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
 	defer closeCenter()
-	out, err := runWithServerFallbackTimeout(t.Context(), runner, 54321, 250*time.Millisecond)
+	out, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 250*time.Millisecond, false)
 	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
 		t.Fatalf("CLI timeout did not fall back: result=%+v err=%v", out, err)
 	}
@@ -139,6 +139,10 @@ func TestPinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 }
 
 func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
+	t.Run("AC4 live engine fallback", testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun)
+}
+
+func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	fixture, err := filepath.Abs("../engine/testdata/legacy.json")
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +151,7 @@ func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) cat " + shellQuote(fixture) + ";;\nesac\n"
 	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), 25*time.Millisecond)
 	defer closeCenter()
-	out, err := runWithServerFallbackTimeout(t.Context(), runner, 54321, 250*time.Millisecond)
+	out, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 250*time.Millisecond, false)
 	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
 		t.Fatalf("timed-out pinned run did not fall back: result=%+v err=%v", out, err)
 	}
@@ -156,14 +160,14 @@ func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	}
 }
 
-func TestPinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
+func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
 	argsLog := filepath.Join(t.TempDir(), "args.log")
 	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\nexec sleep 1\n"
 	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
 	defer closeCenter()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
-	_, err := runWithServerFallbackTimeout(ctx, runner, 54321, 250*time.Millisecond)
+	_, err := runWithServerFallbackForEngine(ctx, runner, 54321, 250*time.Millisecond, false)
 	var runErr *engine.RunError
 	if !errors.As(err, &runErr) || runErr.Class != engine.Timeout {
 		t.Fatalf("caller deadline error=%v, want engine timeout", err)
@@ -173,13 +177,13 @@ func TestPinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
 	}
 }
 
-func TestAutomaticRetryHasItsOwnDeadline(t *testing.T) {
+func TestAC4AutomaticRetryHasItsOwnDeadline(t *testing.T) {
 	argsLog := filepath.Join(t.TempDir(), "args.log")
 	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) echo 'server unavailable' >&2; exit 1;;\n*) exec sleep 1;;\nesac\n"
 	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
 	defer closeCenter()
 	started := time.Now()
-	_, err := runWithServerFallbackTimeout(t.Context(), runner, 54321, 100*time.Millisecond)
+	_, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 100*time.Millisecond, false)
 	var runErr *engine.RunError
 	if !errors.As(err, &runErr) || runErr.Class != engine.Timeout || time.Since(started) > time.Second {
 		t.Fatalf("automatic run exceeded its own deadline: err=%v elapsed=%s", err, time.Since(started))

@@ -59,14 +59,6 @@ func appendFilter(where *[]string, args *[]any, expression string, value any) {
 	*where = append(*where, fmt.Sprintf(expression, len(*args)))
 }
 
-func usageFilters(q Query, withRange bool) (string, []any) {
-	where, args := usageFilterConditions(q, "r", withRange)
-	if len(where) == 0 {
-		return "", args
-	}
-	return " WHERE " + strings.Join(where, " AND "), args
-}
-
 func usageFilterConditions(q Query, alias string, withRange bool) ([]string, []any) {
 	var where []string
 	var args []any
