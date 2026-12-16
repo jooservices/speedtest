@@ -100,10 +100,13 @@ directory atomically so binaries, checksums and manifest always agree.
 
 The center reads `SPEEDTEST_RELEASE_DIR/release.json` at most once per minute,
 including failed reads. It validates SemVer, nonempty commit, RFC3339 build time,
-64-digit hexadecimal hashes, fixed artifact names and existing regular files.
-Missing or invalid manifests produce a warning once per refresh and no update
-indicator; they never make node/configuration responses fail. Validation checks
-the inventory; the updater still verifies the downloaded bytes against its hash.
+64-digit hexadecimal hashes and the fixed artifact name of every entry. A regular
+file is required only for an artifact the center serves: the two agent binaries
+and `speedtest-agent.service`. A center or migrator entry is accepted and is not
+advertised. A manifest that names no served artifact is rejected. Missing or
+invalid manifests produce a warning once per refresh and no update indicator;
+they never make node/configuration responses fail. Validation checks the
+inventory; the updater still verifies the downloaded bytes against its hash.
 
 Agents identify themselves as `speedtest-agent/<version> (<goos>/<goarch>)` in
 enrollment and control. The existing node agent column retains this string; owner
