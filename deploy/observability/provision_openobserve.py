@@ -185,7 +185,7 @@ def verify_installation(c: "Client") -> int:
     for row in _records(c.call("GET", f"/api/v2/{c.org}/alerts")):
         name = row.get("name")
         if name:
-            found[name] = row
+            found[name] = _with_routing(c, row)
     known = set()
     for row in _records(c.call("GET", f"/api/{c.org}/alerts/destinations")):
         name = row.get("name")
@@ -198,6 +198,25 @@ def verify_installation(c: "Client") -> int:
         return 1
     print(f"alerts match ({len(ALERTS)})")
     return 0
+
+
+def _with_routing(c: "Client", row: dict) -> dict:
+    """Return the row with its destinations.
+
+    Measured against the installation this script provisions: the alert list omits `destinations` entirely
+    (its rows carry alert_id, enabled, stream_name and the trigger, and nothing about routing), while the
+    per-alert route returns it. Reading routing from the list row therefore reports every rule as unrouted on
+    a correct installation, so each alert is fetched by its id. A row without an id, or a fetch that fails,
+    keeps whatever the list gave so the caller still reports the difference rather than crashing.
+    """
+    alert_id = row.get("alert_id") or row.get("id")
+    if not alert_id:
+        return row
+    try:
+        full = c.call("GET", f"/api/v2/{c.org}/alerts/{alert_id}")
+    except Exception:
+        return row
+    return {**row, **full} if isinstance(full, dict) else row
 
 
 def _report_rule(name: str, current: dict | None, known: set[str]) -> int:

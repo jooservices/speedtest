@@ -202,8 +202,24 @@ class FakeOpenObserve:
         extra = rest[1:]
         if method == "GET" and not extra:
             if self.alerts_body is _GENERATED:
-                return 200, {"list": [dict(item) if isinstance(item, dict) else item for item in self.alerts]}
+                # Measured against the real installation on 2026-12-16: the alert list omits "destinations"
+                # entirely and only the per-alert route carries it. The fake has to do the same, or a
+                # verification that reads routing from the list row passes here and fails on every real
+                # installation.
+                rows = []
+                for item in self.alerts:
+                    if not isinstance(item, dict):
+                        rows.append(item)
+                        continue
+                    rows.append({k: v for k, v in item.items() if k != "destinations"})
+                return 200, {"list": rows}
             return 200, self.alerts_body
+        if method == "GET" and len(extra) == 1:
+            alert_id = urllib.parse.unquote(extra[0])
+            for item in self.alerts:
+                if isinstance(item, dict) and item.get("alert_id") == alert_id:
+                    return 200, dict(item)
+            return 404, {"error": "missing alert", "alert_id": alert_id}
         if method == "POST" and not extra:
             self._alert_seq += 1
             item = dict(body)
