@@ -12,6 +12,26 @@
     });
     return h('div', { class: 'setting' }, h('div', null, h('div', { style: 'font-weight:600' }, title), desc ? h('div', { class: 'hint' }, desc) : null), control);
   }
+  function watchTabsOverflow(frame, tabs) {
+    var observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+    function update() {
+      var remaining = tabs.scrollWidth - tabs.clientWidth - tabs.scrollLeft;
+      frame.classList.toggle('has-overflow-start', tabs.scrollLeft > 1);
+      frame.classList.toggle('has-overflow-end', remaining > 1);
+    }
+    tabs.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    if (observer) {
+      observer.observe(tabs);
+      Array.prototype.forEach.call(tabs.children, function (button) { observer.observe(button); });
+    }
+    update();
+    return function () {
+      tabs.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      if (observer) observer.disconnect();
+    };
+  }
   var real = !ST.demo, pending = {};
   function saved() { if (!real) U.toast(tr('Saved')); }
   function saveLanguage(select, language) {
@@ -85,11 +105,13 @@
     if (!ST.can.write()) return viewerSettings(root);
     var s = ST.settings();
     root.appendChild(U.pageHead(tr('Settings'), tr('Preferences for this dashboard and for every node.')));
-    root.appendChild(U.tabs([
+    var settingsTabs = U.tabs([
       { value: 'general', label: tr('General') }, { value: 'engine', label: tr('Speed test') }, { value: 'geo', label: tr('Location') },
       { value: 'notify', label: tr('Notifications') }, { value: 'data', label: tr('Data') }, { value: 'bandwidth', label: tr('Bandwidth') }, { value: 'access', label: tr('Access') }].concat(real ? [
       { value: 'activity', label: tr('Activity log') }, { value: 'delivery-history', label: tr('Delivery history') }
-    ] : []), tab, function (v) { tab = v; ST.refresh(); }));
+    ] : []), tab, function (v) { tab = v; ST.refresh(); });
+    var tabsFrame = h('div', { class: 'tabs-scroll' }, settingsTabs);
+    root.appendChild(tabsFrame);
     var body = h('div', { class: 'card card-pad', style: 'max-width:860px' });
     if (real) body.addEventListener('change', function () { flush(); });
     root.appendChild(body);
@@ -614,7 +636,7 @@
     if (tab === 'general') {
       var tzs = [{ value: 'browser', label: tr('This device ({zone})', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone }) }, { value: 'UTC', label: 'UTC' }, { value: 'Asia/Ho_Chi_Minh', label: tr('Ho Chi Minh City') }, { value: 'Asia/Singapore', label: tr('Singapore') }, { value: 'Europe/London', label: tr('London') }, { value: 'America/New_York', label: tr('New York') }];
       var languageSelect = U.select([{ value: 'en', label: tr('English') }, { value: 'vi', label: tr('Tiếng Việt') }], s.language || 'en', function (value) { saveLanguage(languageSelect, value); });
-      body.appendChild(row(tr('Language'), tr('Choose the language used for dates and numbers.'), languageSelect));
+      body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), languageSelect));
       body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), U.seg([{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }], s.theme === 'light' ? 'light' : 'dark', function (v) { set({ theme: v }); })));
       body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); })));
       body.appendChild(row(tr('Decimal places'), null, U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); })));
@@ -709,5 +731,6 @@
       drawToken();
       body.appendChild(U.callout(tr('Sign-in and user accounts arrive with the real application. This preview has no login.'), null, 'info'));
     }
+    return watchTabsOverflow(tabsFrame, settingsTabs);
   };
 })();

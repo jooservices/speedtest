@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
+	"github.com/jooservices/speedtest/internal/center/audit"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db"
 	"github.com/jooservices/speedtest/internal/center/server"
@@ -91,11 +92,18 @@ func TestAuthLoginMeLogoutMeIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	apiTokenHash := sha256.Sum256([]byte("password-change-api-token"))
+	var apiTokenID string
+	if err := pool.QueryRow(ctx, `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash)
+		VALUES (gen_random_uuid(),$1,'password-change-test','full',$2) RETURNING id::text`, user.ID, apiTokenHash[:]).Scan(&apiTokenID); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM audit_log WHERE target_id=$1`, user.ID)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, user.ID)
 	})
 
-	handler := server.NewHandler(server.Options{Auth: service})
+	handler := server.NewHandler(server.Options{Auth: service, Audit: &audit.Store{DB: pool}})
 	expiredTokenHash := sha256.Sum256([]byte("expired-session-fixture"))
 	expiredHash := hex.EncodeToString(expiredTokenHash[:])
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions(token_hash,csrf_token_hash,created_at,expires_at)
@@ -249,6 +257,25 @@ func TestAuthLoginMeLogoutMeIntegration(t *testing.T) {
 	if rotatedSession.Value == passwordSession.Value {
 		t.Fatal("password change did not rotate the current session cookie")
 	}
+	var revokedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, apiTokenID).Scan(&revokedAt); err != nil || revokedAt == nil {
+		t.Fatalf("password change did not preserve and revoke the API token: revokedAt=%v err=%v", revokedAt, err)
+	}
+	var resetAuditCount, routeAuditCount int
+	var auditSummary string
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, user.ID).Scan(&resetAuditCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='auth.password' AND target_id=$1`, user.ID).Scan(&routeAuditCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT summary FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, user.ID).Scan(&auditSummary); err != nil {
+		t.Fatal(err)
+	}
+	if resetAuditCount != 1 || routeAuditCount != 0 || !strings.Contains(auditSummary, "sessions=1") ||
+		!strings.Contains(auditSummary, "tokens=1") || strings.Contains(auditSummary, hex.EncodeToString(apiTokenHash[:])) {
+		t.Fatalf("password change audit count=%d route count=%d summary=%q", resetAuditCount, routeAuditCount, auditSummary)
+	}
 
 	otherMe := httptest.NewRecorder()
 	otherMeRequest := httptest.NewRequest(http.MethodGet, "http://speedtest.local/api/auth/me", nil)
@@ -367,14 +394,14 @@ func TestPostgresStoreRejectsDuplicateAndStaleStateIntegration(t *testing.T) {
 		t.Fatal("failed rotation did not roll back deletion of the anonymous session")
 	}
 
-	if err := store.ChangePassword(ctx, user.ID, "wrong old hash", "new hash", oldHash, integrationTokenHash("rotated"), integrationTokenHash("csrf"), expires); !errors.Is(err, auth.ErrInvalidCurrentPass) {
+	if err := store.ChangePassword(ctx, user.ID, user.Email, "", "wrong old hash", "new hash", oldHash, integrationTokenHash("rotated"), integrationTokenHash("csrf"), expires); !errors.Is(err, auth.ErrInvalidCurrentPass) {
 		t.Fatalf("stale password hash update error = %v, want ErrInvalidCurrentPass", err)
 	}
 	newPasswordHash, err := auth.HashPassword("a newly changed integration password")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ChangePassword(ctx, user.ID, user.PasswordHash, newPasswordHash, integrationTokenHash("missing-owner-session"), integrationTokenHash("rotated-owner-session"), integrationTokenHash("csrf"), expires); !errors.Is(err, auth.ErrInvalidSession) {
+	if err := store.ChangePassword(ctx, user.ID, user.Email, "", user.PasswordHash, newPasswordHash, integrationTokenHash("missing-owner-session"), integrationTokenHash("rotated-owner-session"), integrationTokenHash("csrf"), expires); !errors.Is(err, auth.ErrInvalidSession) {
 		t.Fatalf("missing owner session password rotation error = %v, want ErrInvalidSession", err)
 	}
 	unchanged, err := store.FindUserByID(ctx, user.ID)
