@@ -107,7 +107,21 @@ func (s *authMemoryStore) DeleteSession(_ context.Context, hash string) error {
 func (s *authMemoryStore) ChangePassword(_ context.Context, userID, _, _ string, oldHash, newHash, oldSession, newSession, csrfHash string, expires time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var updated bool
+	if !s.replacePassword(userID, oldHash, newHash) {
+		return auth.ErrInvalidCurrentPass
+	}
+	current, ok := s.passwordChangeSession(oldSession, userID)
+	if !ok {
+		return auth.ErrInvalidSession
+	}
+	s.endOtherUserSessions(userID, oldSession)
+	delete(s.sessions, oldSession)
+	s.sessions[newSession] = auth.SessionRecord{Identity: current.Identity, CSRFTokenHash: csrfHash, ExpiresAt: expires}
+	return nil
+}
+
+func (s *authMemoryStore) replacePassword(userID, oldHash, newHash string) bool {
+	updated := false
 	for key, user := range s.users {
 		if user.ID == userID && user.PasswordHash == oldHash {
 			user.PasswordHash = newHash
@@ -115,21 +129,23 @@ func (s *authMemoryStore) ChangePassword(_ context.Context, userID, _, _ string,
 			updated = true
 		}
 	}
-	if !updated {
-		return auth.ErrInvalidCurrentPass
-	}
+	return updated
+}
+
+func (s *authMemoryStore) passwordChangeSession(oldSession, userID string) (auth.SessionRecord, bool) {
 	current, ok := s.sessions[oldSession]
 	if !ok || current.Identity == nil || current.Identity.ID != userID {
-		return auth.ErrInvalidSession
+		return auth.SessionRecord{}, false
 	}
+	return current, true
+}
+
+func (s *authMemoryStore) endOtherUserSessions(userID, oldSession string) {
 	for key, record := range s.sessions {
 		if record.Identity != nil && record.Identity.ID == userID && key != oldSession {
 			delete(s.sessions, key)
 		}
 	}
-	delete(s.sessions, oldSession)
-	s.sessions[newSession] = auth.SessionRecord{Identity: current.Identity, CSRFTokenHash: csrfHash, ExpiresAt: expires}
-	return nil
 }
 
 func (s *authMemoryStore) SeedAdmin(_ context.Context, email, hash string) error {

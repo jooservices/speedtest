@@ -138,19 +138,31 @@ func TestRunResetOwnerPasswordCommandTransactions(t *testing.T) {
 			db := &resetCommandDBStub{tx: tx, beginErr: test.beginErr, queryErr: test.queryErr, users: test.users}
 			installResetCommandDB(t, db, test.openErr)
 			err := runResetOwnerPassword(context.Background(), test.args, strings.NewReader(test.password), io.Discard)
-			if (err != nil) != test.wantError {
-				t.Fatalf("runResetOwnerPassword() error = %v, want error=%t", err, test.wantError)
-			}
-			if test.openErr == nil && len(test.args) == 0 && test.password != "short\n" && !db.closed {
-				t.Fatal("database was not closed")
-			}
-			if !test.wantError && (len(tx.calls) != 4 || tx.commitCalls != 1 ||
-				!strings.Contains(tx.calls[1], "UPDATE api_access_tokens") ||
-				!strings.Contains(tx.calls[2], "DELETE FROM sessions") ||
-				!strings.Contains(tx.calls[3], "INSERT INTO audit_log")) {
-				t.Fatalf("reset transaction calls=%q commits=%d", tx.calls, tx.commitCalls)
-			}
+			assertResetOwnerPasswordResult(t, test.openErr, test.args, test.password, test.wantError, err, db, tx)
 		})
+	}
+}
+
+func assertResetOwnerPasswordResult(t *testing.T, openErr error, args []string, password string, wantError bool, err error, db *resetCommandDBStub, tx *resetCommandTxStub) {
+	t.Helper()
+	if (err != nil) != wantError {
+		t.Fatalf("runResetOwnerPassword() error = %v, want error=%t", err, wantError)
+	}
+	if openErr == nil && len(args) == 0 && password != "short\n" && !db.closed {
+		t.Fatal("database was not closed")
+	}
+	if !wantError {
+		assertResetOwnerPasswordCalls(t, tx)
+	}
+}
+
+func assertResetOwnerPasswordCalls(t *testing.T, tx *resetCommandTxStub) {
+	t.Helper()
+	if len(tx.calls) != 4 || tx.commitCalls != 1 ||
+		!strings.Contains(tx.calls[1], "UPDATE api_access_tokens") ||
+		!strings.Contains(tx.calls[2], "DELETE FROM sessions") ||
+		!strings.Contains(tx.calls[3], "INSERT INTO audit_log") {
+		t.Fatalf("reset transaction calls=%q commits=%d", tx.calls, tx.commitCalls)
 	}
 }
 
@@ -187,20 +199,32 @@ func TestRunDisableTwoFactorCommandTransactions(t *testing.T) {
 			db := &resetCommandDBStub{tx: tx, beginErr: test.beginErr, queryErr: test.queryErr, users: test.users}
 			installResetCommandDB(t, db, test.openErr)
 			err := runDisableTwoFactor(context.Background(), test.args, io.Discard)
-			if (err != nil) != test.wantError {
-				t.Fatalf("runDisableTwoFactor() error = %v, want error=%t", err, test.wantError)
-			}
-			if test.openErr == nil && len(test.args) == 0 && !db.closed {
-				t.Fatal("database was not closed")
-			}
-			if !test.wantError && (len(tx.calls) != 4 || tx.commitCalls != 1 ||
-				!strings.Contains(tx.calls[0], "DELETE FROM user_two_factor") ||
-				!strings.Contains(tx.calls[1], "UPDATE api_access_tokens") ||
-				!strings.Contains(tx.calls[2], "DELETE FROM sessions") ||
-				!strings.Contains(tx.calls[3], "INSERT INTO audit_log")) {
-				t.Fatalf("two-factor reset transaction calls=%q commits=%d", tx.calls, tx.commitCalls)
-			}
+			assertDisableTwoFactorResult(t, test.openErr, test.args, test.wantError, err, db, tx)
 		})
+	}
+}
+
+func assertDisableTwoFactorResult(t *testing.T, openErr error, args []string, wantError bool, err error, db *resetCommandDBStub, tx *resetCommandTxStub) {
+	t.Helper()
+	if (err != nil) != wantError {
+		t.Fatalf("runDisableTwoFactor() error = %v, want error=%t", err, wantError)
+	}
+	if openErr == nil && len(args) == 0 && !db.closed {
+		t.Fatal("database was not closed")
+	}
+	if !wantError {
+		assertDisableTwoFactorCalls(t, tx)
+	}
+}
+
+func assertDisableTwoFactorCalls(t *testing.T, tx *resetCommandTxStub) {
+	t.Helper()
+	if len(tx.calls) != 4 || tx.commitCalls != 1 ||
+		!strings.Contains(tx.calls[0], "DELETE FROM user_two_factor") ||
+		!strings.Contains(tx.calls[1], "UPDATE api_access_tokens") ||
+		!strings.Contains(tx.calls[2], "DELETE FROM sessions") ||
+		!strings.Contains(tx.calls[3], "INSERT INTO audit_log") {
+		t.Fatalf("two-factor reset transaction calls=%q commits=%d", tx.calls, tx.commitCalls)
 	}
 }
 
