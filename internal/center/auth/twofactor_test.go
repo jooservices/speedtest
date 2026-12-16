@@ -138,6 +138,12 @@ func TestTOTPMatchesTheRFC6238Vectors(t *testing.T) {
 	}
 }
 
+func TestTOTPRejectsNegativeStep(t *testing.T) {
+	if got := totpAt([]byte("12345678901234567890"), -1); got != "" {
+		t.Fatalf("totpAt with a negative step = %q, want empty", got)
+	}
+}
+
 func TestVerifyTOTPWindowReplayAndMalformedInput(t *testing.T) {
 	secretB32, err := newTOTPSecret()
 	if err != nil {
