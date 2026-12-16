@@ -131,9 +131,14 @@ class CheckTargetRunnerTests(unittest.TestCase):
         workflows = "\n".join(check_target_runners.workflow_texts(ROOT))
         profile = json.loads((ROOT / ".ai" / "project.json").read_text(encoding="utf-8"))
         scripts = next(stage for stage in profile["stages"] if stage["name"] == "scripts")
-        command = "make test-install test-docker-staging test-install-systemd"
-        self.assertEqual(scripts["cmd"], command)
-        self.assertIn(command, workflows)
+        # The criterion asks that each target be run by a CI job OR a declared stage. The systemd installer
+        # test runs as its own CI step rather than in the local stage, so the eight minutes of container work
+        # stay off the final check every ticket pays for, and so the local stage keeps a command that matches
+        # a CI step exactly, which tests/lib/test_ci_stages.py requires.
+        self.assertEqual(scripts["cmd"], "make test-install test-docker-staging")
+        self.assertIn(scripts["cmd"], workflows)
+        self.assertIn("make test-install-systemd", workflows)
+        self.assertNotIn("test-install-systemd", scripts["cmd"])
         self.assertIn("make test-timing", workflows)
         self.assertIn("python3 scripts/check-target-runners.py", workflows)
         check_targets = next(stage for stage in profile["stages"] if stage["name"] == "check-targets")

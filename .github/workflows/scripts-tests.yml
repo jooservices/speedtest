@@ -39,7 +39,13 @@ jobs:
         run: make python-tests
 
       - name: Installer and staging script tests
-        run: make test-install test-docker-staging test-install-systemd
+        run: make test-install test-docker-staging
+
+      # Its own step, so the local scripts stage keeps a command that matches a CI step exactly, which
+      # tests/lib/test_ci_stages.py requires, while the eight minutes of container work stay off the
+      # fifty-minute final check that every ticket pays for.
+      - name: Agent unit under systemd
+        run: make test-install-systemd
 
   api-matrix:
     name: Every API operation has a test
