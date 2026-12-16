@@ -214,7 +214,7 @@
       "name": "integration",
       "group": "test",
       "order": 3,
-      "cmd": "go test -race -p 1 -tags integration -count=1 ./...",
+      "cmd": "make test-integration",
       "cwd": ".",
       "when": [
         "**/*.go",
