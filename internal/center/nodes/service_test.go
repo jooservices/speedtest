@@ -103,15 +103,30 @@ func TestServerSelectionJSON(t *testing.T) {
 	}
 }
 
-func TestSecretAndUUIDHelpers(t *testing.T) {
-	id, err := newUUID()
+func TestAC1AC4ServiceUUIDGeneration(t *testing.T) {
+	// The live path: production reads the identifier through the service's own random source
+	// (Service.uuid), so the test calls that rather than a wrapper of its own.
+	id, err := NewService(nil, make([]byte, 32)).uuid()
 	if err != nil || !validUUID(id) {
-		t.Fatalf("newUUID() = %q, %v", id, err)
+		t.Fatalf("Service.uuid() = %q, %v", id, err)
 	}
 	if id[14] != '4' {
 		t.Errorf("UUID version = %q, want 4", id[14])
 	}
-	secret, err := newSecret("sp_")
+	for _, value := range []string{"", "not-a-uuid", "00000000-0000-0000-0000-000000000000x"} {
+		if validUUID(value) {
+			t.Errorf("validUUID(%q) = true", value)
+		}
+	}
+	extraHyphen := "-0000000-0000-4000-8000-000000000001"
+	if len(extraHyphen) != 36 || validUUID(extraHyphen) {
+		t.Fatal("UUID with an extra separator was accepted")
+	}
+}
+
+func TestAC4ServiceSecretGeneration(t *testing.T) {
+	secretService := &Service{random: bytes.NewReader(make([]byte, 32))}
+	secret, err := secretService.secret("sp_")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,15 +139,9 @@ func TestSecretAndUUIDHelpers(t *testing.T) {
 	if !constantHashEqual(hashSecret(secret), hashSecret(secret)) || constantHashEqual(hashSecret(secret), hashSecret("different")) || constantHashEqual("bad", hashSecret(secret)) {
 		t.Fatal("constantHashEqual returned an unexpected result")
 	}
-	for _, value := range []string{"", "not-a-uuid", "00000000-0000-0000-0000-000000000000x"} {
-		if validUUID(value) {
-			t.Errorf("validUUID(%q) = true", value)
-		}
-	}
-	extraHyphen := "-0000000-0000-4000-8000-000000000001"
-	if len(extraHyphen) != 36 || validUUID(extraHyphen) {
-		t.Fatal("UUID with an extra separator was accepted")
-	}
+}
+
+func TestRandomHelpersRejectReadFailures(t *testing.T) {
 	if _, err := newUUIDFrom(&testRandomReader{failAt: 1}); err == nil {
 		t.Fatal("newUUIDFrom accepted a failing random source")
 	}

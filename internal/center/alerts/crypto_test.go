@@ -60,7 +60,7 @@ func TestLoggerSelection(t *testing.T) {
 	}
 }
 
-func TestInvalidResourceIdentifiersNeverReachDatabase(t *testing.T) {
+func TestAC4InvalidResourceIdentifiersNeverReachDatabase(t *testing.T) {
 	s := &Store{}
 	if _, _, err := s.GetRule(t.Context(), "invalid"); err != ErrNotFound {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestInvalidResourceIdentifiersNeverReachDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, metric := range []string{"down_pct", "up_pct", "ping", "jitter", "loss"} {
-		if metricMatches(Rule{Metric: metric, Op: "<", Value: 100}, agentapi.Result{Status: "ok"}, 0, 0) {
+		if hit, _ := metricObservation(Rule{Metric: metric, Op: "<", Value: 100}, agentapi.Result{Status: "ok"}, 0, 0); hit {
 			t.Fatalf("missing %s matched", metric)
 		}
 	}
