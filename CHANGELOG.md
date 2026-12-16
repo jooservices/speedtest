@@ -18,6 +18,9 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 
+### Changed
+- JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

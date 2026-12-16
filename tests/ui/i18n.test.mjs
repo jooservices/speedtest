@@ -77,6 +77,70 @@ test('AC1 remote language save uses settings API and applies only a successful r
   assert.equal(ST.i18n.lang(), 'vi');
 });
 
+test('JOOST-212 the Language description names the whole interface in English and Vietnamese', async t => {
+  const server = await startServer();
+  t.after(server.close);
+  const page = await openBrowserPage(t);
+  await page.goto(`${server.origin}/#/settings`);
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+
+  const englishRow = page.locator('.setting').filter({ hasText: 'Language' }).first();
+  assert.equal(await englishRow.locator('.hint').textContent(), 'Choose the language for the whole interface, including dates and numbers.');
+
+  await languageField(page).selectOption('vi');
+  await page.getByText('Đã lưu', { exact: true }).waitFor();
+  await page.waitForFunction(() => document.documentElement.lang === 'vi');
+  const vietnameseRow = page.locator('.setting').filter({ hasText: 'Ngôn ngữ' }).first();
+  assert.equal(await vietnameseRow.locator('.hint').textContent(), 'Chọn ngôn ngữ cho toàn bộ giao diện, bao gồm ngày tháng và số.');
+});
+
+test('JOOST-212 Settings tabs show the fade only at an overflowing edge', async t => {
+  const server = await startServer();
+  t.after(server.close);
+  const page = await openBrowserPage(t, { viewport: { width: 390, height: 844 } });
+  await page.goto(`${server.origin}/#/settings`);
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+
+  async function measureTabs() {
+    return page.evaluate(() => {
+      const frame = document.querySelector('.tabs-scroll');
+      const tabs = frame.querySelector('.tabs');
+      return {
+        scrollWidth: tabs.scrollWidth,
+        clientWidth: tabs.clientWidth,
+        startFade: getComputedStyle(frame, '::before').display,
+        endFade: getComputedStyle(frame, '::after').display,
+        hasMoreAtStart: frame.classList.contains('has-overflow-start'),
+        hasMoreAtEnd: frame.classList.contains('has-overflow-end'),
+      };
+    });
+  }
+
+  for (const language of ['en', 'vi']) {
+    if (language === 'vi') {
+      await languageField(page).selectOption('vi');
+      await page.getByText('Đã lưu', { exact: true }).waitFor();
+      await page.waitForFunction(() => document.documentElement.lang === 'vi');
+    }
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForFunction(() => document.querySelector('.tabs-scroll')?.classList.contains('has-overflow-end'));
+      const narrow = await measureTabs();
+      assert.ok(narrow.scrollWidth > narrow.clientWidth, `${language}/${theme} tabs overflow at 390px`);
+      assert.equal(narrow.endFade, 'block', `${language}/${theme} shows a fade where more tabs remain`);
+      assert.equal(narrow.hasMoreAtEnd, true);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.waitForFunction(() => !document.querySelector('.tabs-scroll')?.classList.contains('has-overflow-end'));
+      const wide = await measureTabs();
+      assert.ok(wide.scrollWidth <= wide.clientWidth, `${language}/${theme} tabs fit at 1440px`);
+      assert.equal(wide.endFade, 'none', `${language}/${theme} hides the fade when every tab fits`);
+      assert.equal(wide.startFade, 'none');
+    }
+  }
+});
+
 test('AC3 a successful language write falls back to its saved value when reconciliation read fails', async t => {
   const server = await startServer();
   t.after(server.close);

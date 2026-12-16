@@ -87,6 +87,7 @@ export function scenarios({ T, S }) {
 
     { id: 'SC-SET-08', area: 'settings', title: 'the activity log lists owner changes without secrets', covers: 'audit log, filter, no secrets', run: S.settings.activityLog },
     { id: 'SC-SET-12', area: 'settings', title: 'AC1/AC2 delivery history filters, pages and exposes safe details accessibly', covers: 'authenticated sent/failed/submitted/uncertain deliveries, newest-first paging, status/channel filters, loading/empty/error states, text-only failure details, keyboard pagination, 390/768 layouts in both themes', run: S.settings.deliveryHistory },
+    { id: 'SC-SET-13', area: 'settings', title: 'AC2 the Settings tab strip shows when more tabs continue', covers: '390px overflow fades in both themes and 1440px fit hides the fade', run: S.settings.tabsShowOverflow },
 
     { id: 'SC-VIEW-01', area: 'viewers', title: 'the owner can add, reject and remove a viewer', covers: 'create viewer, duplicate e-mail 409, remove viewer', run: S.viewers.ownerManagesViewers },
     { id: 'SC-VIEW-02', area: 'viewers', title: 'a viewer sees data and no control that changes it', covers: 'dashboard, nodes, results, statistics, IP, ISPs, schedules, alerts, password-only settings, signed-in role', run: S.viewers.viewerReadsWithoutWriting },
