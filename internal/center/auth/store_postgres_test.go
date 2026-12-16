@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,10 +55,21 @@ func (p *storeTestPool) Begin(context.Context) (pgx.Tx, error) {
 type storeTestTx struct {
 	pgx.Tx
 	exec      []storeExecOutcome
+	execFunc  func(string, ...any) (pgconn.CommandTag, error)
+	calls     []storeTestExecCall
 	commitErr error
 }
 
-func (tx *storeTestTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+type storeTestExecCall struct {
+	query string
+	args  []any
+}
+
+func (tx *storeTestTx) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	tx.calls = append(tx.calls, storeTestExecCall{query: query, args: append([]any(nil), args...)})
+	if tx.execFunc != nil {
+		return tx.execFunc(query, args...)
+	}
 	return runStoreExec(&tx.exec)
 }
 
@@ -207,15 +219,17 @@ func TestPostgresStorePasswordTransactionOutcomes(t *testing.T) {
 		{name: "begin error", pool: base(nil, failure, nil), want: failure, wantError: true},
 		{name: "update error", pool: base([]storeExecOutcome{{err: failure}}, nil, nil), want: failure, wantError: true},
 		{name: "stale password hash", pool: base([]storeExecOutcome{{rows: 0}}, nil, nil), want: ErrInvalidCurrentPass, wantError: true},
-		{name: "delete other sessions error", pool: base([]storeExecOutcome{{rows: 1}, {err: failure}}, nil, nil), want: failure, wantError: true},
-		{name: "session rotation error", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {err: failure}}, nil, nil), want: failure, wantError: true},
-		{name: "stale session", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 0}}, nil, nil), want: ErrInvalidSession, wantError: true},
-		{name: "commit error", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}}, nil, failure), want: failure, wantError: true},
-		{name: "success", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}}, nil, nil)},
+		{name: "token revocation error", pool: base([]storeExecOutcome{{rows: 1}, {err: failure}}, nil, nil), want: failure, wantError: true},
+		{name: "session deletion error", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {err: failure}}, nil, nil), want: failure, wantError: true},
+		{name: "audit error", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}, {err: failure}}, nil, nil), want: failure, wantError: true},
+		{name: "session rotation error", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}, {rows: 1}, {err: failure}}, nil, nil), want: failure, wantError: true},
+		{name: "stale session", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}, {rows: 1}, {rows: 0}}, nil, nil), want: ErrInvalidSession, wantError: true},
+		{name: "commit error", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}, {rows: 1}, {rows: 1}}, nil, failure), want: failure, wantError: true},
+		{name: "success", pool: base([]storeExecOutcome{{rows: 1}, {rows: 1}, {rows: 1}, {rows: 1}, {rows: 1}}, nil, nil)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := (&PostgresStore{pool: test.pool}).ChangePassword(context.Background(), "owner-id", "old", "new", "old-session", "new-session", "csrf", time.Now().Add(time.Hour))
+			err := (&PostgresStore{pool: test.pool}).ChangePassword(context.Background(), "owner-id", "owner@example.com", "", "old", "new", "old-session", "new-session", "csrf", time.Now().Add(time.Hour))
 			if test.wantError && !errors.Is(err, test.want) {
 				t.Fatalf("ChangePassword() error = %v, want %v", err, test.want)
 			}
@@ -223,6 +237,140 @@ func TestPostgresStorePasswordTransactionOutcomes(t *testing.T) {
 				t.Fatalf("ChangePassword() error = %v", err)
 			}
 		})
+	}
+}
+
+type queryCommandTag struct {
+	match string
+	tag   string
+}
+
+// commandTagForQuery maps a statement to its command tag. overrides are searched before the
+// default credential statements, so a test lists only a tag that differs. Any other statement fails the test.
+func commandTagForQuery(t *testing.T, query string, overrides []queryCommandTag) (pgconn.CommandTag, error) {
+	t.Helper()
+	for _, row := range append(overrides, credentialChangeTags()...) {
+		if strings.Contains(query, row.match) {
+			return pgconn.NewCommandTag(row.tag), nil
+		}
+	}
+	t.Fatalf("unexpected transaction statement: %q", query)
+	return pgconn.CommandTag{}, errors.New("unexpected transaction statement")
+}
+
+func credentialChangeTags() []queryCommandTag {
+	return []queryCommandTag{
+		{match: "UPDATE users", tag: "UPDATE 1"},
+		{match: "UPDATE api_access_tokens", tag: "UPDATE 3"},
+		{match: "DELETE FROM sessions", tag: "DELETE 2"},
+		{match: "INSERT INTO audit_log", tag: "INSERT 1"},
+		{match: "UPDATE sessions", tag: "UPDATE 1"},
+	}
+}
+
+func TestResetCredentialsTxErrorAndSuccessOutcomes(t *testing.T) {
+	failure := errors.New("query failed")
+	tests := []struct {
+		name string
+		exec []storeExecOutcome
+		want error
+	}{
+		{name: "token revocation error", exec: []storeExecOutcome{{err: failure}}, want: failure},
+		{name: "session deletion error", exec: []storeExecOutcome{{rows: 2}, {err: failure}}, want: failure},
+		{name: "audit error", exec: []storeExecOutcome{{rows: 3}, {rows: 2}, {err: failure}}, want: failure},
+		{name: "success", exec: []storeExecOutcome{{rows: 3}, {rows: 2}, {rows: 1}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tx := &storeTestTx{exec: test.exec}
+			err := ResetCredentialsTx(context.Background(), tx, "owner-id", "rotating-session-hash", "owner@example.com", "192.0.2.9")
+			if !errors.Is(err, test.want) {
+				t.Fatalf("ResetCredentialsTx() error = %v, want %v", err, test.want)
+			}
+			if test.want != nil {
+				return
+			}
+			assertResetCredentialsSuccess(t, tx)
+		})
+	}
+}
+
+func assertResetCredentialsSuccess(t *testing.T, tx *storeTestTx) {
+	t.Helper()
+	if len(tx.calls) != 3 || !strings.Contains(tx.calls[0].query, "UPDATE api_access_tokens SET revoked_at=now()") ||
+		!strings.Contains(tx.calls[1].query, "DELETE FROM sessions") || tx.calls[1].args[1] != "rotating-session-hash" {
+		t.Fatalf("credential reset statements = %+v", tx.calls)
+	}
+	assertResetCredentialsAudit(t, tx.calls[2])
+}
+
+func assertResetCredentialsAudit(t *testing.T, audit storeTestExecCall) {
+	t.Helper()
+	if !strings.Contains(audit.query, "INSERT INTO audit_log") || !strings.Contains(fmt.Sprint(audit.args), "sessions=2") ||
+		!strings.Contains(fmt.Sprint(audit.args), "tokens=3") || strings.Contains(fmt.Sprint(audit.args), "rotating-session-hash") {
+		t.Fatalf("credential reset audit = %+v", audit)
+	}
+	if audit.args[7] != "192.0.2.9" {
+		t.Fatalf("credential reset audit remote = %v, want 192.0.2.9", audit.args[7])
+	}
+}
+
+func TestPostgresStoreChangePasswordRevokesTokensAndAuditsCredentialCounts(t *testing.T) {
+	tx := &storeTestTx{execFunc: func(query string, _ ...any) (pgconn.CommandTag, error) {
+		return commandTagForQuery(t, query, nil)
+	}}
+	err := (&PostgresStore{pool: &storeTestPool{tx: tx}}).ChangePassword(context.Background(), "owner-id", "owner@example.com", "192.0.2.9", "old", "new",
+		"old-session-hash", "rotated-session-hash", "csrf-hash", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ChangePassword() error = %v", err)
+	}
+	assertChangePasswordRevocation(t, tx)
+}
+
+func assertChangePasswordRevocation(t *testing.T, tx *storeTestTx) {
+	t.Helper()
+	if len(tx.calls) != 5 {
+		t.Fatalf("ChangePassword() executed %d statements, want 5", len(tx.calls))
+	}
+	assertChangePasswordTokenStatement(t, tx.calls[1])
+	assertChangePasswordSessionStatement(t, tx.calls[2])
+	assertChangePasswordAuditStatement(t, tx.calls[3])
+}
+
+func assertChangePasswordTokenStatement(t *testing.T, call storeTestExecCall) {
+	t.Helper()
+	if !strings.Contains(call.query, "UPDATE api_access_tokens SET revoked_at=now()") ||
+		!strings.Contains(call.query, "user_id=$1") || len(call.args) != 1 || call.args[0] != "owner-id" {
+		t.Fatalf("credential reset token statement = %+v", call)
+	}
+}
+
+func assertChangePasswordSessionStatement(t *testing.T, call storeTestExecCall) {
+	t.Helper()
+	if !strings.Contains(call.query, "DELETE FROM sessions") ||
+		!strings.Contains(call.query, "user_id=$1") || len(call.args) != 2 ||
+		call.args[0] != "owner-id" || call.args[1] != "old-session-hash" {
+		t.Fatalf("credential reset session statement = %+v", call)
+	}
+}
+
+func assertChangePasswordAuditStatement(t *testing.T, audit storeTestExecCall) {
+	t.Helper()
+	if !strings.Contains(audit.query, "INSERT INTO audit_log") || len(audit.args) != 10 {
+		t.Fatalf("credential reset audit statement = %+v", audit)
+	}
+	assertChangePasswordAuditOmitsSecrets(t, audit.args)
+	if !strings.Contains(fmt.Sprint(audit.args), "sessions=2") || !strings.Contains(fmt.Sprint(audit.args), "tokens=3") {
+		t.Fatalf("credential reset audit does not report ended counts: %+v", audit.args)
+	}
+}
+
+func assertChangePasswordAuditOmitsSecrets(t *testing.T, args []any) {
+	t.Helper()
+	for _, value := range args {
+		if strings.Contains(fmt.Sprint(value), "old-session-hash") || strings.Contains(fmt.Sprint(value), "rotated-session-hash") || strings.Contains(fmt.Sprint(value), "csrf-hash") {
+			t.Fatalf("credential reset audit contains a session secret: %+v", args)
+		}
 	}
 }
 

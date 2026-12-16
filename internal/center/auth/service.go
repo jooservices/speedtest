@@ -75,7 +75,7 @@ type Store interface {
 	FindUserByID(context.Context, string) (Credential, error)
 	RotateAnonymousSession(context.Context, string, string, string, string, time.Time) error
 	DeleteSession(context.Context, string) error
-	ChangePassword(context.Context, string, string, string, string, string, string, time.Time) error
+	ChangePassword(context.Context, string, string, string, string, string, string, string, string, time.Time) error
 	SeedAdmin(context.Context, string, string) error
 	TwoFactorStore
 }
@@ -199,7 +199,7 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 
 // ChangePassword verifies the current password, updates its Argon2id hash,
 // invalidates other sessions and rotates the caller's current session.
-func (s *Service) ChangePassword(ctx context.Context, currentToken, currentPassword, newPassword string) (SessionView, error) {
+func (s *Service) ChangePassword(ctx context.Context, currentToken, currentPassword, newPassword, remote string) (SessionView, error) {
 	current, err := s.Session(ctx, currentToken)
 	if err != nil {
 		return SessionView{}, err
@@ -227,7 +227,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentToken, currentPassw
 	}
 	csrf := csrfForSession(newToken)
 	expires := s.now().UTC().Add(s.config.SessionTTL)
-	if err := s.store.ChangePassword(ctx, credential.ID, credential.PasswordHash, passwordHash,
+	if err := s.store.ChangePassword(ctx, credential.ID, credential.Email, remote, credential.PasswordHash, passwordHash,
 		tokenHash(currentToken), tokenHash(newToken), tokenHash(csrf), expires); err != nil {
 		return SessionView{}, err
 	}
