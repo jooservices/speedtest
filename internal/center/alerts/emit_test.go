@@ -332,7 +332,6 @@ func TestEmitHelpersAndOutcomes(t *testing.T) {
 	store, tx, ctx := newEmitFixture()
 	testEmitURLAndLimits(t, store, tx, ctx)
 	testEmitChannels(t, store, tx, ctx)
-	testEmitCatalogEnabled(t, store, tx, ctx)
 	testEmitCatalogInserts(t, store, tx, ctx)
 	testEmitTestOutcomes(t, store, tx, ctx)
 	testEmitRecovery(t, store, tx, ctx)
@@ -410,22 +409,13 @@ func testEmitChannels(t *testing.T, store *Store, tx *fakeTx, ctx context.Contex
 	}
 }
 
-func testEmitCatalogEnabled(t *testing.T, store *Store, tx *fakeTx, ctx context.Context) {
-	t.Helper()
-	on, err := store.catalogEnabled(ctx, tx, "test.success", "n1")
-	if err != nil || !on {
-		t.Fatalf("enabled %v %v", on, err)
-	}
-	on, err = store.catalogEnabled(ctx, tx, "missing", "n1")
-	if err != nil || on {
-		t.Fatalf("missing %v %v", on, err)
-	}
+func TestAC4LiveEventSettingsHonorKnownNodeOverride(t *testing.T) {
+	_, tx, ctx := newEmitFixture()
 	tx.nodes = map[string]bool{"test.success|n1": false}
-	on, err = store.catalogEnabled(ctx, tx, "test.success", "n1")
-	if err != nil || on {
-		t.Fatalf("node off %v %v", on, err)
+	settings, err := resolveEventSettings(ctx, tx, "test.success", "n1", "", nil)
+	if err != nil || settings.Enabled {
+		t.Fatalf("live event settings = %+v, %v; want the node override to disable delivery", settings, err)
 	}
-	tx.nodes = nil
 }
 
 func testEmitCatalogInserts(t *testing.T, store *Store, tx *fakeTx, ctx context.Context) {
