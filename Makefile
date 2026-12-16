@@ -58,6 +58,12 @@ migrate-down:
 test-db:
 	$(GO) test -p 1 -tags integration ./cmd/center ./internal/center/db/... ./internal/center/geo ./internal/center/ipwatch ./internal/center/nodes ./internal/center/server -count=1 -v
 
+.PHONY: test-integration
+## test-integration runs every database integration test serially with race detection.
+test-integration:
+	python3 scripts/geo-test-fixtures.py
+	$(GO) test -race -p 1 -tags integration -count=1 ./...
+
 ## shellcheck lints the shell scripts shipped or used by the project.
 shellcheck:
 	shellcheck internal/center/install/install.sh scripts/test-install.sh tests/install-systemd/run.sh tests/install-systemd/in-container.sh internal/center/installer/*_remote.sh deploy/prod/prod.sh deploy/prod/entrypoint.sh deploy/observability/observe.sh deploy/observability/probe.sh deploy/docker/entrypoint.sh deploy/docker/node-entrypoint.sh deploy/docker/nodes.sh scripts/test-docker-staging.sh deploy/docker/stg-deploy.sh scripts/test-staging-deploy.sh
@@ -147,9 +153,7 @@ mutation-check:
 
 .PHONY: integration-e2e
 ## integration-e2e runs the serial integration suite, the real-center browser E2E (with OpenAPI conformance of every response) and the mutation checks.
-integration-e2e:
-	python3 scripts/geo-test-fixtures.py
-	$(GO) test -race -p 1 -tags integration ./...
+integration-e2e: test-integration
 	node tests/e2e/main.mjs
 	python3 scripts/mutation-check.py
 
