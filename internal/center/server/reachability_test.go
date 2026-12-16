@@ -61,27 +61,32 @@ func parseProductionTree() ([]goFile, error) {
 	root := filepath.Clean(filepath.Join(filepath.Dir(source), "../../.."))
 	var files []goFile
 	for _, directory := range []string{"internal", "cmd"} {
-		walk := func(path string, entry fs.DirEntry, walkErr error) error {
-			switch {
-			case walkErr != nil:
-				return walkErr
-			case entry.IsDir() && (entry.Name() == ".worktrees" || entry.Name() == "testdata"):
-				return filepath.SkipDir
-			case entry.IsDir() || !strings.HasSuffix(path, ".go"):
-				return nil
-			}
-			file, err := readGoFile(root, path)
-			if err != nil {
-				return err
-			}
-			files = append(files, file)
-			return nil
-		}
-		if err := filepath.WalkDir(filepath.Join(root, directory), walk); err != nil {
+		if err := filepath.WalkDir(filepath.Join(root, directory), collectGoFile(root, &files)); err != nil {
 			return nil, err
 		}
 	}
 	return files, nil
+}
+
+// collectGoFile is the walk step: it parses each Go file of the tree and skips the directories that
+// hold another checkout or test data.
+func collectGoFile(root string, files *[]goFile) fs.WalkDirFunc {
+	return func(path string, entry fs.DirEntry, walkErr error) error {
+		switch {
+		case walkErr != nil:
+			return walkErr
+		case entry.IsDir() && (entry.Name() == ".worktrees" || entry.Name() == "testdata"):
+			return filepath.SkipDir
+		case entry.IsDir() || !strings.HasSuffix(path, ".go"):
+			return nil
+		}
+		file, err := readGoFile(root, path)
+		if err != nil {
+			return err
+		}
+		*files = append(*files, file)
+		return nil
+	}
 }
 
 func readGoFile(root, path string) (goFile, error) {
