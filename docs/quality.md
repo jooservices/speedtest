@@ -39,7 +39,7 @@ CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen
 
 ## Installer under systemd
 
-`make test-install-systemd` builds an Ubuntu 24.04 image with systemd as PID 1, serves fake release files inside the container, and runs the normal root install path. It checks that `speedtest-agent.service` is installed, enabled, and active, then runs `internal/center/installer/uninstall_remote.sh` and checks the service and installed files are removed. The Script tests workflow and the `scripts` stage run it in the same command as the other installer checks. It stays out of `make ci` because it needs Docker. If the Docker CLI is missing, it prints `FAIL: Docker CLI is required for the systemd installer test` and exits non-zero. If the Docker daemon denies the current group, the script retries through `sg docker -c`.
+`make test-install-systemd` builds an Ubuntu 24.04 image with systemd as PID 1, serves fake release files inside the container, and runs the normal root install path. It checks that `speedtest-agent.service` is installed, enabled, and active, then runs `internal/center/installer/uninstall_remote.sh` and checks the service and installed files are removed. The Script tests workflow runs it as its own step, so the eight minutes of container work stay off the final check; the local `scripts` stage runs the other installer checks and keeps the exact command its CI step runs. It stays out of `make ci` because it needs Docker. If the Docker CLI is missing, it prints `FAIL: Docker CLI is required for the systemd installer test` and exits non-zero. If the Docker daemon denies the current group, the script retries through `sg docker -c`.
 
 ## UI JavaScript types
 

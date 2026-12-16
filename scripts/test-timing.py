@@ -73,7 +73,9 @@ def main() -> int:
         return 1
 
     result = subprocess.run(
-        ["go", "test", "-json", "./..."],
+        # -count=1 disables the test cache: a cached package reports a near-zero elapsed time, so without it
+        # the budget passes on every run after the first and measures nothing.
+        ["go", "test", "-count=1", "-json", "./..."],
         cwd=ROOT,
         capture_output=True,
         text=True,

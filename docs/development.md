@@ -138,7 +138,7 @@ make vet      # go vet ./...
 make build    # go build ./...
 make lint     # golangci-lint run
 make ci       # vet + test + build + lint, the same checks as CI
-make test-db  # integration tests (-tags integration -p 1) on the database in .env
+go test -p 1 -tags integration ./...  # integration tests on the database in .env
 
 ```
 
@@ -180,7 +180,7 @@ settings after a valid ETag update.
 ## Integration, contract and mutation checks (JOOST-45)
 
 ```bash
-make integration-e2e   # integration tests (-race, serial), browser E2E against a real center, mutation checks
+make e2e               # browser E2E against a real center
 make test-matrix       # every docs/openapi.yaml operation must have a test (part of make ci)
 make mutation-check    # five deliberate breakages the suite must catch
 ```

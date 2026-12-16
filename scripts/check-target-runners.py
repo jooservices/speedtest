@@ -87,6 +87,9 @@ def _join_continuations(script: str) -> str:
     return "\n".join(lines)
 
 
+SHELL_OPERATORS = {"&&", "||", ";", "|", "&", ">", ">>", "<"}
+
+
 def make_goals(script: str) -> set[str]:
     """Goals passed to make or $(MAKE) in one shell script."""
     goals: set[str] = set()
@@ -104,6 +107,8 @@ def make_goals(script: str) -> set[str]:
             if token.startswith("-"):
                 index += 1
                 continue
+            if token in SHELL_OPERATORS:
+                break
             if "=" in token:
                 index += 1
                 continue
@@ -143,7 +148,9 @@ def run_scripts(text: str) -> list[str]:
                     break
                 block.append(current.strip())
                 index += 1
-            scripts.append("\n".join(block))
+            # A folded scalar (">") joins its lines with a space, so "make" and its goal can sit on
+            # separate lines and still be one command; a literal scalar ("|") keeps the line breaks.
+            scripts.append((" " if rest.startswith(">") else "\n").join(block))
             continue
         scripts.append(_unquote(rest))
     return scripts
