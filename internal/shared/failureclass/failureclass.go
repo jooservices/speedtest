@@ -42,10 +42,20 @@ func Normalize(class string) string {
 
 // FromText classifies a free-form engine or process message into the vocabulary.
 func FromText(s string) string {
+	return Normalize(Match(s))
+}
+
+// LicenseReason requires operator action but maps to Other in the fixed result vocabulary.
+const LicenseReason = "license"
+
+// Match returns the agent's failure reason. Use FromText for the stored class.
+func Match(s string) string {
 	lower := strings.ToLower(s)
 	switch {
 	case IsRateLimitedText(s):
 		return RateLimited
+	case containsAny(lower, "license", "licence", "gdpr"):
+		return LicenseReason
 	case containsAny(lower, "speedtest: binary_missing", "binary_missing", "executable file not found", "not found in $path"):
 		return EngineMissing
 	case containsAny(lower, "speedtest: timeout", "timed out", "timeout", "deadline exceeded"):
@@ -56,7 +66,7 @@ func FromText(s string) string {
 		return NoNetwork
 	case containsAny(lower, "speedtest: server_unavailable", "server_unreachable", "server unavailable",
 		"server is unavailable", "server is unreachable", "no server is currently available", "unable to connect to server",
-		"server is not responding", "server not responding", "connection refused"):
+		"server is not responding", "server not responding", "specified server", "connection refused"):
 		return ServerUnreachable
 	default:
 		return Other

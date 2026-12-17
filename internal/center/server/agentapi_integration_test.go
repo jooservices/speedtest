@@ -40,6 +40,17 @@ func ingestRequest(t *testing.T, h http.Handler, token, method, path, body strin
 	h.ServeHTTP(w, r)
 	return w
 }
+
+func ingestFailureReports(t *testing.T, h http.Handler, token string, body []byte) {
+	t.Helper()
+	post := func() *httptest.ResponseRecorder {
+		return ingestRequest(t, h, token, http.MethodPost, "/api/agent/results", string(body))
+	}
+	outcomes(t, post(), 201, 201, 201, 201, 201)
+	// A transport retry must return duplicate outcomes and preserve the same IDs.
+	outcomes(t, post(), 200, 200, 200, 200, 200)
+}
+
 func outcomes(t *testing.T, w *httptest.ResponseRecorder, want ...int) {
 	t.Helper()
 	var response struct {
