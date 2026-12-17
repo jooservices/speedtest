@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -420,8 +421,17 @@ func TestResetOwnerPasswordIntegration(t *testing.T) {
 				t.Fatalf("the audit summary carries a secret: %q", auditSummary)
 			}
 		}
-		if !strings.Contains(auditSummary, "sessions=") || !strings.Contains(auditSummary, "tokens=") {
-			t.Fatalf("the audit summary must carry the counts: %q", auditSummary)
+		// Exact counts, not substrings: "sessions=1" also matches "sessions=10", so a summary that
+		// reported ten would have passed while the fixture has one of each.
+		sessions := regexp.MustCompile(`sessions=(\d+)`).FindStringSubmatch(auditSummary)
+		tokens := regexp.MustCompile(`tokens=(\d+)`).FindStringSubmatch(auditSummary)
+		if sessions == nil || tokens == nil || sessions[1] != "1" || tokens[1] != "1" {
+			t.Fatalf("the audit summary must carry one session and one token: %q", auditSummary)
+		}
+		// The criterion forbids a token value OR ITS HASH in the entry, and the fixture's hash is
+		// known here: thirty-two bytes of 0x01.
+		if strings.Contains(strings.ToLower(auditSummary), strings.Repeat("01", 32)) {
+			t.Fatalf("the audit summary carries the token hash: %q", auditSummary)
 		}
 	})
 	if err := runResetOwnerPassword(t.Context(), []string{"x"}, strings.NewReader("a long unique passphrase 42\n"), io.Discard); err == nil {
