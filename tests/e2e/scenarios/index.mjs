@@ -57,6 +57,7 @@ export function scenarios({ T, S }) {
 
     { id: 'SC-ENG-01', area: 'engines', title: 'a second installed engine has an independent saved schedule', covers: 'JOOST-71 capabilities, enable/disable, 60-minute default and persistence', run: S.engines.enableSecondEngine },
     { id: 'SC-ENG-02', area: 'engines', title: 'the engine selector filters charts, results and statistics', covers: 'JOOST-71 engine-isolated views and empty states', run: S.engines.selectEngine },
+    { id: 'SC-ENG-03', area: 'engines', title: 'a LibreSpeed-only node replaces its missing primary only after confirmation', covers: 'JOOST-226 cancellation, one save, retained history and pin, reloaded schedule', run: S.engines.replaceUnavailableEngine },
 
     { id: 'SC-SCH-01', area: 'schedules', title: 'schedules are saved on the center', covers: 'interval, stagger, quiet hours', run: S.schedules.intervalStaggerQuietHours },
     { id: 'SC-SCH-02', area: 'schedules', title: 'per-node schedule controls and global rules work', covers: 'offset, active switch, run now, overlap rule, concurrency', run: S.schedules.perNodeControls },
