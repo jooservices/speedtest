@@ -290,11 +290,28 @@ func TestStoreCredentialMode0600(t *testing.T) {
 	}
 }
 
-func TestStoreCredentialTightensExistingFile(t *testing.T) {
+func worldReadableCredential(t *testing.T, content string) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "credential")
-	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
-		t.Fatalf("seed file: %v", err)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	// Apply the read bits after creation so a private umask cannot mask a regression.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o644 {
+		t.Fatalf("credential fixture mode = %04o, want 0644", mode)
+	}
+	return path
+}
+
+func TestStoreCredentialTightensExistingFile(t *testing.T) {
+	path := worldReadableCredential(t, "old")
 
 	if err := StoreCredential(path, "new-secret"); err != nil {
 		t.Fatalf("StoreCredential() error = %v", err)
@@ -317,10 +334,7 @@ func TestStoreCredentialTightensExistingFile(t *testing.T) {
 }
 
 func TestLoadCredentialWorldReadable(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "credential")
-	if err := os.WriteFile(path, []byte("secret"), 0o644); err != nil {
-		t.Fatalf("write: %v", err)
-	}
+	path := worldReadableCredential(t, "secret")
 
 	_, err := LoadCredential(path)
 	if err == nil || !strings.Contains(err.Error(), "0600") {
