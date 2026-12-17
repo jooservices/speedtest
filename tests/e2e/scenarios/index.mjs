@@ -61,8 +61,8 @@ export function scenarios({ T, S }) {
     { id: 'SC-SCH-01', area: 'schedules', title: 'schedules are saved on the center', covers: 'interval, stagger, quiet hours', run: S.schedules.intervalStaggerQuietHours },
     { id: 'SC-SCH-02', area: 'schedules', title: 'per-node schedule controls and global rules work', covers: 'offset, active switch, run now, overlap rule, concurrency', run: S.schedules.perNodeControls },
 
-    { id: 'SC-ALR-01', area: 'alerts', title: 'alert rules can be created, edited, switched and deleted', covers: 'alert rule lifecycle', run: S.alerts.ruleLifecycle },
-    { id: 'SC-ALR-02', area: 'alerts', title: 'alert rules are validated and every rule type is offered', covers: 'rule validation, rule types', run: S.alerts.ruleValidationAndTypes },
+    { id: 'SC-ALR-01', area: 'alerts', title: 'alert rules can be created, edited, switched and deleted', covers: 'alert rule lifecycle, empty threshold, zero and streak limits', run: S.alerts.ruleLifecycle },
+    { id: 'SC-ALR-02', area: 'alerts', title: 'alert rules are validated and every rule type is offered', covers: 'all eight migration rules, IP-change creation, bilingual offline editing, persisted switches and reversed completion after rejection', run: S.alerts.ruleValidationAndTypes },
     { id: 'SC-ALR-03', area: 'alerts', title: 'alerts can be acknowledged, reopened and filtered', covers: 'ack, reopen, ack all, filters', run: S.alerts.activityAcknowledge },
 
     { id: 'SC-SET-01', area: 'settings', title: 'preferences are saved and survive a reload', covers: 'decimals, units, time zone, 12-hour, range, theme', run: S.settings.preferences },

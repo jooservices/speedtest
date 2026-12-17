@@ -73,7 +73,7 @@ Operations: 106. Without a test: 0.
 | replaceSchedule | PUT | `/api/schedules/{node}` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>+3 more |
 | replaceScheduleRules | PUT | `/api/schedules/rules` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>+2 more |
 | staggerSchedules | POST | `/api/schedules/stagger` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>`tests/ui/store.test.mjs`<br>+1 more |
-| listRules | GET | `/api/alerts/rules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/ui/contract.test.mjs`<br>+1 more |
+| listRules | GET | `/api/alerts/rules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/e2e/steps/alert-rules.mjs`<br>+2 more |
 | createRule | POST | `/api/alerts/rules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/ui-fixtures/server.mjs` |
 | getRule | GET | `/api/alerts/rules/{id}` | `internal/center/server/owneralerts_test.go` |
 | replaceRule | PUT | `/api/alerts/rules/{id}` | `internal/center/server/owneralerts_test.go` |

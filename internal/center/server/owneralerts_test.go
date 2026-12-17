@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -275,5 +276,25 @@ func TestAlertInvalidMethodsAndRequestBodies(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Fatalf("%s %s: %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestRuleEngineAndEventThresholdValidation(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	h := alertsHandlerFor(store)
+	replace := func(engine string, value int) int {
+		body := fmt.Sprintf(`{"name":"Address","metric":"ip_changed","op":"=","value":%d,"forTests":1,"nodes":"all","severity":"info","channels":["email"],"enabled":true,"engine":%s}`, value, engine)
+		return do(h, http.MethodPut, "/api/alerts/rules/"+nodeID, body, ownerWriteWith(map[string]string{"If-Match": `"old"`})).Code
+	}
+	if status := replace(`"librespeed"`, 1); status != http.StatusOK || store.input.Engine != "librespeed" {
+		t.Errorf("explicit engine status %d, stored engine %q", status, store.input.Engine)
+	}
+	for _, engine := range []string{`"other"`, `""`, "null"} {
+		if status := replace(engine, 1); status != http.StatusUnprocessableEntity {
+			t.Errorf("invalid engine %s returned %d", engine, status)
+		}
+	}
+	if status := replace(`"ookla"`, 50); status != http.StatusUnprocessableEntity {
+		t.Errorf("invalid event threshold returned %d", status)
 	}
 }

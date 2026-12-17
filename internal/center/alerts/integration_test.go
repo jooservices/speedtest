@@ -570,9 +570,17 @@ func TestIncrementalStreakRestartResolutionAndRuleLifecycleIntegration(t *testin
 	if _, _, err = restarted.ReplaceRule(ctx, id, replacement, `"stale"`); !errors.Is(err, alerts.ErrStale) {
 		t.Fatalf("stale rule replacement error = %v", err)
 	}
+	if _, err = pool.Exec(ctx, `INSERT INTO notification_deliveries (id,event_id,channel,status,attempts)
+		VALUES (gen_random_uuid(),$1,'email','sent',1)`, event.ID); err != nil {
+		t.Fatal("seed delivery before rule edit:", err)
+	}
 	updated, updatedETag, err := restarted.ReplaceRule(ctx, id, replacement, ruleETag)
 	if err != nil || updated.Revision != 2 || updatedETag == ruleETag {
 		t.Fatalf("replace rule: revision=%d etag=%q/%q err=%v", updated.Revision, ruleETag, updatedETag, err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events e JOIN notification_deliveries d ON d.event_id=e.id
+		WHERE e.id=$1 AND e.rule_id=$2 AND e.acked AND d.channel='email' AND d.status='sent' AND d.attempts=1`, event.ID, id) != 1 {
+		t.Fatal("rule edit did not preserve event and delivery history")
 	}
 	if err = restarted.DeleteRule(ctx, id, ruleETag); !errors.Is(err, alerts.ErrStale) {
 		t.Fatalf("stale rule deletion error = %v", err)

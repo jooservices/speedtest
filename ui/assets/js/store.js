@@ -140,6 +140,7 @@
     if (i < 0) { rule.id = 'r' + Date.now().toString(36); state.rules.push(rule); } else state.rules[i] = rule;
     persist(); ST.recomputeEvents(); ST.emit('data');
   };
+  ST.setRuleEnabled = function (rule, enabled) { return ST.saveRule(Object.assign({}, rule, { enabled: enabled })); };
   ST.deleteRule = function (id) { state.rules = state.rules.filter(function (r) { return r.id !== id; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
 
   ST.selectedEngine = '';
@@ -289,8 +290,7 @@
     }
   }
   ST.ruleText = function (rule) {
-    var m = { down_pct: 'Download', up_pct: 'Upload', ping: 'Latency', jitter: 'Jitter', loss: 'Packet loss', failed: 'Failed tests', ip_changed: 'Public IP changes' };
-    var u = { down_pct: '% of expected', up_pct: '% of expected', ping: ' ms', jitter: ' ms', loss: '%' };
+    if (rule.metric === 'offline') return tr('No heartbeat for three scheduled intervals');
     if (rule.metric === 'ip_changed') return tr('Public IP address changes');
     if (rule.metric === 'failed') return tr('{count} failed tests in a row', { count: rule.forTests });
     if (rule.metric === 'down_pct') return tr('Download {op} {value}% of expected for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
@@ -298,7 +298,7 @@
     if (rule.metric === 'ping') return tr('Latency {op} {value} ms for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
     if (rule.metric === 'jitter') return tr('Jitter {op} {value} ms for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
     if (rule.metric === 'loss') return tr('Packet loss {op} {value}% for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
-    return m[rule.metric] + ' ' + rule.op + ' ' + rule.value + (u[rule.metric] || '') + ' for ' + rule.forTests + ' tests in a row';
+    return rule.metric;
   };
   ST.recomputeEvents = function () {
     var events = [];
@@ -597,9 +597,27 @@
         return mutation(path + '?confirm=true', 'DELETE', undefined, { ifMatch: response.etag });
       });
     };
-    ST.saveRule = function (rule) {
-      var input = Object.assign({}, rule); delete input.id;
-      if (rule.id) return editable('/api/alerts/rules/' + encodeURIComponent(rule.id), 'PUT', input);
+    function replaceRule(id, build) {
+      var path = '/api/alerts/rules/' + encodeURIComponent(id);
+      return conditional(path, function (response) {
+        var input = build(response.data);
+        delete input.id;
+        return mutation(path, 'PUT', input, { ifMatch: response.etag });
+      });
+    }
+    ST.setRuleEnabled = function (rule, enabled) {
+      return replaceRule(rule.id, function (current) { return Object.assign({}, current, { enabled: enabled }); });
+    };
+    ST.saveRule = function (rule, original) {
+      var input = structuredClone(rule);
+      if (rule.id) return replaceRule(rule.id, function (current) {
+        // A new ETag only protects the interval since the GET, not the time spent in the editor.
+        if (original && Object.keys(Object.assign({}, original, current)).some(function (key) {
+          return JSON.stringify(original[key]) !== JSON.stringify(current[key]);
+        })) throw Object.assign(new Error(), { status: 409 });
+        return input;
+      });
+      delete input.id;
       return mutation('/api/alerts/rules', 'POST', input, { idempotencyKey: API.key() });
     };
     ST.deleteRule = function (id) { return editable('/api/alerts/rules/' + encodeURIComponent(id), 'DELETE'); };

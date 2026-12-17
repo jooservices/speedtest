@@ -790,8 +790,6 @@ test('AC1 the translation calls whose key is not one plain literal are exactly t
     ['app.js', "current.page.replace(/([A-Z])/g, ' $1')."],
     // Alert channel names Email, Telegram, Slack and Webhook are literals in a table in the same file.
     ['pages/alerts.js', "{ email: 'Email', telegram: 'Telegram',"],
-    // A ternary between two literal toast texts.
-    ['pages/alerts.js', "v ? '{name} turned on' : '{name} turned"],
     // limitedKey is one of four literal strings assigned just above the call.
     ['pages/dashboard.js', 'limitedKey, { count: F.num(cur.rateLimit'],
     // Two ternaries between literal strings.

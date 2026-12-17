@@ -123,6 +123,12 @@ func NormalizeRule(in RuleInput) (RuleInput, error) {
 }
 
 func ruleView(r Rule) Rule {
+	// Migration 00029 stored display thresholds for these two events. Project
+	// only those defaults onto the API contract, without changing stored data.
+	if r.ForTests == 1 && ((r.Metric == "offline" && r.Op == ">" && r.Value == 3) ||
+		(r.Metric == "ip_changed" && r.Op == "=" && r.Value == 0)) {
+		r.Op, r.Value = "=", 1
+	}
 	if r.AllNodes {
 		r.Nodes = "all"
 	} else {

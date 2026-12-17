@@ -28,6 +28,12 @@ Numeric measurements are compared with the configured operator and threshold:
   schedule intervals without a heartbeat; its required rule form is also
   `op="="`, `value=1`, `forTests=1`.
 
+The rule list and editor describe the heartbeat interval in English and
+Vietnamese. The API projects the original migration 29 defaults (`offline > 3`
+and `ip_changed = 0` with one test) to the required fixed fields on reads.
+A read does not rewrite stored rules. An owner saving either rule persists
+its canonical form. Writes with invalid thresholds still return 422.
+
 For streak rules, every matching result advances the persisted `alert_state`
 row. The event opens on the Nth consecutive match. The first non-match resets
 the streak and resolves its active event. The open event ID is stored with the

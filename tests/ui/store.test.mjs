@@ -636,3 +636,67 @@ test('shared Telegram test polling preserves submitted and uncertain outcomes', 
   assert.equal(waiting.status, 'pending', 'a recoverable delivery must not become a false failure');
   assert.match(waiting.error, /still pending/);
 });
+
+test('offline summaries explain the heartbeat policy for legacy and current rules', () => {
+  const { ST } = runtime('http://localhost');
+  for (const threshold of [{ op: '>', value: 3 }, { op: '=', value: 1 }]) {
+    const rule = { metric: 'offline', ...threshold, forTests: 1 };
+    ST.i18n.setLanguage('en');
+    assert.equal(ST.ruleText(rule), 'No heartbeat for three scheduled intervals');
+    ST.i18n.setLanguage('vi');
+    assert.equal(ST.ruleText(rule), 'Không nhận được tín hiệu từ node trong ba chu kỳ theo lịch');
+  }
+});
+
+test('a stale editor cannot overwrite another edit with a fresh ETag', async t => {
+  const { ST, data, control } = await setup(t);
+  const opened = { ...data.rule };
+  data.rule.name = 'Renamed elsewhere';
+  await assert.rejects(ST.saveRule({ ...opened, value: 20 }, opened), { status: 409 });
+  assert.equal(control.requests.filter(r => r.method === 'PUT').length, 0);
+});
+
+test('a switch updates only enabled and preserves the latest rule and scope', async t => {
+  const { ST, data, control } = await setup(t);
+  const old = { ...data.rule };
+  Object.assign(data.rule, { engine: 'librespeed', nodes: ['node-contract'], value: 42, forTests: 1000 });
+  await ST.setRuleEnabled(old, false);
+  const put = control.requests.find(r => r.method === 'PUT');
+  assert.equal(put.headers['if-match'], '"fixture-v1"');
+  const { id, ...current } = data.rule;
+  assert.deepEqual(put.body, { ...current, enabled: false });
+});
+
+test('demo switches persist a new snapshot and unrecognized local rule names stay legible', () => {
+  const { ST, storage } = runtime('http://localhost', { demo: true });
+  const rule = ST.rules()[0];
+  ST.setRuleEnabled(rule, false);
+  assert.equal(rule.enabled, true, 'the original object was not mutated');
+  const reload = runtime('http://localhost', { demo: true, storage });
+  assert.equal(reload.ST.rules().find(r => r.id === rule.id).enabled, false);
+  assert.equal(ST.ruleText({ metric: 'custom_metric' }), 'custom_metric');
+});
+
+test('after a 412, preserve newly read fields on a switch and reject a stale edit', async t => {
+  for (const action of ['switch', 'edit']) {
+    const { origin, data, control, close } = await startServer();
+    t.after(close);
+    const original = structuredClone(data.rule);
+    control.failWrites = 1;
+    const { ST } = runtime(origin, { fetch: async (url, options) => {
+      const response = await fetch(url, options);
+      if (response.status === 412) Object.assign(data.rule, { engine: 'ookla', value: 43 });
+      return response;
+    } });
+    if (action === 'switch') await ST.setRuleEnabled(original, false);
+    else await assert.rejects(ST.saveRule({ ...original, value: 15 }, original), { status: 409 });
+    const writes = control.requests.filter(request => request.method === 'PUT');
+    assert.equal(writes.length, action === 'switch' ? 2 : 1);
+    assert.equal(writes[0].body.value, action === 'switch' ? original.value : 15);
+    if (action === 'switch') {
+      assert.equal(writes[1].body.value, 43);
+      assert.equal(writes[1].body.engine, 'ookla');
+      assert.equal(writes[1].body.enabled, false);
+    }
+  }
+});
