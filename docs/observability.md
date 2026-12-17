@@ -188,7 +188,7 @@ channel. The center logs `error tracking is on` (never the DSN) at startup, or `
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
 | Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `status`, `down` |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 13 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 14 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
@@ -210,7 +210,7 @@ only reads.
 
 ### Alerts
 
-Thirteen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
+Fourteen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
 
 | Alert | Fires when | Runbook |
 |---|---|---|
@@ -224,7 +224,8 @@ Thirteen rules, each linked to a runbook entry in [operations.md](operations.md#
 | speedtest-notifications-failing | notification deliveries failed in 15 min | notifications-stuck |
 | speedtest-notifications-stuck | a notification waiting more than 10 min | notifications-stuck |
 | speedtest-db-pool-exhausted | pool 90% used for 5 min | database-pool |
-| speedtest-job-stale | a background loop has not succeeded for 15 min | background-jobs |
+| speedtest-job-stale | a loop that runs continuously (alerts, notifications) has not succeeded for 15 min | background-jobs |
+| speedtest-daily-job-stale | a loop that runs once a day (retention, geolocation backfill) has not succeeded for 26 h | background-jobs |
 | speedtest-disk-low | under 15% disk free | disk-space |
 | speedtest-certificate-expiring | certificate expires in under 14 days | certificate-expiry |
 
