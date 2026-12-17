@@ -37,6 +37,19 @@ Run `golangci-lint run` and `golangci-lint run --build-tags integration` locally
 
 CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen --enable=gocyclo` on pushes to `develop` and `master` and on every pull request. It runs the new-code gate only for pull requests (`if: github.event_name == 'pull_request'`), so the new-code gate is not run by CI on pushes to `develop` or `master`.
 
+## The statistics latency measurement
+
+`TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset` judges this machine, not a unit of logic:
+its budgets are a median under 300 ms and a slowest-of-five under 600 ms on 87,600 results. A test
+with budgets in milliseconds cannot share a machine with another stage, so `make test-integration`
+skips it and `make test-perf-latency` runs it alone, in its own serial stage of the final check, with
+the same build tag, the same database and the same budgets. Both read the test's name from the
+Makefile variable `PERF_TEST`, so it cannot be skipped in one place and forgotten in the other.
+
+Measured on 2026-12-17: inside the concurrent batch the median was 320.47 ms against its 300 ms
+budget, with samples 182, 334, 299, 320 and 352 ms; the same measurement on a quiet machine on
+2026-12-15 reported a median of 237 ms. The budget is not the thing that changes.
+
 ## CI suite coverage
 
 The integration build is a separate named job in
