@@ -24,6 +24,7 @@ export function scenarios({ T, S }) {
     { id: 'SC-QA-06', area: 'quality', title: 'dashboard and Statistics explain sparse trends and expected lines stay visible', covers: 'zero, one, two and three measurements; engine/node filtering; hidden series; empty and populated expected-speed lines', run: S.nodes.sparseTrendsExplainThreshold },
     { id: 'SC-QA-07', area: 'quality', title: 'Statistics counts plotted buckets for sparse trends in demo and API modes', covers: 'three samples in one bucket and five samples in two buckets in both modes', run: S.nodes.sparseWarningsCountBuckets },
     { id: 'SC-QA-08', area: 'quality', title: 'shared UI helpers apply attributes and keep copy and overlay actions operable', covers: 'dataset, node tag, clipboard fallback, modal close and drawer close', run: S.quality.sharedUiActionsAreOperable },
+    { id: 'SC-QA-10', area: 'quality', title: 'the translated active node status fits its sidebar label', covers: 'text and icon bounds, keyboard access to theme and sign out, mobile menu navigation at 390 and 768 px and desktop at 1440 px in both languages and themes', run: S.quality.sidebarStatus },
 
     { id: 'SC-NODE-01', area: 'nodes', title: 'the node list opens by keyboard and Enter on Run does not open its row', covers: 'nodes list, detail, row keyboard navigation, nested Run action', run: S.nodes.listSortsAndOpens },
     { id: 'SC-NODE-11', area: 'nodes', title: 'the node list shows download and upload against the expected speed', covers: 'nodes list upload column', run: S.nodes.listShowsUpload },
