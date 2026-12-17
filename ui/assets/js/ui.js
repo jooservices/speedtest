@@ -227,21 +227,80 @@
     setTimeout(function () { t.style.opacity = 0; t.style.transition = 'opacity .25s'; setTimeout(function () { t.remove(); }, 260); }, 3200);
   };
   var openLayers = [];
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && openLayers.length) openLayers[openLayers.length - 1].close(); });
+  function topLayer() {
+    while (openLayers.at(-1)?.el && !openLayers.at(-1).el.isConnected) openLayers.pop();
+    return openLayers.at(-1);
+  }
+  function tabbable(el) {
+    return el && el.isConnected && el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') &&
+      el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+  }
+  function modalControls(box) {
+    return Array.from(box.querySelectorAll('input,select,textarea,button,a[href],[tabindex]')).filter(tabbable);
+  }
+  function focusModal(box) {
+    var controls = modalControls(box);
+    var first = controls.find(function (el) { return el.matches('input,select,textarea,button.primary'); });
+    (first || controls[0] || box).focus();
+  }
+  function wrapTab(e, box) {
+    var controls = modalControls(box), first = controls[0], last = controls[controls.length - 1];
+    if (box.contains(document.activeElement) && document.activeElement !== box && document.activeElement !== (e.shiftKey ? first : last)) return;
+    e.preventDefault();
+    ((e.shiftKey ? last : first) || box).focus();
+  }
+  document.addEventListener('keydown', function (e) {
+    var layer = topLayer();
+    if (!layer) return;
+    if (e.key === 'Escape') layer.close();
+    else if (e.key === 'Tab' && layer.el && !e.defaultPrevented) wrapTab(e, layer.el);
+  });
+
+  // Some forms replace their controls on change. Recover the same field before
+  // the next keystroke, without taking focus from a newer layer or a user action.
+  function watchModalFocus(layer) {
+    var box = layer.el, last, index;
+    var fields = 'input,select,textarea';
+    box.addEventListener('focusin', function (e) {
+      last = e.target;
+      index = Array.from(box.querySelectorAll(fields)).indexOf(last);
+    });
+    var observer = new MutationObserver(function () {
+      if (layer !== topLayer() || document.activeElement !== document.body || !last || last.isConnected) return;
+      var next = box.querySelectorAll(fields)[index];
+      if (tabbable(next) && next.tagName === last.tagName && next.type === last.type) next.focus();
+      else focusModal(box);
+    });
+    observer.observe(box, { childList: true, subtree: true });
+    return observer;
+  }
   U.modal = function (o) {
+    var opener = /** @type {HTMLElement} */ (document.activeElement);
     var layer = { close: close };
-    var overlay = h('div', { class: 'overlay', onMousedown: function (e) { if (e.target === overlay && !o.sticky) close(); } });
+    var overlay = h('div', { class: 'overlay', onMousedown: function (e) {
+      if (e.target === overlay && !o.sticky) { e.preventDefault(); close(); }
+    } });
     var foot = o.actions ? h('div', { class: 'modal-foot' }, o.actions(layer)) : null;
     var body = h('div', { class: 'modal-body' }, typeof o.body === 'function' ? o.body(layer) : o.body);
-    var box = h('div', { class: 'modal ' + (o.wide ? 'wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
+    var box = h('div', { class: 'modal ' + (o.wide ? 'wide' : ''), role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': o.title },
       h('div', { class: 'modal-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: translate('Close'), onClick: function () { close(); } })), body, foot);
+    layer.el = box; layer.body = body; layer.foot = foot; layer.setFoot = function (nodes) { U.clear(foot); append(foot, nodes); };
     overlay.appendChild(box); document.body.appendChild(overlay); openLayers.push(layer);
-    var first = box.querySelector('input,select,textarea,button.primary'); if (first) setTimeout(function () { first.focus(); }, 30);
+    var observer = watchModalFocus(layer);
+    focusModal(box);
     function close() {
       if (!overlay.parentNode) return;
-      overlay.remove(); openLayers = openLayers.filter(function (l) { return l !== layer; }); if (o.onClose) o.onClose();
+      var active = layer === topLayer();
+      observer.disconnect();
+      overlay.remove();
+      openLayers = openLayers.filter(function (l) { return l !== layer; });
+      if (active) {
+        var parent = topLayer();
+        if (tabbable(opener) && (!parent || !parent.el || parent.el.contains(opener))) opener.focus();
+        else if (parent && parent.el) focusModal(parent.el);
+      }
+      if (o.onClose) o.onClose();
     }
-    layer.el = box; layer.body = body; layer.foot = foot; layer.setFoot = function (nodes) { U.clear(foot); append(foot, nodes); };
     return layer;
   };
   U.confirm = function (o) {
