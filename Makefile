@@ -23,7 +23,7 @@ lint:
 	golangci-lint run
 	$(MAKE) lint-new-code BASE="$(BASE)"
 
-## lint-new-code checks complexity in changed functions against BASE.
+## lint-new-code checks complexity and auth security findings on changed lines against BASE.
 lint-new-code:
 	@if ! git rev-parse --verify --quiet "$(BASE)^{commit}" >/dev/null; then \
 		printf 'error: BASE ref "%s" cannot be resolved\n' "$(BASE)" >&2; \
@@ -34,6 +34,7 @@ lint-new-code:
 		exit 1; \
 	fi
 	golangci-lint run --config .golangci-new-code.yml --new-from-merge-base "$(BASE)"
+	golangci-lint run --enable-only=gosec --new-from-merge-base "$(BASE)" ./internal/center/auth
 
 ## ci runs the same checks as CI: vet, test, build and lint.
 ci: vet test build lint test-install test-docker-staging test-staging-deploy test-matrix typecheck python-tests

@@ -138,6 +138,12 @@ func TestTOTPMatchesTheRFC6238Vectors(t *testing.T) {
 	}
 }
 
+func TestTOTPRejectsNegativeStep(t *testing.T) {
+	if got := totpAt([]byte("12345678901234567890"), -1); got != "" {
+		t.Fatalf("totpAt with a negative step = %q, want empty", got)
+	}
+}
+
 func TestVerifyTOTPWindowReplayAndMalformedInput(t *testing.T) {
 	secretB32, err := newTOTPSecret()
 	if err != nil {
@@ -421,5 +427,69 @@ func TestTwoFactorStoreErrorsAndThrottle(t *testing.T) {
 	}
 	if _, err := service.EnableTwoFactor(ctx, session.Token, "123456"); !errors.Is(err, ErrRateLimited) {
 		t.Errorf("enable should be limited too: %v", err)
+	}
+}
+
+// Use the same enrollment and sign-in paths as the lifecycle test. Advance beyond
+// the whole enrollment window so the next authenticator code is unspent.
+func prepareTwoFactorSignIn(t *testing.T) (signIn func(string) error, raw []byte, step int64, recovery string) {
+	t.Helper()
+	service, _, now, session := tfSetup(t, 100)
+	secret, codes := enableTwoFactor(t, service, now, session.Token)
+	if len(codes) == 0 {
+		t.Fatal("two-factor setup returned no recovery codes")
+	}
+	raw, err := secretEncoding.DecodeString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add((2*totpSkew + 1) * totpPeriod * time.Second)
+	return twoFactorSignIn(service, context.Background()), raw, now.Unix() / totpPeriod, codes[0]
+}
+
+func TestAC2ValidCodePresentationIsAccepted(t *testing.T) {
+	signIn, raw, step, _ := prepareTwoFactorSignIn(t)
+	if err := signIn(totpAt(raw, step)); err != nil {
+		t.Fatalf("valid authenticator code refused: %v", err)
+	}
+}
+
+func TestAC2RecoveryCodePresentationMatchesItsOwnDigest(t *testing.T) {
+	signIn, _, _, recovery := prepareTwoFactorSignIn(t)
+	if err := signIn(recovery); err != nil {
+		t.Fatalf("recovery code refused: %v", err)
+	}
+	if err := signIn(recovery); !errors.Is(err, ErrInvalidTwoFactorCode) {
+		t.Fatalf("recovery code reused: %v", err)
+	}
+}
+
+func TestAC2WrongCodePresentationIsRefused(t *testing.T) {
+	signIn, raw, step, _ := prepareTwoFactorSignIn(t)
+	// A different six-digit value can still be valid at a neighbouring step.
+	valid := make(map[string]bool)
+	for n := step - totpSkew; n <= step+totpSkew; n++ {
+		valid[totpAt(raw, n)] = true
+	}
+	for _, code := range []string{"123456", "000000", "999999", "654321"} {
+		if valid[code] {
+			continue
+		}
+		if err := signIn(code); !errors.Is(err, ErrInvalidTwoFactorCode) {
+			t.Fatalf("wrong code: %v", err)
+		}
+		return
+	}
+	t.Fatal("no invalid test code outside the accepted window")
+}
+
+func TestAC2ReplayedCodePresentationIsRefused(t *testing.T) {
+	signIn, raw, step, _ := prepareTwoFactorSignIn(t)
+	code := totpAt(raw, step)
+	if err := signIn(code); err != nil {
+		t.Fatalf("first sign-in refused: %v", err)
+	}
+	if err := signIn(code); !errors.Is(err, ErrInvalidTwoFactorCode) {
+		t.Fatalf("replayed code: %v", err)
 	}
 }
