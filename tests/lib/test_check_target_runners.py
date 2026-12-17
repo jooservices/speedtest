@@ -258,6 +258,14 @@ class CheckTargetRunnerTests(unittest.TestCase):
                 self.assertEqual(check_target_runners.make_goals(f"make {options} test-real"), {"test-real"})
         self.assertIn("test-real", check_target_runners.make_goals("make -- -n test-real"))
 
+    def test_AC2_assume_old_excludes_only_the_suppressed_goal_in_that_command(self):
+        for option in ("-o test-off", "-sotest-off", "--assume-old=test-off", "--old-file test-off",
+                       "--assume-o=test-off", "--old test-off", "-o ./test-off"):
+            with self.subTest(option=option):
+                command = f"make test-off {option} test-real"
+                self.assertEqual(check_target_runners.make_goals(command), {"test-real"})
+                self.assertEqual(check_target_runners.make_goals(command + "; make test-off"), {"test-off", "test-real"})
+
     def test_AC2_dry_run_alone_leaves_a_named_orphan(self):
         workflow = "jobs:\n  t:\n    steps:\n      - run: make -n test-orphan\n"
         project = {"stages": [{"cmd": "make --question test-orphan"}]}

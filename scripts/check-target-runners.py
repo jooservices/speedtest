@@ -28,7 +28,7 @@ EXACT_CHECK_TARGETS = frozenset({"perf", "lint", "check", "integration-e2e"})
 NO_RECIPE_OPTIONS = ("--dry-run", "--just-print", "--recon", "--question", "--touch", "--help", "--version")
 LONG_WITH_VALUE = frozenset({
     "--eval", "--what-if",
-    "--directory", "--file", "--makefile", "--include-dir", "--assume-old", "--assume-new", "--old-file", "--new-file",
+    "--directory", "--file", "--makefile", "--include-dir", "--assume-new", "--new-file",
 })
 
 
@@ -166,10 +166,14 @@ def shell_commands(script: str) -> Iterator[list[str]]:
             yield words
 
 
-def excludes_execution(option: str, args: Iterator[str]) -> bool:
+def excludes_execution(option: str, args: Iterator[str], suppressed: set[str]) -> bool:
     """Consume option operands and identify Make modes that cannot prove a recipe ran."""
     if option.startswith("--"):
-        if option in LONG_WITH_VALUE:
+        name, attached, value = option.partition("=")
+        if ((name.startswith("--ol") and "--old-file".startswith(name)) or
+                (name.startswith("--assume-o") and "--assume-old".startswith(name))):
+            suppressed.add(value if attached else next(args, ""))
+        elif option in LONG_WITH_VALUE:
             next(args, None)
         # GNU Make also accepts unambiguous abbreviations such as --dry.
         return any(name.startswith(option) for name in NO_RECIPE_OPTIONS)
@@ -180,8 +184,9 @@ def excludes_execution(option: str, args: Iterator[str]) -> bool:
         if flag in "nqthv":
             return True
         if flag in "CEfoIW":
-            if index == len(option):
-                next(args, None)
+            value = option[index:] or next(args, "")
+            if flag == "o":
+                suppressed.add(value)
             break
         if flag in "jlO":  # optional attached jobs, load or output mode
             break
@@ -191,17 +196,19 @@ def excludes_execution(option: str, args: Iterator[str]) -> bool:
 def command_goals(command: list[str]) -> set[str]:
     """A trailing -n suppresses even the goals preceding it in this invocation."""
     goals: set[str] = set()
+    # -o can suppress an explicit goal without disabling other recipes.
+    suppressed: set[str] = set()
     args = iter(command[1:])
     options = True
     for arg in args:
         if options and arg == "--":
             options = False
         elif options and arg.startswith("-"):
-            if excludes_execution(arg, args):
+            if excludes_execution(arg, args, suppressed):
                 return set()
         elif "=" not in arg:
             goals.add(arg)
-    return goals
+    return goals - {str(Path(name)) for name in suppressed}
 
 
 def make_goals(script: str) -> set[str]:
