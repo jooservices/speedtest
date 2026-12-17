@@ -222,14 +222,40 @@
         "go.sum",
         "migrations/**"
       ],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 1500,
-      "requiresServices": []
+      "requiresServices": [
+        "postgres"
+      ],
+      "isolatedSetup": [
+        "geo-fixtures"
+      ]
+    },
+    {
+      "name": "perf-latency",
+      "group": "test",
+      "order": 4,
+      "cmd": "make test-perf-latency",
+      "cwd": ".",
+      "when": [
+        "**/*.go",
+        "go.mod",
+        "go.sum",
+        "migrations/**"
+      ],
+      "parallel": "",
+      "expectedSeconds": 180,
+      "requiresServices": [
+        "postgres"
+      ],
+      "isolatedSetup": [
+        "geo-fixtures"
+      ]
     },
     {
       "name": "e2e",
       "group": "test",
-      "order": 4,
+      "order": 5,
       "cmd": "make e2e",
       "coveredBy": "ui-coverage",
       "cwd": ".",
@@ -249,7 +275,7 @@
     {
       "name": "ui-coverage",
       "group": "test",
-      "order": 5,
+      "order": 6,
       "cmd": "make ui-coverage",
       "cwd": ".",
       "when": [
@@ -263,15 +289,21 @@
         "docs/openapi.yaml",
         "scripts/ui-coverage.mjs"
       ],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 1500,
-      "requiresServices": [],
-      "browser": {"portEnv": "E2E_HTTP_PORT"}
+      "requiresServices": [
+        "postgres"
+      ],
+      "browser": {"portEnv": "E2E_HTTP_PORT"},
+      "isolatedSetup": [
+        "geo-fixtures",
+        "node-deps"
+      ]
     },
     {
       "name": "mutation",
       "group": "test",
-      "order": 6,
+      "order": 7,
       "cmd": "python3 scripts/mutation-check.py",
       "cwd": ".",
       "when": [
@@ -281,16 +313,21 @@
       ],
       "parallel": "",
       "expectedSeconds": 600,
-      "requiresServices": []
+      "requiresServices": [
+        "postgres"
+      ],
+      "isolatedSetup": [
+        "geo-fixtures"
+      ]
     },
     {
       "name": "sonar",
       "group": "analysis",
-      "order": 7,
+      "order": 8,
       "cmd": "{workspace}/scripts/dev/sonar",
       "cwd": ".",
       "when": [],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 300,
       "requiresServices": []
     }
