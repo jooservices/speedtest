@@ -42,7 +42,7 @@ class CiStageTests(unittest.TestCase):
         stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
         stage = next(stage for stage in stages if stage["name"] == "integration")
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        command = "$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_TEST)' ./..."
+        command = "$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_PATTERN)' ./..."
         self.assertEqual(stage["cmd"], "make test-integration")
         self.assertIn(stage["cmd"], workflow_commands(workflow_text()))
         recipe = makefile.split("test-integration:\n", 1)[1].split("\n\n", 1)[0]
@@ -54,9 +54,10 @@ class CiStageTests(unittest.TestCase):
         self.assertEqual(perf["cmd"], "make test-perf-latency")
         self.assertEqual(perf["parallel"], "", "a measurement in milliseconds may not share the machine")
         self.assertEqual(stage["parallel"], "heavy")
-        self.assertIn("PERF_TEST ?= TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset", makefile)
+        self.assertIn("PERF_TEST := TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset|TestAgentIngestionLoad1000PerMinuteIntegration\n", makefile)
+        self.assertIn("PERF_PATTERN := ^($(PERF_TEST))$$", makefile)
         perf_recipe = makefile.split("test-perf-latency:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("-run '$(PERF_TEST)'", perf_recipe)
+        self.assertIn("-race -p 1 -tags integration -count=1 -v -run '$(PERF_PATTERN)' ./internal/center/stats ./internal/center/server", perf_recipe)
         self.assertIn("-tags integration", perf_recipe)
         # Skipping it locally must not remove it from CI: the integration workflow runs it as its own
         # step of the same job, so nothing else of that workflow runs beside the measurement.

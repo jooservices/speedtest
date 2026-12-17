@@ -104,14 +104,28 @@ class EvidenceWriteFailureTests(unittest.TestCase):
 class SkippedMeasurementTests(unittest.TestCase):
     def test_AC5_the_command_skips_the_measurement_named_by_the_makefile(self):
         module = load()
-        declared = re.search(r"^PERF_TEST \?= (\S+)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.MULTILINE)
+        declared = re.search(r"^PERF_TEST := (\S+)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.MULTILINE)
         self.assertIsNotNone(declared, "the Makefile must declare PERF_TEST")
         name = declared.group(1)
         self.assertEqual(module.perf_test(), name)
         command = module.command("./internal/center/stats/...")
         self.assertIn("-skip", command)
-        self.assertEqual(command[command.index("-skip") + 1], name)
+        self.assertEqual(command[command.index("-skip") + 1], f"^({name})$")
         self.assertEqual(command[-1], "./internal/center/stats/...")
+
+    def test_only_the_two_timed_measurements_leave_the_mutation_run(self):
+        module = load()
+        declared = set(module.perf_test().split("|"))
+        self.assertEqual(declared, {"TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset", "TestAgentIngestionLoad1000PerMinuteIntegration"})
+        for package in ("stats", "server"):
+            command = module.command(f"./internal/center/{package}/...")
+            pattern = re.compile(command[command.index("-skip") + 1])
+            directory = ROOT / "internal" / "center" / package
+            tests = {name for path in directory.glob("*_test.go")
+                     for name in re.findall(r"^func (Test\w+)\(", path.read_text(encoding="utf-8"), re.MULTILINE)}
+            self.assertEqual(len(tests & declared), 1)
+            self.assertEqual({name for name in tests if pattern.search(name)}, tests & declared)
+            self.assertFalse(any(pattern.search(name + "Control") for name in declared))
 
     def test_AC5_the_measurement_name_is_written_in_no_second_place(self):
         module = load()

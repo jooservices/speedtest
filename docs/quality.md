@@ -37,14 +37,27 @@ Run `golangci-lint run` and `golangci-lint run --build-tags integration` locally
 
 CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen --enable=gocyclo` on pushes to `develop` and `master` and on every pull request. It runs the new-code gate only for pull requests (`if: github.event_name == 'pull_request'`), so the new-code gate is not run by CI on pushes to `develop` or `master`.
 
-## The statistics latency measurement
+## Serial performance checks
 
-`TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset` judges this machine, not a unit of logic:
-its budgets are a median under 300 ms and a slowest-of-five under 600 ms on 87,600 results. A test
-with budgets in milliseconds cannot share a machine with another stage, so `make test-integration`
-skips it and `make test-perf-latency` runs it alone, in its own serial stage of the final check, with
-the same build tag, the same database and the same budgets. Both read the test's name from the
-Makefile variable `PERF_TEST`, so it cannot be skipped in one place and forgotten in the other.
+Run both `make test-integration` and `make test-perf-latency` for database
+coverage. The first runs functional tests. The second runs two measurements
+sequentially with the same integration tag, database configuration and race
+detection. Both are mandatory in the local final check and the integration
+workflow on pull requests and pushes to develop and master.
+
+- `TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset` requires a median
+  under 300 ms and the slowest of five queries under 600 ms for 87,600 results.
+- `TestAgentIngestionLoad1000PerMinuteIntegration` requires all 1,000 results
+  within 61 seconds and at most 5% center CPU. See [the workload](api.md)
+  for the per-request deadline and metrics.
+
+The Makefile lists both test names in `PERF_TEST`. The functional suite and
+mutation runs exclude exactly those names. A slow storage commit on a mutant
+could otherwise be mistaken for detection of that mutation. The performance
+stage runs the unmodified code once and reports each measurement. Keep other
+database-heavy checks on the same host outside this window. On a timeout,
+retain the first failed batch, elapsed milliseconds, pool waits, PostgreSQL
+commit timings and host I/O for the same time window before retrying.
 
 Measured on 2026-12-17: inside the concurrent batch the median was 320.47 ms against its 300 ms
 budget, with samples 182, 334, 299, 320 and 352 ms; the same measurement on a quiet machine on

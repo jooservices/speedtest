@@ -535,7 +535,7 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	t.Cleanup(func() { dbtest.Reset(t, pool) })
 	dbtest.MigrateUp(t, pool)
 	service := nodes.NewService(pool, key)
-	_, token := enrollIngestionNode(t, ctx, service, "load-edge")
+	node, token := enrollIngestionNode(t, ctx, service, "load-edge")
 	// The executable now wires IP watching. Use a deterministic warm geo cache
 	// and disable public fallbacks so the load test never contacts real providers.
 	if _, err := pool.Exec(ctx, `WITH fixture_isp AS (
@@ -552,8 +552,47 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels) VALUES ('test.success',false,'info',ARRAY['telegram'])`); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SPEEDTEST_GEO_IPAPI_ENABLED", "false")
-	t.Setenv("SPEEDTEST_GEO_IPINFO_ENABLED", "false")
+	process, base := startIngestionCenter(t, ctx)
+	stopped := false
+	defer func() {
+		if !stopped {
+			_ = process.Process.Kill()
+			_ = process.Wait()
+		}
+	}()
+	client := &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	waitIngestionReady(t, client, base)
+	elapsed, cpu, cpuStarted := measureIngestion(t, ctx, client, base, token, process.Process.Pid)
+	if err := process.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	err := process.Wait()
+	stopped = true
+	if err != nil {
+		t.Fatal("center failed to stop cleanly", err)
+	}
+	percent := 100 * cpu / elapsed
+	var count int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM results WHERE node_id=$1`, node).Scan(&count); err != nil || count != 1000 {
+		t.Fatal(count, err)
+	}
+	t.Logf("1000 committed results / %.3fs; production center CPU %.4fs = %.3f%% of one core (target <=5%%); startup/shutdown, shared PostgreSQL and load-generator CPU excluded", elapsed, cpu, percent)
+	// One second allows scheduler/timer overhead, not an unbounded slow run.
+	if elapsed > 61 {
+		t.Fatalf("1000-result workload exceeded the one-minute pace: %.3fs", elapsed)
+	}
+	t.Logf("CPU before workload %.4fs; total process lifetime %.4fs (startup/shutdown excluded from gate)", cpuStarted, process.ProcessState.UserTime().Seconds()+process.ProcessState.SystemTime().Seconds())
+	if percent > 5 {
+		t.Fatalf("CPU %.3f%% exceeds 5%%", percent)
+	}
+}
+
+func startIngestionCenter(t *testing.T, ctx context.Context) (*exec.Cmd, string) {
+	t.Helper()
 	root, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +604,7 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = os.RemoveAll(temp) }()
+	t.Cleanup(func() { _ = os.RemoveAll(temp) })
 	binary := filepath.Join(temp, "center")
 	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/center")
 	build.Dir = root
@@ -581,6 +620,13 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	t.Setenv("SPEEDTEST_HTTP_ADDR", addr)
 	t.Setenv("APP_ENV", "test")
 	t.Setenv("SPEEDTEST_UI_DIR", "")
+	t.Setenv("SPEEDTEST_METRICS_TOKEN", "") // Only the direct loopback peer may scrape.
+	for _, provider := range []string{"IPAPI", "IPINFO", "IPWHO", "FREEIPAPI", "GEOJS", "IPAPICO", "RIPESTAT", "IPGEOLOCATION"} {
+		t.Setenv("SPEEDTEST_GEO_"+provider+"_ENABLED", "false")
+	}
+	t.Setenv("SPEEDTEST_GEOLITE2_LICENSE_KEY", "")
+	t.Setenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE", "false")
+	t.Setenv("SPEEDTEST_GEO_IPINFO_TOKEN", "")
 	t.Setenv("SPEEDTEST_GEO_DBIP_AUTO_UPDATE", "false")
 	process := exec.CommandContext(ctx, binary)
 	process.Dir = root
@@ -589,16 +635,11 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	if err = process.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stopped := false
-	defer func() {
-		if !stopped {
-			_ = process.Process.Kill()
-			_ = process.Wait()
-		}
-	}()
-	client := &http.Client{Timeout: 10 * time.Second}
-	defer client.CloseIdleConnections()
-	base := "http://" + addr
+	return process, "http://" + addr
+}
+
+func waitIngestionReady(t *testing.T, client *http.Client, base string) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		response, err := client.Get(base + "/readyz")
@@ -613,63 +654,79 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	cpuStarted := centerCPUSeconds(t, process.Process.Pid)
+}
+
+func measureIngestion(t *testing.T, ctx context.Context, client *http.Client, base, token string, pid int) (elapsed, cpu, cpuStarted float64) {
+	t.Helper()
+	// Scrape outside the CPU and wall-clock interval, including on a failed POST.
+	before, err := readIngestionMetrics(ctx, client, base)
+	defer logIngestionMetrics(t, ctx, client, base, before, err)
+	cpuStarted = centerCPUSeconds(t, pid)
 	started := time.Now()
 	for batch := range 10 {
-		results := make([]string, 100)
-		for i := range 100 {
-			id := fmt.Sprintf("00000000-0000-4000-8000-%012d", batch*100+i+1000)
-			results[i] = strings.Replace(ingestionResult, "00000000-0000-4000-8000-000000000001", id, 1)
-		}
-		request, err := http.NewRequestWithContext(ctx, "POST", base+"/api/agent/results", strings.NewReader(`{"results":[`+strings.Join(results, ",")+`]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		request.Header.Set("Authorization", "Bearer "+token)
-		request.Header.Set("Content-Type", "application/json")
-		response, err := client.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(response.Body)
-		_ = response.Body.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := httptest.NewRecorder()
-		w.Code = response.StatusCode
-		_, _ = w.Body.Write(data)
-		statuses := make([]int, 100)
-		for i := range statuses {
-			statuses[i] = 201
-		}
-		outcomes(t, w, statuses...)
+		postIngestionBatch(t, ctx, client, base, token, batch)
 		time.Sleep(time.Until(started.Add(time.Duration(batch+1) * 6 * time.Second)))
 	}
-	elapsed := time.Since(started).Seconds()
-	cpu := centerCPUSeconds(t, process.Process.Pid) - cpuStarted
-	if err = process.Process.Signal(os.Interrupt); err != nil {
+	elapsed = time.Since(started).Seconds()
+	cpu = centerCPUSeconds(t, pid) - cpuStarted
+	return elapsed, cpu, cpuStarted
+}
+
+func postIngestionBatch(t *testing.T, ctx context.Context, client *http.Client, base, token string, batch int) {
+	t.Helper()
+	results := make([]string, 100)
+	for i := range 100 {
+		id := ingestionBatchID(batch, i)
+		results[i] = strings.Replace(ingestionResult, "00000000-0000-4000-8000-000000000001", id, 1)
+	}
+	request, err := http.NewRequestWithContext(ctx, "POST", base+"/api/agent/results", strings.NewReader(`{"results":[`+strings.Join(results, ",")+`]}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	err = process.Wait()
-	stopped = true
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	started := time.Now()
+	var status, received, accepted int
+	defer func() {
+		t.Logf("ingest batch=%d elapsed_ms=%d http_status=%d outcomes=%d accepted=%d", batch+1, time.Since(started).Milliseconds(), status, received, accepted)
+	}()
+	response, err := client.Do(request)
 	if err != nil {
-		t.Fatal("center failed to stop cleanly", err)
+		t.Fatalf("batch %d POST: %v", batch+1, err)
 	}
-	percent := 100 * cpu / elapsed
-	var count int
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM results`).Scan(&count); err != nil || count != 1000 {
-		t.Fatal(count, err)
+	defer func() { _ = response.Body.Close() }()
+	status = response.StatusCode
+	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		t.Fatalf("batch %d read: %v", batch+1, err)
 	}
-	t.Logf("1000 committed results / %.3fs; production center CPU %.4fs = %.3f%% of one core (target <=5%%); startup/shutdown, shared PostgreSQL and load-generator CPU excluded", elapsed, cpu, percent)
-	// One second allows scheduler/timer overhead, not an unbounded slow run.
-	if elapsed > 61 {
-		t.Fatalf("1000-result workload exceeded the one-minute pace: %.3fs", elapsed)
+	if status != http.StatusMultiStatus {
+		t.Fatalf("batch %d unexpected HTTP %d", batch+1, status)
 	}
-	t.Logf("CPU before workload %.4fs; total process lifetime %.4fs (startup/shutdown excluded from gate)", cpuStarted, process.ProcessState.UserTime().Seconds()+process.ProcessState.SystemTime().Seconds())
-	if percent > 5 {
-		t.Fatalf("CPU %.3f%% exceeds 5%%", percent)
+	received, accepted = countIngestionOutcomes(t, batch, data)
+	if received != len(results) || accepted != len(results) {
+		t.Fatalf("batch %d expected %d indexed acceptances", batch+1, len(results))
 	}
+}
+
+func ingestionBatchID(batch, index int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012d", batch*100+index+1000)
+}
+
+func countIngestionOutcomes(t *testing.T, batch int, data []byte) (received, accepted int) {
+	t.Helper()
+	var reply struct {
+		Data []agentapi.Outcome `json:"data"`
+	}
+	if json.Unmarshal(data, &reply) != nil {
+		t.Fatalf("batch %d invalid response JSON", batch+1)
+	}
+	for i, item := range reply.Data {
+		if item.Index == i && item.ID != nil && *item.ID == ingestionBatchID(batch, i) && item.Status == http.StatusCreated && item.Outcome == "accepted" {
+			accepted++
+		}
+	}
+	return len(reply.Data), accepted
 }
 
 // Every measurement an agent reports must be stored as sent; a dropped column would silently
