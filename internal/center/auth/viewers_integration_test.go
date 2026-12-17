@@ -266,7 +266,7 @@ func TestViewerSessionIsReadOnlyOnTheRealDatabaseIntegration(t *testing.T) {
 	if reset := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action='auth.credentials_reset'`, viewerEmail); reset != 1 {
 		t.Fatalf("the audit log holds %d credential-reset entries of the viewer, want 1", reset)
 	}
-	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action NOT IN ('role.rejected', 'auth.password', 'auth.credentials_reset')`, viewerEmail); other != 0 {
+	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action NOT IN ('role.rejected', 'auth.credentials_reset')`, viewerEmail); other != 0 {
 		t.Fatalf("the audit log holds %d other entries of the viewer", other)
 	}
 }
@@ -302,7 +302,7 @@ func TestAC1PasswordChangeRevokesEveryTokenIntegration(t *testing.T) {
 	rotated := signedIn{cookie: change.Result().Cookies()[0]}
 	assertResetSessions(t, handler, first, second, rotated)
 	assertRevokedTokens(t, ctx, handler, rotated, tokens, issued)
-	assertPasswordResetAudit(t, ctx, pool, userID, email)
+	assertPasswordResetAudit(t, ctx, pool, userID, email, "Credential reset ended sessions=1 and revoked API access tokens=2")
 }
 
 func resetOwnerHandler(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tokens *apitoken.Store, email, password string) (http.Handler, string) {
@@ -392,20 +392,19 @@ func assertRevokedTokens(t *testing.T, ctx context.Context, handler http.Handler
 	}
 }
 
-func assertPasswordResetAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID, email string) {
+func assertPasswordResetAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID, email, summary string) {
 	t.Helper()
-	// Unequal counts detect swapped counters. Match only the allowed fields,
-	// so a leaked password, token or hash also fails without printing it.
-	const summary = "Credential reset ended sessions=1 and revoked API access tokens=2"
+	// A fallback auth.password entry has no target ID. Count by actor first,
+	// then validate the sole allowed reset entry without printing its contents.
 	var entries, matching int
 	err := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (
-        WHERE actor=$2 AND action='auth.credentials_reset' AND target_type='user' AND remote='203.0.113.5'
+        WHERE target_id=$1 AND action='auth.credentials_reset' AND target_type='user' AND remote='203.0.113.5'
         AND auth_method='session' AND credential_id IS NULL AND summary=$3)
-        FROM audit_log WHERE target_id=$1 AND action IN ('auth.credentials_reset','auth.password')`, userID, email, summary).Scan(&entries, &matching)
+        FROM audit_log WHERE actor=$2 AND action IN ('auth.credentials_reset','auth.password')`, userID, email, summary).Scan(&entries, &matching)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if entries != 1 || matching != 1 {
-		t.Fatalf("password reset audit entries=%d matching=%d, want one safe entry for one session and two tokens", entries, matching)
+		t.Fatalf("password reset audit entries=%d matching=%d, want one exact entry with no extra fields", entries, matching)
 	}
 }

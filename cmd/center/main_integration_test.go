@@ -335,7 +335,7 @@ func resetCommandPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// Both recovery commands start with two owner sessions, an expiring and a permanent
+// Both recovery commands start with three owner sessions, an expiring and a permanent
 // token, and another account whose credentials must survive the reset.
 func seedResetAccounts(t *testing.T, pool *pgxpool.Pool) (string, string) {
 	t.Helper()
@@ -359,7 +359,7 @@ func seedResetAccounts(t *testing.T, pool *pgxpool.Pool) (string, string) {
 	}
 	if _, err := pool.Exec(t.Context(), `INSERT INTO sessions(token_hash,user_id,csrf_token_hash,expires_at) VALUES
         ('h',$1,'c',now()+interval '1 hour'),('h2',$1,'c2',now()+interval '1 hour'),
-        ('other-h',$2,'other-c',now()+interval '1 hour')`, ownerID, otherID); err != nil {
+        ('h3',$1,'c3',now()+interval '1 hour'),('other-h',$2,'other-c',now()+interval '1 hour')`, ownerID, otherID); err != nil {
 		t.Fatal(err)
 	}
 	return ownerID, otherID
@@ -389,7 +389,7 @@ func assertCommandReset(t *testing.T, pool *pgxpool.Pool, ownerID, otherID strin
 	t.Run("AC4 one audit entry with the counts and no secret", func(t *testing.T) {
 		// Exact equality rejects extra digits, duplicate counters and any added secret or digest.
 		// Never print the stored audit text, even when the assertion fails.
-		const summary = "Credential reset ended sessions=2 and revoked API access tokens=2"
+		const summary = "Credential reset ended sessions=3 and revoked API access tokens=2"
 		var entries, matching int
 		err := pool.QueryRow(t.Context(), `SELECT count(*), count(*) FILTER (
             WHERE target_type='user' AND target_id=$1 AND actor='operator' AND remote=''
@@ -399,7 +399,7 @@ func assertCommandReset(t *testing.T, pool *pgxpool.Pool, ownerID, otherID strin
 			t.Fatal(err)
 		}
 		if entries != 1 || matching != 1 {
-			t.Fatalf("credential reset audit entries=%d matching=%d, want one safe entry for two sessions and two tokens", entries, matching)
+			t.Fatalf("credential reset audit entries=%d matching=%d, want one safe entry for three sessions and two tokens", entries, matching)
 		}
 	})
 }
