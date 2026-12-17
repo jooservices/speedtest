@@ -645,6 +645,7 @@
     'On': 'Bật',
     'On. Recovery codes left: {count}.': 'Đang bật. Mã khôi phục còn lại: {count}.',
     'Once a day': 'Mỗi ngày một lần',
+    'One alert per public IP change. No threshold required.': 'Mỗi lần đổi IP công cộng sẽ có một cảnh báo. Không cần đặt ngưỡng.',
     'Ongoing': 'Đang diễn ra',
     'Online': 'Trực tuyến',
     'Only if your mail server asks for one': 'Chỉ khi máy chủ thư yêu cầu',

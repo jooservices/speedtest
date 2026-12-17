@@ -67,6 +67,7 @@ export function alertsSuite(T) {
       await T.press('Delete rule', page.getByRole('dialog'));
       await T.toast('Rule deleted').waitFor();
       await T.see('No heartbeat for three scheduled intervals');
+      await rules.verifyPhoneRows();
       for (const rule of defaults) await rules.editAndRestore(rule);
       const address = defaults.find(rule => rule.metric === 'ip_changed');
       await rules.rejectedSwitch(address, false);

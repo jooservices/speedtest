@@ -1,6 +1,8 @@
 import { vi } from '../../lib/vi.mjs';
 
 const heartbeat = 'No heartbeat for three scheduled intervals';
+const ipCondition = 'Public IP address changes';
+const ipHint = 'One alert per public IP change. No threshold required.';
 const rulePath = '/api/alerts/rules';
 
 export function alertRuleSteps(T) {
@@ -32,6 +34,30 @@ export function alertRuleSteps(T) {
     assert.deepEqual(await read(rule.id), { ...rule, enabled });
   }
 
+  async function verifyPhoneRows() {
+    const original = page.viewportSize();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const rows = await page.locator('.alert-rules .list-row').evaluateAll(items => items.map(item => {
+        const text = item.querySelector('.grow').getBoundingClientRect();
+        const [toggle, edit, remove] = [...item.querySelectorAll('.switch, button')].map(el => el.getBoundingClientRect());
+        return {
+          fullWidth: text.width >= item.clientWidth - 1,
+          fits: item.scrollWidth <= item.clientWidth + 1,
+          below: Math.min(toggle.top, edit.top, remove.top) >= text.bottom,
+          ordered: toggle.right <= edit.left && edit.right <= remove.left,
+        };
+      }));
+      assert.ok(rows.length >= 8);
+      for (const layout of rows) assert.deepEqual(layout, { fullWidth: true, fits: true, below: true, ordered: true });
+    } catch (error) {
+      await T.evidence?.captureFailure(page);
+      throw error;
+    } finally {
+      await page.setViewportSize(original);
+    }
+  }
+
   async function editAndRestore(rule) {
     const target = row(rule.name);
     assert.doesNotMatch(await target.innerText(), /undefined/);
@@ -42,6 +68,10 @@ export function alertRuleSteps(T) {
     assert.equal(await page.getByRole('dialog').count(), 1);
     assert.equal(await dialog.getByLabel('Alert me when').inputValue(), rule.metric);
     if (rule.metric === 'offline') await T.see(heartbeat, dialog);
+    if (rule.metric === 'ip_changed') {
+      await T.see(ipCondition, target);
+      await T.see(ipHint, dialog);
+    }
     if (['offline', 'ip_changed'].includes(rule.metric)) {
       assert.deepEqual([rule.op, rule.value, rule.forTests], ['=', 1, 1]);
       assert.equal(await dialog.getByRole('spinbutton').count(), 0);
@@ -58,9 +88,15 @@ export function alertRuleSteps(T) {
     await T.tab(vi('Rules'));
     const offline = row('Node offline');
     await T.see(vi(heartbeat), offline);
+    await verifyPhoneRows();
     await T.press(vi('Edit'), offline);
     await T.see(vi(heartbeat), T.dialog(vi('Edit alert rule')));
     assert.equal(await page.getByRole('dialog').count(), 1);
+    await T.dismiss();
+    const ip = row('Public IP changed');
+    await T.see(vi(ipCondition), ip);
+    await T.press(vi('Edit'), ip);
+    await T.see(vi(ipHint), T.dialog(vi('Edit alert rule')));
     await T.dismiss();
   }
 
@@ -112,5 +148,5 @@ export function alertRuleSteps(T) {
     await switchAndVerify(rule, true);
   }
 
-  return { baseline, editAndRestore, verifyVietnamese, rejectedSwitch, row };
+  return { baseline, verifyPhoneRows, editAndRestore, verifyVietnamese, rejectedSwitch, row };
 }

@@ -90,7 +90,8 @@
         U.field(tr('Threshold'), U.suffix(U.input(r.value, function (v) { r.value = v === '' ? null : +v; }, { type: 'number', min: 0, step: 'any' }), m.unit === '%' ? '%' : 'ms')),
         U.field(tr('For this many tests in a row'), streakInput(r), tr('Avoids alerts from one odd result.'))));
       else if (r.metric === 'failed') body.appendChild(U.field(tr('Number of failed tests in a row'), streakInput(r)));
-      else body.appendChild(h('p', { class: 'hint' }, ST.ruleText(r)));
+      else body.appendChild(h('p', { class: 'hint' },
+        r.metric === 'ip_changed' ? tr('One alert per public IP change. No threshold required.') : ST.ruleText(r)));
       var all = r.nodes === 'all';
       body.appendChild(U.field(tr('Applies to'), h('div', { class: 'stack', style: 'gap:8px' },
         h('label', { class: 'check' }, h('input', { type: 'radio', name: 'scope', checked: all, onChange: function () { r.nodes = 'all'; draw(); } }), tr('All nodes')),
@@ -150,7 +151,7 @@
       if (list.length > 60) card.appendChild(h('p', { class: 'hint', style: 'padding-top:10px' }, tr('Showing the 60 most recent of {count}.', { count: list.length })));
       root.appendChild(card);
     } else {
-      var rc = h('div', { class: 'card card-pad' });
+      var rc = h('div', { class: 'card card-pad alert-rules' });
       if (!rules.length) rc.appendChild(U.empty(tr('No rules'), tr('Create a rule to be alerted automatically.'), write ? U.btn(tr('New rule'), { icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : null));
       rules.forEach(function (r) {
         var si = ST.sevInfo(r.severity), scope = r.nodes === 'all' ? tr('All nodes') : r.nodes.map(function (id) { var n = ST.node(id); return n ? n.name : id; }).join(', ');
