@@ -144,3 +144,13 @@ func TestAC3LateSnapshotReplacesGapOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestAC2SummaryMissingMetrics(t *testing.T) {
+	r := Report{Rows: []Row{{}, {AvgDown: new(0.0), DeliveredPct: new(0.0)}}}
+	got := Summary(r, "")
+	for _, want := range []string{"avg down —, delivered —,", "avg down 0.00 Mbps, delivered 0.00%,"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("monthly summary missing %q", want)
+		}
+	}
+}

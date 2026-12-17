@@ -223,6 +223,13 @@ func (m *Mailer) Loop(ctx context.Context) {
 	}
 }
 
+func summaryMetric(value *float64, unit string) string {
+	if value == nil {
+		return "—"
+	}
+	return num(value) + unit
+}
+
 // Summary is the plain-text body: one line per ISP and node, with a link to the full PDF and CSV.
 func Summary(r Report, centerURL string) string {
 	var b strings.Builder
@@ -231,8 +238,8 @@ func Summary(r Report, centerURL string) string {
 		b.WriteString("No tests reported this month.\n")
 	}
 	for _, row := range r.Rows {
-		fmt.Fprintf(&b, "%s / %s: %d tests, %d failed, avg down %s Mbps, delivered %s%%, measurement gap %s min, IP changes %d, estimated empty slots %s, heartbeat alerts %s\n",
-			row.ISP, row.Node, row.Tests, row.Failures, num(row.AvgDown), num(row.DeliveredPct), countText(row.MeasurementGapMin), row.IPChanges, countText(row.EstimatedEmptySlots), countText(row.HeartbeatAlerts))
+		fmt.Fprintf(&b, "%s / %s: %d tests, %d failed, avg down %s, delivered %s, measurement gap %s min, IP changes %d, estimated empty slots %s, heartbeat alerts %s\n",
+			row.ISP, row.Node, row.Tests, row.Failures, summaryMetric(row.AvgDown, " Mbps"), summaryMetric(row.DeliveredPct, "%"), countText(row.MeasurementGapMin), row.IPChanges, countText(row.EstimatedEmptySlots), countText(row.HeartbeatAlerts))
 	}
 	if base := strings.TrimRight(centerURL, "/"); base != "" {
 		fmt.Fprintf(&b, "\nFull report (sign in first): %s/api/reports/monthly?month=%s&format=pdf\n", base, r.Month)

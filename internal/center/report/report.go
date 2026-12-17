@@ -125,9 +125,9 @@ const attributedSQL = `WITH attributed AS (
 // Only the Ookla mirror has a timestamp for the active schedule revision.
 // Empty epoch-grid slots between scheduled samples are estimates, never elapsed time.
 // An ad hoc run closes a failed measurement interval but cannot fill a scheduled slot.
-// alerts.Store.repeatOfflineEvent marks reminders acknowledged and immediately
-// resolved. Restrict this exclusion to the producer's reminder detail because
-// a real opening can resolve at the same instant when contact resumes.
+// Reminders resolve immediately with the producer's reminder detail. The
+// acknowledgement flag can change later. Genuine openings may resolve at once.
+// Cap each interval in seconds before summing to preserve exact half minutes.
 const rowsSQL = `, slots AS (
 	SELECT a.node_id, a.id, a.ts, a.status, a.down_mbps, a.up_mbps, a.report_isp_id, a.manual,
 		CASE WHEN NOT a.manual AND n.enabled AND s.enabled AND e.enabled AND s.updated_at <= a.ts
@@ -148,7 +148,7 @@ const rowsSQL = `, slots AS (
 	FROM alert_events r
 	` + historySQL + `
 	WHERE r.event_key='node.offline' AND r.ts >= $1 AND r.ts < $2
-		AND (r.resolved_at IS DISTINCT FROM r.ts OR NOT r.acked OR r.detail <> 'Node remains offline.')
+		AND (r.resolved_at IS DISTINCT FROM r.ts OR r.detail IS DISTINCT FROM 'Node remains offline.')
 	GROUP BY 1, r.node_id
 ), report_groups AS (
 	SELECT report_isp_id, node_id FROM attributed
@@ -164,7 +164,7 @@ SELECT i.id::text, COALESCE(i.name, 'Unknown ISP'), COALESCE(i.asn, 0), n.id::te
 	percentile_cont(0.95) WITHIN GROUP (ORDER BY r.down_mbps) FILTER (WHERE r.status <> 'failed'),
 	AVG(r.up_mbps) FILTER (WHERE r.status <> 'failed'),
 	percentile_cont(0.95) WITHIN GROUP (ORDER BY r.up_mbps) FILTER (WHERE r.status <> 'failed'),
-	COALESCE(SUM(LEAST(extract(epoch FROM (r.next_ts - r.ts))/60, %d)) FILTER (WHERE r.status='failed'),0)::int,
+	ROUND(COALESCE(SUM(LEAST(extract(epoch FROM (r.next_ts - r.ts)), %d * 60)) FILTER (WHERE r.status='failed'),0) / 60)::int,
 	SUM(GREATEST(r.next_slot-r.slot-1,0)) FILTER (WHERE r.slot IS NOT NULL AND r.next_slot IS NOT NULL)::int,
 	h.openings
 FROM report_groups g JOIN nodes n ON n.id = g.node_id

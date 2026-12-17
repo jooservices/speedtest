@@ -202,3 +202,48 @@ func TestAC3MissingScheduleHistoryIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestAC3ReopeningReminderDoesNotAddHeartbeatIntegration(t *testing.T) {
+	pool, ctx := openPool(t)
+	s := evidenceFixture(t, ctx, pool)
+	isp := "20000000-0000-4000-8000-000000000251"
+	mustExec(t, ctx, pool, `INSERT INTO isps(id,asn,organisation,name) VALUES ($1,64501,'Provider','Provider')`, isp)
+	reportIP(t, ctx, pool, "203.0.113.71", isp)
+	reportResult(t, ctx, pool, 1, evidenceNode, "2026-11-04T08:00:00Z", "ok", "203.0.113.71", "203.0.113.71", 100.0)
+	openAndRepeatOffline(t, ctx, pool, s.Now(), isp)
+	var id string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM alert_events
+ WHERE node_id=$1 AND event_key='node.offline' AND detail='Node remains offline.'`, evidenceNode).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	store := alerts.Store{DB: pool, Now: s.Now}
+	event, tag, err := store.GetEvent(ctx, id)
+	if err != nil || !event.Acked {
+		t.Fatalf("expected acknowledged reminder: %v", err)
+	}
+	for _, ack := range []bool{false, true} {
+		event, tag, err = store.Acknowledge(ctx, id, ack, tag)
+		if err != nil || event.Acked != ack {
+			t.Fatalf("set reminder acknowledgement %v: %v", ack, err)
+		}
+		r := rowFor(t, buildEvidence(t, ctx, s, ""), &isp, evidenceNode)
+		if r.HeartbeatAlerts == nil || *r.HeartbeatAlerts != 1 {
+			t.Fatalf("reminder acked=%v should keep one opening: %+v", ack, r)
+		}
+	}
+}
+
+func TestAC2SumSecondsBeforeRoundingIntegration(t *testing.T) {
+	pool, ctx := openPool(t)
+	s := evidenceFixture(t, ctx, pool)
+	start := s.Now().Add(-time.Hour)
+	for i := range 6 {
+		at := start.Add(time.Duration(i) * 65 * time.Second)
+		reportResult(t, ctx, pool, i+1, evidenceNode, at.Format(time.RFC3339), "failed", unknownIP, unknownIP, nil)
+	}
+	reportResult(t, ctx, pool, 7, evidenceNode, start.Add(390*time.Second).Format(time.RFC3339), "ok", unknownIP, unknownIP, 100.0)
+	r := rowFor(t, buildEvidence(t, ctx, s, ""), nil, evidenceNode)
+	if r.Failures != 6 || r.MeasurementGapMin == nil || *r.MeasurementGapMin != 7 || r.DowntimeMin != 7 {
+		t.Fatalf("6 × 65 seconds must round from 6.5 to 7 minutes: %+v", r)
+	}
+}
