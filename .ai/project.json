@@ -222,9 +222,14 @@
         "go.sum",
         "migrations/**"
       ],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 1500,
-      "requiresServices": []
+      "requiresServices": [
+        "postgres"
+      ],
+      "isolatedSetup": [
+        "geo-fixtures"
+      ]
     },
     {
       "name": "e2e",
@@ -263,10 +268,16 @@
         "docs/openapi.yaml",
         "scripts/ui-coverage.mjs"
       ],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 1500,
-      "requiresServices": [],
-      "browser": {"portEnv": "E2E_HTTP_PORT"}
+      "requiresServices": [
+        "postgres"
+      ],
+      "browser": {"portEnv": "E2E_HTTP_PORT"},
+      "isolatedSetup": [
+        "geo-fixtures",
+        "node-deps"
+      ]
     },
     {
       "name": "mutation",
@@ -281,7 +292,12 @@
       ],
       "parallel": "",
       "expectedSeconds": 600,
-      "requiresServices": []
+      "requiresServices": [
+        "postgres"
+      ],
+      "isolatedSetup": [
+        "geo-fixtures"
+      ]
     },
     {
       "name": "sonar",
@@ -290,7 +306,7 @@
       "cmd": "{workspace}/scripts/dev/sonar",
       "cwd": ".",
       "when": [],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 300,
       "requiresServices": []
     }
