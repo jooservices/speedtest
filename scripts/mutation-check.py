@@ -5,6 +5,23 @@ restored with git. Needs a configured worktree .env. Usage: scripts/mutation-che
 import subprocess, sys, pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def evidence_dir() -> pathlib.Path:
+    """Where a failure's log must survive the stage that produced it.
+
+    Since JOOST-172 the mutation stage runs in a temporary checkout that the final check removes when
+    the stage ends, so a log written next to the sources is gone before anyone reads the message that
+    points at it - measured on JOOST-198, whose baseline log had already been deleted with
+    /tmp/aiflow-final-*/checkout. The git common directory belongs to the repository rather than to
+    the temporary checkout, so evidence written beside it outlives the stage.
+    """
+    try:
+        common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return ROOT / ".tmp"
+    directory = (ROOT / common).resolve().parent / ".tmp" if common else ROOT / ".tmp"
+    return directory
 MUTATIONS = [
     ("ingestion drops the jitter value", "internal/center/agentapi/postgres.go", "r.Ping, r.Jitter,", "r.Ping, nil,", "./internal/center/agentapi/... ./internal/center/server/..."),
     ("alert streak off by one", "internal/center/alerts/model.go", "opened := !active && count >= threshold", "opened := !active && count > threshold", "./internal/center/alerts/..."),
@@ -17,8 +34,8 @@ def run(pkg, *, show_failure=False):
     result = subprocess.run(["go", "test", "-count=1", "-p", "1", "-tags", "integration", *pkg.split()], cwd=ROOT, capture_output=True, text=True)
     if show_failure and result.returncode != 0:
         output = result.stdout + result.stderr
-        path = ROOT / ".tmp" / "mutation-baseline-failure.log"
-        path.parent.mkdir(exist_ok=True)
+        path = evidence_dir() / "mutation-baseline-failure.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(output)
         lines = output.splitlines()
         markers = [index for index, line in enumerate(lines) if line.lstrip().startswith(("--- FAIL:", "panic:", "fatal error:"))]
