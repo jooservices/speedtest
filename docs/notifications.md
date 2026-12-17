@@ -211,9 +211,13 @@ warns once until its reason changes or work resumes.
 Use `channel`, `created_at`, `attempt`, and `last_attempt` to compare records.
 An attempt count includes service requests and receipt polls. A hold or expiry
 does not increment it. If `recorded=false`, persistence failed and the worker
-cannot confirm a new status or retry time. Otherwise `status` is the committed
-outcome. For a pending or submitted row, `next_attempt_at` is the next
-eligible check in UTC. The oldest pending age gauge includes scheduled waits.
+cannot confirm a new status or retry time. A `record_failed` warning means
+the worker could not persist a provider result. Verify the receiver before
+intervening, since the provider may already have accepted the message.
+A failed transport keeps its own phase code even if the write also fails.
+When present, `status` is the committed outcome. For a pending or submitted
+row, `next_attempt_at` is the next eligible check in UTC. The oldest pending
+age gauge includes scheduled waits.
 A large age alone does not prove that a retry was missed.
 
 The `error` field is a fixed diagnostic code. For `channel_configuration`,

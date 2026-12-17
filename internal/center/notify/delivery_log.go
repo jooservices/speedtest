@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"github.com/jooservices/speedtest/internal/center/catalog"
@@ -15,7 +16,14 @@ func (sendFailure) Error() string { return ErrSend.Error() }
 func (sendFailure) Unwrap() error { return ErrSend }
 
 func sendReason(err error) string {
-	if code, ok := err.(sendFailure); ok {
+	code, _ := errors.AsType[sendFailure](err)
+	// Wrappers can provide a custom As method. Reject any value outside the
+	// fixed phases even when the error advertises the expected type.
+	switch code {
+	case "channel_configuration", "render_failed",
+		"http_configuration", "http_connection", "http_endpoint", "http_payload", "http_rejected", "telegram_response",
+		"smtp_sender", "smtp_recipient", "smtp_endpoint", "smtp_connect", "smtp_greeting", "smtp_tls", "smtp_auth",
+		"smtp_mail", "smtp_rcpt", "smtp_data", "smtp_body", "smtp_quit":
 		return string(code)
 	}
 	return "transport_failed"
@@ -25,7 +33,7 @@ func (s *Store) logDelivery(ctx context.Context, d Delivery, o settleOutcome, co
 	if s.Logger == nil {
 		return
 	}
-	level, message := deliveryMessage(d, o, committed)
+	level, message, reason := deliveryMessage(d, o, committed)
 	if message == "" || !s.Logger.Enabled(ctx, level) {
 		return
 	}
@@ -42,19 +50,28 @@ func (s *Store) logDelivery(ctx context.Context, d Delivery, o settleOutcome, co
 	} else {
 		attrs = append(attrs, slog.Bool("recorded", false))
 	}
-	if o.reason != "" {
-		attrs = append(attrs, slog.String("error", o.reason))
+	if reason != "" {
+		attrs = append(attrs, slog.String("error", reason))
 	}
 	s.Logger.LogAttrs(ctx, level, message, attrs...)
 }
 
-func deliveryMessage(d Delivery, o settleOutcome, committed bool) (slog.Level, string) {
-	if !committed {
-		if o.attemptErr != nil {
-			return slog.LevelWarn, "notification delivery attempt failed"
-		}
-		return 0, ""
+func deliveryMessage(d Delivery, o settleOutcome, committed bool) (slog.Level, string, string) {
+	if committed {
+		level, msg := committedMessage(d, o)
+		return level, msg, o.reason
 	}
+	if o.attemptErr != nil {
+		return slog.LevelWarn, "notification delivery attempt failed", o.reason
+	}
+	// Holds and staging do not contact the provider or advance the attempt counter.
+	if o.attempts > d.Attempts {
+		return slog.LevelWarn, "notification delivery record failed", "record_failed"
+	}
+	return 0, "", ""
+}
+
+func committedMessage(d Delivery, o settleOutcome) (slog.Level, string) {
 	switch o.status {
 	case "failed":
 		return slog.LevelWarn, "notification delivery abandoned"

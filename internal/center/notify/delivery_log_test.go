@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -287,6 +288,76 @@ func TestAC2AC3ServiceResponseFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkDeliveryLog(t, &logs, map[string]any{"level": "WARN", "error": tc.reason, "attempt": float64(1)})
+		})
+	}
+}
+
+func TestAC2AC3UnrecordedProviderResult(t *testing.T) {
+	const id = "20000000-0000-4000-8000-000000000001"
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Error("unexpected request")
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"id":"20000000-0000-4000-8000-000000000002","status":"accepted","reason":"marker"}`))
+	}))
+	defer remote.Close()
+	var view settings.Settings
+	view.Notify.Telegram = settings.ChannelConfig{On: true, To: "chat-id"}
+	s := Store{Settings: preferenceStub{view: view, secret: "bot-token"}, Sender: &recordingSender{}, Service: &ServiceClient{URL: remote.URL, Key: "marker"}}
+	binding := s.Service.bindingHash()
+	text, destination := "marker", id
+	now := time.Now().UTC()
+	failure := errors.New("marker")
+	for _, route := range []string{"direct", "shared"} {
+		for _, phase := range []string{"update", "commit"} {
+			t.Run(route+"/"+phase, func(t *testing.T) {
+				d := Delivery{ID: id, Channel: "telegram", Status: "pending", CreatedAt: now}
+				if route == "shared" {
+					d.serviceRoute = true
+					d.serviceText = &text
+					d.serviceMayHavePosted = true
+					d.serviceBindingHash = binding[:]
+					d.serviceDestinationID = &destination
+				}
+				tx := deliveryTx{execErr: failure}
+				if phase == "commit" {
+					tx = deliveryTx{commitErr: failure}
+				}
+				var logs bytes.Buffer
+				s.Logger = deliveryLogger(&logs)
+				if claimed, err := s.settle(t.Context(), tx, d, now); claimed != (phase == "commit") || !errors.Is(err, failure) {
+					t.Fatal("persistence failure was not propagated")
+				}
+				checkDeliveryLog(t, &logs, map[string]any{
+					"level": "WARN", "msg": "notification delivery record failed", "error": "record_failed", "channel": "telegram", "attempt": float64(1),
+					"recorded": false, "status": nil, "next_attempt_at": nil,
+				})
+			})
+		}
+	}
+}
+
+func TestAC2AC3WrappedSenderReason(t *testing.T) {
+	for _, tc := range []struct {
+		phase sendFailure
+		want  string
+	}{
+		{"smtp_rcpt", "smtp_rcpt"},
+		{"marker", "transport_failed"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			var logs bytes.Buffer
+			var view settings.Settings
+			view.Notify.Email = settings.ChannelConfig{On: true, To: "marker@example.invalid"}
+			sender := &recordingSender{err: fmt.Errorf("marker: %w", tc.phase)}
+			s := Store{Logger: deliveryLogger(&logs), Sender: sender, Settings: preferenceStub{view: view}}
+			now := time.Now().UTC()
+			d := Delivery{Channel: "email", Status: "pending", CreatedAt: now}
+			if _, err := s.settle(t.Context(), deliveryTx{}, d, now); err != nil {
+				t.Fatal(err)
+			}
+			checkDeliveryLog(t, &logs, map[string]any{"level": "WARN", "msg": "notification delivery attempt failed", "error": tc.want, "status": "pending"})
 		})
 	}
 }
