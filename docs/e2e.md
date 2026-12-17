@@ -48,6 +48,25 @@ Rules for new scenarios: select by role, label or text, never by position or CSS
 a `waitFor`, or `eventually()` for a value stored a moment after a click); check what the center stored with `db()` or `api()`, not only
 what the page shows; put the change back (or order the scenario last) when it alters shared state.
 
+### Settings suite
+
+`tests/e2e/suites/settings.mjs` assembles the groups below. The order in `scenarios/index.mjs` still controls execution.
+`steps/settings.mjs` shares the signed-in page, assertions, setting locator and local webhook receiver from `main.mjs`.
+The receiver must be ready before starting the suite. Paths in the table are relative to `tests/e2e/suites/settings/`.
+
+| File | Scenario IDs | Setup and ownership |
+|---|---|---|
+| `general.mjs` | SC-SET-01, SC-I18N-01, SC-SET-13 | Owner preferences, explicit General tab selection before changing language (JOOST-102), and tab overflow in both themes (JOOST-212). |
+| `location.mjs` | SC-SET-02 | Speed test choices, provider budgets, write-only keys and location layout. Update engine settings here for JOOST-194. |
+| `notifications.mjs` | SC-SET-03, SC-SET-04, SC-SET-09, SC-SET-07 | Write-only channel settings, local webhook deliveries, event templates and quiet hours. JOOST-178 owns the per-node toggle in SC-SET-09. |
+| `data.mjs` | SC-SET-05, SC-SET-11 | Seeded results for export and usage, budget retry, warning and pause. The demo UTC helper remains callable without a scenario ID. |
+| `access.mjs` | SC-SET-06, SC-SET-10 | Enrolment and API tokens, seeded VM5, installation events and a separate request context without session cookies. |
+| `history.mjs` | SC-SET-08, SC-SET-12 | Run after budget actions and node creation/removal. JOOST-197 covers activity redaction. Delivery loading checks (JOOST-128) use `steps/delivery-history.mjs` for seed, gates and cleanup. |
+
+The shared screenshot recorder (JOOST-140) remains in `tests/e2e/evidence.mjs`. Keep captures and cleanup alongside
+the affected scenarios in General, Location, Notifications, Data and History. To check missing setup without launching
+a browser, run `node --test tests/e2e/settings-fixture.test.mjs`.
+
 ## Scenarios
 
 Scenarios cover auth, dashboard, nodes, results, statistics, IP, schedules, alerts, settings and quality, including axe WCAG checks in English and Vietnamese (`SC-QA-03`, `SC-I18N-03`) and the language switch (`SC-I18N-01`..`SC-I18N-04`),

@@ -13,6 +13,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-227: group Settings browser tests by feature and check the local webhook receiver before running them.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 - JOOST-176: the statistics latency measurement runs in its own serial stage of the final check instead of inside the concurrent integration stage, with the same build tag, database and budgets, because a measurement in milliseconds cannot share a machine with another stage.
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
