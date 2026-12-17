@@ -182,6 +182,15 @@ class CheckTargetRunnerTests(unittest.TestCase):
         self.assertIn("20-second", quality)
         self.assertIn("make test-timing", workflows)
 
+    def test_AC2_space_indented_rules_count_but_recipe_lines_do_not(self):
+        makefile = "  test-alone:\n\ttest-recipe:\n  test-first \\\n\ttest-second:\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, makefile)
+            missing, targets = check_target_runners.orphan_check_targets(root)
+        self.assertEqual(targets, ["test-alone", "test-first", "test-second"])
+        self.assertEqual(missing, targets)
+
     def test_AC2_a_continued_rule_header_still_enters_the_inventory(self):
         # A header written over two lines defines both targets, and make's own continuation rule is
         # the only reason the second line is indented. Reading the lines separately found neither,

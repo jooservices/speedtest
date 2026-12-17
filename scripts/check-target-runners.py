@@ -45,6 +45,8 @@ def rule_header_lines(text: str) -> list[str]:
     lines: list[str] = []
     pending = ""
     for raw in text.splitlines():
+        # GNU Make permits spaces before a rule. A leading tab starts a recipe.
+        raw = raw.lstrip(" ")
         stripped = raw.rstrip()
         if pending:
             joined = pending + " " + stripped.strip()
@@ -54,7 +56,7 @@ def rule_header_lines(text: str) -> list[str]:
             lines.append(joined)
             pending = ""
             continue
-        if raw[:1] not in ("", " ", "\t", "#") and stripped.endswith("\\"):
+        if raw[:1] not in ("", "\t", "#") and stripped.endswith("\\"):
             pending = stripped[:-1].rstrip()
             continue
         lines.append(raw)
