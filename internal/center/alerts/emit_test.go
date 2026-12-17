@@ -17,6 +17,7 @@ import (
 
 type fakeTx struct {
 	settings             map[string]bool
+	severities           map[string]string
 	channels             map[string][]string
 	nodes                map[string]bool
 	nodeName             string
@@ -29,6 +30,8 @@ type fakeTx struct {
 	bandwidthUsageReads  int
 	alertSettingsReads   int
 	combinedEventWrites  int
+	outboxEventID        string
+	outboxChannels       []string
 	alertStateUpserts    int
 	alertStateReads      int
 	lastStateWrite       string
@@ -47,7 +50,7 @@ func (f *fakeTx) LargeObjects() pgx.LargeObjects                         { retur
 func (f *fakeTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
 	return nil, nil
 }
-func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if strings.Contains(sql, "INSERT INTO alert_state") {
 		f.alertStateUpserts++
 		f.lastStateWrite = sql
@@ -60,6 +63,10 @@ func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTa
 	}
 	if strings.Contains(sql, "WITH inserted AS") && strings.Contains(sql, "INSERT INTO alert_notification_outbox") {
 		f.combinedEventWrites++
+	}
+	if strings.Contains(sql, "INSERT INTO alert_notification_outbox") && len(args) == 2 {
+		f.outboxEventID = args[0].(string)
+		f.outboxChannels = append([]string(nil), args[1].([]string)...)
 	}
 	return pgconn.CommandTag{}, nil
 }
@@ -83,6 +90,9 @@ func (f *fakeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error
 func (f *fakeTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, "FROM alert_state") {
 		f.alertStateReads++
+	}
+	if strings.Contains(sql, "INSERT INTO alert_events") && strings.Contains(sql, "RETURNING id::text") {
+		return alertRow{vals: []any{"inserted-event"}}
 	}
 	if row, ok := f.bandwidthBudgetRow(sql); ok {
 		return row
@@ -169,6 +179,9 @@ func (f *fakeTx) querySettingRow(sql string, args []any) (pgx.Row, bool) {
 			return alertRow{err: pgx.ErrNoRows}, true
 		}
 		severity := "warn"
+		if f.severities != nil && f.severities[key] != "" {
+			severity = f.severities[key]
+		}
 		channels := f.channels[key]
 		return alertRow{vals: []any{f.settings[key], severity, channels, []byte(`{}`), 0, 0, "", "", "UTC", []string{}}}, true
 	case strings.Contains(sql, "notifyQuietTimezone"):
@@ -581,6 +594,30 @@ func TestCatalogEventAndOutboxUseOneAtomicWrite(t *testing.T) {
 	tx.fail = "outbox"
 	if _, err := store.insertCatalogEventWithSettings(ctx, tx, "test.success", "n1", "Success", "Done", "result", map[string]string{}, time.Now(), settings); err == nil {
 		t.Fatal("expected atomic event/outbox write to fail")
+	}
+}
+
+type allUnitChannelsReady struct{}
+
+func (allUnitChannelsReady) ConfiguredChannels(_ context.Context, _ pgx.Tx, channels []string) ([]string, error) {
+	return channels, nil
+}
+
+func TestAC4InformationalRuleEventStillUsesConfiguredDeliveryChannels(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	tx.settings["network.ip_changed"] = true
+	tx.severities = map[string]string{"network.ip_changed": "info"}
+	tx.channels["network.ip_changed"] = []string{"email"}
+	store.ChannelReadiness = allUnitChannelsReady{}
+	timestamp := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	rule := Rule{Name: "IP changed", Metric: "ip_changed", Op: "=", Value: 1, ForTests: 1, Severity: "crit", Channels: []string{"telegram"}}
+
+	eventID, sent, err := store.insertEvent(ctx, tx, rule, "node-1", timestamp, "", "IP address changed", &timestamp, true)
+	if err != nil || eventID == "" || !sent {
+		t.Fatalf("informational event delivery: id=%q sent=%t err=%v", eventID, sent, err)
+	}
+	if tx.outboxEventID != eventID || len(tx.outboxChannels) != 1 || tx.outboxChannels[0] != "email" {
+		t.Fatalf("outbox handoff = event %q channels %v, want event %q channels [email]", tx.outboxEventID, tx.outboxChannels, eventID)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -174,7 +175,7 @@ func saveAlertResult(t *testing.T, ctx context.Context, agent *agentapi.Postgres
 func assertAlertActive(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ruleID string) {
 	t.Helper()
 	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1 AND resolved_at IS NULL`, ruleID) != 1 {
-		t.Fatalf("rate-limited result changed active alert state for rule %s", ruleID)
+		t.Fatalf("expected one unresolved alert for rule %s", ruleID)
 	}
 }
 
@@ -690,7 +691,145 @@ func TestIPSignalDeduplicationAndRestartDrainIntegration(t *testing.T) {
 	}
 }
 
-func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
+func TestAC1InformationalIPChangeIsResolvedAndVisibleInActivityIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	started := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, testNodeID, "info-ip-edge", started.Add(-time.Hour), 30)
+	// Isolate the rule under test from the baseline IP rule seeded by migration 29.
+	if _, err := pool.Exec(ctx, `UPDATE alert_rules SET enabled=false WHERE metric='ip_changed'`); err != nil {
+		t.Fatal("disable default IP rule:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels,thresholds)
+		VALUES ('network.ip_changed',true,'info',ARRAY['email','slack','telegram'],'{}')`); err != nil {
+		t.Fatal("configure informational IP-change severity override:", err)
+	}
+	// Successful results emit their own Telegram outbox work. Keep this queue focused on the IP event.
+	enabled := false
+	if _, err := (&notify.EventStore{DB: pool}).UpdateEvent(ctx, "test.success", notify.EventPatch{Enabled: &enabled}); err != nil {
+		t.Fatal("disable unrelated successful-result notifications:", err)
+	}
+	calls := make(map[string]int)
+	sender := integrationNotificationSender(func(_ context.Context, channel, _, _, _ string) error {
+		calls[channel]++
+		return nil
+	})
+	store, worker := integrationAlertStores(t, pool, []string{"email", "slack"}, sender)
+	onset := started.Add(30 * time.Minute)
+	worker.Now = func() time.Time { return onset }
+	ruleID := addRule(t, ctx, store, "info-ip-rule", alerts.RuleInput{
+		Name: "IP changed", Metric: "ip_changed", Op: "=", Value: 1, ForTests: 1, AllNodes: true,
+		Severity: "crit", Channels: []string{"email"}, Enabled: true,
+	})
+	watcher := &ipwatch.Watcher{Offline: fixedGeo{}}
+	agent := &agentapi.Postgres{Pool: pool, Hook: agentapi.ResultHookChain{watcher, store}}
+	var signalResultID string
+	for index, address := range []string{"203.0.113.10", "203.0.113.11"} {
+		ip := address
+		signalResultID = fmt.Sprintf("32000000-0000-4000-8000-%012x", index+1)
+		result := testResult(signalResultID, started.Add(time.Duration(index)*30*time.Minute), "ok", &ip, 90)
+		if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || duplicate {
+			t.Fatalf("save IP result: duplicate=%t err=%v", duplicate, err)
+		}
+	}
+
+	event := assertInformationalActivity(t, ctx, store, ruleID, onset)
+	dispatchInformationalEvent(t, ctx, worker)
+	replayIPSignal(t, ctx, pool, store, signalResultID)
+	if got := assertInformationalActivity(t, ctx, store, ruleID, onset); got.ID != event.ID {
+		t.Fatal("signal replay replaced the original event")
+	}
+	assertInformationalDelivery(t, ctx, pool, worker, ruleID, calls)
+}
+
+func dispatchInformationalEvent(t *testing.T, ctx context.Context, worker *notify.Store) {
+	t.Helper()
+	if consumed, err := worker.Consume(ctx); err != nil || !consumed {
+		t.Fatalf("consume informational event = %t, %v", consumed, err)
+	}
+	for attempt := range 2 {
+		if sent, err := worker.Dispatch(ctx); err != nil || !sent {
+			t.Fatalf("dispatch informational delivery %d of 2 = %t, %v", attempt+1, sent, err)
+		}
+	}
+}
+
+func replayIPSignal(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, resultID string) {
+	t.Helper()
+	// A duplicate SaveResult bypasses the alert hook. Replay the durable signal itself.
+	tag, err := pool.Exec(ctx, `UPDATE ip_change_signals SET consumed_at=NULL WHERE result_id=$1 AND consumed_at IS NOT NULL`, resultID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("requeue consumed IP signal = %d rows, %v", tag.RowsAffected(), err)
+	}
+	for _, want := range []int{1, 0} {
+		if got, err := store.DrainSignals(ctx); err != nil || got != want {
+			t.Fatalf("drained IP signals = %d, %v, want %d", got, err, want)
+		}
+	}
+}
+
+func assertInformationalDelivery(t *testing.T, ctx context.Context, pool *pgxpool.Pool, worker *notify.Store, ruleID string, calls map[string]int) {
+	t.Helper()
+	if consumed, err := worker.Consume(ctx); err != nil || consumed {
+		t.Fatalf("unexpected handoff after replay = %t, %v", consumed, err)
+	}
+	if sent, err := worker.Dispatch(ctx); err != nil || sent {
+		t.Fatalf("unexpected dispatch after replay = %t, %v", sent, err)
+	}
+	assertDeliveryCount(t, ctx, pool, ruleID, "email", 1)
+	assertDeliveryCount(t, ctx, pool, ruleID, "slack", 1)
+	assertDeliveryCount(t, ctx, pool, ruleID, "telegram", 0)
+	if len(calls) != 2 || calls["email"] != 1 || calls["slack"] != 1 {
+		t.Fatalf("sender calls = %v, want exactly one email and one Slack", calls)
+	}
+	if sent := scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id
+		WHERE e.rule_id=$1 AND d.status='sent' AND d.attempts=1`, ruleID); sent != 2 {
+		t.Fatalf("single-attempt sent deliveries = %d, want 2", sent)
+	}
+}
+
+func assertInformationalActivity(t *testing.T, ctx context.Context, store *alerts.Store, ruleID string, onset time.Time) alerts.Event {
+	t.Helper()
+	e := singleRuleActivity(t, ctx, store, ruleID)
+	if e.Severity != "info" || !e.Acked || e.ResolvedAt == nil || *e.ResolvedAt != e.TS || e.TS != onset.Format(time.RFC3339Nano) {
+		t.Fatalf("expected acknowledged info resolved at onset, got %+v", e)
+	}
+	assertEventOpen(t, ctx, store, e.ID, false)
+	return e
+}
+
+func listFixtureEvents(t *testing.T, ctx context.Context, store *alerts.Store, state string) []alerts.Event {
+	t.Helper()
+	events, total, err := store.ListEvents(ctx, alerts.EventFilter{State: state}, 1, 25)
+	if err != nil || total != len(events) {
+		t.Fatalf("read complete %s list: total=%d rows=%d err=%v", state, total, len(events), err)
+	}
+	return events
+}
+
+func singleRuleActivity(t *testing.T, ctx context.Context, store *alerts.Store, ruleID string) alerts.Event {
+	t.Helper()
+	var matches []alerts.Event
+	for _, e := range listFixtureEvents(t, ctx, store, "all") {
+		if e.RuleID != nil && *e.RuleID == ruleID {
+			matches = append(matches, e)
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("rule activity rows = %d, want 1", len(matches))
+	}
+	return matches[0]
+}
+
+func assertEventOpen(t *testing.T, ctx context.Context, store *alerts.Store, id string, want bool) {
+	t.Helper()
+	events := listFixtureEvents(t, ctx, store, "open")
+	found := slices.ContainsFunc(events, func(e alerts.Event) bool { return e.ID == id })
+	if found != want {
+		t.Fatalf("event in Open = %t, want %t", found, want)
+	}
+}
+
+func TestAC2OfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	old := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
 	addNode(t, ctx, pool, testNodeID, "offline-edge", old, 5)
@@ -717,9 +856,7 @@ func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 	if err := store.EvaluateOffline(ctx); err != nil {
 		t.Fatal("repeated offline check:", err)
 	}
-	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, ruleID) != 1 || scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox WHERE event_id IN (SELECT id FROM alert_events WHERE rule_id=$1)`, ruleID) != 1 {
-		t.Fatal("three missed intervals did not open one offline alert and handoff")
-	}
+	eventID := checkOfflineAcknowledgment(t, ctx, pool, store, ruleID)
 	assertAlertRuleEventISP(t, store, ctx, ruleID, ispID)
 	if _, err := pool.Exec(ctx, `DELETE FROM results WHERE id=$1`, resultID); err != nil {
 		t.Fatal("delete retained trigger context result:", err)
@@ -732,9 +869,77 @@ func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 	if err := store.EvaluateOffline(ctx); err != nil {
 		t.Fatal("online recovery check:", err)
 	}
-	var resolved time.Time
-	if err := pool.QueryRow(ctx, `SELECT resolved_at FROM alert_events WHERE rule_id=$1`, ruleID).Scan(&resolved); err != nil || resolved.IsZero() {
-		t.Fatalf("offline event did not resolve after heartbeat recovery: %v", err)
+	assertOfflineRecovery(t, ctx, store, eventID, now)
+}
+
+func checkOfflineAcknowledgment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, ruleID string) string {
+	t.Helper()
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, ruleID) != 1 ||
+		scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox WHERE event_id IN (SELECT id FROM alert_events WHERE rule_id=$1)`, ruleID) != 1 {
+		t.Fatal("three missed intervals did not open one offline alert and handoff")
+	}
+	id := singleRuleActivity(t, ctx, store, ruleID).ID
+	e, etag, err := store.GetEvent(ctx, id)
+	if err != nil || e.Severity != "crit" || e.ResolvedAt != nil || e.Acked {
+		t.Fatalf("expected ongoing unacknowledged critical event: %+v, %v", e, err)
+	}
+	assertEventOpen(t, ctx, store, id, true)
+	for _, ack := range []bool{true, false} {
+		_, etag, err = store.Acknowledge(ctx, id, ack, etag)
+		if err != nil {
+			t.Fatalf("set acknowledgment to %t: %v", ack, err)
+		}
+		assertAlertActive(t, ctx, pool, ruleID)
+		assertEventOpen(t, ctx, store, id, !ack)
+	}
+	return id
+}
+
+func assertOfflineRecovery(t *testing.T, ctx context.Context, store *alerts.Store, id string, now time.Time) {
+	t.Helper()
+	e, etag, err := store.GetEvent(ctx, id)
+	if err != nil || e.Acked || e.ResolvedAt == nil || *e.ResolvedAt != now.Format(time.RFC3339Nano) {
+		t.Fatalf("expected recovery without acknowledgment: %+v, %v", e, err)
+	}
+	assertEventOpen(t, ctx, store, id, true)
+	if _, _, err := store.Acknowledge(ctx, id, true, etag); err != nil {
+		t.Fatal("acknowledge recovered event:", err)
+	}
+	assertEventOpen(t, ctx, store, id, false)
+}
+
+func TestAC3AcknowledgeAllClearsOpenInformationalAlertsAndKeepsActivityIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	const eventID = "90000000-0000-4000-8000-000000000001"
+	openedAt := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, testNodeID, "historic-info-edge", openedAt.Add(-time.Hour), 30)
+	if _, err := pool.Exec(ctx, `INSERT INTO alert_events(id,node_id,severity,ts,title,detail,acked,event_key)
+		VALUES ($1,$2,'info',$3,'Historic IP change','Recorded before the informational resolution rule.',false,'network.ip_changed')`, eventID, testNodeID, openedAt); err != nil {
+		t.Fatal("seed historic open informational alert:", err)
+	}
+	store := integrationAlertStore(t, pool)
+	store.Now = func() time.Time { return openedAt.Add(time.Minute) }
+	if open := listFixtureEvents(t, ctx, store, "open"); len(open) != 1 || open[0].ID != eventID {
+		t.Fatalf("expected the historic event in Open: %+v", open)
+	}
+	jobID, err := store.AcknowledgeAll(ctx)
+	if err != nil || jobID == "" {
+		t.Fatalf("acknowledge all: job=%q err=%v", jobID, err)
+	}
+	if open := listFixtureEvents(t, ctx, store, "open"); len(open) != 0 {
+		t.Fatalf("unexpected events in Open after acknowledge-all: %+v", open)
+	}
+	assertHistoricActivity(t, ctx, pool, store, eventID)
+}
+
+func assertHistoricActivity(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, eventID string) {
+	t.Helper()
+	activity := listFixtureEvents(t, ctx, store, "all")
+	if len(activity) != 1 || activity[0].ID != eventID || !activity[0].Acked || activity[0].ResolvedAt != nil {
+		t.Fatalf("historic alert activity after acknowledge-all: %+v", activity)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE id=$1`, eventID) != 1 {
+		t.Fatal("acknowledge-all must keep the historic alert row")
 	}
 }
 
