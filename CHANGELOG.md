@@ -14,6 +14,7 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Changed
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
+- JOOST-203: the two suppression comments in the TOTP code are gone. The required HMAC-SHA1 of RFC 6238 is stated once in the linter configuration, scoped to that one file and that one rule with its reason, and the time-step conversion is made non-negative in code instead of excused in a comment. The algorithm is unchanged, so existing authenticator enrollments keep working.
 - JOOST-176: the statistics latency measurement runs in its own serial stage of the final check instead of inside the concurrent integration stage, with the same build tag, database and budgets, because a measurement in milliseconds cannot share a machine with another stage.
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
