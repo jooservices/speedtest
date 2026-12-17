@@ -17,11 +17,13 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 - JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
+- JOOST-208: the UI coverage gate judges the UI source tree rather than the coverage data, so a file no test loads is reported at zero per cent; a run whose coverage inputs are missing fails and names them instead of exiting zero; a file with an empty line set is not scored as covered; every exclusion is printed with its reason; and the narrower check that runs on a pull request is named for the scope it judges.
 
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
 ### Changed
+- JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 
 ## [1.1.0] - 2026-12-16
