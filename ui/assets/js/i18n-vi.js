@@ -819,6 +819,7 @@
     'Saved': 'Đã lưu',
     'Saved — type to replace': 'Đã lưu — gõ để thay',
     'Saving result': 'Đang lưu kết quả',
+    'Saving rule…': 'Đang lưu quy tắc…',
     'Scan this code with an authenticator app (Google Authenticator, Authy, 1Password…), or enter the key by hand.': 'Hãy quét mã này bằng ứng dụng xác thực (Google Authenticator, Authy, 1Password…), hoặc nhập khóa bằng tay.',
     'Schedule': 'Lịch chạy',
     'Schedules': 'Lịch chạy',

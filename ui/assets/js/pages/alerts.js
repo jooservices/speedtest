@@ -79,7 +79,7 @@
   function ruleDialog(rule) {
     var isNew = !rule;
     var r = rule ? structuredClone(rule) : { id: '', name: '', metric: 'down_pct', op: '<', value: 50, forTests: 3, nodes: 'all', severity: 'warn', channels: ['email'], enabled: true };
-    var body = h('div', { class: 'stack' }), err = h('div');
+    var body = h('div', { class: 'stack' }), err = h('div', { role: 'alert' });
     function draw() {
       U.clear(body);
       U.clear(err);
@@ -107,14 +107,38 @@
         })))));
       body.appendChild(err);
     }
+    function actions(layer) {
+      var label = isNew ? tr('Create rule') : tr('Save rule');
+      var submit = U.btn(label, { variant: 'primary', onClick: save });
+      function busy(pending) {
+        // Keep the action focusable while the draft is locked. Escape and Cancel still dismiss.
+        body.inert = pending;
+        submit.setAttribute('aria-disabled', String(pending));
+        submit.textContent = pending ? tr('Saving rule…') : label;
+      }
+      async function save() {
+        if (body.inert) return;
+        U.clear(err);
+        var problem = validateRule(r);
+        if (problem) { err.appendChild(U.callout(problem, 'crit', 'alert')); return; }
+        r.name = r.name.trim();
+        submit.focus();
+        busy(true);
+        try {
+          await ST.saveRule(r, rule);
+        } catch (error) {
+          if (!layer.el.isConnected) { U.toast(friendly(error), 'error'); return; }
+          busy(false);
+          err.appendChild(U.callout(friendly(error), 'crit', 'alert'));
+          return;
+        }
+        layer.close();
+        U.toast(isNew ? tr('Rule created') : tr('Rule saved'));
+      }
+      return [U.btn(tr('Cancel'), { onClick: layer.close }), submit];
+    }
     draw();
-    U.modal({ title: isNew ? tr('New alert rule') : tr('Edit alert rule'), wide: true, body: body, actions: function (l) { return [U.btn(tr('Cancel'), { onClick: function () { l.close(); } }), U.btn(isNew ? tr('Create rule') : tr('Save rule'), { variant: 'primary', onClick: function () {
-      U.clear(err);
-      var problem = validateRule(r);
-      if (problem) { err.appendChild(U.callout(problem, 'crit', 'alert')); return; }
-      r.name = r.name.trim();
-      settle(ST.saveRule(r, rule), function () { l.close(); U.toast(isNew ? tr('Rule created') : tr('Rule saved')); }, function (error) { err.appendChild(U.callout(friendly(error), 'crit', 'alert')); });
-    } })]; } });
+    U.modal({ title: isNew ? tr('New alert rule') : tr('Edit alert rule'), wide: true, body: body, actions: actions });
   }
 
   ST.pages.alerts = function (root) {
