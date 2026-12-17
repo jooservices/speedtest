@@ -12,8 +12,8 @@ cd "$(git rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
 assert_candidate() {
     local current changes
-    current=$(git rev-parse HEAD)
     changes=$(git status --porcelain --untracked-files=normal)
+    current=$(git rev-parse HEAD)
     if [[ $current != "$revision" || -n $changes ]]; then
         echo "preflight: dirty tree or HEAD changed from $revision, refusing final" >&2
         exit 1
@@ -27,15 +27,24 @@ assert_candidate
 echo "preflight: checking $revision"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-"$check" quick | tee "$log"
+status=0
+"$check" quick | tee "$log" || status=$?
 
-# A path-filtered quick round can pass without exercising either of these gates.
+# Run the mandatory gates that quick did not exercise, even if another gate failed.
 for stage in lint test-matrix; do
-    if ! grep -q "^$stage: OK (" "$log"; then
-        "$check" run "$stage" --all
+    if ! grep -Eq "^$stage: (OK|FAILED) \(" "$log"; then
+        assert_candidate
+        fallback_status=0
+        "$check" run "$stage" --all || fallback_status=$?
+        if (( status == 0 )); then
+            status=$fallback_status
+        fi
     fi
 done
 assert_candidate
+if (( status != 0 )); then
+    exit "$status"
+fi
 echo "preflight: passed $revision"
 if [[ ${1:-} != --preflight-only ]]; then
     "$check" final

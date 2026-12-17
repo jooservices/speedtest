@@ -1,6 +1,7 @@
 """Check the Speedtest delivery command without starting the real full suite."""
 import fcntl
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -13,14 +14,25 @@ set -eu
 echo "$*" >> "$WORKSPACES_ROOT/calls"
 case "$*" in
     quick)
+        case "$CASE" in
+            skip-lint-fail-matrix)
+                printf '%s\n' 'test-matrix: FAILED (0.1s)' 'lint: SKIPPED (0.0s)'; exit 6 ;;
+            skip-matrix-fail-lint)
+                printf '%s\n' 'lint: FAILED (0.1s)' 'test-matrix: SKIPPED (0.0s)'; exit 6 ;;
+        esac
+        quick_status=0
         for stage in lint test-matrix; do
             case "$CASE" in
-                fail-"$stage") echo "$stage: FAILED (0.1s)"; exit 6 ;;
-                skip-"$stage") echo "$stage: SKIPPED (0.0s)" ;;
+                fail-"$stage") echo "$stage: FAILED (0.1s)"; quick_status=6 ;;
+                skip-"$stage"|skip-both) echo "$stage: SKIPPED (0.0s)" ;;
                 *) echo "$stage: OK (0.1s)" ;;
             esac
         done
+        if (( quick_status != 0 )); then exit "$quick_status"; fi
         if [[ $CASE == change ]]; then git commit -qm changed --allow-empty; fi
+        if [[ $CASE == change-during-status ]]; then
+            git commit-tree 'HEAD^{tree}' -p HEAD -m changed > "$WORKSPACES_ROOT/next-head"
+        fi
         if [[ $CASE == dirty-after ]]; then touch changed; fi ;;
     "run lint --all"|"run test-matrix --all") exit "$FALLBACK" ;;
     final) exit "$FINAL" ;;
@@ -71,6 +83,18 @@ class VerifyFinalTests(unittest.TestCase):
                 self.verify("skip-" + stage, 9, calls, fallback=9)
                 self.verify("skip-" + stage, 0, [*calls, "final"])
 
+    def test_AC2_failed_quick_still_runs_the_skipped_mandatory_stage(self):
+        for skipped, failed in (("lint", "matrix"), ("test-matrix", "lint")):
+            with self.subTest(skipped=skipped):
+                short_name = skipped.removeprefix("test-")
+                case = f"skip-{short_name}-fail-{failed}"
+                calls = ["quick", f"run {skipped} --all"]
+                self.verify(case, 6, calls)
+                self.verify(case, 6, calls, fallback=9)
+
+    def test_AC2_first_fallback_failure_still_runs_the_other_mandatory_stage(self):
+        self.verify("skip-both", 9, ["quick", "run lint --all", "run test-matrix --all"], fallback=9)
+
     def test_AC2_occupied_slot_does_not_start_a_second_round(self):
         with (self.repo / ".git" / "speedtest-final.lock").open("w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -85,6 +109,21 @@ class VerifyFinalTests(unittest.TestCase):
 
     def test_AC2_revision_change_never_starts_final(self):
         self.verify("change", 1, ["quick"])
+
+    def test_AC2_revision_change_during_status_never_starts_final(self):
+        git = self.root / "git"
+        git.write_text("""#!/usr/bin/env bash
+set -eu
+next="$WORKSPACES_ROOT/next-head"
+if [[ $1 == status && -f $next ]]; then
+    "$REAL_GIT" update-ref HEAD "$(cat "$next")"
+    rm "$next"
+fi
+exec "$REAL_GIT" "$@"
+""")
+        git.chmod(0o700)
+        self.env.update(REAL_GIT=shutil.which("git"), PATH=f"{self.root}:{self.env['PATH']}")
+        self.verify("change-during-status", 1, ["quick"])
 
     def test_AC3_clean_candidate_runs_final_once_and_propagates_failure(self):
         self.verify("normal", 0, ["quick", "final"])
