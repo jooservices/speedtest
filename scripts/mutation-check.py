@@ -2,10 +2,27 @@
 """Five deliberate breakages the test suite must catch. Each is applied, the named
 package tests run (integration tag, serial), the result is reported, and the file is
 restored with git. Needs a configured worktree .env. Usage: scripts/mutation-check.py"""
-import subprocess, sys, pathlib
+import re, subprocess, sys, pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+
+def perf_test() -> str:
+    """The name of the statistics latency measurement, read from the one place that declares it.
+
+    JOOST-176 moved that measurement into a serial stage of its own because its budget is a 300 ms median
+    and a stage that shares the machine measures the machine rather than the query. This script runs the
+    stats package twice more - once for the baseline and once per mutant - so without this skip the
+    measurement runs under exactly the load the split was meant to spare it: on JOOST-192 it reported a
+    median of 306.14 ms with all five samples between 303 and 308 ms and cost the whole final. The name
+    lives in the Makefile, which `make test-integration` and `make test-perf-latency` both read, so it is
+    taken from there instead of being written a second time.
+    """
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    match = re.search(r"^PERF_TEST \?= (\S+)$", makefile, re.MULTILINE)
+    if not match:
+        raise SystemExit("the Makefile declares no PERF_TEST: the measurement cannot be skipped by name")
+    return match.group(1)
 
 def evidence_dir() -> pathlib.Path:
     """Where a failure's log must survive the stage that produced it.
@@ -40,8 +57,13 @@ def run_label() -> str:
     return ROOT.parent.name if ROOT.name == "checkout" else ROOT.name
 
 
+def command(pkg: str) -> list[str]:
+    """The test command for one package set, with the latency measurement skipped (see perf_test)."""
+    return ["go", "test", "-count=1", "-p", "1", "-tags", "integration", "-skip", perf_test(), *pkg.split()]
+
+
 def run(pkg, *, show_failure=False):
-    result = subprocess.run(["go", "test", "-count=1", "-p", "1", "-tags", "integration", *pkg.split()], cwd=ROOT, capture_output=True, text=True)
+    result = subprocess.run(command(pkg), cwd=ROOT, capture_output=True, text=True)
     if show_failure and result.returncode != 0:
         output = result.stdout + result.stderr
         # The git common directory is SHARED by every worktree, so the file carries the worktree's own
@@ -93,4 +115,7 @@ def main():
     print(f"{caught}/{len(MUTATIONS)} mutations caught")
     return 0 if caught == len(MUTATIONS) else 1
 
-sys.exit(main())
+# Guarded so the module can be imported and its parts tested without running a single Go test:
+# tests/lib/test_mutation_check.py does exactly that.
+if __name__ == "__main__":
+    sys.exit(main())
