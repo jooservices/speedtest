@@ -787,11 +787,13 @@ preserve the legacy capability record. Node views expose `engines` and
 `PUT /api/schedules/{node}` accepts `{ "engines": [ { "engine": "ookla",
 "interval": 60, "offset": 0, "enabled": true }, { "engine": "librespeed",
 "interval": 30, "offset": 5, "enabled": true } ] }` under the existing session,
-CSRF, origin and If-Match requirements. Keep the Ookla entry (it may be disabled)
-for rollout compatibility. Omitted intervals for new engine schedules default to 60 minutes. GET includes
+CSRF, origin and If-Match requirements. Supply one or two distinct installed engines.
+Submitting only LibreSpeed makes it primary. Submitting both keeps the current
+primary. A heartbeat cannot change the primary, schedule or server selection.
+The owner can restore an earlier engine without losing its pin or results. Omitted intervals for new engine schedules default to 60 minutes. GET includes
 an `engines` list of schedule views and the primary schedule compatibility fields.
 The collection contains one view per node/engine. The legacy single-schedule PUT
-continues to edit only Ookla. Agent config adds `schedules`; `schedule` and `engine`
+edits the current primary. Agent config adds `schedules`. The fields `schedule` and `engine`
 remain the primary schedule and identity for older agents.
 
 Results contain `engine`; old agents omitting it are recorded as Ookla. UUID

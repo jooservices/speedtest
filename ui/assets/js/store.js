@@ -144,13 +144,17 @@
 
   ST.selectedEngine = '';
   ST.engineQuery = function () { return ST.selectedEngine ? '&engine=' + encodeURIComponent(ST.selectedEngine) : ''; };
+  ST.fleetEngines = [{ value: 'ookla', label: 'Ookla' }, { value: 'librespeed', label: 'LibreSpeed' }];
+  ST.missingPrimary = function (node) {
+    return Array.isArray(node.engines) && node.engines.indexOf(node.primaryEngine || 'ookla') === -1;
+  };
   ST.engineSelector = function () {
-    return ST.ui.field(tr('Engine'), ST.ui.select([{ value: '', label: tr('Primary engine') }, { value: 'ookla', label: tr('Ookla') }, { value: 'librespeed', label: tr('LibreSpeed') }], ST.selectedEngine, function (value) {
+    return ST.ui.field(tr('Engine'), ST.ui.select([{ value: '', label: tr('Primary engine') }].concat(ST.fleetEngines), ST.selectedEngine, function (value) {
       ST.selectedEngine = value;
       if (ST.demo) ST.refresh(); else ST.load();
     }));
   };
-  ST.engineSchedules = function (node) { return node.engineSchedules || [{ engine: 'ookla', interval: node.interval, offset: node.offset || 0, enabled: node.enabled }]; };
+  ST.engineSchedules = function (node) { return node.engineSchedules || [{ engine: node.primaryEngine || 'ookla', interval: node.interval, offset: node.offset || 0, enabled: node.enabled }]; };
   ST.saveEngineSchedules = function (id, engines) { var n = ST.node(id); n.engineSchedules = engines; persist(); ST.emit('data'); return Promise.resolve(); };
 
   /* ---------- Queries ---------- */
@@ -633,7 +637,12 @@
     ST.engineSchedules = function (node) {
       return schedules.nodes.filter(function (x) { return x.nodeId === node.id; }).map(function (x) { return Object.assign({ engine: x.engine || 'ookla' }, x.config); });
     };
-    ST.saveEngineSchedules = function (id, engines) { return ST.saveSchedule(id, { engines: engines }); };
+    ST.saveEngineSchedules = function (id, engines) {
+      return ST.saveSchedule(id, { engines: engines }).then(function (saved) {
+        if (saved.engine !== ST.node(id).primaryEngine) return ST.load();
+        return saved;
+      });
+    };
     ST.serverCatalog = function (id, engine) {
       var path = '/api/nodes/' + encodeURIComponent(id) + '/servers?engine=' + encodeURIComponent(engine);
       return API.request(path).then(function (response) { return Object.assign({}, response.data, { etag: response.etag }); });

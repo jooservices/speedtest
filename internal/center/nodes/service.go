@@ -466,6 +466,7 @@ func (s *Service) RotateEnrollmentKey(ctx context.Context, principal, idempotenc
 }
 
 type nodeRecord struct {
+	Engine       string
 	ID           string
 	Name         string
 	Label        string
@@ -493,12 +494,12 @@ type nodeRecord struct {
 func lockNode(ctx context.Context, tx pgx.Tx, id string) (nodeRecord, error) {
 	var n nodeRecord
 	err := tx.QueryRow(ctx, `
-		SELECT n.id::text,n.name,n.label,n.provider,n.plan,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.color_slot,n.enabled,n.auto_update,n.binding_interface,n.binding_source_ip::text,n.note,n.config_revision,s.interval_minutes,s.offset_minutes,s.enabled,n.host,n.agent,n.created_at
+		SELECT n.id::text,n.name,n.label,n.provider,n.plan,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.color_slot,n.enabled,n.auto_update,n.binding_interface,n.binding_source_ip::text,n.note,n.config_revision,s.interval_minutes,s.offset_minutes,s.enabled,n.host,n.agent,n.created_at,n.primary_engine
 		FROM nodes n JOIN schedules s ON s.node_id=n.id WHERE n.id=$1 FOR UPDATE OF n`, id).Scan(
 		&n.ID, &n.Name, &n.Label, &n.Provider, &n.Plan, &n.ExpectedDown, &n.ExpectedUp,
 		&n.Threads, &n.ServerID, &n.ColorSlot, &n.Enabled, &n.AutoUpdate, &n.BindingIface,
 		&n.BindingIP, &n.Note, &n.Revision, &n.Interval, &n.Offset, &n.ScheduleOn,
-		&n.Host, &n.Agent, &n.CreatedAt)
+		&n.Host, &n.Agent, &n.CreatedAt, &n.Engine)
 	return n, err
 }
 
@@ -526,7 +527,7 @@ func (n nodeRecord) agentConfig() map[string]any {
 		"expectedDown": n.ExpectedDown, "expectedUp": n.ExpectedUp,
 		"schedule": map[string]any{"interval": n.Interval, "offset": n.Offset, "enabled": n.ScheduleOn},
 		"quiet":    map[string]any{"quietStart": "", "quietEnd": "", "timezone": "UTC"},
-		"engine":   "ookla", "threads": n.Threads, "server": serverValue(input.ServerID),
+		"engine":   n.Engine, "threads": n.Threads, "server": serverValue(input.ServerID),
 		"binding":    map[string]any{"iface": n.BindingIface, "sourceIp": input.Binding.SourceIP},
 		"autoUpdate": n.AutoUpdate, "release": nil,
 	}

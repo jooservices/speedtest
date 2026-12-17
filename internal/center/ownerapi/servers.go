@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/jooservices/speedtest/internal/center/agentapi"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 // ServerCatalog returns the latest list reported by one installed engine.
@@ -170,7 +172,7 @@ func (s *Store) QueueServerList(ctx context.Context, nodeID, engine string) (map
 	return command, nil
 }
 
-func validServerEngine(engine string) bool { return engine == "ookla" || engine == "librespeed" }
+func validServerEngine(engine string) bool { return enginecap.Fleet(engine) }
 
 func catalogHas(raw []byte, id int64) bool {
 	var servers []agentapi.ServerOption

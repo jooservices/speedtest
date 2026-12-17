@@ -4,6 +4,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"os/exec"
 	"time"
 )
 
@@ -101,4 +102,24 @@ func failed(r Result, class ErrorClass, cause error) (Result, error) {
 	err := &RunError{Class: class, cause: cause}
 	r.Error = err.Error()
 	return r, err
+}
+
+// Installed checks the configured adapter and executable without starting a
+// speed test or contacting a server. Only fleet adapters are advertised.
+func Installed(name string) bool {
+	runner, err := NewConfigured(name, 0)
+	if err != nil {
+		return false
+	}
+	var binary string
+	switch e := runner.(type) {
+	case *Ookla:
+		binary = e.config.Binary
+	case *LibreSpeed:
+		binary = e.config.Binary
+	default:
+		return false
+	}
+	_, err = exec.LookPath(binary)
+	return err == nil
 }

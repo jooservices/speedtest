@@ -31,7 +31,11 @@ cp "$rel/speedtest-agent-linux-amd64" "$rel/speedtest-agent-linux-arm64"
 printf '[Unit]\nDescription=fake\n' >"$rel/speedtest-agent.service"
 (cd "$rel" && sha256sum speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service >SHA256SUMS)
 
-printf '#!/bin/sh\nexit 0\n' >"$rel/librespeed-cli"
+cat >"$rel/librespeed-cli" <<'EOF'
+#!/bin/sh
+[ "$*" = "--version" ] || exit 2
+echo "librespeed-cli v${FAKE_LIBRE_VERSION:-1.0.14} (fixture)"
+EOF
 for libre_arch in amd64 arm64; do
  (cd "$rel" && tar -czf "librespeed-cli_1.0.14_linux_${libre_arch}.tar.gz" librespeed-cli)
 done
@@ -72,6 +76,32 @@ grep -q "^SPEEDTEST_AGENT_CENTER=" "$work/root/etc/speedtest-agent/.env" || fail
 grep -q "^name: " "$work/root/etc/speedtest-agent/config.yaml" || fail "node name not written"
 grep -q "Checksum verified" "$work/out1.log" || fail "no checksum confirmation printed"
 printf 'ok: install on amd64\n'
+
+grep -q '^engine: librespeed$' "$work/root/etc/speedtest-agent/config.yaml" || fail "wrong seed engine"
+grep -q '^SPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest$' "$work/root/etc/speedtest-agent/.env" || fail "ambiguous speedtest alias"
+grep -q 'enable LibreSpeed' "$work/out1.log" || fail "missing activation instructions"
+
+# A fresh install must not overwrite an existing installation.
+cfg="$work/root/etc/speedtest-agent"
+printf 'engine: ookla\ninterval: 15m\n' >"$cfg/config.yaml"
+printf 'SPEEDTEST_OOKLA_BINARY=/custom/ookla\nSPEEDTEST_LIBRESPEED_SERVER_JSON=http://127.0.0.1:9091/list\n' >>"$cfg/.env"
+printf 'existing-fixture' >"$cfg/credential"
+(cd "$cfg" && sha256sum .env config.yaml credential enroll-args >"$work/before")
+if run_install sh "$work/install.sh" --token replace --name other >"$work/reinstall.log" 2>&1; then
+ fail "installer accepted an existing enrollment"
+fi
+grep -q 'existing installation' "$work/reinstall.log" || fail "no reinstall remedy"
+(cd "$cfg" && sha256sum -c "$work/before" >/dev/null) || fail "reinstall damaged configuration"
+printf 'ok: existing enrollment and custom settings preserved\n'
+
+# AC4: a valid checksum with an incompatible executable must not consume the token.
+rm -rf "$work/root"
+if run_install FAKE_LIBRE_VERSION=1.0.140 sh "$work/install.sh" --token t --name n >"$work/version.log" 2>&1; then
+ fail "wrong LibreSpeed version accepted"
+fi
+grep -q "Expected librespeed-cli v1.0.14" "$work/version.log" || fail "no version remedy"
+[ ! -e "$work/root" ] || fail "partial installation after version mismatch"
+printf 'ok: incompatible version rejected before enrollment\n'
 
 # LibreSpeed integrity is checked before either binary is installed.
 rm -rf "$work/root"

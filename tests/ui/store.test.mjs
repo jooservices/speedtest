@@ -116,6 +116,7 @@ test('engine selector updates the selected engine and refreshes demo data', () =
   const field = ST.engineSelector();
   field.control.onChange('librespeed');
   assert.equal(field.label, 'Engine');
+  assert.equal(field.control.options.map(e => e.value + '/' + e.label).join(','), '/Primary engine,ookla/Ookla,librespeed/LibreSpeed');
   assert.equal(ST.selectedEngine, 'librespeed');
   assert.equal(ST.engineQuery(), '&engine=librespeed');
   assert.equal(refreshes, 1);
@@ -125,6 +126,19 @@ test('engine schedules use the primary engine for legacy nodes', () => {
   const [schedule] = ST.engineSchedules({ interval: 60, enabled: true });
   assert.equal(schedule.engine, 'ookla'); assert.equal(schedule.interval, 60);
   assert.equal(schedule.offset, 0); assert.equal(schedule.enabled, true);
+});
+test('AC1 switching to LibreSpeed refreshes the primary engine and only submits the selected row', async t => {
+  const { ST, data, control } = await setup(t);
+  data.node.primaryEngine = 'ookla';
+  await ST.load();
+  data.node.primaryEngine = 'librespeed';
+  data.schedules.nodes[0].engine = 'librespeed';
+  const row = { engine: 'librespeed', interval: 30, offset: 0, enabled: true };
+  await ST.saveEngineSchedules(data.node.id, [row]);
+  const request = control.requests.find(r => r.method === 'PUT');
+  assert.deepEqual(request.body, { engines: [row] });
+  assert.equal(ST.node(data.node.id).primaryEngine, 'librespeed');
+  assert.equal(ST.engineSchedules(data.node)[0].engine, 'librespeed');
 });
 test('remote engine schedules are filtered by node and include the default engine', async t => {
   const { ST, data } = await setup(t);
@@ -635,4 +649,16 @@ test('shared Telegram test polling preserves submitted and uncertain outcomes', 
   const waiting = await pending.ST.testNotification('telegram');
   assert.equal(waiting.status, 'pending', 'a recoverable delivery must not become a false failure');
   assert.match(waiting.error, /still pending/);
+});
+
+test('AC4 node details flag a missing primary only after explicit capabilities', () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const node = { primaryEngine: 'ookla' };
+  assert.equal(ST.missingPrimary(node), false);
+  node.engines = ['librespeed'];
+  assert.equal(ST.missingPrimary(node), true);
+  node.primaryEngine = 'librespeed';
+  assert.equal(ST.missingPrimary(node), false);
+  node.engines = [];
+  assert.equal(ST.missingPrimary(node), true);
 });

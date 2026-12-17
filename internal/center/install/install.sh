@@ -69,6 +69,14 @@ if [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
 	die "run as root, for example: curl -fsSL $CENTER_URL/install.sh | sudo sh -s -- --token ... --name ..."
 fi
 
+# Enrollment replaces credentials. Only a fresh installation may seed files.
+for file in credential config.yaml .env; do
+ path="$ROOT/etc/speedtest-agent/$file"
+ if [ -e "$path" ] || [ -L "$path" ]; then
+  die "existing installation detected. Use the agent update or repair procedure to preserve local settings and credentials."
+ fi
+done
+
 machine="${SPEEDTEST_INSTALL_UNAME_M:-$(uname -m)}"
 case "$machine" in
 x86_64 | amd64) arch="amd64" ;;
@@ -114,18 +122,39 @@ if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then die "checksum mismat
 tar -xOzf "$tmp/$libre_archive" librespeed-cli >"$tmp/librespeed-cli" || die "invalid LibreSpeed archive"
 [ -s "$tmp/librespeed-cli" ] || die "empty LibreSpeed executable"
 
+# Check the verified download before replacing files or consuming the token.
+# Never probe programs found on PATH, which may be unrelated wrappers.
+chmod 0755 "$tmp/librespeed-cli"
+if [ -z "$ROOT" ]; then
+	id speedtest-agent >/dev/null 2>&1 ||
+		useradd --system --home-dir /var/lib/speedtest-agent --create-home --shell /usr/sbin/nologin speedtest-agent
+	chmod 0711 "$tmp"
+	version="$(runuser -u speedtest-agent -- timeout 5 "$tmp/librespeed-cli" --version)" || die "LibreSpeed cannot run as speedtest-agent. Check architecture and executable permissions."
+else
+	version="$(timeout 5 "$tmp/librespeed-cli" --version)" || die "LibreSpeed cannot run. Check architecture and executable permissions."
+fi
+case "$version" in
+"librespeed-cli v$libre_version"|"librespeed-cli v$libre_version "*) ;;
+*) die "Expected librespeed-cli v$libre_version. Check the release archive." ;;
+esac
+
 install -d -m 0755 "$ROOT/usr/local/bin"
 install -m 0755 "$tmp/librespeed-cli" "$ROOT/usr/local/bin/librespeed-cli"
 install -m 0755 "$tmp/$binary" "$ROOT/usr/local/bin/speedtest-agent"
 
+seed_config() {
+	dir="$ROOT/etc/speedtest-agent"
+	printf 'SPEEDTEST_AGENT_CENTER=%s\n' "$CENTER_URL" >"$dir/.env"
+	# Use unambiguous paths. The generic speedtest alias may be Python's local CLI.
+	printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\nSPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest\n' >>"$dir/.env"
+	printf 'name: %s\nengine: librespeed\n' "$name" >"$dir/config.yaml"
+	printf 'After the first heartbeat, enable LibreSpeed under Node settings and save engine schedules. Configure any private server list before enabling.\n'
+}
+
 if [ -z "$ROOT" ]; then
-	id speedtest-agent >/dev/null 2>&1 ||
-		useradd --system --home-dir /var/lib/speedtest-agent --create-home --shell /usr/sbin/nologin speedtest-agent
 	install -d -m 0750 -o speedtest-agent -g speedtest-agent /etc/speedtest-agent
 	runuser -u speedtest-agent -- /usr/local/bin/speedtest-agent enroll --center "$CENTER_URL" --token "$token" --name "$name"
-	# The service refuses to start without the center address; it reads it (and the local seed config) from here.
-	printf 'SPEEDTEST_AGENT_CENTER=%s\n' "$CENTER_URL" >/etc/speedtest-agent/.env
-	printf 'name: %s\n' "$name" >/etc/speedtest-agent/config.yaml
+	seed_config
 	chown speedtest-agent:speedtest-agent /etc/speedtest-agent/.env /etc/speedtest-agent/config.yaml
 	chmod 0640 /etc/speedtest-agent/.env /etc/speedtest-agent/config.yaml
 	install -m 0644 "$tmp/speedtest-agent.service" /etc/systemd/system/speedtest-agent.service
@@ -137,8 +166,7 @@ else
 	SPEEDTEST_AGENT_CREDENTIAL="$ROOT/etc/speedtest-agent/credential" \
 		SPEEDTEST_AGENT_CONFIG="$ROOT/etc/speedtest-agent/config.yaml" \
 		"$ROOT/usr/local/bin/speedtest-agent" enroll --center "$CENTER_URL" --token "$token" --name "$name"
-	printf 'SPEEDTEST_AGENT_CENTER=%s\n' "$CENTER_URL" >"$ROOT/etc/speedtest-agent/.env"
-	printf 'name: %s\n' "$name" >"$ROOT/etc/speedtest-agent/config.yaml"
+	seed_config
 	install -d -m 0755 "$ROOT/etc/systemd/system"
 	install -m 0644 "$tmp/speedtest-agent.service" "$ROOT/etc/systemd/system/speedtest-agent.service"
 	printf 'Installed under %s (test mode: no user, no systemd).\n' "$ROOT"

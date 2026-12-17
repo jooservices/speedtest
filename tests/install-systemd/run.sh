@@ -55,7 +55,8 @@ cp "$repo/deploy/speedtest-agent.service" "$download/speedtest-agent.service"
 
 cat >"$work/libre/librespeed-cli" <<'EOF'
 #!/bin/sh
-exit 0
+[ "$*" = "--version" ] || exit 2
+echo "librespeed-cli v1.0.14 (fixture)"
 EOF
 chmod 0755 "$work/libre/librespeed-cli"
 tar -czf "$download/librespeed-cli_1.0.14_linux_amd64.tar.gz" -C "$work/libre" librespeed-cli

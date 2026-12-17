@@ -1,10 +1,10 @@
 # Speedtest staging image: the complete product (command center + agents) on Ubuntu.
-# Binaries come from `make release` (dist/); the engine is the Ubuntu speedtest-cli package, and the
+# Binaries come from `make release` (dist/); the fleet engine is the pinned Ookla CLI, and the
 # entrypoint migrates, bootstraps and supervises everything.
 FROM ubuntu:24.04
 
 # Ookla's official CLI (pinned, checksum verified) is the staging engine. Ubuntu's Python speedtest-cli stays
-# installed as a fallback (engine: speedtestcli) but picks distant servers from this network and fails.
+# available for standalone use only. It cannot substitute for Ookla on a fleet agent.
 ARG OOKLA_VERSION="1.2.0"
 ARG OOKLA_SHA256="5690596c54ff9bed63fa3732f818a05dbc2db19ad36ed68f21ca5f64d5cfeeb7"
 
@@ -13,10 +13,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && speedtest-cli --version | head -1
 
+ENV SPEEDTEST_OOKLA_BINARY=/usr/local/bin/speedtest
 RUN if [ -n "$OOKLA_VERSION" ]; then \
       curl -fsSL -o /tmp/ookla.tgz "https://install.speedtest.net/app/cli/ookla-speedtest-${OOKLA_VERSION}-linux-x86_64.tgz" \
       && echo "${OOKLA_SHA256}  /tmp/ookla.tgz" | sha256sum -c - \
-      && tar -xzf /tmp/ookla.tgz -C /usr/local/bin speedtest && rm -f /tmp/ookla.tgz && speedtest --version; \
+      && tar -xzf /tmp/ookla.tgz -C /usr/local/bin speedtest && rm -f /tmp/ookla.tgz \
+      && version="$(/usr/local/bin/speedtest --version)" \
+      && echo "$version" | grep -F "Speedtest by Ookla ${OOKLA_VERSION}."; \
     fi
 
 RUN useradd --system --create-home --home-dir /var/lib/speedtest --shell /usr/sbin/nologin speedtest

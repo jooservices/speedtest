@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	agentconfig "github.com/jooservices/speedtest/internal/agent/config"
 	"github.com/jooservices/speedtest/internal/agent/control"
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/netpath"
@@ -346,8 +349,8 @@ func TestConfiguredEnginesKeepIndependentSchedules(t *testing.T) {
 	}
 }
 
-func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
-	cfg := bootstrap(t)
+func freshLibreReport(t *testing.T) string {
+	t.Helper()
 	data, err := os.ReadFile("../engine/testdata/librespeed.json")
 	if err != nil {
 		t.Fatal(err)
@@ -358,8 +361,14 @@ func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
 	}
 	fixture["timestamp"] = time.Now().UTC().Format(time.RFC3339)
 	data, _ = json.Marshal(fixture)
+	return string(data)
+}
+
+func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
+	cfg := bootstrap(t)
+	data := freshLibreReport(t)
 	path := filepath.Join(t.TempDir(), "libre")
-	if err = os.WriteFile(path, []byte("#!/bin/sh\ncat <<'RESULT'\n"+string(data)+"\nRESULT\n"), 0700); err != nil {
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ncat <<'RESULT'\n"+data+"\nRESULT\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", path)
@@ -379,6 +388,14 @@ func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
 			t.Fatal(name, err)
 		}
 	}
+	verifyScheduledResults(t, loop)
+	if err = loop.RunEngine(t.Context(), "removed"); err == nil {
+		t.Fatal("removed schedule executed")
+	}
+}
+
+func verifyScheduledResults(t *testing.T, loop *Loop) {
+	t.Helper()
 	rows, err := loop.spool.Peek(10)
 	if err != nil || len(rows) != 2 {
 		t.Fatal(rows, err)
@@ -395,10 +412,262 @@ func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
 			t.Fatal(parsed, err)
 		}
 	}
-	if !engines["ookla"] || !engines["librespeed"] {
+	if !reflect.DeepEqual(engines, map[string]bool{"ookla": true, "librespeed": true}) {
 		t.Fatal(engines)
 	}
-	if err = loop.RunEngine(t.Context(), "removed"); err == nil {
-		t.Fatal("removed schedule executed")
+}
+
+// TestAC4LibreSpeedOnlyRestart exercises the controller and actual CLI invocation
+// with no other executable on PATH and a loopback-only server list.
+func TestAC4LibreSpeedOnlyRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("name: node\nengine: librespeed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := agentconfig.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := freshLibreReport(t)
+	bin := filepath.Join(dir, "librespeed-cli")
+	script := `#!/bin/sh
+echo "$*" >> "$INVOCATIONS"
+[ "$*" = "--json --concurrent 4 --server-json http://127.0.0.1:9091/fixture" ] || exit 1
+/bin/cat <<'REPORT'
+[` + fixture + `]
+REPORT
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INVOCATIONS", filepath.Join(dir, "calls"))
+	t.Setenv("SPEEDTEST_SPOOL_DIR", filepath.Join(dir, "spool"))
+	t.Setenv("SPEEDTEST_LIBRESPEED_SERVER_JSON", "http://127.0.0.1:9091/fixture")
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", "")
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", "")
+	t.Setenv("PATH", dir)
+	center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "early", Type: "run_now"}, testutil.Command{ID: "early-resume", Type: "resume"}))
+	defer center.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/agent/config" {
+			_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"engine":"ookla","schedule":{"interval":60,"enabled":true}}}`))
+			return
+		}
+		center.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	for i := 0; i < 2; i++ {
+		verifyLibreBoot(t, cfg, proxy.URL, i)
+	}
+}
+
+func verifyLibreBoot(t *testing.T, cfg agentconfig.Config, url string, attempt int) {
+	t.Helper()
+	var logs strings.Builder
+	loop, err := New(cfg, parseURL(t, url), "test-node-credential", "test", slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	if got := installedEngines(); !reflect.DeepEqual(got, []string{"librespeed"}) {
+		t.Fatal(got)
+	}
+	loop.Controller.Once(t.Context())
+	loop.Controller.Once(t.Context())
+	if loop.Scheduler.Schedule().Enabled || len(loop.commands) > 0 || strings.Count(logs.String(), "enable an installed engine") != 1 {
+		t.Fatalf("unsafe startup %s", logs.String())
+	}
+	if _, err := os.Stat(os.Getenv("INVOCATIONS")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unexpected CLI invocation")
+	}
+	if attempt == 0 {
+		return
+	}
+	schedule := control.ScheduleInput{Engine: "librespeed", Interval: 60, Enabled: true}
+	if err := loop.applyConfig(control.AgentConfig{Engine: "librespeed", Schedules: []control.ScheduleInput{schedule}}, sched.Schedule{Interval: time.Hour, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.RunEngine(t.Context(), "librespeed"); err != nil {
+		t.Fatal(err)
+	}
+	verifyLibreResult(t, loop)
+}
+
+func verifyLibreResult(t *testing.T, loop *Loop) {
+	t.Helper()
+	rows, err := loop.spool.Peek(2)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected 1 stored result, got %d (%v)", len(rows), err)
+	}
+	if rows[0].Engine != "librespeed" || rows[0].Loss != nil || rows[0].Status != "ok" {
+		t.Fatal("wrong engine, loss or status")
+	}
+}
+
+func TestAC3LegacyLocalOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.yaml")
+	if err := os.WriteFile(path, []byte("name: legacy\nengine: speedtestcli\ninterval: 45m\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := agentconfig.Load(path)
+	if err != nil || cfg.Interval != 45*time.Minute {
+		t.Fatal("could not load legacy config", err)
+	}
+	if _, err = cfg.NewEngine(); err != nil {
+		t.Fatal(err)
+	}
+	if engine.Installed("speedtestcli") {
+		t.Fatal("local adapter advertised as fleet")
+	}
+	if _, err = New(cfg, parseURL(t, "http://127.0.0.1:1"), "credential", "test", quietLogger()); err == nil || !strings.Contains(err.Error(), "local only") {
+		t.Fatal(err)
+	}
+}
+
+func TestAC4MissingSecondaryKeepsPrimary(t *testing.T) {
+	cfg := bootstrap(t)
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", filepath.Join(t.TempDir(), "missing"))
+	loop, err := New(cfg, parseURL(t, "http://127.0.0.1:1"), "credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	remote := control.AgentConfig{Engine: "ookla", Schedules: []control.ScheduleInput{{Engine: "ookla", Interval: 30, Enabled: true}, {Engine: "librespeed", Interval: 60, Enabled: true}}}
+	sch := sched.Schedule{Interval: 30 * time.Minute, Enabled: true}
+	if err := loop.applyConfig(remote, sch); err != nil {
+		t.Fatal(err)
+	}
+	if !loop.Scheduler.Schedule().Enabled || len(loop.engineConfigs) != 1 || loop.engineConfigs["ookla"].name != "ookla" {
+		t.Fatal("missing secondary held the primary")
+	}
+	remote.Schedules[0].Enabled = false
+	sch.Enabled = false
+	if err := loop.applyConfig(remote, sch); err != nil || loop.Scheduler.Schedule().Enabled {
+		t.Fatal("disabled primary reactivated", err)
+	}
+}
+
+func TestAC4UnavailableCommandsAreTerminal(t *testing.T) {
+	cfg := bootstrap(t)
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", filepath.Join(t.TempDir(), "missing"))
+	center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "manual", Type: "run_now"}, testutil.Command{ID: "resume", Type: "resume"}))
+	defer center.Close()
+	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	loop.Controller.Once(t.Context())
+	loop.Controller.Once(t.Context())
+	acks := center.Acks()
+	if len(acks) != 2 {
+		t.Fatalf("expected 2 terminal acks, got %d", len(acks))
+	}
+	for _, entry := range acks {
+		if entry.Ack.Status != "failed" || entry.Ack.Error == nil || !strings.Contains(*entry.Ack.Error, "engine") {
+			t.Fatal("missing engine remedy", entry.Ack.Status)
+		}
+	}
+	if len(loop.commands) != 0 || loop.Scheduler.Schedule().Enabled {
+		t.Fatal("unavailable test started")
+	}
+}
+
+func TestAC4ColdRestartRequiresTrustedSchedule(t *testing.T) {
+	cfg := bootstrap(t)
+	cfg.Interval = 15 * time.Minute
+	center := testutil.NewCenter()
+	defer center.Close()
+	var offline atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		center.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	var logs strings.Builder
+	open := func() *Loop {
+		l, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", slog.New(slog.NewTextHandler(&logs, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	loop := open()
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	offline.Store(true)
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if err := loop.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	loop = open()
+	defer func() { _ = loop.Close() }()
+	loop.Controller.Once(t.Context())
+	if loop.Scheduler.Schedule().Enabled || len(center.Results()) > 0 {
+		t.Fatal("untrusted bootstrap schedule ran")
+	}
+	t.Log("Warm outage retained 30m center schedule. Cold restart held 15m local bootstrap.")
+	if !strings.Contains(logs.String(), "waiting for the first valid center schedule") {
+		t.Errorf("missing cold-start diagnosis %s", logs.String())
+	}
+	offline.Store(false)
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+}
+
+func verifyCenterTimer(t *testing.T, loop *Loop) {
+	t.Helper()
+	sch := loop.Scheduler.Schedule()
+	if !sch.Enabled || sch.Interval != 30*time.Minute {
+		t.Fatalf("expected active 30m center schedule, got %+v", sch)
+	}
+}
+
+func TestAC4ConditionalConfigRechecksInstalledEngines(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", binary)
+	center := testutil.NewCenter()
+	defer center.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agent/config" {
+			center.Server.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("ETag", `"fixed"`)
+		if r.Header.Get("If-None-Match") == `"fixed"` {
+			w.WriteHeader(304)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"engine":"ookla","schedule":{"interval":30,"enabled":true},"schedules":[{"engine":"ookla","interval":30,"enabled":true},{"engine":"librespeed","interval":60,"enabled":true}]}}`))
+	}))
+	defer proxy.Close()
+	loop, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	for _, step := range []struct {
+		path  string
+		count int
+	}{{binary, 2}, {missing, 1}, {binary, 2}} {
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", step.path)
+		loop.Controller.Once(t.Context())
+		verifyCenterTimer(t, loop)
+		if got := len(loop.engineConfigs); got != step.count {
+			t.Fatalf("got %d runnable engines, expected %d", got, step.count)
+		}
+	}
+	loop.Scheduler.Pause()
+	loop.Controller.Once(t.Context())
+	if loop.Scheduler.Schedule().Enabled {
+		t.Fatal("unchanged center schedule resumed paused node")
 	}
 }

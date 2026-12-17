@@ -2,13 +2,13 @@ package ownerapi
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/jooservices/speedtest/internal/center/schedules"
-	"github.com/jooservices/speedtest/internal/center/usage"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 // EngineSchedule is the independently configurable schedule of one installed engine.
@@ -19,73 +19,79 @@ type EngineSchedule struct {
 	Enabled  bool   `json:"enabled"`
 }
 
-func (s *Store) replaceEngines(ctx context.Context, id string, engines []EngineSchedule, tag string) (map[string]any, string, error) {
-	if err := validateEngines(engines); err != nil {
-		return nil, "", err
+// ErrEngineUnavailable includes unsupported names and capabilities absent from the last heartbeat.
+var ErrEngineUnavailable = fmt.Errorf("%w: select an installed fleet engine", ErrInvalid)
+
+// Only an explicit replacement omitting the primary can change it. Preserve
+// per-engine pins, including older primary pins held only in nodes.server_id.
+func switchPrimary(ctx context.Context, tx pgx.Tx, id, primary string) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO node_engine_servers(node_id,engine,pinned_server_id)
+ SELECT id,primary_engine,server_id FROM nodes WHERE id=$1 AND server_id IS NOT NULL
+ ON CONFLICT(node_id,engine) DO NOTHING`, id); err != nil {
+		return err
 	}
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if err := usage.LockBudgetEvaluation(ctx, tx); err != nil {
-		return nil, "", err
-	}
-	var installed []string
-	if err := tx.QueryRow(ctx, `SELECT installed_engines FROM nodes WHERE id=$1 FOR UPDATE`, id).Scan(&installed); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, "", ErrNotFound
-		}
-		return nil, "", err
-	}
-	rows, err := s.scheduleRows(ctx, tx, true, id)
-	if err != nil {
-		return nil, "", err
-	}
-	if nodeScheduleETag(rows) != tag {
-		return nil, "", ErrStale
-	}
-	if err := s.publishWidenedSchedules(ctx, tx, id, rows, engines); err != nil {
-		return nil, "", err
-	}
-	for _, e := range engines {
-		if !slices.Contains(installed, e.Engine) {
-			return nil, "", ErrInvalid
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled)
-   VALUES($1,$2,$3,$4,$5) ON CONFLICT(node_id,engine) DO UPDATE SET interval_minutes=$3,offset_minutes=$4,enabled=$5,revision=engine_schedules.revision+1`, id, e.Engine, e.Interval, e.Offset, e.Enabled); err != nil {
-			return nil, "", err
-		}
-		if e.Engine == "ookla" {
-			if _, err := tx.Exec(ctx, `UPDATE schedules SET interval_minutes=$2,offset_minutes=$3,enabled=$4,revision=revision+1,updated_at=now() WHERE node_id=$1`, id, e.Interval, e.Offset, e.Enabled); err != nil {
-				return nil, "", err
-			}
-		}
-	}
+	_, err := tx.Exec(ctx, `UPDATE nodes SET primary_engine=$2,
+ server_id=(SELECT pinned_server_id FROM node_engine_servers WHERE node_id=$1 AND engine=$2),
+ config_revision=config_revision+1,updated_at=now() WHERE id=$1`, id, primary)
+	return err
+}
+
+func writeEngineSchedules(ctx context.Context, tx pgx.Tx, id, primary string, engines []EngineSchedule, replace bool) error {
 	names := make([]string, 0, len(engines))
 	for _, e := range engines {
 		names = append(names, e.Engine)
+		// An independent engine write can put its revision ahead of the
+		// legacy mirror. Advance past both when re-adding a removed engine.
+		if _, err := tx.Exec(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
+ SELECT node_id,$2,$3,$4,$5,GREATEST(revision,
+ (SELECT max(revision) FROM engine_schedules WHERE node_id=$1))+1 FROM schedules WHERE node_id=$1
+ ON CONFLICT(node_id,engine) DO UPDATE SET interval_minutes=$3,offset_minutes=$4,enabled=$5,revision=engine_schedules.revision+1`, id, e.Engine, e.Interval, e.Offset, e.Enabled); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM engine_schedules WHERE node_id=$1 AND NOT(engine=ANY($2::text[]))`, id, names); err != nil {
-		return nil, "", err
+	if replace {
+		if _, err := tx.Exec(ctx, `DELETE FROM engine_schedules WHERE node_id=$1 AND NOT(engine=ANY($2::text[]))`, id, names); err != nil {
+			return err
+		}
+		if !slices.Contains(names, primary) {
+			primary = names[0]
+			if err := switchPrimary(ctx, tx, id, primary); err != nil {
+				return err
+			}
+		}
 	}
-	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
-		return nil, "", err
+	_, err := tx.Exec(ctx, `UPDATE schedules s SET interval_minutes=e.interval_minutes,offset_minutes=e.offset_minutes,
+ enabled=e.enabled,revision=s.revision+1,updated_at=now() FROM engine_schedules e
+ WHERE e.node_id=s.node_id AND s.node_id=$1 AND e.engine=$2`, id, primary)
+	return err
+}
+
+func scheduleInput(in ScheduleInput, primary string, installed []string) ([]EngineSchedule, error) {
+	if in.Engines != nil {
+		for _, e := range in.Engines {
+			if !slices.Contains(installed, e.Engine) {
+				return nil, ErrEngineUnavailable
+			}
+		}
+		return in.Engines, nil
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, "", err
+	if in.Enabled && !slices.Contains(installed, primary) {
+		return nil, ErrEngineUnavailable
 	}
-	return s.Schedule(ctx, id)
+	return []EngineSchedule{{Engine: primary, Interval: in.Interval, Offset: schedules.Clamp(in.Interval, in.Offset).Offset, Enabled: in.Enabled}}, nil
 }
 
 func validateEngines(engines []EngineSchedule) error {
-	if len(engines) < 1 || len(engines) > 2 {
+	if len(engines) < 1 || len(engines) > len(enginecap.FleetNames()) {
 		return ErrInvalid
 	}
 	seen := map[string]bool{}
 	for i := range engines {
 		e := &engines[i]
-		if seen[e.Engine] || (e.Engine != "ookla" && e.Engine != "librespeed") {
+		if !enginecap.Fleet(e.Engine) {
+			return ErrEngineUnavailable
+		}
+		if seen[e.Engine] {
 			return ErrInvalid
 		}
 		seen[e.Engine] = true
@@ -96,10 +102,6 @@ func validateEngines(engines []EngineSchedule) error {
 			return ErrInvalid
 		}
 		e.Offset = schedules.Clamp(e.Interval, e.Offset).Offset
-	}
-	// The rollout compatibility row remains Ookla, even when it is disabled.
-	if !seen["ookla"] {
-		return ErrInvalid
 	}
 	return nil
 }

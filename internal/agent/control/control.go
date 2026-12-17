@@ -6,14 +6,21 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/sched"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
+
+// ErrEngineUnavailable holds measurements until the requested CLI is installed
+// or the owner explicitly selects an installed engine.
+var ErrEngineUnavailable = errors.New("engine unavailable")
 
 // HeartbeatInterval is how often the agent heartbeats, syncs its configuration
 // and polls commands.
@@ -60,10 +67,12 @@ type Controller struct {
 	now         func() time.Time
 	startedAt   time.Time
 
-	etag       string
-	lastConfig AgentConfig
-	haveConfig bool
-	commands   *commandStore
+	etag          string
+	lastConfig    AgentConfig
+	haveConfig    bool
+	engineBlocked bool
+	installed     []string
+	commands      *commandStore
 }
 
 // Option customizes a Controller created by New.
@@ -187,8 +196,17 @@ func (c *Controller) syncConfig(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		c.Logger.Warn("config sync failed; keeping last known schedule", "error", err.Error())
+		message := "config sync failed; keeping last known schedule"
+		if !c.haveConfig {
+			message = "config sync failed; waiting for the first valid center schedule. Check center connectivity and agent enrollment."
+		}
+		c.Logger.Warn(message, "error", err.Error())
 		return
+	}
+	// A repaired or removed CLI can change local availability while the
+	// center schedule and its ETag stay identical.
+	if notModified && c.haveConfig && c.Engines != nil && !slices.Equal(c.installed, c.Engines()) {
+		cfg, etag, notModified = c.lastConfig, c.etag, false
 	}
 	if notModified {
 		if c.OfferUpdate != nil && c.haveConfig {
@@ -201,16 +219,12 @@ func (c *Controller) syncConfig(ctx context.Context) {
 		c.Logger.Error("invalid schedule from center; keeping last known schedule", "error", err.Error())
 		return
 	}
-	if c.ApplyConfig != nil {
-		if err := c.ApplyConfig(cfg, sch); err != nil {
+	if err := c.acceptConfig(cfg, sch, etag); err != nil {
+		if !errors.Is(err, ErrEngineUnavailable) {
 			c.Logger.Error("invalid effective configuration; retaining previous configuration")
-			return
 		}
-	} else {
-		c.Scheduler.SetSchedule(sch)
+		return
 	}
-	c.etag = etag
-	c.lastConfig, c.haveConfig = cfg, true
 	if c.OfferUpdate != nil {
 		c.OfferUpdate(cfg)
 	}
@@ -234,13 +248,6 @@ func (c *Controller) pollCommands(ctx context.Context) {
 // Redelivered commands whose id is already known are not re-executed, only
 // re-acknowledged.
 func (c *Controller) handleCommand(ctx context.Context, cmd Command) {
-	if cmd.Type == "run_now" && c.RunCommand != nil {
-		ack := c.RunCommand(ctx, cmd)
-		if err := c.Client.Ack(ctx, cmd.ID, ack); err != nil {
-			c.Logger.Warn("command ack failed", "id", cmd.ID)
-		}
-		return
-	}
 	if rec, ok := c.commands.get(cmd.ID); ok {
 		if rec.acked {
 			return
@@ -253,6 +260,13 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) {
 		return
 	}
 
+	if cmd.Type == "run_now" && c.RunCommand != nil && c.canMeasure() {
+		ack := c.RunCommand(ctx, cmd)
+		if err := c.Client.Ack(ctx, cmd.ID, ack); err != nil {
+			c.Logger.Warn("command ack failed", "id", cmd.ID)
+		}
+		return
+	}
 	if !c.commands.makeRoom() {
 		c.Logger.Warn("command history full of unacknowledged commands; deferring command", "id", cmd.ID)
 		return
@@ -267,8 +281,13 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) {
 	c.commands.markAcked(cmd.ID)
 }
 
+func (c *Controller) canMeasure() bool { return c.ApplyConfig == nil || c.haveConfig }
+
 // execute applies a command and returns its terminal acknowledgement.
 func (c *Controller) execute(ctx context.Context, cmd Command) CommandAck {
+	if !c.canMeasure() && (cmd.Type == "run_now" || cmd.Type == "resume") {
+		return CommandAck{Status: "failed", Error: strPtr("No valid engine schedule. Check the installed CLI and save the node schedule.")}
+	}
 	switch cmd.Type {
 	case "run_now":
 		c.Scheduler.RunNow()
@@ -298,7 +317,7 @@ func (c *Controller) execute(ctx context.Context, cmd Command) CommandAck {
 }
 
 func (c *Controller) listServers(ctx context.Context, name string) CommandAck {
-	if (name != "ookla" && name != "librespeed") || c.ListServers == nil {
+	if !enginecap.Fleet(name) || c.ListServers == nil {
 		return CommandAck{Status: "failed", Error: strPtr("server discovery is unavailable for this engine")}
 	}
 	servers, err := c.ListServers(ctx, name)
@@ -318,15 +337,31 @@ func (c *Controller) updateConfig(ctx context.Context) CommandAck {
 	if err != nil {
 		return CommandAck{Status: "failed", Error: strPtr(err.Error())}
 	}
+	if err := c.acceptConfig(cfg, sch, etag); err != nil {
+		return CommandAck{Status: "failed", Error: strPtr("invalid effective configuration")}
+	}
+	return CommandAck{Status: "succeeded", Phase: "done", Pct: 100}
+}
+
+func (c *Controller) acceptConfig(cfg AgentConfig, sch sched.Schedule, etag string) error {
 	if c.ApplyConfig != nil {
 		if err := c.ApplyConfig(cfg, sch); err != nil {
-			return CommandAck{Status: "failed", Error: strPtr("invalid effective configuration")}
+			if errors.Is(err, ErrEngineUnavailable) {
+				if !c.engineBlocked {
+					c.Logger.Error("Engine unavailable. Install its CLI or enable an installed engine under Node settings and save engine schedules.")
+				}
+				c.engineBlocked, c.haveConfig, c.etag = true, false, ""
+			}
+			return err
 		}
 	} else {
 		c.Scheduler.SetSchedule(sch)
 	}
-	c.etag = etag
-	return CommandAck{Status: "succeeded", Phase: "done", Pct: 100}
+	if c.Engines != nil {
+		c.installed = c.Engines()
+	}
+	c.lastConfig, c.haveConfig, c.etag, c.engineBlocked = cfg, true, etag, false
+	return nil
 }
 
 // schedule converts the center configuration into the local schedule, honoring

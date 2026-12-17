@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +21,7 @@ import (
 	"github.com/jooservices/speedtest/internal/agent/sched"
 	"github.com/jooservices/speedtest/internal/agent/update"
 	"github.com/jooservices/speedtest/internal/shared/agentid"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
@@ -71,6 +72,11 @@ func New(cfg agentconfig.Config, center *url.URL, credential, version string, lo
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if !enginecap.Fleet(cfg.Engine) {
+		err := errors.New("managed agents require ookla or librespeed; speedtestcli is local only")
+		logger.Error(err.Error())
+		return nil, err
+	}
 	runner, err := cfg.NewEngine()
 	if err != nil {
 		return nil, err
@@ -105,7 +111,9 @@ func New(cfg agentconfig.Config, center *url.URL, credential, version string, lo
 	}
 	l.reporter = report.NewReporter(spool, &report.Client{BaseURL: center, Credential: credential}, report.WithLogger(logger), report.WithDeliveryObserver(l.delivered))
 	l.Scheduler = sched.New(l, logger, schedulerOptions...)
-	l.Scheduler.SetSchedule(sched.Schedule{Interval: cfg.Interval, Enabled: true})
+	// Bootstrap values are not authority to run a provider. Wait for a
+	// validated center schedule, including after a restart.
+	l.Scheduler.SetSchedule(sched.Schedule{Interval: cfg.Interval})
 	l.Controller = control.New(control.Client{BaseURL: center, Credential: credential, Agent: agentid.Current(version)}, l.Scheduler, control.WithLogger(logger))
 	l.Controller.Engines = installedEngines
 	l.Controller.ApplyConfig = l.applyConfig
@@ -200,7 +208,7 @@ func (l *Loop) updateAgent(cmd control.Command, cfg control.AgentConfig) control
 }
 
 func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOption, error) {
-	if name != "ookla" && name != "librespeed" {
+	if !enginecap.Fleet(name) {
 		return nil, errors.New("unsupported engine")
 	}
 	l.mu.Lock()
@@ -584,12 +592,16 @@ func (l *Loop) applyConfig(remote control.AgentConfig, schedule sched.Schedule) 
 	if _, err := netpath.Resolve(cfg.binding); err != nil {
 		return fmt.Errorf("invalid binding: %w", err)
 	}
+	inputs, err := l.runnableSchedules(cfg.name, remote.Schedules)
+	if err != nil {
+		return err
+	}
 	runner, err := engine.NewConfigured(cfg.name, cfg.threads)
 	if err != nil {
 		return err
 	}
 	cfg.engine = runner
-	configs, engineSchedules, err := configuredEngines(remote.Schedules, cfg, schedule)
+	configs, engineSchedules, err := configuredEngines(inputs, cfg, schedule)
 	if err != nil {
 		return err
 	}
@@ -621,25 +633,39 @@ func (l *Loop) restoreCommands() error {
 
 func installedEngines() []string {
 	names := []string{}
-	ookla, err := engine.ConfigFromEnv()
-	if ookla.Binary == "" {
-		ookla.Binary = "speedtest"
-	}
-	if err == nil {
-		if _, err := exec.LookPath(ookla.Binary); err == nil {
-			names = append(names, "ookla")
-		}
-	}
-	libre, err := engine.LibreSpeedConfigFromEnv()
-	if libre.Binary == "" {
-		libre.Binary = "librespeed-cli"
-	}
-	if err == nil {
-		if _, err := exec.LookPath(libre.Binary); err == nil {
-			names = append(names, "librespeed")
+	for _, name := range enginecap.FleetNames() {
+		if engine.Installed(name) {
+			names = append(names, name)
 		}
 	}
 	return names
+}
+
+// The primary also handles manual tests, even when its timer is disabled.
+func (l *Loop) runnableSchedules(primary string, inputs []control.ScheduleInput) ([]control.ScheduleInput, error) {
+	if !enginecap.Fleet(primary) {
+		return nil, errors.New("unsupported fleet engine")
+	}
+	installed := installedEngines()
+	if !slices.Contains(installed, primary) {
+		// Never substitute the previous provider for a missing primary.
+		l.engineConfigs = nil
+		l.Scheduler.SetSchedule(sched.Schedule{})
+		l.Scheduler.SetEngines(nil)
+		return nil, control.ErrEngineUnavailable
+	}
+	available := make([]control.ScheduleInput, 0, len(inputs))
+	for _, input := range inputs {
+		if !enginecap.Fleet(input.Engine) {
+			return nil, errors.New("invalid engine schedule")
+		}
+		if slices.Contains(installed, input.Engine) {
+			available = append(available, input)
+		} else if input.Enabled {
+			l.logger.Warn("Secondary engine unavailable. Repair its CLI to resume this schedule.", "engine", input.Engine)
+		}
+	}
+	return available, nil
 }
 
 func configuredEngines(inputs []control.ScheduleInput, cfg measurementConfig, schedule sched.Schedule) (map[string]measurementConfig, []sched.Schedule, error) {
@@ -647,7 +673,7 @@ func configuredEngines(inputs []control.ScheduleInput, cfg measurementConfig, sc
 	var engineSchedules []sched.Schedule
 	seen := map[string]bool{}
 	for _, input := range inputs {
-		if seen[input.Engine] || (input.Engine != "ookla" && input.Engine != "librespeed") {
+		if seen[input.Engine] || !enginecap.Fleet(input.Engine) {
 			return nil, nil, errors.New("invalid engine schedule")
 		}
 		seen[input.Engine] = true

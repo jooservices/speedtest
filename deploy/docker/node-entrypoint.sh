@@ -7,6 +7,12 @@ STATE="${STAGING_STATE_DIR:-/var/lib/speedtest}"
 export SPEEDTEST_AGENT_CONFIG="$STATE/config.yaml" SPEEDTEST_AGENT_CREDENTIAL="$STATE/credential" SPEEDTEST_AGENT_CENTER="$CENTER_URL" SPEEDTEST_SPOOL_DIR="$STATE/spool"
 log() { printf '%s node %s: %s\n' "$(date -u +%FT%TZ)" "$NODE_NAME" "$*"; }
 if [ ! -f "$STATE/enrolled" ]; then
+  case "${NODE_ENGINE:-ookla}" in
+    ookla) binary="${SPEEDTEST_OOKLA_BINARY:-speedtest}" ;;
+    librespeed) binary="${SPEEDTEST_LIBRESPEED_BINARY:-librespeed-cli}" ;;
+    *) log "NODE_ENGINE must be ookla or librespeed"; exit 1 ;;
+  esac
+  type -P "$binary" >/dev/null || { log "Missing ${NODE_ENGINE:-ookla} executable. Install the CLI before enrollment."; exit 1; }
   : "${ENROLL_TOKEN:?}"
   log "enrolling with ${CENTER_URL}"
   speedtest-agent enroll --center "$CENTER_URL" --token "$ENROLL_TOKEN" --name "$NODE_NAME" --host "${NODE_HOST:-$(hostname)}"

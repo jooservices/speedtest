@@ -34,6 +34,8 @@ const usageSamples = 200
 
 type scheduleRow struct {
 	Engine       string
+	Primary      bool
+	Installed    []string
 	NodeID       string
 	NodeEnabled  bool
 	Interval     int
@@ -52,7 +54,7 @@ type queryer interface {
 func scheduleETag(revision int64) string { return fmt.Sprintf(`"schedule-%d"`, revision) }
 
 func (s *Store) scheduleRows(ctx context.Context, q queryer, lock bool, ids ...string) ([]scheduleRow, error) {
-	query := `SELECT n.id::text, n.enabled, s.engine, s.interval_minutes, s.offset_minutes, s.enabled, s.revision,
+	query := `SELECT n.id::text, n.enabled, s.engine, s.engine=n.primary_engine, n.installed_engines, s.interval_minutes, s.offset_minutes, s.enabled, s.revision,
 		COALESCE((SELECT avg(COALESCE(t.bytes_down,0) + COALESCE(t.bytes_up,0)) FROM (
 			SELECT r.bytes_down, r.bytes_up FROM results r WHERE r.node_id = n.id AND r.engine=s.engine AND r.status <> 'failed'
 			ORDER BY r.ts DESC, r.id DESC LIMIT ` + fmt.Sprint(usageSamples) + `) t), 0)
@@ -65,6 +67,9 @@ func (s *Store) scheduleRows(ctx context.Context, q queryer, lock bool, ids ...s
 	query += ` ORDER BY n.id,s.engine`
 	if lock {
 		query += ` FOR UPDATE OF s`
+		if len(ids) > 0 {
+			query += `,n`
+		}
 	}
 	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
@@ -74,7 +79,7 @@ func (s *Store) scheduleRows(ctx context.Context, q queryer, lock bool, ids ...s
 	var out []scheduleRow
 	for rows.Next() {
 		var r scheduleRow
-		if err := rows.Scan(&r.NodeID, &r.NodeEnabled, &r.Engine, &r.Interval, &r.Offset, &r.Enabled, &r.Revision, &r.AverageBytes); err != nil {
+		if err := rows.Scan(&r.NodeID, &r.NodeEnabled, &r.Engine, &r.Primary, &r.Installed, &r.Interval, &r.Offset, &r.Enabled, &r.Revision, &r.AverageBytes); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -215,7 +220,7 @@ func (s *Store) Schedule(ctx context.Context, id string) (map[string]any, string
 	primary := 0
 	for i, r := range rows {
 		views = append(views, s.scheduleView(r, rules.Quiet, s.now()))
-		if r.Engine == "ookla" {
+		if r.Primary {
 			primary = i
 		}
 	}
@@ -230,12 +235,12 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 		return nil, "", ErrNotFound
 	}
 	if in.Engines != nil {
-		return s.replaceEngines(ctx, id, in.Engines, ifMatch)
-	}
-	if in.Interval < schedules.MinInterval || in.Interval > schedules.MaxInterval || in.Offset < 0 {
+		if err := validateEngines(in.Engines); err != nil {
+			return nil, "", err
+		}
+	} else if in.Interval < schedules.MinInterval || in.Interval > schedules.MaxInterval || in.Offset < 0 {
 		return nil, "", ErrInvalid
 	}
-	slot := schedules.Clamp(in.Interval, in.Offset)
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return nil, "", err
@@ -254,14 +259,7 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 	if ifMatch != nodeScheduleETag(rows) {
 		return nil, "", ErrStale
 	}
-	if err := s.publishWidenedSchedules(ctx, tx, id, rows, []EngineSchedule{{Engine: "ookla", Interval: slot.Interval, Enabled: in.Enabled}}); err != nil {
-		return nil, "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE schedules SET interval_minutes=$2, offset_minutes=$3, enabled=$4, revision=revision+1, updated_at=now() WHERE node_id=$1`,
-		id, slot.Interval, slot.Offset, in.Enabled); err != nil {
-		return nil, "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET interval_minutes=$2,offset_minutes=$3,enabled=$4,revision=revision+1 WHERE node_id=$1 AND engine='ookla'`, id, slot.Interval, slot.Offset, in.Enabled); err != nil {
+	if err := s.applySchedule(ctx, tx, id, rows, in); err != nil {
 		return nil, "", err
 	}
 	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
@@ -271,6 +269,23 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 		return nil, "", err
 	}
 	return s.Schedule(ctx, id)
+}
+
+func (s *Store) applySchedule(ctx context.Context, tx pgx.Tx, id string, rows []scheduleRow, in ScheduleInput) error {
+	for _, row := range rows {
+		if !row.Primary {
+			continue
+		}
+		engines, err := scheduleInput(in, row.Engine, row.Installed)
+		if err != nil {
+			return err
+		}
+		if err := s.publishWidenedSchedules(ctx, tx, id, rows, engines); err != nil {
+			return err
+		}
+		return writeEngineSchedules(ctx, tx, id, row.Engine, engines, in.Engines != nil)
+	}
+	return ErrNotFound
 }
 
 func (s *Store) publishWidenedSchedules(ctx context.Context, tx pgx.Tx, node string, current []scheduleRow, next []EngineSchedule) error {
@@ -337,10 +352,7 @@ func staggerEngine(ctx context.Context, tx pgx.Tx, rows []scheduleRow, engine st
 		if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET offset_minutes=$2, revision=revision+1 WHERE node_id=$1 AND engine=$3 AND offset_minutes <> $2`, id, offsets[id], engine); err != nil {
 			return err
 		}
-		if engine != "ookla" {
-			continue
-		}
-		if _, err := tx.Exec(ctx, `UPDATE schedules SET offset_minutes=$2, revision=revision+1, updated_at=now() WHERE node_id=$1 AND offset_minutes <> $2`, id, offsets[id]); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE schedules SET offset_minutes=$2, revision=revision+1, updated_at=now() WHERE node_id=$1 AND offset_minutes <> $2 AND EXISTS(SELECT 1 FROM nodes WHERE id=$1 AND primary_engine=$3)`, id, offsets[id], engine); err != nil {
 			return err
 		}
 	}
@@ -429,7 +441,8 @@ func (s *Store) Stagger(ctx context.Context, ifMatch string) (map[string]any, st
 }
 
 func nodeScheduleETag(rows []scheduleRow) string {
-	if len(rows) == 1 {
+	// Keep legacy tags for the original single-engine schedule only.
+	if len(rows) == 1 && rows[0].Engine == "ookla" {
 		return scheduleETag(rows[0].Revision)
 	}
 	return collectionETag(rows, nil)
