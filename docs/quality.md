@@ -85,7 +85,7 @@ branches (`develop` and `master`).
 ## Unit-test timing
 
 The Go tests workflow runs `make test-timing` on the events listed above.
-It runs the Python tests and then `go test -count=1 -json ./...` without
+It runs `go test -count=1 -json ./...` without
 integration tags. Keep `-count=1` so the budget uses fresh package timings.
 `docs/test-budget.json` sets a 60-second default per package and a 20-second
 budget for `internal/center/auth`, based on the 8.74-second maximum observed
@@ -100,7 +100,13 @@ Known timing-sensitive tests and their mitigations are tracked in [flaky-tests.m
 
 A Makefile target whose name begins with `test-`, or which is named `perf`, `lint`, `check` or `integration-e2e`, is a check target. `scripts/check-target-runners.py` reads the Makefile, every `run` step under `.github/workflows/`, and the `cmd` and `changedCmd` of each stage in `.ai/project.json`. It exits non-zero and prints the name of any check target that is not a `make` goal in one of those places. A longer goal does not count for a shorter one, and a word inside another field (the commit-message pattern includes `perf`) is not a goal. The Lint workflow runs this check on every pull request and on every push to `develop` and `master`. The `check-targets` stage runs the same command.
 
-`make test-ui` is the UI unit-test job and the `unit-ui` stage. `make test-observability` is the observability job. `make lint` is the `lint` stage.
+`make test-ui` is the UI unit-test job and the `unit-ui` stage. `make lint` is the `lint` stage.
+
+The local Python stage and the Script tests workflow run `make python-tests`.
+It discovers both `tests/lib` and `tests/observability`, including dashboard and
+alert checks. The separate observability job runs the Vector configuration
+tests in Docker with `make test-observability`. To run both parts locally, use
+`make python-tests test-observability`.
 
 The integration job covers the former `test-db` subset. To reproduce the retired
 `integration-e2e` chain, run `make test-integration`, `make test-perf-latency`,

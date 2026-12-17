@@ -172,6 +172,8 @@
       "changedCmd": "make python-tests",
       "cwd": ".",
       "when": [
+        "Makefile",
+        "deploy/observability/provision_openobserve.py",
         "scripts/**/*.py",
         "tests/lib/**/*.py",
         "tests/observability/**/*.py"

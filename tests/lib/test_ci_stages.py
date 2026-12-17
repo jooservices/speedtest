@@ -1,4 +1,5 @@
 import json
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -125,6 +126,31 @@ class CiStageTests(unittest.TestCase):
         missing = [f'{stage["name"]}: {stage["cmd"]}' for stage in stages
                    if stage["name"] in STATIC_AND_UNIT - RUN_THROUGH_ACTION and stage["cmd"] not in commands]
         self.assertEqual(missing, [])
+
+    def test_AC1_python_stage_covers_both_suites_without_repeating_them_in_other_jobs(self):
+        def recipe(target):
+            return subprocess.check_output(
+                ["make", "--no-print-directory", "-n", target], cwd=ROOT, text=True, timeout=10
+            ).splitlines()
+
+        stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
+        stage = next(stage for stage in stages if stage["name"] == "python")
+        self.assertEqual(stage["cmd"], "make python-tests")
+        self.assertEqual(stage["changedCmd"], stage["cmd"])
+        for path in ("Makefile", "deploy/observability/provision_openobserve.py", "tests/observability/**/*.py"):
+            self.assertIn(path, stage["when"])
+        self.assertEqual(recipe("python-tests"), [
+            "python3 -m unittest discover -s tests/lib",
+            "python3 -m unittest discover -s tests/observability",
+        ])
+        self.assertEqual(recipe("test-timing"), ["python3 scripts/test-timing.py"])
+        vector = recipe("test-observability")
+        self.assertEqual(len(vector), 1)
+        self.assertIn(" test /etc/vector/vector.yaml", vector[0])
+        workflow = (WORKFLOWS / "scripts-tests.yml").read_text(encoding="utf-8")
+        scripts, observability = workflow.split("  observability:", 1)
+        self.assertIn("run: make python-tests", scripts)
+        self.assertIn("run: make test-observability", observability)
 
     def test_AC1_test_matrix_stage_runs_in_the_quick_round_with_its_full_command(self):
         stage = next(stage for stage in json.loads(PROFILE.read_text(encoding="utf-8"))["stages"] if stage["name"] == "test-matrix")

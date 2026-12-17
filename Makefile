@@ -94,12 +94,13 @@ test-install-systemd:
 typecheck:
 	npm run typecheck
 
-## python-tests runs the repository-local Python unit tests.
+## python-tests runs the tooling and observability suites without Docker.
 python-tests:
 	python3 -m unittest discover -s tests/lib
+	python3 -m unittest discover -s tests/observability
 
 ## test-timing runs the unit suite and checks each package against its timing budget.
-test-timing: python-tests
+test-timing:
 	python3 scripts/test-timing.py
 
 VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//' || true)
@@ -162,7 +163,6 @@ ui-coverage:
 	node scripts/ui-coverage.mjs --min 85
 
 .PHONY: test-observability
-## test-observability checks the dashboard/alert definitions and runs the Vector config's own tests (needs Docker).
+## test-observability runs the Vector configuration tests in Docker. Use python-tests for dashboard and alert checks.
 test-observability:
-	python3 -m unittest discover -s tests/observability
 	docker run --rm -e OPENOBSERVE_URL=http://127.0.0.1:5080 -e OPENOBSERVE_USER=u -e OPENOBSERVE_PASSWORD=p -v "$(PWD)/deploy/observability/vector.yaml":/etc/vector/vector.yaml:ro timberio/vector:0.43.1-alpine test /etc/vector/vector.yaml

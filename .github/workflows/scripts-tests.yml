@@ -35,7 +35,7 @@ jobs:
       - name: Make sure ShellCheck is installed
         run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
 
-      - name: Python unit tests
+      - name: Python tooling, dashboard and alert tests
         run: make python-tests
 
       - name: Installer and staging script tests
@@ -77,5 +77,5 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Observability tooling
+      - name: Vector configuration tests
         run: make test-observability
