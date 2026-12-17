@@ -9,6 +9,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-218: record safe delivery failure stages, retry timing, receipt transitions and abandonment in the center logs without exposing recipients, credentials or provider responses.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Fixed

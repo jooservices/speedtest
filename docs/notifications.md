@@ -198,6 +198,33 @@ minute. Test messages ignore quiet hours. “Critical alerts are still delivered
 is on by default. Both quiet-hour endpoints must be set or both left empty; a
 delivery expires after 24 hours, so the quiet window should be shorter.
 
+### Reading delivery diagnostics
+
+Use the center logs and owner delivery history together. Each failed attempt
+produces one warning. `notification delivery abandoned` records a terminal
+failure, including expiry without another send. `notification delivery uncertain`
+requires checking the receiver before any manual intervention. A service
+submission produces one informational entry. Waiting for a receipt does not
+repeat that entry. Quiet hours produce debug entries. A configuration hold
+warns once until its reason changes or work resumes.
+
+Use `channel`, `created_at`, `attempt`, and `last_attempt` to compare records.
+An attempt count includes service requests and receipt polls. A hold or expiry
+does not increment it. If `recorded=false`, persistence failed and the worker
+cannot confirm a new status or retry time. Otherwise `status` is the committed
+outcome. For a pending or submitted row, `next_attempt_at` is the next
+eligible check in UTC. The oldest pending age gauge includes scheduled waits.
+A large age alone does not prove that a retry was missed.
+
+The `error` field is a fixed diagnostic code. For `channel_configuration`,
+check channel enablement, destination and credential availability. For SMTP,
+check sender and recipient syntax, the endpoint and listener (`smtp_connect`),
+then greeting, TLS and authentication. For `smtp_mail`, `smtp_rcpt`,
+`smtp_data`, `smtp_body` or `smtp_quit`, compare the relay's sanitized
+transaction timeline before assuming non-delivery. For `submission_rejected`
+or `identity_changed`, check producer permissions and the original binding.
+Never paste addresses, keys, message bodies or provider responses into a ticket.
+
 ## Migrations and compatibility
 
 Notification schema changes are additive. The running 1.0.0 center can continue

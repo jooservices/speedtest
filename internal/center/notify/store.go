@@ -273,19 +273,26 @@ func (s *Store) Dispatch(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := s.settle(ctx, tx, d, now); err != nil {
-		return false, err
-	}
-	return true, tx.Commit(ctx)
+	return s.settle(ctx, tx, d, now)
 }
 
-// settle decides what happens to one claimed delivery (hold, expire or attempt) and records
-// the outcome in tx. The caller commits.
-func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time) error {
+// Only a committed outcome can establish the next retry or a terminal transition.
+// A failed external attempt remains observable even if its transaction fails.
+func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time) (bool, error) {
 	o, err := s.decide(ctx, tx, d, now)
 	if err != nil {
-		return err
+		return false, err
 	}
+	err = s.recordDelivery(ctx, tx, d, o, now)
+	claimed := err == nil
+	if claimed {
+		err = tx.Commit(ctx)
+	}
+	s.logDelivery(ctx, d, o, err == nil)
+	return claimed, err
+}
+
+func (s *Store) recordDelivery(ctx context.Context, tx pgx.Tx, d Delivery, o settleOutcome, now time.Time) error {
 	streak := d.serviceFailureStreak
 	if d.serviceRoute {
 		switch {
@@ -298,11 +305,7 @@ func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak); err != nil {
 		return err
 	}
-	failureThreshold := o.attemptErr != nil && o.attempts >= 3
-	if d.serviceRoute {
-		failureThreshold = o.attemptErr != nil && streak >= 3
-	}
-	if d.EventID != nil && (failureThreshold || (d.serviceRoute && (o.status == "failed" || o.status == "uncertain"))) {
+	if d.EventID != nil && o.shouldEscalate(d.serviceRoute, streak) {
 		reason := "Delivery failed after repeated attempts."
 		if d.serviceRoute {
 			reason = "Shared Telegram delivery failed or its outcome is unknown."
@@ -312,8 +315,16 @@ func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 	return nil
 }
 
+func (o settleOutcome) shouldEscalate(shared bool, streak int) bool {
+	if shared {
+		return o.status == "failed" || o.status == "uncertain" || (o.attemptErr != nil && streak >= 3)
+	}
+	return o.attemptErr != nil && o.attempts >= 3
+}
+
 // settleOutcome is what settle records on a delivery row after deciding its fate.
 type settleOutcome struct {
+	reason     string // Diagnostic code assigned here, never a transport or storage error string.
 	status     string
 	safeError  *string
 	last       *time.Time
@@ -332,7 +343,7 @@ func (s *Store) decide(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 	deadline := d.CreatedAt.Add(24 * time.Hour)
 	if !now.Before(deadline) {
 		text := "delivery expired after 24 hours"
-		return settleOutcome{status: "failed", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
+		return settleOutcome{status: "failed", reason: "expired", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
 	}
 	if d.EventID != nil {
 		held, err := heldByQuietHours(ctx, tx, *d.EventID, now)
@@ -341,10 +352,14 @@ func (s *Store) decide(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 		}
 		if held {
 			// Quiet hours: the alert stays recorded and the delivery waits; look again in a minute.
-			return settleOutcome{status: "pending", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}, nil
+			return quietHold(d, now), nil
 		}
 	}
 	return s.attemptOutcome(ctx, tx, d, now, deadline), nil
+}
+
+func quietHold(d Delivery, now time.Time) settleOutcome {
+	return settleOutcome{status: "pending", reason: "quiet_hours", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}
 }
 
 // attemptOutcome sends the delivery and reports the row state that follows: sent, or pending
@@ -355,6 +370,7 @@ func (s *Store) attemptOutcome(ctx context.Context, tx pgx.Tx, d Delivery, now, 
 	if err != nil {
 		text := "notification attempt failed"
 		o.status = "pending"
+		o.reason = sendReason(err)
 		o.safeError = &text
 		o.next = now.Add(Backoff(o.attempts))
 		if o.next.After(deadline) {
@@ -459,11 +475,11 @@ func (s *Store) attempt(ctx context.Context, tx pgx.Tx, d Delivery) error {
 	defer cancel()
 	view, ch, secret, sendErr := s.configurationTxForMode(attemptCtx, tx, d.Channel, false)
 	if sendErr != nil {
-		return sendErr
+		return sendFailure("channel_configuration")
 	}
 	text, err := s.renderDelivery(attemptCtx, tx, d, view.CenterURL)
 	if err != nil {
-		return err
+		return sendFailure("render_failed")
 	}
 	return s.Sender.Send(attemptCtx, d.Channel, ch.To, secret, text)
 }

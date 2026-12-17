@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/smtp"
 	"strings"
 	"testing"
 	"time"
@@ -166,6 +167,9 @@ func TestSMTPProtocol(t *testing.T) {
 			if (err == nil) != (fail == "") {
 				t.Fatalf("SMTP result=%v", err)
 			}
+			if fail != "" && (!errors.Is(err, ErrSend) || err.Error() != ErrSend.Error() || sendReason(err) != "smtp_"+fail) {
+				t.Fatal("SMTP error classification or public contract changed")
+			}
 			select {
 			case body := <-done:
 				if fail == "" && !strings.Contains(body, "hello\r\nworld") {
@@ -220,4 +224,43 @@ func (p preferenceStub) NotificationConfig(_ context.Context, _ pgx.Tx, _ string
 		return p.view, "", p.getErr
 	}
 	return p.view, p.secret, p.secretErr
+}
+
+func TestAC2SMTPCancelAndDeadline(t *testing.T) {
+	conn, server := net.Pipe()
+	defer func() { _ = server.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := openSMTP(ctx, conn, "localhost")
+		result <- err
+	}()
+	cancel()
+	if err := <-result; sendReason(err) != "smtp_greeting" {
+		t.Fatal("cancellation must close a stalled SMTP greeting")
+	}
+	if _, _, err := openSMTP(t.Context(), conn, "localhost"); sendReason(err) != "smtp_connect" {
+		t.Fatal("deadline on closed connection")
+	}
+}
+
+func TestAC2AC3SMTPBodyWriteFailure(t *testing.T) {
+	conn, relay := net.Pipe()
+	defer func() { _ = conn.Close() }()
+	done := make(chan string, 1)
+	go smtpConversation(relay, "write", done)
+	client, err := smtp.NewClient(conn, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	// Fill the SMTP writer's buffer so the disconnect occurs during Write.
+	err = sendSMTPMessage(client, "sender@example.invalid", "recipient@example.invalid", strings.Repeat("marker", 2048))
+	if !errors.Is(err, ErrSend) || sendReason(err) != "smtp_body" {
+		t.Fatal("body write failure must retain the safe SMTP phase")
+	}
+	if body := <-done; body != "" {
+		t.Fatal("fixture unexpectedly accepted a body")
+	}
 }
