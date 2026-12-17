@@ -256,6 +256,11 @@ func TestAC3RevokedTokenIsRefusedLikeAnUnknownOneAndStillListed(t *testing.T) {
 			t.Fatal("both tokens must return ErrInvalidToken without an identity")
 		}
 	}
+	assertRevokedTokenListed(t, store, id, when)
+}
+
+func assertRevokedTokenListed(t *testing.T, store *Store, id string, when time.Time) {
+	t.Helper()
 	items, total, err := store.List(t.Context(), "owner", 1, 10)
 	if err != nil || total != 1 || len(items) != 1 {
 		t.Fatal("the owner's token list must include the revoked token")

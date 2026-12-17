@@ -14,8 +14,8 @@ Operations: 106. Without a test: 0.
 | startTwoFactorSetup | POST | `/api/auth/2fa/setup` | `internal/center/server/auth_twofactor_test.go` |
 | enableTwoFactor | POST | `/api/auth/2fa/enable` | `internal/center/server/auth_twofactor_test.go` |
 | disableTwoFactor | POST | `/api/auth/2fa/disable` | `internal/center/server/auth_twofactor_test.go` |
-| listAccessTokens | GET | `/api/access-tokens` | `internal/center/apicontract/contract_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+5 more |
-| createAccessToken | POST | `/api/access-tokens` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/audit_test.go`<br>+4 more |
+| listAccessTokens | GET | `/api/access-tokens` | `internal/center/apicontract/contract_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>+6 more |
+| createAccessToken | POST | `/api/access-tokens` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+5 more |
 | revokeAccessToken | DELETE | `/api/access-tokens/{id}` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go` |
 | listViewers | GET | `/api/viewers` | `internal/center/apicontract/contract_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>+2 more |
 | createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>`internal/center/server/viewers_test.go`<br>+1 more |
