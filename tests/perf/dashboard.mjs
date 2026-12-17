@@ -1,6 +1,7 @@
 // Dashboard load test: a real center on a seeded worktree database, 50 nodes with
 // a month of results, N concurrent signed-in users polling the pages' API calls.
-// Run with `node tests/perf/dashboard.mjs` after `make migrate` on the worktree database in .env.
+// Only use a verified disposable worktree database. Check .env and any environment overrides.
+// `node tests/perf/dashboard.mjs` drops and recreates the public schema and runs migrations.
 // Reference measurement, run by no gate: p95 < 300 ms and center CPU < 50% of one core.
 import { readFileSync } from 'node:fs';
 import { startStack, sql, query, stopAll } from '../e2e/lib.mjs';

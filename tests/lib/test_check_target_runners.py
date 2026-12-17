@@ -243,6 +243,33 @@ class CheckTargetRunnerTests(unittest.TestCase):
         self.assertEqual(check_target_runners.make_goals('echo "&&" make test-hidden'), set())
         self.assertEqual(check_target_runners.make_goals('make "test-real" EXTRA="x; make test-hidden"'), {"test-real"})
 
+    def test_AC2_preview_or_query_does_not_run_a_check(self):
+        for option in ("-n", "-skn", "-nB", "-nj2", "--dry-run", "--dry", "--just-print", "--recon",
+                       "-q", "-sq", "--question", "-t", "--touch", "-h", "--help", "-v", "--version"):
+            with self.subTest(option=option):
+                # Options also apply to goals that precede them, but only within this invocation.
+                command = f"make lint && make test-first {option} test-last; make test-real"
+                self.assertEqual(check_target_runners.make_goals(command), {"lint", "test-real"})
+
+    def test_AC2_make_option_values_and_assignments_are_not_flags(self):
+        for options in ("-sIinclude", "-finput.mk", "-Ctenant", "-Onone", "--quiet",
+                        "--no-print-directory", "-sC test-other", "ARGS=-n", "-j2"):
+            with self.subTest(options=options):
+                self.assertEqual(check_target_runners.make_goals(f"make {options} test-real"), {"test-real"})
+        self.assertIn("test-real", check_target_runners.make_goals("make -- -n test-real"))
+
+    def test_AC2_dry_run_alone_leaves_a_named_orphan(self):
+        workflow = "jobs:\n  t:\n    steps:\n      - run: make -n test-orphan\n"
+        project = {"stages": [{"cmd": "make --question test-orphan"}]}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, "test-orphan:\n\tfalse\n", {"ci.yml": workflow}, project)
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                code = check_target_runners.main([str(root)])
+        self.assertEqual(code, 1)
+        self.assertIn("test-orphan", stdout.getvalue())
+
     def test_AC2_a_make_variable_after_a_separator_is_a_runner(self):
         script = "make lint || $(MAKE) -C build test-fallback"
         self.assertEqual(check_target_runners.make_goals(script), {"lint", "test-fallback"})

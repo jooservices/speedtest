@@ -25,8 +25,9 @@ from pathlib import Path
 
 # integration-e2e is the composite JOOST-209 names alongside the prefix rule.
 EXACT_CHECK_TARGETS = frozenset({"perf", "lint", "check", "integration-e2e"})
-OPTION_WITH_VALUE = frozenset({
-    "-C", "-f", "-o", "-I", "-W",
+NO_RECIPE_OPTIONS = ("--dry-run", "--just-print", "--recon", "--question", "--touch", "--help", "--version")
+LONG_WITH_VALUE = frozenset({
+    "--eval", "--what-if",
     "--directory", "--file", "--makefile", "--include-dir", "--assume-old", "--assume-new", "--old-file", "--new-file",
 })
 
@@ -165,18 +166,50 @@ def shell_commands(script: str) -> Iterator[list[str]]:
             yield words
 
 
+def excludes_execution(option: str, args: Iterator[str]) -> bool:
+    """Consume option operands and identify Make modes that cannot prove a recipe ran."""
+    if option.startswith("--"):
+        if option in LONG_WITH_VALUE:
+            next(args, None)
+        # GNU Make also accepts unambiguous abbreviations such as --dry.
+        return any(name.startswith(option) for name in NO_RECIPE_OPTIONS)
+
+    # Short flags can be grouped. The rest of -sIinclude is an include
+    # directory, so the n inside it cannot put Make in dry-run mode.
+    for index, flag in enumerate(option[1:], 2):
+        if flag in "nqthv":
+            return True
+        if flag in "CEfoIW":
+            if index == len(option):
+                next(args, None)
+            break
+        if flag in "jlO":  # optional attached jobs, load or output mode
+            break
+    return False
+
+
+def command_goals(command: list[str]) -> set[str]:
+    """A trailing -n suppresses even the goals preceding it in this invocation."""
+    goals: set[str] = set()
+    args = iter(command[1:])
+    options = True
+    for arg in args:
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            if excludes_execution(arg, args):
+                return set()
+        elif "=" not in arg:
+            goals.add(arg)
+    return goals
+
+
 def make_goals(script: str) -> set[str]:
-    """Goals passed to make or $(MAKE) in one shell script."""
+    """Goals passed to executing make or $(MAKE) commands in one shell script."""
     goals: set[str] = set()
     for command in shell_commands(script):
-        if command[0] != "make":
-            continue
-        args = iter(command[1:])
-        for arg in args:
-            if arg in OPTION_WITH_VALUE:
-                next(args, None)
-            elif not arg.startswith("-") and "=" not in arg:
-                goals.add(arg)
+        if command[0] == "make":
+            goals.update(command_goals(command))
     return goals
 
 
