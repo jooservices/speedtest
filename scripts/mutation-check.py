@@ -30,16 +30,34 @@ MUTATIONS = [
     ("owner same-origin check removed", "internal/center/server/auth_session.go", "if !s.sameOrigin(r) {\n\t\t\twriteForbidden(w, r)\n\t\t\treturn\n\t\t}\n\t\t_, session, ok := s.validSessionAndCSRF(w, r)", "if false && !s.sameOrigin(r) {\n\t\t\twriteForbidden(w, r)\n\t\t\treturn\n\t\t}\n\t\t_, session, ok := s.validSessionAndCSRF(w, r)", "./internal/center/server/..."),
 ]
 
+def run_label() -> str:
+    """A name for this run that is unique among the worktrees and the isolated checkouts.
+
+    An isolated stage runs in <temporary dir>/checkout, so ROOT.name is "checkout" for every ticket;
+    the temporary directory's own name is what tells two runs apart there. A ticket worktree uses its
+    own directory name.
+    """
+    return ROOT.parent.name if ROOT.name == "checkout" else ROOT.name
+
+
 def run(pkg, *, show_failure=False):
     result = subprocess.run(["go", "test", "-count=1", "-p", "1", "-tags", "integration", *pkg.split()], cwd=ROOT, capture_output=True, text=True)
     if show_failure and result.returncode != 0:
         output = result.stdout + result.stderr
-        path = evidence_dir() / "mutation-baseline-failure.log"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(output)
+        # The git common directory is SHARED by every worktree, so the file carries the worktree's own
+        # name: otherwise a second worktree's failure would replace the first one's log and the path
+        # printed by the first run would then name someone else's failure.
+        path = evidence_dir() / f"mutation-baseline-failure-{run_label()}.log"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(output)
+        except OSError as error:  # a read-only or missing shared directory must not swallow the output
+            print(f"could not write the baseline log to {path}: {error}", file=sys.stderr)
+            path = None
         lines = output.splitlines()
         markers = [index for index, line in enumerate(lines) if line.lstrip().startswith(("--- FAIL:", "panic:", "fatal error:"))]
-        print(f"Baseline failure log: {path}", file=sys.stderr)
+        if path is not None:
+            print(f"Baseline failure log: {path}", file=sys.stderr)
         if markers:
             for index in markers[:5]:
                 print("\n".join(lines[index:index + 12]), file=sys.stderr)
