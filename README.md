@@ -91,7 +91,7 @@ make lint         # golangci-lint run
 make ci           # vet + test + build + lint
 make migrate      # apply embedded PostgreSQL migrations using .env
 make migrate-down # roll back latest migration (deletes version 1 data)
-go test -race -p 1 -tags integration -count=1 ./...  # integration tests on the verified test DB in .env
+make test-integration && make test-perf-latency  # full tagged suite on the verified test DB in .env
 make run-center   # start the command center
 go run ./cmd/center seed-admin # create the default administrator in local/test only
 make run-agent    # start a node agent

@@ -19,12 +19,12 @@ import json
 import re
 import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 
 # integration-e2e is the composite JOOST-209 names alongside the prefix rule.
 EXACT_CHECK_TARGETS = frozenset({"perf", "lint", "check", "integration-e2e"})
-MAKE_GOAL = re.compile(r"(?:^|[;&|(`])\s*(?:make|\$\(MAKE\))\b(.*)$", re.MULTILINE)
 OPTION_WITH_VALUE = frozenset({
     "-C", "-f", "-o", "-I", "-W",
     "--directory", "--file", "--makefile", "--include-dir", "--assume-old", "--assume-new", "--old-file", "--new-file",
@@ -121,40 +121,60 @@ COMMAND_SEPARATORS = frozenset({"&&", "||", ";", ";;", "|", "|&", "&", "(", ")"}
 REDIRECTIONS = frozenset({">", ">>", "<", "<<", "<<<", "<>", ">|", ">&", "<&"})
 
 
-def shell_tokens(command: str) -> list[str]:
-    """Tokens of one shell command, with the separators and redirections split off.
+# Match longer operators first, before shlex removes quotes. A quoted "&&"
+# or escaped semicolon stays an argument.
+OPERATORS = sorted(COMMAND_SEPARATORS | REDIRECTIONS, key=len, reverse=True)
+SHELL_SYNTAX = re.compile(r"""\\.|'[^']*'|"(?:[^"\\]|\\.)*"|(""" + "|".join(map(re.escape, OPERATORS)) + ")")
 
-    ``shlex.split`` leaves ``lint;`` as one word, so a goal would be read as ``lint;``
-    and ``echo ok`` after it as two more goals. ``punctuation_chars`` makes the lexer
-    return ``;`` and ``>>`` as tokens of their own, which is what tells make's own
-    arguments from the next command's.
-    """
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    return list(lexer)
+
+def shell_tokens(line: str) -> list[tuple[str, bool]]:
+    """Keep operators distinct from words, even if both have the same text."""
+    tokens: list[tuple[str, bool]] = []
+    start = 0
+    for match in SHELL_SYNTAX.finditer(line):
+        operator = match.group(1)
+        if operator:
+            tokens.extend((word, False) for word in shlex.split(line[start:match.start()]))
+            tokens.append((operator, True))
+            start = match.end()
+    tokens.extend((word, False) for word in shlex.split(line[start:]))
+    return tokens
+
+
+def shell_commands(script: str) -> Iterator[list[str]]:
+    """Split logical lines into commands before looking for make in command position."""
+    for line in _join_continuations(script).splitlines():
+        try:
+            # Keep the Make variable together when the lexer splits parentheses.
+            tokens = iter(shell_tokens(line.replace("$(MAKE)", "make")))
+        except ValueError:
+            continue
+        words: list[str] = []
+        for token, operator in tokens:
+            if operator and token in COMMAND_SEPARATORS:
+                if words:
+                    yield words
+                    words = []
+            elif operator and token in REDIRECTIONS:
+                next(tokens, None)
+            else:
+                words.append(token)
+        if words:
+            yield words
 
 
 def make_goals(script: str) -> set[str]:
     """Goals passed to make or $(MAKE) in one shell script."""
     goals: set[str] = set()
-    for match in MAKE_GOAL.finditer(_join_continuations(script)):
-        try:
-            tokens = shell_tokens(match.group(1))
-        except ValueError:
+    for command in shell_commands(script):
+        if command[0] != "make":
             continue
-        index = 0
-        while index < len(tokens):
-            token = tokens[index]
-            if token in COMMAND_SEPARATORS:
-                break
-            if token in REDIRECTIONS or token in OPTION_WITH_VALUE:
-                index += 2
-                continue
-            if token.startswith("-") or "=" in token:
-                index += 1
-                continue
-            goals.add(token)
-            index += 1
+        args = iter(command[1:])
+        for arg in args:
+            if arg in OPTION_WITH_VALUE:
+                next(args, None)
+            elif not arg.startswith("-") and "=" not in arg:
+                goals.add(arg)
     return goals
 
 

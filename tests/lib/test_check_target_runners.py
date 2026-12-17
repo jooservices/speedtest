@@ -156,6 +156,25 @@ class CheckTargetRunnerTests(unittest.TestCase):
         self.assertNotIn("gate is p95 < 300 ms", operations)
         self.assertNotIn("CPU < 50%", operations)
 
+    def test_AC1_makefile_changes_select_the_ui_runner_and_preserve_the_audit(self):
+        profile = check_target_runners.load_project(ROOT)
+        stage = next(s for s in profile["stages"] if s["name"] == "unit-ui")
+        self.assertIn("Makefile", stage["when"])
+        workflow = (ROOT / ".github/workflows/ui-tests.yml").read_text(encoding="utf-8")
+        paths = workflow.split("pull_request:", 1)[1].split("concurrency:", 1)[0]
+        self.assertIn("      - Makefile\n", paths)
+        unit = workflow.split("  ui-unit:", 1)[1].split("  ui-smoke:", 1)[0]
+        self.assertIn("id: install\n        run: npm ci", unit)
+        self.assertIn("run: make test-ui", unit)
+        self.assertIn("if: ${{ !cancelled() && steps.install.outcome == 'success' }}\n        run: npm audit", unit)
+        self.assertNotIn("continue-on-error: true", unit)
+
+    def test_AC2_an_orphan_cannot_prevent_the_history_scan(self):
+        workflow = (ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8")
+        scan = workflow.index("run: gitleaks git --no-banner --redact .")
+        inventory = workflow.index("if: ${{ !cancelled() }}\n        run: python3 scripts/check-target-runners.py")
+        self.assertLess(scan, inventory)
+
     def test_AC4_package_timing_budget_stays_and_ci_runs_it(self):
         quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")
         workflows = "\n".join(check_target_runners.workflow_texts(ROOT))
@@ -202,6 +221,22 @@ class CheckTargetRunnerTests(unittest.TestCase):
             write_repo(root, makefile, {"ci.yml": workflow})
             missing, _ = check_target_runners.orphan_check_targets(root)
         self.assertEqual(missing, [])
+
+    def test_AC2_each_make_command_contributes_its_own_goals(self):
+        workflow = "jobs:\n  ci:\n    steps:\n      - run: make lint&&(make test-one); echo test-orphan\n"
+        project = {"stages": [{"cmd": "make test-two || echo 'make test-orphan' ; make > log test-three"}]}
+        invoked = check_target_runners.invoked_targets([workflow], project)
+        self.assertEqual(invoked, {"lint", "test-one", "test-two", "test-three"})
+
+    def test_AC2_quoted_commands_are_not_runners(self):
+        script = "echo 'x; make test-in-quote' && make test-real | tee log # make test-comment"
+        self.assertEqual(check_target_runners.make_goals(script), {"test-real"})
+        self.assertEqual(check_target_runners.make_goals('echo "&&" make test-hidden'), set())
+        self.assertEqual(check_target_runners.make_goals('make "test-real" EXTRA="x; make test-hidden"'), {"test-real"})
+
+    def test_AC2_a_make_variable_after_a_separator_is_a_runner(self):
+        script = "make lint || $(MAKE) -C build test-fallback"
+        self.assertEqual(check_target_runners.make_goals(script), {"lint", "test-fallback"})
 
     def test_AC1_every_documented_make_command_exists(self):
         # A document that names a retired target sends a developer to "No rule to make target".

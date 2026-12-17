@@ -89,10 +89,11 @@ Migrate or test only on a test or worktree database, never on `speedtest`. Check
 serially (`-p 1`, they share one database) and refuse to run unless `APP_ENV` is `local` or `test` (guard in `internal/center/db`, helpers in `internal/center/db/dbtest`). Migrations in `migrations/` are
 applied by the embedded runner (`make migrate`, `make migrate-down`; see `migrations/README.md`).
 
-Run `make test-integration` for the full tagged suite. The project profile and
-CI use this same target; it verifies the pinned geolocation fixtures before
-running the race-enabled suite. Point the worktree `.env` at its owned,
-disposable PostgreSQL database before running it.
+Point the worktree `.env` at its owned, disposable PostgreSQL database.
+Run `make test-integration` and then `make test-perf-latency` for the full tagged
+suite. The first target verifies the pinned geolocation fixtures and runs
+functional tests. The second runs the latency measurement in isolation.
+The local final check and CI run both targets with race detection.
 
 ## Running the center and the agent locally
 
@@ -143,7 +144,7 @@ make vet      # go vet ./...
 make build    # go build ./...
 make lint     # golangci-lint run
 make ci       # vet + test + build + lint, the same checks as CI
-go test -count=1 -p 1 -tags integration ./...  # integration tests on the database in .env
+make test-integration && make test-perf-latency  # full tagged suite on the disposable database
 
 ```
 

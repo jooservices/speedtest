@@ -154,6 +154,7 @@
       "changedCmd": "make test-ui",
       "cwd": ".",
       "when": [
+        "Makefile",
         "ui/**/*.js",
         "tests/**/*.mjs",
         "scripts/**/*.mjs",

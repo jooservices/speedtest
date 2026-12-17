@@ -52,19 +52,18 @@ budget, with samples 182, 334, 299, 320 and 352 ms; the same measurement on a qu
 
 ## CI suite coverage
 
-The integration build is a separate named job in
-`.github/workflows/integration-suite.yml`. The local `integration` stage and
-that job both call `make test-integration`, which prepares the pinned geolocation
-fixtures and runs the full tagged Go suite with race detection and serial package
-execution.
+The integration job in `.github/workflows/integration-suite.yml` uses the
+same two targets as the local final check. Run `make test-integration` for the
+functional suite and `make test-perf-latency` on its own for the timing check.
+Both use race detection and serial package execution.
 
 | Suite or check | Pull request | Push |
 | --- | --- | --- |
 | Integration suite | Every pull request | Pushes to `develop` and `master` |
-| Go build and unit tests | When Go files, modules, migrations, the Makefile, geo fixtures or its workflow change | Every push to `develop` and `master` |
+| Go build, unit tests and timing | When Go files, modules, migrations, the Makefile, geo fixture script, timing script, timing budget or workflow change | Every push to `develop` and `master` |
 | Go lint and static checks | Every pull request | Every push to `develop` and `master` |
 | Script tests | When script, deploy, test, API contract or related Go paths change | Every push to `develop` and `master` |
-| UI unit and browser tests | When UI, UI tests, E2E fixtures or npm configuration change | Every push to `develop` and `master` |
+| UI unit and browser tests | When UI, UI tests, E2E fixtures, the Makefile, npm configuration, jsconfig or workflow change | Every push to `develop` and `master` |
 | PR guard | Opened, edited, synchronized or reopened pull requests | Not run |
 | Develop gate: staging deploy tests, mutation check and UI coverage | Not run | Push to `develop` only (also available by manual dispatch) |
 | Staging deployment and smoke test | Not run | After the Go tests workflow succeeds on a `develop` push; it waits for the other CI checks before deployment |
@@ -85,7 +84,13 @@ branches (`develop` and `master`).
 
 ## Unit-test timing
 
-`make test-timing` first runs the Python unit tests for the budget checker, then runs `go test -json ./...` without integration tags. `docs/test-budget.json` sets a 60-second default per package and a 20-second budget for `internal/center/auth`, based on the 8.74-second maximum observed in the 2026-11-12 baseline run. The script reports packages over budget and exits nonzero; update an override only after measuring a real run. The Go tests workflow runs it on every push to `develop` and `master`, and on a pull request that changes Go code, modules, migrations, the Makefile, `docs/test-budget.json` or `scripts/test-timing.py`.
+The Go tests workflow runs `make test-timing` on the events listed above.
+It runs the Python tests and then `go test -count=1 -json ./...` without
+integration tags. Keep `-count=1` so the budget uses fresh package timings.
+`docs/test-budget.json` sets a 60-second default per package and a 20-second
+budget for `internal/center/auth`, based on the 8.74-second maximum observed
+in the 2026-11-12 baseline run. The script reports packages over budget and
+exits nonzero. Measure a fresh run before changing an override.
 
 ## Flaky-test record
 
@@ -97,7 +102,9 @@ A Makefile target whose name begins with `test-`, or which is named `perf`, `lin
 
 `make test-ui` is the UI unit-test job and the `unit-ui` stage. `make test-observability` is the observability job. `make lint` is the `lint` stage.
 
-`test-db` and `integration-e2e` are not targets. `test-db` repeated a subset of the integration suite. `integration-e2e` chained that suite with the browser end-to-end run and the mutation check, which already have their own targets (`make e2e`, `make ui-coverage`, `make mutation-check`). CI does not run the integration suite; that is JOOST-207.
+The integration job covers the former `test-db` subset. To reproduce the retired
+`integration-e2e` chain, run `make test-integration`, `make test-perf-latency`,
+`make e2e` and `make mutation-check` in order.
 
 ## Dashboard load
 
