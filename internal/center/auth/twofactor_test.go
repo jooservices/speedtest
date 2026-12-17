@@ -436,7 +436,10 @@ func TestTwoFactorStoreErrorsAndThrottle(t *testing.T) {
 // step counter whose conversion is now guarded. The criterion is labelled integration on the ticket
 // and is met at this level because the presentation logic touches no database; the store's own
 // persistence is covered by TestTwoFactorPostgresStore in the integration build.
-func TestAC2ValidRecoveryAndWrongCodePresentations(t *testing.T) {
+// newVerifiableSecret returns a secret in both forms the verifier needs, so each AC2 case states only
+// what it asserts rather than repeating the setup.
+func newVerifiableSecret(t *testing.T) (string, []byte) {
+	t.Helper()
 	secretB32, err := newTOTPSecret()
 	if err != nil {
 		t.Fatal(err)
@@ -445,15 +448,20 @@ func TestAC2ValidRecoveryAndWrongCodePresentations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return secretB32, secret
+}
+
+func TestAC2ValidCodePresentationIsAccepted(t *testing.T) {
+	secretB32, secret := newVerifiableSecret(t)
 	now := time.Unix(1797386400, 0)
 	step := now.Unix() / totpPeriod
-
-	valid := totpAt(secret, step)
-	matched, ok := verifyTOTP(secretB32, valid, now, 0)
+	matched, ok := verifyTOTP(secretB32, totpAt(secret, step), now, 0)
 	if !ok || matched != step {
 		t.Fatalf("a valid code was refused: step=%d ok=%v", matched, ok)
 	}
+}
 
+func TestAC2RecoveryCodePresentationMatchesItsOwnDigest(t *testing.T) {
 	codes, hashes, err := newRecoveryCodes(2)
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +472,13 @@ func TestAC2ValidRecoveryAndWrongCodePresentations(t *testing.T) {
 	if hashRecoveryCode(codes[1]) == hashes[0] {
 		t.Fatal("two recovery codes share a digest")
 	}
+}
 
+func TestAC2WrongCodePresentationIsRefused(t *testing.T) {
+	secretB32, secret := newVerifiableSecret(t)
+	now := time.Unix(1797386400, 0)
+	step := now.Unix() / totpPeriod
+	valid := totpAt(secret, step)
 	for _, wrong := range []string{"123456", "000000", strings.Repeat("9", 6)} {
 		if wrong == valid {
 			continue
@@ -473,7 +487,13 @@ func TestAC2ValidRecoveryAndWrongCodePresentations(t *testing.T) {
 			t.Fatalf("a wrong code %q was accepted", wrong)
 		}
 	}
-	if _, ok := verifyTOTP(secretB32, valid, now, step); ok {
+}
+
+func TestAC2ReplayedCodePresentationIsRefused(t *testing.T) {
+	secretB32, secret := newVerifiableSecret(t)
+	now := time.Unix(1797386400, 0)
+	step := now.Unix() / totpPeriod
+	if _, ok := verifyTOTP(secretB32, totpAt(secret, step), now, step); ok {
 		t.Fatal("a code was accepted twice at the same step")
 	}
 }
