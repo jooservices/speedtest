@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BUDGET = ROOT / "docs" / "test-budget.json"
+BUILD_FAILED = "build failed"
+PACKAGE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+TEST = re.compile(r"(?:Test|Fuzz|Example|Benchmark)(?:[A-Z0-9_][A-Za-z0-9_]*)?")
 
 
 def load_budget(path: Path) -> tuple[float, dict[str, float]]:
@@ -33,26 +38,64 @@ def load_budget(path: Path) -> tuple[float, dict[str, float]]:
     return float(default), {key: float(value) for key, value in overrides.items()}
 
 
-def parse_test_output(output: str) -> tuple[dict[str, float], list[str]]:
-    timings: dict[str, float] = {}
-    failures: set[str] = set()
+def package_name(event: dict[str, Any]) -> str:
+    # Go build events can identify a test variant as "pkg [pkg.test]".
+    value = event.get("ImportPath") if event.get("Action") == "build-fail" else event.get("Package")
+    if not isinstance(value, str):
+        return ""
+    name = value.partition(" [")[0]
+    return name if PACKAGE.fullmatch(name) else ""
+
+
+def record_failure(event: dict[str, Any], details: set[str]) -> None:
+    # Never copy Go Output, compiler diagnostics, FailedBuild values or
+    # user-controlled subtest labels into CI logs.
+    if event["Action"] == "build-fail" or event.get("FailedBuild"):
+        details.add(BUILD_FAILED)
+    elif isinstance(event.get("Test"), str):
+        name = event["Test"].partition("/")[0]
+        if TEST.fullmatch(name):
+            details.add(name)
+
+
+def terminal_events(output: str) -> Iterator[dict[str, Any]]:
     for line_number, line in enumerate(output.splitlines(), start=1):
         try:
-            event: dict[str, Any] = json.loads(line)
+            event = json.loads(line)
         except json.JSONDecodeError as error:
             raise ValueError(f"go test emitted invalid JSON on line {line_number}") from error
+        if not isinstance(event, dict):
+            raise ValueError(f"go test emitted an invalid event on line {line_number}")
 
-        action = event.get("Action")
-        package = event.get("Package")
-        if action not in {"pass", "fail"} or not package or event.get("Test") is not None:
+        if event.get("Action") in ("pass", "fail", "build-fail"):
+            yield event
+
+
+def parse_test_output(output: str) -> tuple[dict[str, float], list[str]]:
+    timings: dict[str, float] = {}
+    failures: dict[str, set[str]] = {}
+    for event in terminal_events(output):
+        action = event["Action"]
+        package = package_name(event)
+        if not package:
+            if action == "pass" and event.get("Test") is None:
+                raise ValueError("go test emitted an invalid package name")
+            continue
+        if action != "pass":
+            record_failure(event, failures.setdefault(package, set()))
+        if action == "build-fail" or event.get("Test") is not None:
             continue
         elapsed = event.get("Elapsed")
+        if elapsed is None and BUILD_FAILED in failures.get(package, set()):
+            continue
         if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
             raise ValueError(f"go test omitted package elapsed time for {package}")
         timings[package] = float(elapsed)
-        if action == "fail":
-            failures.add(package)
-    return timings, sorted(failures)
+    labels = [
+        f"{package} ({', '.join(sorted(details))})" if details else package
+        for package, details in sorted(failures.items())
+    ]
+    return timings, labels
 
 
 def find_over_budget(
