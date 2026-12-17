@@ -283,10 +283,14 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) {
 
 func (c *Controller) canMeasure() bool { return c.ApplyConfig == nil || c.haveConfig }
 
+func invalidScheduleAck() CommandAck {
+	return CommandAck{Status: "failed", Error: strPtr("No valid engine schedule. Check the installed CLI and save the node schedule.")}
+}
+
 // execute applies a command and returns its terminal acknowledgement.
 func (c *Controller) execute(ctx context.Context, cmd Command) CommandAck {
 	if !c.canMeasure() && (cmd.Type == "run_now" || cmd.Type == "resume") {
-		return CommandAck{Status: "failed", Error: strPtr("No valid engine schedule. Check the installed CLI and save the node schedule.")}
+		return invalidScheduleAck()
 	}
 	switch cmd.Type {
 	case "run_now":
@@ -338,6 +342,9 @@ func (c *Controller) updateConfig(ctx context.Context) CommandAck {
 		return CommandAck{Status: "failed", Error: strPtr(err.Error())}
 	}
 	if err := c.acceptConfig(cfg, sch, etag); err != nil {
+		if errors.Is(err, ErrEngineUnavailable) {
+			return invalidScheduleAck()
+		}
 		return CommandAck{Status: "failed", Error: strPtr("invalid effective configuration")}
 	}
 	return CommandAck{Status: "succeeded", Phase: "done", Pct: 100}

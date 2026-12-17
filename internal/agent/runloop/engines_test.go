@@ -551,7 +551,11 @@ func TestAC4MissingSecondaryKeepsPrimary(t *testing.T) {
 func TestAC4UnavailableCommandsAreTerminal(t *testing.T) {
 	cfg := bootstrap(t)
 	t.Setenv("SPEEDTEST_OOKLA_BINARY", filepath.Join(t.TempDir(), "missing"))
-	center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "manual", Type: "run_now"}, testutil.Command{ID: "resume", Type: "resume"}))
+	center := testutil.NewCenter(testutil.WithCommands(
+		testutil.Command{ID: "manual", Type: "run_now"},
+		testutil.Command{ID: "resume", Type: "resume"},
+		testutil.Command{ID: "config", Type: "update_config"},
+	))
 	defer center.Close()
 	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
 	if err != nil {
@@ -561,8 +565,8 @@ func TestAC4UnavailableCommandsAreTerminal(t *testing.T) {
 	loop.Controller.Once(t.Context())
 	loop.Controller.Once(t.Context())
 	acks := center.Acks()
-	if len(acks) != 2 {
-		t.Fatalf("expected 2 terminal acks, got %d", len(acks))
+	if len(acks) != 3 {
+		t.Fatalf("expected 3 terminal acks, got %d", len(acks))
 	}
 	for _, entry := range acks {
 		if entry.Ack.Status != "failed" || entry.Ack.Error == nil || !strings.Contains(*entry.Ack.Error, "engine") {
