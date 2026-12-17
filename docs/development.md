@@ -60,10 +60,18 @@ request on `github.com/jooservices/speedtest`:
    `.env.tree` with a database, a user and a password of your own. Copy those five values into the worktree's `.env` as
    `SPEEDTEST_DB_HOST`, `_PORT`, `_NAME`, `_USER`, `_PASSWORD` (plus `SPEEDTEST_DB_SSLMODE=disable`) and mark the database with
    `COMMENT ON DATABASE <name> IS 'workspaces-project:speedtest'`. Never use a root account and never print the values.
-3. Check the work: `scripts/dev/check quick` (what you changed) until it passes, then `scripts/dev/check final` (every
-   stage) once, then `scripts/dev/handoff run`.
+3. Run `scripts/dev/check quick` during editing. Commit the changes, then run `scripts/verify-final.sh`
+   from the Speedtest worktree. It uses `$HOME/Workspaces/scripts/dev/check`. Set `WORKSPACES_ROOT` if the
+   Workspaces checkout lives elsewhere. After a successful full run use `scripts/dev/handoff run`.
 4. Push with `scripts/git push`, open the pull request with `scripts/git pr create`; CI runs, then the reviewer.
 5. After the merge, drop the database: `scripts/db/tree drop joost-<n>`.
+
+The delivery command takes one lock across linked Speedtest worktrees. It runs the quick round on the
+current commit and runs lint and the API matrix in full if the path filter skipped them. A failed check,
+uncommitted changes, a changed revision or a busy verification slot stops the run before expensive tests.
+The standard `scripts/dev/check final` still owns the full suite and creates the proof required to push.
+Calling it directly bypasses the early stop because the shared runner collects failures across all stages.
+For an isolated diagnostic use `scripts/verify-final.sh --preflight-only`. It cannot issue a push proof.
 
 Commits follow `type(scope): Subject (JOOST-<n>)`, are authored as `Viet Vu <jooservices@gmail.com>` and never
 mention an AI. The profile `.ai/project.json` declares the checks (stages).
