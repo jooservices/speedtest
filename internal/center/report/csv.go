@@ -9,7 +9,8 @@ import (
 )
 
 var csvHeader = []string{"month", "isp", "asn", "node", "plan", "advertised_down_mbps", "advertised_up_mbps", "tests", "failures",
-	"avg_down_mbps", "p95_down_mbps", "avg_up_mbps", "p95_up_mbps", "delivered_percent", "worst_hours_utc", "downtime_minutes", "ip_changes"}
+	"avg_down_mbps", "p95_down_mbps", "avg_up_mbps", "p95_up_mbps", "delivered_percent", "worst_hours_utc", "downtime_minutes", "ip_changes", "measurement_gap_minutes",
+	"estimated_empty_slots", "heartbeat_alerts", "availability", "confirmed_outage_intervals", "evidence"}
 
 // safeCell stops a spreadsheet from running a name that starts with a formula character as a formula.
 func safeCell(s string) string {
@@ -48,11 +49,16 @@ func CSV(r Report) ([]byte, error) {
 	if err := w.Write(csvHeader); err != nil {
 		return nil, err
 	}
+	// Keep the original 17 columns, including the numeric alias for old readers.
+	// The report-wide bilingual definition appears only once, on the first row.
+	note := "Deprecated downtime_minutes: use measurement_gap_minutes. Cột downtime_minutes đã cũ, hãy dùng measurement_gap_minutes. " + strings.ReplaceAll(r.evidenceNote(), "\n", " ")
 	for _, row := range r.Rows {
 		rec := []string{r.Month, safeCell(row.ISP), strconv.FormatInt(row.ASN, 10), safeCell(row.Node), safeCell(planName(row.Plan)),
 			num(row.AdvertisedDown), num(row.AdvertisedUp), strconv.Itoa(row.Tests), strconv.Itoa(row.Failures),
 			num(row.AvgDown), num(row.P95Down), num(row.AvgUp), num(row.P95Up), num(row.DeliveredPct),
-			hours(row.WorstHours), strconv.Itoa(row.DowntimeMin), strconv.Itoa(row.IPChanges)}
+			hours(row.WorstHours), strconv.Itoa(row.DowntimeMin), strconv.Itoa(row.IPChanges), countCell(row.MeasurementGapMin),
+			countCell(row.EstimatedEmptySlots), countCell(row.HeartbeatAlerts), r.Evidence.Availability, strconv.Itoa(r.Evidence.ConfirmedOutageIntervals), note}
+		note = ""
 		if err := w.Write(rec); err != nil {
 			return nil, err
 		}

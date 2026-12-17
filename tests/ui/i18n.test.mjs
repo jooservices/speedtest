@@ -552,6 +552,7 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await page.route('**/api/reports/monthly**', async route => {
     const response = await route.fetch();
     const payload = await response.json();
+    delete payload.data.evidence; // Legacy report responses had no evidence metadata.
     payload.data.rows = [{ isp: 'Fixture ISP', asn: 64500, node: 'Contract node', plan: 'Fiber', avgDownMbps: 10,
       p95DownMbps: 20, deliveredPercent: 90, worstHoursUtc: [], failures: 1234, downtimeMinutes: 5678, ipChanges: 9012 }];
     await route.fulfill({ response, body: JSON.stringify(payload) });
@@ -591,6 +592,8 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await report.getByRole('cell', { name: '1.234', exact: true }).waitFor();
   assert.equal(await report.getByRole('cell', { name: '5.678', exact: true }).innerText(), '5.678');
   assert.equal(await report.getByRole('cell', { name: '9.012', exact: true }).innerText(), '9.012');
+  assert.match(await report.innerText(), /Thiếu thông tin đo/);
+  assert.doesNotMatch(await report.innerText(), /1440|Số lần mất kết nối đã xác nhận/);
   assert.ok((await report.innerText()).includes('AS64500'));
   assert.ok(!(await report.innerText()).includes('AS64.500'));
 
@@ -610,6 +613,8 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await englishMonthPicker.selectOption(enMonth);
   const enRequest = await enMonthRequest;
   assert.equal(new URL(enRequest.url()).searchParams.get('month'), enMonth);
+  await report.getByText('Measurement details unavailable. A gap alone cannot confirm an outage.').waitFor();
+  assert.doesNotMatch(await report.innerText(), /1440|Confirmed outage intervals/);
   await page.goto(`${server.origin}/#/network`);
   await page.getByRole('row').filter({ hasText: '203.0.113.9' }).click();
   const englishLocation = await page.getByRole('dialog').innerText();

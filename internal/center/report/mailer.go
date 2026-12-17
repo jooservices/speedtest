@@ -226,13 +226,13 @@ func (m *Mailer) Loop(ctx context.Context) {
 // Summary is the plain-text body: one line per ISP and node, with a link to the full PDF and CSV.
 func Summary(r Report, centerURL string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Monthly ISP and plan report %s (UTC)\n\n", r.Month)
+	fmt.Fprintf(&b, "Monthly ISP and plan report %s (UTC)\n%s\n\n", r.Month, r.evidenceNote())
 	if len(r.Rows) == 0 {
 		b.WriteString("No tests reported this month.\n")
 	}
 	for _, row := range r.Rows {
-		fmt.Fprintf(&b, "%s / %s: %d tests, %d failed, avg down %s Mbps, delivered %s%%, downtime %d min, IP changes %d\n",
-			row.ISP, row.Node, row.Tests, row.Failures, num(row.AvgDown), num(row.DeliveredPct), row.DowntimeMin, row.IPChanges)
+		fmt.Fprintf(&b, "%s / %s: %d tests, %d failed, avg down %s Mbps, delivered %s%%, measurement gap %s min, IP changes %d, estimated empty slots %s, heartbeat alerts %s\n",
+			row.ISP, row.Node, row.Tests, row.Failures, num(row.AvgDown), num(row.DeliveredPct), countText(row.MeasurementGapMin), row.IPChanges, countText(row.EstimatedEmptySlots), countText(row.HeartbeatAlerts))
 	}
 	if base := strings.TrimRight(centerURL, "/"); base != "" {
 		fmt.Fprintf(&b, "\nFull report (sign in first): %s/api/reports/monthly?month=%s&format=pdf\n", base, r.Month)

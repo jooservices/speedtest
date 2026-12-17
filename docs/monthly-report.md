@@ -9,12 +9,30 @@ For one UTC month, one row per ISP and node:
 | Avg / p95 down, avg / p95 up | Over tests that did not fail |
 | Delivered % | Average download as a percentage of the advertised download; blank without a plan |
 | Worst hours (UTC) | The three hours of the day with the lowest average download for this ISP and node |
-| Downtime minutes | From each failed test to the next test of the node, or the report boundary for an open interval, at most 24 hours per failure |
+| Measurement gap (min) | Minutes from each failed test to the next result or cutoff, capped at 24 hours per failure |
+| Est. empty slots | Estimated empty schedule slots between comparable non-manual samples |
+| Heartbeat alerts | Distinct recorded openings of node offline alerts, independent of the test engine |
 | IP changes | Actual address transitions for this ISP and node; an initial observation is not a change, and a transition belongs to its destination ISP |
 
 An unlinked result inherits the ISP from the latest IP-history event at the measurement time, then from an earlier ISP-linked result only when no IP-history event exists. If the latest event has no ISP, or neither source identifies an ISP, the report includes an `Unknown ISP` row with `ispId: null`, ASN `0`, and no plan. IP-only transitions also create a row, even when the node has no test in that ISP during the month. A transition with no destination ISP belongs to `Unknown ISP`, never to its previous provider.
 
 Engines are never blended: without `engine` each node uses its primary engine (JOOST-71).
+
+## Reading the evidence (JOOST-251)
+
+**Availability is unknown.** A failed speed test followed by a success 60 minutes later gives one failure and a 60-minute measurement gap. Even 60 intervening heartbeats show only contact with the center. The report has no independent end-to-end reachability observations, so it confirms zero outage intervals. This says nothing about actual uptime.
+
+The window starts at the UTC month boundary and excludes `evidence.through`, the earlier of the next month and `generatedAt`. The JSON `to` field still identifies the next month. The preview uses the selected language. CSV, PDF and scheduled email carry the same explanation in English and Vietnamese.
+
+- **Speed tests** are ordered by measurement time and result ID for each node and selected engine. Any next result, including a manual or failed attempt, ends the preceding interval. An open interval ends at the cutoff. Each interval belongs to the ISP at the failure, even if the next test changes providers. Cap each interval at 1,440 minutes, sum by ISP and node, then round once to the nearest minute with half minutes rounded up. A late result can shorten a gap on the next build. Results outside the window contribute no time.
+- **Estimated empty slots** use the agent's UTC grid of Unix epoch plus offset and multiples of the interval. Only count empty slots strictly between two non-manual results in the same node and engine, including failed attempts. Attribute the estimate to the first result's row. An ad hoc result cannot fill a scheduled slot. The estimate requires an enabled node, an enabled timestamped Ookla schedule already in effect at the first result, matching engine revision, interval and offset, and no configured quiet hours. Other engines lack a timestamped schedule mirror. If the schedule changes later, the old revision may no longer be verifiable and a rebuilt report can return null. The original speed-test interval remains independent of schedule history. No assumption is made before the first comparable pair or after the last. Empty slots can reflect delayed uploads or pauses.
+- **Heartbeat alerts** count distinct `node.offline` opening timestamps in the window by node and the ISP from the latest IP history at opening. An explicit transition to an unknown ISP stays unknown. Only if history is absent does the report use the ISP recorded on the alert, which may come from an earlier test on another engine. The alert producer marks reminders acknowledged and resolved at their own timestamp. The report excludes these reminders while retaining an opening that resolves immediately. Recovery leaves the original opening count intact. Alert-only rows can appear without any tests. This signal is independent of the engine filter, so do not sum it across engine reports. The center keeps only the latest heartbeat on each node. Missing alerts cannot establish continuous contact.
+
+Only failed tests contribute minutes. Empty slots and alerts are counts, even when they overlap a measurement gap.
+
+### Compatibility
+
+Use `rows[].measurementGapMinutes`, `estimatedEmptySlots` and `heartbeatAlerts`. A JSON null, empty CSV cell or dash means the row has no tests, no comparable scheduled pair or no recorded alert respectively. Zero gap minutes with tests can mean no failures or a rounded total of less than half a minute. The deprecated numeric `downtimeMinutes` remains readable and returns zero for a row without tests. The first 17 CSV headers keep their original order. Column 16, `downtime_minutes`, is a deprecated alias with the same zero fallback as JSON. Use column 18, `measurement_gap_minutes`, to distinguish missing data. Each row includes availability and the confirmed interval count. The first data row carries the bilingual report definition once in `evidence`. Neither legacy field proves an outage. When an older center omits the evidence definition, the preview labels the missing details and omits both the cap and the confirmed count.
 
 ## Where
 - UI: ISPs page, "Monthly report": month picker, preview table, Download CSV and Download PDF.
