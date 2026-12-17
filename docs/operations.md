@@ -305,9 +305,14 @@ The pool is almost fully used. 1) `SPEEDTEST_DB_MAX_CONNS` (default 10): raise i
 2) A slow query holding connections shows in `pg_stat_activity`. 3) Restart is a last resort and only hides the cause.
 
 ### background-jobs
-A loop (alerts, notifications, retention) has not succeeded for 15 minutes. 1) Sentry has the failure with `loop=` tag; the log line
-names the step. 2) Most causes are the database (see readyz-failing). 3) The nightly retention job is checked separately: Settings > Data
-shows its last run.
+Two alerts watch these loops, because they do not run at the same rate and one threshold cannot judge both.
+`job-stale` covers the loops that run continuously (alerts, notifications) and fires after 15 minutes.
+`daily-job-stale` covers the loops that run once a day (retention, the geolocation backfill) and fires after
+26 hours, which is a day plus the margin a late start needs. Measured on 2026-12-16: a single 15-minute
+threshold over every loop reported the geolocation backfill as stale for about 23 hours of every day, and the
+retention loop was quiet only because the rule excluded it by name.
+1) Sentry has the failure with `loop=` tag; the log line names the step. 2) Most causes are the database (see
+readyz-failing). 3) Settings > Data shows the last run of the nightly retention job.
 
 ### disk-space
 Less than 15% free. 1) `df -h` and `du -sh` of the PostgreSQL data directory, the backups directory and the journal. 2) Lower the
