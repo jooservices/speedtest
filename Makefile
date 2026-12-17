@@ -1,4 +1,6 @@
 GO ?= go
+# The statistics latency measurement, named once: test-integration skips it and test-perf-latency runs it.
+PERF_TEST ?= TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset
 BASE ?= origin/develop
 
 .PHONY: build test vet lint lint-new-code ci run-center run-agent release test-install test-docker-staging test-staging-deploy shellcheck typecheck test-timing python-tests
@@ -62,7 +64,15 @@ test-db:
 ## test-integration runs every database integration test serially with race detection.
 test-integration:
 	python3 scripts/geo-test-fixtures.py
-	$(GO) test -race -p 1 -tags integration -count=1 ./...
+	$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_TEST)' ./...
+
+.PHONY: test-perf-latency
+## test-perf-latency runs the statistics latency measurement on its own. It is a MEASUREMENT of this
+## machine, not a unit of logic: its budgets are medians and tails in milliseconds, so it is the one
+## test that cannot share a machine with another stage. test-integration skips it and this target runs
+## it, with the same build tag, the same database and the same budgets.
+test-perf-latency:
+	$(GO) test -race -p 1 -tags integration -count=1 -run '$(PERF_TEST)' ./internal/center/stats
 
 ## shellcheck lints the shell scripts shipped or used by the project.
 shellcheck:
