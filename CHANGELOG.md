@@ -8,20 +8,21 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
+
 ### Fixed
 - JOOST-213: the stale-loop alert is split by how often a loop runs, so the nightly geolocation backfill and the retention loop are judged against 26 hours instead of 15 minutes. One threshold over every loop reported the backfill as stale for about 23 hours of every day, and retention was quiet only because the rule excluded it by name; nothing is excluded now, a timestamp that is still unset after a restart is filtered out so neither rule reports time since the epoch, and a loop added to the product without a rule fails a test.
+- JOOST-204: retire test-only `setSessionCookie` → `serverAuth.setCookie`, `usageFilters` → `usageFilterConditions`, `metricMatches` → `metricObservation`, `newSecret` → `Service.secret`, `newUUID` → `Service.uuid`, `runWithServerFallback` and `runWithServerFallbackTimeout` → `runWithServerFallbackForEngine`, and `catalogEnabled` → `resolveEventSettings`; unknown event keys stay enabled by the live emitter fallback so catalog membership does not block delivery.
+- JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
+- JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
+- JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
 
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
 ### Changed
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
-
-### Fixed
-- JOOST-204: retire test-only `setSessionCookie` → `serverAuth.setCookie`, `usageFilters` → `usageFilterConditions`, `metricMatches` → `metricObservation`, `newSecret` → `Service.secret`, `newUUID` → `Service.uuid`, `runWithServerFallback` and `runWithServerFallbackTimeout` → `runWithServerFallbackForEngine`, and `catalogEnabled` → `resolveEventSettings`; unknown event keys stay enabled by the live emitter fallback so catalog membership does not block delivery.
-- JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
-- JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
-- JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
 
 ## [1.1.0] - 2026-12-16
 
