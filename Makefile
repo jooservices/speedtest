@@ -162,6 +162,7 @@ mutation-check:
 .PHONY: integration-e2e
 ## integration-e2e runs the serial integration suite, the real-center browser E2E (with OpenAPI conformance of every response) and the mutation checks.
 integration-e2e: test-integration
+	$(MAKE) test-perf-latency
 	node tests/e2e/main.mjs
 	python3 scripts/mutation-check.py
 

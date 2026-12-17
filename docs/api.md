@@ -678,10 +678,14 @@ Verification (native Go; database suites must run serially on a verified worktre
 DB, never `speedtest`):
 
 ```bash
-python3 scripts/geo-test-fixtures.py
 go test -race ./...
-go test -race -p 1 -tags integration ./cmd/center ./internal/center/db/... ./internal/center/geo ./internal/center/nodes ./internal/center/server
-# Dedicated paced HTTP + authentication + storage CPU measurement:
+make test-integration
+make test-perf-latency
+```
+
+To run only the ingestion measurement after fixture setup, use
+
+```bash
 go test -p 1 -tags integration ./internal/center/server -run '^TestAgentIngestionLoad1000PerMinuteIntegration$' -count=1 -v
 ```
 

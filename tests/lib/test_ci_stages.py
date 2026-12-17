@@ -65,6 +65,13 @@ class CiStageTests(unittest.TestCase):
         self.assertIn("run: make test-perf-latency", integration_workflow)
         self.assertLess(integration_workflow.index("run: make test-integration"), integration_workflow.index("run: make test-perf-latency"))
 
+    def test_combined_suite_also_runs_timed_checks_before_browser_and_mutants(self):
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        chain = makefile.split("integration-e2e: test-integration\n", 1)[1].split("\n\n", 1)[0]
+        lines = [line.strip() for line in chain.splitlines()]
+        self.assertEqual(lines, ["$(MAKE) test-perf-latency", "node tests/e2e/main.mjs",
+                                 "python3 scripts/mutation-check.py"])
+
     def test_AC3_integration_job_requires_postgres_and_names_a_missing_ownership_marker(self):
         workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
         self.assertIn("image: postgres:16", workflow)

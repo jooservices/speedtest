@@ -35,7 +35,10 @@ func logIngestionMetrics(t *testing.T, ctx context.Context, client *http.Client,
 	}
 	waits, seconds, calls := after.waits-before.waits, after.waitSeconds-before.waitSeconds, after.geoCalls-before.geoCalls
 	t.Logf("ingest process deltas: pool_wait_count=%.0f pool_wait_seconds=%.6f geo_calls=%.0f", waits, seconds, calls)
-	if waits < 0 || seconds < 0 || calls < 0 {
+	if calls != 0 {
+		t.Error("warm address fixture must make zero online geolocation attempts")
+	}
+	if waits < 0 || seconds < 0 {
 		t.Error("ingestion process counters decreased")
 	}
 }

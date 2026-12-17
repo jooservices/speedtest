@@ -663,6 +663,11 @@ func measureIngestion(t *testing.T, ctx context.Context, client *http.Client, ba
 	defer logIngestionMetrics(t, ctx, client, base, before, err)
 	cpuStarted = centerCPUSeconds(t, pid)
 	started := time.Now()
+	defer func() {
+		if t.Failed() {
+			t.Logf("interrupted workload elapsed=%.3fs center_cpu=%.4fs", time.Since(started).Seconds(), centerCPUSeconds(t, pid)-cpuStarted)
+		}
+	}()
 	for batch := range 10 {
 		postIngestionBatch(t, ctx, client, base, token, batch)
 		time.Sleep(time.Until(started.Add(time.Duration(batch+1) * 6 * time.Second)))

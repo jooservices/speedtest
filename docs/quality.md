@@ -65,11 +65,10 @@ budget, with samples 182, 334, 299, 320 and 352 ms; the same measurement on a qu
 
 ## CI suite coverage
 
-The integration build is a separate named job in
-`.github/workflows/integration-suite.yml`. The local `integration` stage and
-that job both call `make test-integration`, which prepares the pinned geolocation
-fixtures and runs the full tagged Go suite with race detection and serial package
-execution.
+The integration job in `.github/workflows/integration-suite.yml` uses the
+same two targets as the local final check. For a combined run,
+`make integration-e2e` runs functional tests, both performance checks,
+browser scenarios and mutations in that order.
 
 | Suite or check | Pull request | Push |
 | --- | --- | --- |

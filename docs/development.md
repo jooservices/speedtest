@@ -89,10 +89,11 @@ Migrate or test only on a test or worktree database, never on `speedtest`. Check
 serially (`-p 1`, they share one database) and refuse to run unless `APP_ENV` is `local` or `test` (guard in `internal/center/db`, helpers in `internal/center/db/dbtest`). Migrations in `migrations/` are
 applied by the embedded runner (`make migrate`, `make migrate-down`; see `migrations/README.md`).
 
-Run `make test-integration` for the full tagged suite. The project profile and
-CI use this same target; it verifies the pinned geolocation fixtures before
-running the race-enabled suite. Point the worktree `.env` at its owned,
-disposable PostgreSQL database before running it.
+Point the worktree `.env` at its owned, disposable PostgreSQL database.
+Run `make test-integration` and then `make test-perf-latency` for the full tagged
+suite. The first target verifies the pinned geolocation fixtures and runs
+functional tests. The second runs both timed measurements sequentially.
+The local final check and CI run both targets with race detection.
 
 ## Running the center and the agent locally
 
@@ -185,7 +186,7 @@ settings after a valid ETag update.
 ## Integration, contract and mutation checks (JOOST-45)
 
 ```bash
-make integration-e2e   # integration tests (-race, serial), browser E2E against a real center, mutation checks
+make integration-e2e   # functional and timed integration tests, browser E2E against a real center, mutation checks
 make test-matrix       # every docs/openapi.yaml operation must have a test (part of make ci)
 make mutation-check    # five deliberate breakages the suite must catch
 ```
