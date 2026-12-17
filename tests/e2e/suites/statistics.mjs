@@ -1,3 +1,5 @@
+import { verifyBandwidthRanges, verifySeededBandwidthSwitch } from '../steps/bandwidth-range.mjs';
+
 function demoNode() {
   return { id: 'demo73', name: 'Review fixture', label: 'Backoff review', provider: 'Fixture', plan: 'Test', colorSlot: 1,
     expectedDown: 100, expectedUp: 50, interval: 60, offset: 0, threads: 4, server: 'auto', primaryEngine: 'ookla',
@@ -48,6 +50,7 @@ export function statisticsSuite(T) {
     // The figures on the page are the center's, not a browser calculation.
     async summaryMatchesApi() {
       await T.open('#/stats', 'Statistics');
+      await verifySeededBandwidthSwitch(T);
       await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
       await page.getByRole('columnheader', { name: 'Average' }).waitFor();
       const summary = (await T.api('/api/stats/summary?range=7d')).body;
@@ -64,10 +67,7 @@ export function statisticsSuite(T) {
       await page.getByRole('columnheader', { name: 'Month to date' }).waitFor();
       const bandwidth = T.bandwidthCard();
       assert.equal(await bandwidth.count(), 1, 'Statistics has one Bandwidth section');
-      const usage = (await T.api('/api/usage?group=day')).body.data;
-      const expectedBuckets = new Set(usage.series.map(bucket => [bucket.start, bucket.nodeId, bucket.engine, bucket.ispId || ''].join('|'))).size;
-      const dailyRows = bandwidth.locator('table').last().locator('tbody tr');
-      assert.equal(await dailyRows.count(), expectedBuckets, 'Statistics shows every available daily bandwidth bucket');
+      await verifyBandwidthRanges(T);
       await T.expectNoLoadError();
     },
 
