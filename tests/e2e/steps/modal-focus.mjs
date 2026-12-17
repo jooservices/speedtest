@@ -105,6 +105,27 @@ export function modalFocusSteps(T) {
       await dialog().waitFor({ state: 'detached' });
       assert.ok(await edit(title).evaluate(el => document.activeElement === el), 'backdrop returns to Edit');
     },
+    async renameAndCheckFocus() {
+      await language('en');
+      const original = 'Focus before edit', renamed = 'Focus after edit';
+      await T.press('New rule');
+      const create = T.dialog('New alert rule');
+      await T.fill('Name', original, create, true);
+      await T.press('Create rule', create);
+      await T.toast('Rule created').waitFor();
+      await T.clearToasts();
+      const id = T.db("SELECT id FROM alert_rules WHERE name='Focus before edit'");
+      await open(original);
+      await name().fill(renamed);
+      await button(dialog(), 'Save rule').press('Enter');
+      await T.toast('Rule saved').waitFor();
+      await T.clearToasts();
+      await visibleFocus(edit(renamed), 'Save focuses Edit on the renamed row after the reload');
+      assert.equal(T.db("SELECT id FROM alert_rules WHERE name='Focus after edit'"), id);
+      await T.press('Delete ' + renamed);
+      await T.press('Delete rule', page.getByRole('dialog'));
+      await T.toast('Rule deleted').waitFor();
+    },
     async finish() {
       page.off('request', recordWrite);
       await page.setViewportSize(originalViewport);

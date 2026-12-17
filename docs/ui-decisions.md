@@ -23,7 +23,7 @@
 - The JOOST-71 engine selector filters dashboard, results and statistics views; different engines remain separate series and are never combined into one average.
 - On phones the top bar keeps the menu, time range and Run action on one row. Active-node status, theme and sign-out actions live in the menu.
 - Enter activates a focused row or node card. Enter on a nested Run button opens the test dialog without also activating its parent.
-- The topmost modal keeps Tab and Shift+Tab inside its current controls. Changing a condition by keyboard keeps focus on its replacement field. Closing a modal returns focus to the opener if it is still available. Escape cancels a pending alert edit without saving it (JOOST-258, SC-QA-09).
+- The topmost modal keeps Tab and Shift+Tab inside its current controls. Changing a condition by keyboard keeps focus on its replacement field. Closing a modal returns focus to the opener on the same page. When saving redraws the list, the rule ID identifies the new Edit button even after a rename. Escape cancels a pending alert edit without saving it (JOOST-258, SC-QA-09).
 - Interactive tables keep native table semantics and expose the primary row action as a descriptively named link or button in a data cell. The node list links to node details; result rows open their details, and nested Run controls remain separate.
 - Dashboard comparison responses update only the five KPI values and deltas in place. Navigation invalidates pending comparisons, so a delayed response cannot rebuild a different page or move dashboard focus.
 - Statistics sparse warnings count valid plotted hourly or daily buckets in each displayed trend series. Each warning also reports its raw sample count, in demo and API modes.

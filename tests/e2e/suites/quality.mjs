@@ -166,6 +166,7 @@ export function qualitySuite(T) {
       } finally {
         await focus.finish();
       }
+      await focus.renameAndCheckFocus();
     },
 
     async sharedUiActionsAreOperable() {

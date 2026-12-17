@@ -91,7 +91,7 @@
   /* ---------- Controls ---------- */
   U.btn = function (label, opts) {
     opts = opts || {};
-    var el = h('button', { type: 'button', class: 'btn ' + (opts.variant || '') + (opts.size ? ' ' + opts.size : '') + (opts.icon && !label ? ' icon' : ''), onClick: opts.onClick, disabled: opts.disabled, title: opts.title, 'aria-label': opts.aria || (label ? null : opts.title) });
+    var el = h('button', { type: 'button', id: opts.id, class: 'btn ' + (opts.variant || '') + (opts.size ? ' ' + opts.size : '') + (opts.icon && !label ? ' icon' : ''), onClick: opts.onClick, disabled: opts.disabled, title: opts.title, 'aria-label': opts.aria || (label ? null : opts.title) });
     if (opts.icon) el.appendChild(U.icon(opts.icon, opts.size === 'sm' ? 15 : 16));
     if (label) el.appendChild(document.createTextNode(label));
     return el;
@@ -274,7 +274,16 @@
     observer.observe(box, { childList: true, subtree: true });
     return observer;
   }
+  function returnFocus(opener) {
+    // Saving may redraw the page before the dialog closes. Only a stable id
+    // can identify the replacement if the row moved or its name changed.
+    if (opener?.id && !opener.isConnected) opener = document.getElementById(opener.id);
+    var parent = topLayer();
+    if (tabbable(opener) && (!parent?.el || parent.el.contains(opener))) opener.focus();
+    else if (parent?.el) focusModal(parent.el);
+  }
   U.modal = function (o) {
+    var openedAt = document.URL;
     var opener = /** @type {HTMLElement} */ (document.activeElement);
     var layer = { close: close };
     var overlay = h('div', { class: 'overlay', onMousedown: function (e) {
@@ -294,11 +303,7 @@
       observer.disconnect();
       overlay.remove();
       openLayers = openLayers.filter(function (l) { return l !== layer; });
-      if (active) {
-        var parent = topLayer();
-        if (tabbable(opener) && (!parent || !parent.el || parent.el.contains(opener))) opener.focus();
-        else if (parent && parent.el) focusModal(parent.el);
-      }
+      if (active && document.URL === openedAt) returnFocus(opener);
       if (o.onClose) o.onClose();
     }
     return layer;

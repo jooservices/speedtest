@@ -13,7 +13,7 @@ function probe() {
     get isConnected() { return this === document.body || !!this.parentNode?.isConnected; }
     contains(node) { return this === node || this.children.some(c => c.contains(node)); }
     addEventListener() {}
-    setAttribute() {}
+    setAttribute(key, value) { if (key === 'id') this.id = value; }
     closest() { return null; }
     matches(selector) { return selector === ':disabled' ? this.disabled : selector.split(',').includes(this.tagName.toLowerCase()); }
     getClientRects() { return this.isConnected ? [{}] : []; }
@@ -22,6 +22,8 @@ function probe() {
     focus() { focus.push(this); document.activeElement = this; }
   }
   const document = {
+    URL: 'http://localhost/#/alerts',
+    getElementById(id) { return this.body.querySelectorAll('button').find(el => el.id === id); },
     body: new Element('body'), addEventListener(type, fn) { handlers[type] = fn; },
     createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: () => new Element('text'),
   };
@@ -30,10 +32,17 @@ function probe() {
     window: { ST }, document, Node: Element, getComputedStyle: () => ({ visibility: 'visible' }),
     MutationObserver: class { observe() {} disconnect() {} }, setTimeout: fn => timers.push(fn),
   });
-  const trigger = ST.ui.btn('Edit');
+  const trigger = ST.ui.btn('Edit', { id: 'edit-rule-1' });
   document.body.appendChild(trigger);
   trigger.focus();
   return { trigger, focus, open: onClose => ST.ui.modal({ title: 'Test', body: ST.ui.h('input'), onClose }),
+    replaceOpener() {
+      trigger.remove();
+      const button = ST.ui.btn('Edit', { id: 'edit-rule-1' });
+      document.body.appendChild(button);
+      return button;
+    },
+    navigate() { document.URL = 'http://localhost/#/nodes'; },
     tab(shiftKey) {
       let prevented = false;
       handlers.keydown({ key: 'Tab', shiftKey, preventDefault() { prevented = true; } });
@@ -97,4 +106,22 @@ test('AC1 Tab boundaries follow the top layer and the current enabled controls',
   assert.equal(focus.at(-1), field);
   inner.close();
   assert.equal(focus.at(-1), outer.body.querySelector('input'));
+});
+
+test('AC2 closing after a redraw restores the replacement by stable id', () => {
+  const { open, replaceOpener, focus } = probe();
+  const editor = open();
+  const replacement = replaceOpener();
+  editor.close();
+  assert.equal(focus.at(-1), replacement);
+});
+
+test('AC3 a late close after navigation never focuses a replacement on another route', () => {
+  const { open, replaceOpener, navigate, focus } = probe();
+  const editor = open();
+  navigate();
+  replaceOpener();
+  const before = focus.length;
+  editor.close();
+  assert.equal(focus.length, before);
 });

@@ -104,7 +104,7 @@
         rc.appendChild(h('div', { class: 'list-row' },
           write ? U.toggle(r.enabled, function (v) { r.enabled = v; settle(ST.saveRule(r), function () { U.toast(tr(v ? '{name} turned on' : '{name} turned off', { name: r.name })); }); }, tr('Enable {name}', { name: r.name })) : U.chip(r.enabled ? tr('On') : tr('Off'), r.enabled ? 'good' : ''),
           h('div', { class: 'grow' }, h('div', { class: 'row wrap', style: 'gap:8px' }, h('b', null, r.name), U.chip(si.label, si.cls)), h('div', { class: 'text-2' }, ST.ruleText(r)), h('div', { class: 'muted' }, scope + ' · ' + r.channels.join(', '))),
-          write ? U.btn(tr('Edit'), { size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
+          write ? U.btn(tr('Edit'), { id: 'edit-rule-' + r.id, size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
           write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r.id), function () { U.toast(tr('Rule deleted')); }); }); } }) : null));
       });
       root.appendChild(rc);
