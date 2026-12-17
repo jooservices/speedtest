@@ -364,6 +364,7 @@ pre.code { background: var(--surface-2); border: 1px solid var(--line); border-r
 .stats-event time { color: var(--text-2); font-size: 13px; }
 
 .callout { display: flex; gap: 10px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--info-soft); color: var(--text); font-size: 13px; }
+.alert-rules-info .callout > svg { flex-shrink: 0; }
 .callout.warn { background: var(--warn-soft); }
 .callout.crit { background: var(--crit-soft); }
 .setting { display: flex; justify-content: space-between; gap: 20px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }

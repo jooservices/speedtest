@@ -162,7 +162,7 @@
           write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r.id), function () { U.toast(tr('Rule deleted')); }); }); } }) : null));
       });
       root.appendChild(rc);
-      root.appendChild(h('div', { class: 'mt' }, U.callout(ST.demo ? tr('Rules are checked against every new result. Alerts in this preview are worked out from the sample data, so editing a rule changes the Activity tab immediately.') : tr('Speed and failure rules use consecutive tests. IP changes trigger once per change. Offline rules use the time since the last heartbeat.'), null, 'info')));
+      root.appendChild(h('div', { class: 'mt alert-rules-info' }, U.callout(ST.demo ? tr('Rules are checked against every new result. Alerts in this preview are worked out from the sample data, so editing a rule changes the Activity tab immediately.') : tr('Speed and failure rules use consecutive tests. IP changes trigger once per change. Offline rules use the time since the last heartbeat.'), null, 'info')));
     }
   };
 })();

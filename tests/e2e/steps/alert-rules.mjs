@@ -48,6 +48,8 @@ export function alertRuleSteps(T) {
           ordered: toggle.right <= edit.left && edit.right <= remove.left,
         };
       }));
+      const icon = await page.locator('.alert-rules-info .callout > svg').boundingBox();
+      assert.ok(icon && icon.width === 18 && icon.height === 18, 'the info icon retains its size beside wrapped text');
       assert.ok(rows.length >= 8);
       for (const layout of rows) assert.deepEqual(layout, { fullWidth: true, fits: true, below: true, ordered: true });
     } catch (error) {
