@@ -1,5 +1,5 @@
 # The full gate set for a commit that was merged into develop, and one check that answers for all of it.
-# The four other workflows already run on every push to develop; this one adds what a pull request run does not
+# The five other workflows already run on every push to develop; this one adds what a pull request run does not
 # (the staging deploy tests) and the heavy checks that no other workflow runs (mutation check, UI coverage), and ends
 # with the single check named "Develop gate". The staging deploy, and anything else that needs to know that a develop
 # commit is fully verified, reads that one check by name.

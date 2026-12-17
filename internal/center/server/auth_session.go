@@ -164,10 +164,6 @@ func readSessionCookie(r *http.Request) (token string, present, invalid bool) {
 	return found[0].Value, true, false
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, session auth.SessionView) {
-	setSessionCookieSecure(w, session, requestIsHTTPS(r, ""))
-}
-
 func setSessionCookieSecure(w http.ResponseWriter, session auth.SessionView, secure bool) {
 	maxAge := int(time.Until(session.ExpiresAt).Seconds())
 	if maxAge < 1 {

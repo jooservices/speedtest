@@ -232,14 +232,6 @@ func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOpt
 	return lister.ListServers(ctx, options)
 }
 
-func runWithServerFallback(ctx context.Context, runner *netpath.Runner, serverID int64) (netpath.RunResult, error) {
-	return runWithServerFallbackForEngine(ctx, runner, serverID, engine.DefaultTimeout, true)
-}
-
-func runWithServerFallbackTimeout(ctx context.Context, runner *netpath.Runner, serverID int64, timeout time.Duration) (netpath.RunResult, error) {
-	return runWithServerFallbackForEngine(ctx, runner, serverID, timeout, false)
-}
-
 func runWithServerFallbackForEngine(ctx context.Context, runner *netpath.Runner, serverID int64, timeout time.Duration, resolveServerID bool) (netpath.RunResult, error) {
 	out, err := runner.Run(ctx, engine.Options{ServerID: serverID})
 	if !retryAutomaticServer(ctx, err, serverID) {

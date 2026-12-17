@@ -966,16 +966,36 @@ func TestPasswordChangeUsesItsTransactionalAuditEntry(t *testing.T) {
 	}
 }
 
-func TestAuthCookieHTTPSAndExpiryBounds(t *testing.T) {
+func TestAC2AC4SessionCookieFollowsTrustedProxyConfiguration(t *testing.T) {
+	server := &serverAuth{trustedProxyCIDRs: "127.0.0.0/8"}
+	for _, test := range []struct {
+		name       string
+		remoteAddr string
+		wantSecure bool
+	}{
+		{name: "trusted proxy", remoteAddr: "127.0.0.1:443", wantSecure: true},
+		{name: "untrusted proxy", remoteAddr: "198.51.100.1:443", wantSecure: false},
+	} {
+		request := httptest.NewRequest(http.MethodGet, "http://speedtest.local/", nil)
+		request.RemoteAddr = test.remoteAddr
+		request.Header.Set("X-Forwarded-Proto", "https")
+		response := httptest.NewRecorder()
+		server.setCookie(response, request, auth.SessionView{Token: "token", ExpiresAt: time.Now().Add(time.Hour)})
+		cookies := response.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("%s proxy returned %d cookies, want 1", test.name, len(cookies))
+		}
+		if cookies[0].Secure != test.wantSecure {
+			t.Errorf("%s proxy cookie Secure = %t, want %t", test.name, cookies[0].Secure, test.wantSecure)
+		}
+	}
+
 	request := httptest.NewRequest(http.MethodGet, "http://speedtest.local/", nil)
 	request.TLS = &tls.ConnectionState{}
 	response := httptest.NewRecorder()
-	setSessionCookie(response, request, auth.SessionView{Token: "token", ExpiresAt: time.Now().Add(-time.Hour)})
+	server.setCookie(response, request, auth.SessionView{Token: "token", ExpiresAt: time.Now().Add(-time.Hour)})
 	if cookies := response.Result().Cookies(); len(cookies) != 1 || !cookies[0].Secure || cookies[0].MaxAge != 1 {
 		t.Fatalf("expired TLS cookie attributes = %+v", cookies)
-	}
-	if !requestIsHTTPS(request, "") {
-		t.Fatal("TLS request was not detected as HTTPS")
 	}
 }
 

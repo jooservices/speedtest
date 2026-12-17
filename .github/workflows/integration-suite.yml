@@ -1,0 +1,73 @@
+name: Integration suite
+
+on:
+  push:
+    branches: [develop, master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: Integration suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: speedtest
+          POSTGRES_DB: speedtest_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U speedtest -d speedtest_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      # The notification end-to-end test asserts that the email channel really delivers, against the
+      # development Mailpit on 127.0.0.1:11025 (.env.example:182). Without it the test waits five
+      # seconds for "sent" and fails, which is what this job caught on its first run: the suite had
+      # never run in CI, so nothing had noticed that it needs an SMTP listener there.
+      mailpit:
+        image: axllent/mailpit:v1.21
+        ports:
+          - 11025:1025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Create and verify database ownership marker
+        run: |
+          cp .env.example .env
+          psql -h 127.0.0.1 -U speedtest -d speedtest_test -v ON_ERROR_STOP=1 \
+            -c "COMMENT ON DATABASE speedtest_test IS 'workspaces-project:speedtest'"
+          ownership_marker="$(psql -h 127.0.0.1 -U speedtest -d speedtest_test -Atqc \
+            "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()")"
+          if [[ "${ownership_marker}" != "workspaces-project:speedtest" ]]; then
+            echo "::error title=Database ownership marker missing::expected workspaces-project:speedtest, got ${ownership_marker:-<empty>}" >&2
+            exit 1
+          fi
+
+      - name: Integration suite
+        env:
+          APP_ENV: test
+          SPEEDTEST_DB_HOST: 127.0.0.1
+          SPEEDTEST_DB_PORT: "5432"
+          SPEEDTEST_DB_NAME: speedtest_test
+          SPEEDTEST_DB_USER: speedtest
+          SPEEDTEST_DB_PASSWORD: ""
+          SPEEDTEST_DB_SSLMODE: disable
+        run: make test-integration

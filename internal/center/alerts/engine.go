@@ -136,11 +136,6 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 	return nil
 }
 
-func metricMatches(rule Rule, result agentapi.Result, expectedDown, expectedUp float64) bool {
-	hit, _ := metricObservation(rule, result, expectedDown, expectedUp)
-	return hit
-}
-
 func metricObservation(rule Rule, result agentapi.Result, expectedDown, expectedUp float64) (hit, observed bool) {
 	if rule.Metric == "failed" {
 		if result.Status == "failed" && result.FailureClass == "rate_limited" {
