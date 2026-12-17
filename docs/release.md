@@ -125,11 +125,63 @@ rewrite the published section.
 To roll back an uncommitted resolution, restore the saved inputs and reassemble
 from the reviewed snapshots. After merge, use a corrective pull request from
 current `develop`, reconcile all retained entries and rerun the check. Never
-rewrite shared branches or tags. When a release is approved, pick the version
-(SemVer), rename `Unreleased` to `## [x.y.z] - YYYY-MM-DD`, add a fresh
-`Unreleased`, run `make ci && make release VERSION=x.y.z`, tag `vx.y.z` and publish
-the notes below. The owner decides when to release. This repository never tags
-or publishes by itself.
+rewrite shared branches or tags.
+
+### Carrying the verified notes into a release
+
+The owner decides when to release. There is no automatic tag or publication.
+Save the full approved commit ID as `CANDIDATE` alongside the reconciliation
+result. Set `VERSION` to the approved SemVer without the v prefix and `DAY`
+to the approved ISO date. Use the recorded values again if resuming later.
+Before editing, start from a clean checkout at that exact commit. Run from
+the repository root and stop on any error.
+
+```bash
+test -n "$CANDIDATE" && test "$(git rev-parse HEAD)" = "$CANDIDATE" &&
+  test -z "$(git status --porcelain --untracked-files=normal)" &&
+  git diff --exit-code "$CANDIDATE" -- CHANGELOG.md
+```
+
+On the release branch, insert the heading `## [x.y.z] - YYYY-MM-DD` and a
+blank line immediately below the existing blank line after `## [Unreleased]`.
+Keep the entries and history byte-identical. Submit the versioned changelog
+through the normal reviewed pull request. Record the approved release commit
+as `RELEASE`. In a clean checkout of that commit, run this comparison before
+building and again before tagging, including after any interruption.
+
+```bash
+python3 - "$CANDIDATE" "$RELEASE" "$VERSION" "$DAY" <<'PY'
+import subprocess
+import sys
+
+candidate, release, version, day = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+if not all((candidate, release, version, day)):
+    sys.exit("Missing recorded release inputs")
+for sha in (candidate, release):
+    if git("rev-parse", "--verify", "--end-of-options", sha + "^{commit}").decode().strip() != sha:
+        sys.exit("Use the full recorded commit ID")
+if git("rev-parse", "HEAD").decode().strip() != release or git("status", "--porcelain"):
+    sys.exit("Expected a clean checkout of the approved release commit")
+if git("diff", "--name-only", candidate, release) != b"CHANGELOG.md\n":
+    sys.exit("Candidate content changed. Reconcile the new candidate first.")
+notes = git("show", candidate + ":CHANGELOG.md")
+marker = b"## [Unreleased]\n\n"
+heading = f"## [{version}] - {day}\n\n".encode()
+if notes.count(marker) != 1 or git("show", release + ":CHANGELOG.md") != notes.replace(marker, marker + heading):
+    sys.exit("Versioned notes differ from the approved changelog")
+print("Verified release notes", candidate, release, version, day)
+PY
+```
+
+If a check fails, retain local work separately and restart from the recorded
+commits. Reconcile again if the candidate changes. After verification run
+`make ci && make release VERSION="$VERSION"`. Verify the manifest commit is
+`$RELEASE` and check the published checksums. Tag the verified release commit
+explicitly as `v$VERSION`. Publish the entries from its versioned section
+using the format below.
 
 ```markdown
 ## x.y.z - YYYY-MM-DD
