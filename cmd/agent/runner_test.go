@@ -111,6 +111,18 @@ func TestAgentSignalHelper(t *testing.T) {
 }
 
 func TestAgentSignalsJoinAndCloseSpool(t *testing.T) {
+	t.Run("AC1 AC2 wait for engine entry and retain the interrupted result", func(t *testing.T) {
+		t.Setenv("SPEEDTEST_SPOOL_MAX_BYTES", "")
+		checkAgentSignals(t)
+	})
+	t.Run("AC3 repeat both signals under a one-byte parent spool limit", func(t *testing.T) {
+		t.Setenv("SPEEDTEST_SPOOL_MAX_BYTES", "1")
+		checkAgentSignals(t)
+	})
+}
+
+func checkAgentSignals(t *testing.T) {
+	t.Helper()
 	for _, sig := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
 		t.Run(sig.String(), func(t *testing.T) {
 			center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "manual-signal", Type: "run_now"}))
@@ -118,47 +130,32 @@ func TestAgentSignalsJoinAndCloseSpool(t *testing.T) {
 			dir := t.TempDir()
 			writeConfig(t, filepath.Join(dir, "config.yaml"), "name: node\n")
 			writeCredential(t, filepath.Join(dir, "credential"), "test-node-credential", 0600)
-			cmd := exec.Command(os.Args[0], "-test.run=^TestAgentSignalHelper$")
-			cmd.Env = append(os.Environ(), "SPEEDTEST_SIGNAL_HELPER=1", "SPEEDTEST_AGENT_CONFIG="+filepath.Join(dir, "config.yaml"), "SPEEDTEST_AGENT_CREDENTIAL="+filepath.Join(dir, "credential"), "SPEEDTEST_AGENT_CENTER="+center.URL, "SPEEDTEST_SPOOL_DIR="+filepath.Join(dir, "spool"), "SPEEDTEST_OOKLA_BINARY="+testutil.BuildFakeSpeedtest(t), `SPEEDTEST_OOKLA_ARGS=["--scenario","timeout"]`)
+			binary, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(binary, "-test.run=^TestAgentSignalHelper$")
+			ready := filepath.Join(dir, "engine-ready")
+			// Use only fixture settings, including a working directory without .env.
+			cmd.Dir = dir
+			cmd.Env = []string{
+				"GOMAXPROCS=" + os.Getenv("GOMAXPROCS"),
+				"SPEEDTEST_SIGNAL_HELPER=1",
+				"SPEEDTEST_AGENT_CONFIG=" + filepath.Join(dir, "config.yaml"),
+				"SPEEDTEST_AGENT_CREDENTIAL=" + filepath.Join(dir, "credential"),
+				"SPEEDTEST_AGENT_CENTER=" + center.URL,
+				"SPEEDTEST_SPOOL_DIR=" + filepath.Join(dir, "spool"),
+				"SPEEDTEST_AGENT_UPDATE_DIR=" + filepath.Join(dir, "update"),
+				"SPEEDTEST_AGENT_INBOX_DIR=" + filepath.Join(dir, "inbox"),
+				"SPEEDTEST_OOKLA_BINARY=" + testutil.BuildFakeSpeedtest(t),
+				`SPEEDTEST_OOKLA_ARGS=["--scenario","timeout"]`,
+				"SPEEDTEST_FAKE_TIMEOUT_READY=" + ready,
+			}
 			var out safeLog
 			cmd.Stdout = &out
 			cmd.Stderr = &out
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan error, 1)
-			go func() { done <- cmd.Wait() }()
-			t.Cleanup(func() {
-				if cmd.ProcessState == nil {
-					if killErr := cmd.Process.Kill(); killErr != nil {
-						t.Logf("kill during cleanup: %v", killErr)
-					}
-					if waitErr := <-done; waitErr != nil {
-						t.Logf("agent exited during cleanup: %v", waitErr)
-					}
-				}
-			})
-			deadline := time.Now().Add(5 * time.Second)
-			for !strings.Contains(out.String(), "speed test started") && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-			if !strings.Contains(out.String(), "speed test started") {
-				t.Fatal("measurement did not start", out.String())
-			}
-			if err := cmd.Process.Signal(sig); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err, out.String())
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("agent did not stop")
-			}
-			if !strings.Contains(out.String(), "agent stopped") || strings.Contains(out.String(), "test-node-credential") {
-				t.Fatal(out.String())
-			}
+			interruptAgent(t, cmd, ready, sig)
+			checkSignalLog(t, out.String())
 			spool, err := report.Open(report.SpoolConfig{Dir: filepath.Join(dir, "spool")}, nil)
 			if err != nil {
 				t.Fatal("spool could not reopen", err)
@@ -169,5 +166,64 @@ func TestAgentSignalsJoinAndCloseSpool(t *testing.T) {
 				t.Fatal("interrupted measurement not durable", err)
 			}
 		})
+	}
+}
+
+func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal) {
+	t.Helper()
+	// Bound the copy goroutines even if a descendant inherits the log pipe.
+	cmd.WaitDelay = 100 * time.Millisecond
+	stop, err := startSignalHelper(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	defer func() {
+		if t.Failed() {
+			if err := stop(done); err != nil {
+				t.Logf("stop during cleanup: %v", err)
+			}
+		}
+		// Join the sole waiter even if a readiness or shutdown assertion failed.
+		<-done
+	}()
+	// The scheduler announces a test before launching the CLI.
+	waitForEngine(t, ready)
+	if err := cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if waitErr != nil {
+			t.Fatal(waitErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent did not stop")
+	}
+}
+
+func waitForEngine(t *testing.T, ready string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ready); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("fake engine did not start")
+}
+
+func checkSignalLog(t *testing.T, log string) {
+	t.Helper()
+	if !strings.Contains(log, "speed test started") || !strings.Contains(log, "agent stopped") || strings.Contains(log, "test-node-credential") {
+		t.Fatal("missing lifecycle messages or exposed fixture credential")
 	}
 }
