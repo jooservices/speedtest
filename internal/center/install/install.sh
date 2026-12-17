@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://CENTER/install.sh | sudo sh -s -- --token TOKEN --name NAME
 #
-# It downloads the agent for this machine from the command center, verifies its
-# SHA-256 checksum, installs it as a systemd service under a dedicated user and
+# It downloads the agent for this machine from the command center, checks the
+# SHA-256 sums of the agent, unit and LibreSpeed archive, installs it as a systemd service under a dedicated user and
 # enrols it with the one-time token. The token is single use and expires; it is
 # briefly visible in the process list while enrolling.
 #
@@ -95,18 +95,16 @@ fetch "$CENTER_URL/download/$binary" "$tmp/$binary" || die "could not download t
 fetch "$CENTER_URL/download/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download the checksum list"
 fetch "$CENTER_URL/download/speedtest-agent.service" "$tmp/speedtest-agent.service" || die "could not download the service unit"
 
-expected="$(awk -v f="$binary" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")"
-[ -n "$expected" ] || die "no checksum listed for $binary"
-actual="$(sha256sum "$tmp/$binary" | awk '{ print $1 }')"
-[ "$expected" = "$actual" ] || die "checksum mismatch for $binary; nothing was installed"
-printf 'Checksum verified for %s.\n' "$binary"
+verify_center_file() {
+	expected="$(awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")"
+	[ -n "$expected" ] || die "no checksum listed for $1"
+	actual="$(sha256sum "$tmp/$1" | awk '{ print $1 }')"
+	[ "$expected" = "$actual" ] || die "checksum mismatch for $1; nothing was installed"
+	printf 'Checksum verified for %s.\n' "$1"
+}
 
-unit="speedtest-agent.service"
-expected="$(awk -v f="$unit" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")"
-[ -n "$expected" ] || die "no checksum listed for $unit"
-actual="$(sha256sum "$tmp/$unit" | awk '{ print $1 }')"
-[ "$expected" = "$actual" ] || die "checksum mismatch for $unit; nothing was installed"
-printf 'Checksum verified for %s.\n' "$unit"
+verify_center_file "$binary"
+verify_center_file speedtest-agent.service
 
 # Verify LibreSpeed before installing either executable.
 libre_version="${SPEEDTEST_LIBRESPEED_INSTALL_VERSION:-1.0.14}"
