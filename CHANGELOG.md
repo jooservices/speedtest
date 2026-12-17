@@ -8,6 +8,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
+
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 

@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = ROOT / ".ai" / "project.json"
 WORKFLOWS = ROOT / ".github" / "workflows"
+INTEGRATION_WORKFLOW = WORKFLOWS / "integration-suite.yml"
 # The static and unit stages of the project profile that pull requests must run.
 STATIC_AND_UNIT = {"vet", "lint", "typecheck", "ui-syntax", "shell", "secrets",
                    "unit-go", "unit-ui", "python", "scripts", "test-matrix", "e2e-scenarios"}
@@ -29,6 +30,80 @@ def workflow_commands(text):
 
 
 class CiStageTests(unittest.TestCase):
+    def test_AC1_integration_suite_job_runs_for_pull_requests_and_pushes(self):
+        workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
+        self.assertIn("name: Integration suite", workflow)
+        self.assertIn("integration:\n    name: Integration suite", workflow)
+        self.assertIn("pull_request:", workflow)
+        self.assertIn("branches: [develop, master]", workflow)
+        self.assertIn("run: make test-integration", workflow)
+
+    def test_AC2_local_profile_and_ci_use_the_shared_integration_target(self):
+        stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
+        stage = next(stage for stage in stages if stage["name"] == "integration")
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        command = "$(GO) test -race -p 1 -tags integration -count=1 ./..."
+        self.assertEqual(stage["cmd"], "make test-integration")
+        self.assertIn(stage["cmd"], workflow_commands(workflow_text()))
+        recipe = makefile.split("test-integration:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn(command, recipe)
+        self.assertEqual(makefile.count(command), 1)
+
+    def test_AC3_integration_job_requires_postgres_and_names_a_missing_ownership_marker(self):
+        workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
+        self.assertIn("image: postgres:16", workflow)
+        self.assertIn("POSTGRES_DB: speedtest_test", workflow)
+        self.assertIn("COMMENT ON DATABASE speedtest_test IS 'workspaces-project:speedtest'", workflow)
+        self.assertIn('if [[ "${ownership_marker}" != "workspaces-project:speedtest" ]]', workflow)
+        self.assertIn("Database ownership marker missing", workflow)
+        self.assertIn("workspaces-project:speedtest", workflow)
+        self.assertIn("exit 1", workflow)
+        # The notification end-to-end test delivers a real message to the development Mailpit listener on
+        # 11025, so the job has to provide one; without it the suite fails after a five-second wait, which
+        # is how this job's first CI run found that the suite had never run there.
+        self.assertIn("axllent/mailpit", workflow)
+        self.assertIn("11025:1025", workflow)
+
+    def test_AC4_quality_documentation_matches_pull_request_and_push_suites(self):
+        quality = (ROOT / "docs" / "quality.md").read_text(encoding="utf-8")
+        quality_lower = quality.lower()
+        integration = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
+        go_tests = (WORKFLOWS / "go-tests.yml").read_text(encoding="utf-8")
+        lint = (WORKFLOWS / "lint.yml").read_text(encoding="utf-8")
+        scripts = (WORKFLOWS / "scripts-tests.yml").read_text(encoding="utf-8")
+        ui = (WORKFLOWS / "ui-tests.yml").read_text(encoding="utf-8")
+        pr_guard = (WORKFLOWS / "pr-guard.yml").read_text(encoding="utf-8")
+        develop_gate = (WORKFLOWS / "develop-gate.yml").read_text(encoding="utf-8")
+        staging = (WORKFLOWS / "deploy-staging.yml").read_text(encoding="utf-8")
+        self.assertIn("Every pull request", quality)
+        self.assertIn("| Integration suite | Every pull request | Pushes to `develop` and `master` |", quality)
+        self.assertIn("pushes to `develop` and `master`", quality)
+        self.assertIn("Develop gate", quality)
+        self.assertIn("push to `develop` only", quality_lower)
+        # The row that says the mutation check and the UI coverage gate never run on a pull request:
+        # the criterion is that the statement matches the workflows, so the row itself is asserted
+        # rather than a capitalised phrase that appears nowhere in the document.
+        self.assertIn("| Develop gate: staging deploy tests, mutation check and UI coverage | Not run |", quality)
+        self.assertIn("mutation check remains push-only", " ".join(quality_lower.split()))
+        self.assertIn("pull_request:", integration)
+        self.assertIn("branches: [develop, master]", integration)
+        self.assertIn("paths:", go_tests)
+        self.assertIn("pull_request:", go_tests)
+        self.assertIn("branches: [develop, master]", go_tests)
+        self.assertIn("pull_request:", lint)
+        self.assertIn("branches: [develop, master]", lint)
+        self.assertIn("paths:", scripts)
+        self.assertIn("pull_request:", scripts)
+        self.assertIn("branches: [develop, master]", scripts)
+        self.assertIn("paths:", ui)
+        self.assertIn("pull_request:", ui)
+        self.assertIn("branches: [develop, master]", ui)
+        self.assertIn("pull_request:", pr_guard)
+        self.assertIn("branches: [develop]", develop_gate)
+        self.assertIn("workflow_dispatch:", develop_gate)
+        self.assertIn("workflow_run:", staging)
+        self.assertIn("branches: [develop]", staging)
+
     def test_every_static_and_unit_stage_command_is_a_ci_step(self):
         stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
         commands = workflow_commands(workflow_text())
