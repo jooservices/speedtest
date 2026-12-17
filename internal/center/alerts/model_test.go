@@ -98,7 +98,7 @@ func TestAdvanceStreak(t *testing.T) {
 	}
 }
 
-func TestMetricMatches(t *testing.T) {
+func TestAC4MetricObservationCoversAlertMetrics(t *testing.T) {
 	down, up, ping, jitter, loss := 50.0, 20.0, 100.0, 5.0, 10.0
 	result := agentapi.Result{Status: "ok", Down: &down, Up: &up, Ping: &ping, Jitter: &jitter, Loss: &loss}
 	tests := []struct {
@@ -124,8 +124,8 @@ func TestMetricMatches(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := metricMatches(tc.rule, tc.result, tc.expDown, tc.expUp); got != tc.want {
-				t.Fatalf("metricMatches() = %v, want %v", got, tc.want)
+			if got, _ := metricObservation(tc.rule, tc.result, tc.expDown, tc.expUp); got != tc.want {
+				t.Fatalf("metricObservation() hit = %v, want %v", got, tc.want)
 			}
 		})
 	}
