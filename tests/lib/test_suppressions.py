@@ -2,9 +2,7 @@
 
 AC1 reads the production sources and reports any that remains. AC3 reads the one exclusion that
 replaced them and requires it to stay narrow: one linter, one file and one rule, with its reason
-written beside it. The live probe behind AC3 - adding a weak primitive to that package makes
-golangci-lint report one issue and removing it reports none - is recorded on the ticket, because
-running the linter inside this stage would cost more than the stage's whole budget.
+written beside it. The lint-new-code target runs gosec on changes in the auth package.
 """
 
 from __future__ import annotations

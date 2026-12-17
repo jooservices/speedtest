@@ -430,70 +430,66 @@ func TestTwoFactorStoreErrorsAndThrottle(t *testing.T) {
 	}
 }
 
-// AC2 of JOOST-203: with two-factor enabled, a valid authenticator code and a recovery code are both
-// accepted and a wrong code is refused. The three presentations are asserted together here because
-// the ticket changes the primitive they all rest on: the SHA-1 HMAC that RFC 6238 fixes, and the
-// step counter whose conversion is now guarded. The criterion is labelled integration on the ticket
-// and is met at this level because the presentation logic touches no database; the store's own
-// persistence is covered by TestTwoFactorPostgresStore in the integration build.
-// newVerifiableSecret returns a secret in both forms the verifier needs, so each AC2 case states only
-// what it asserts rather than repeating the setup.
-func newVerifiableSecret(t *testing.T) (string, []byte) {
+// Use the same enrollment and sign-in paths as the lifecycle test. Advance beyond
+// the whole enrollment window so the next authenticator code is unspent.
+func prepareTwoFactorSignIn(t *testing.T) (signIn func(string) error, raw []byte, step int64, recovery string) {
 	t.Helper()
-	secretB32, err := newTOTPSecret()
+	service, _, now, session := tfSetup(t, 100)
+	secret, codes := enableTwoFactor(t, service, now, session.Token)
+	if len(codes) == 0 {
+		t.Fatal("two-factor setup returned no recovery codes")
+	}
+	raw, err := secretEncoding.DecodeString(secret)
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := secretEncoding.DecodeString(secretB32)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return secretB32, secret
+	*now = now.Add((2*totpSkew + 1) * totpPeriod * time.Second)
+	return twoFactorSignIn(service, context.Background()), raw, now.Unix() / totpPeriod, codes[0]
 }
 
 func TestAC2ValidCodePresentationIsAccepted(t *testing.T) {
-	secretB32, secret := newVerifiableSecret(t)
-	now := time.Unix(1797386400, 0)
-	step := now.Unix() / totpPeriod
-	matched, ok := verifyTOTP(secretB32, totpAt(secret, step), now, 0)
-	if !ok || matched != step {
-		t.Fatalf("a valid code was refused: step=%d ok=%v", matched, ok)
+	signIn, raw, step, _ := prepareTwoFactorSignIn(t)
+	if err := signIn(totpAt(raw, step)); err != nil {
+		t.Fatalf("valid authenticator code refused: %v", err)
 	}
 }
 
 func TestAC2RecoveryCodePresentationMatchesItsOwnDigest(t *testing.T) {
-	codes, hashes, err := newRecoveryCodes(2)
-	if err != nil {
-		t.Fatal(err)
+	signIn, _, _, recovery := prepareTwoFactorSignIn(t)
+	if err := signIn(recovery); err != nil {
+		t.Fatalf("recovery code refused: %v", err)
 	}
-	if got := hashRecoveryCode(codes[0]); got != hashes[0] {
-		t.Fatalf("a recovery code did not match its stored digest: %q", got)
-	}
-	if hashRecoveryCode(codes[1]) == hashes[0] {
-		t.Fatal("two recovery codes share a digest")
+	if err := signIn(recovery); !errors.Is(err, ErrInvalidTwoFactorCode) {
+		t.Fatalf("recovery code reused: %v", err)
 	}
 }
 
 func TestAC2WrongCodePresentationIsRefused(t *testing.T) {
-	secretB32, secret := newVerifiableSecret(t)
-	now := time.Unix(1797386400, 0)
-	step := now.Unix() / totpPeriod
-	valid := totpAt(secret, step)
-	for _, wrong := range []string{"123456", "000000", strings.Repeat("9", 6)} {
-		if wrong == valid {
+	signIn, raw, step, _ := prepareTwoFactorSignIn(t)
+	// A different six-digit value can still be valid at a neighbouring step.
+	valid := make(map[string]bool)
+	for n := step - totpSkew; n <= step+totpSkew; n++ {
+		valid[totpAt(raw, n)] = true
+	}
+	for _, code := range []string{"123456", "000000", "999999", "654321"} {
+		if valid[code] {
 			continue
 		}
-		if _, ok := verifyTOTP(secretB32, wrong, now, 0); ok {
-			t.Fatalf("a wrong code %q was accepted", wrong)
+		if err := signIn(code); !errors.Is(err, ErrInvalidTwoFactorCode) {
+			t.Fatalf("wrong code: %v", err)
 		}
+		return
 	}
+	t.Fatal("no invalid test code outside the accepted window")
 }
 
 func TestAC2ReplayedCodePresentationIsRefused(t *testing.T) {
-	secretB32, secret := newVerifiableSecret(t)
-	now := time.Unix(1797386400, 0)
-	step := now.Unix() / totpPeriod
-	if _, ok := verifyTOTP(secretB32, totpAt(secret, step), now, step); ok {
-		t.Fatal("a code was accepted twice at the same step")
+	signIn, raw, step, _ := prepareTwoFactorSignIn(t)
+	code := totpAt(raw, step)
+	if err := signIn(code); err != nil {
+		t.Fatalf("first sign-in refused: %v", err)
+	}
+	if err := signIn(code); !errors.Is(err, ErrInvalidTwoFactorCode) {
+		t.Fatalf("replayed code: %v", err)
 	}
 }
