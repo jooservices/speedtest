@@ -8,13 +8,18 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
+
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
 ### Changed
+- JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 
 ### Fixed
+- JOOST-204: retire test-only `setSessionCookie` → `serverAuth.setCookie`, `usageFilters` → `usageFilterConditions`, `metricMatches` → `metricObservation`, `newSecret` → `Service.secret`, `newUUID` → `Service.uuid`, `runWithServerFallback` and `runWithServerFallbackTimeout` → `runWithServerFallbackForEngine`, and `catalogEnabled` → `resolveEventSettings`; unknown event keys stay enabled by the live emitter fallback so catalog membership does not block delivery.
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 - JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
@@ -64,6 +69,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - Statistics trend markers render numeric demo timestamps; IP transitions are scoped to known results for the selected engine.
 
 ### Changed
+- JOOST-183: the agent identifier parser tests are split into `TestCurrent` and a table-driven `TestParse` with named subtests that cover supported Linux platforms, the legacy default, and malformed or unsupported suffixes (linux/386, windows/amd64, extra slash, trailing text); test-only, no parser change.
 - JOOST-115: the /api/v1 parity test compares one successful response per resource area with its deprecated alias (status, body with timestamps masked, headers except Deprecation and Sunset), and names an area that cannot succeed with the fixtures.
 - JOOST-134: the end-to-end runner restores the default 1440x900 viewport after every scenario, takes a failure screenshot before that, reports a failed restoration as its own record, and stops with an infrastructure failure instead of starting a scenario under a viewport it could not reset.
 - JOOST-112: the project profile runs the same checks as CI: the lint stage runs `make lint` (golangci-lint and the new-code complexity gate) and a new `e2e-scenarios` stage runs `node scripts/e2e-scenarios.mjs`; a test pins both.

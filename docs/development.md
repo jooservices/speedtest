@@ -89,6 +89,11 @@ Migrate or test only on a test or worktree database, never on `speedtest`. Check
 serially (`-p 1`, they share one database) and refuse to run unless `APP_ENV` is `local` or `test` (guard in `internal/center/db`, helpers in `internal/center/db/dbtest`). Migrations in `migrations/` are
 applied by the embedded runner (`make migrate`, `make migrate-down`; see `migrations/README.md`).
 
+Run `make test-integration` for the full tagged suite. The project profile and
+CI use this same target; it verifies the pinned geolocation fixtures before
+running the race-enabled suite. Point the worktree `.env` at its owned,
+disposable PostgreSQL database before running it.
+
 ## Running the center and the agent locally
 
 ```bash

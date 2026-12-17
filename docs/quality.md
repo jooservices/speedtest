@@ -35,7 +35,32 @@ Lower `gocyclo` `min-complexity` in `.golangci.yml` in small steps, and only aft
 
 Run `golangci-lint run` and `golangci-lint run --build-tags integration` locally before pushing. `make lint` runs the repository gate and then the new-code gate against `BASE` (default `origin/develop`).
 
-CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen --enable=gocyclo` on pushes to `develop` and `master` and on every pull request. It runs the new-code gate only for pull requests (`if: github.event_name == 'pull_request'`), so the new-code gate is not run by CI on pushes to `develop` or `master`. CI does not run the integration build.
+CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen --enable=gocyclo` on pushes to `develop` and `master` and on every pull request. It runs the new-code gate only for pull requests (`if: github.event_name == 'pull_request'`), so the new-code gate is not run by CI on pushes to `develop` or `master`.
+
+## CI suite coverage
+
+The integration build is a separate named job in
+`.github/workflows/integration-suite.yml`. The local `integration` stage and
+that job both call `make test-integration`, which prepares the pinned geolocation
+fixtures and runs the full tagged Go suite with race detection and serial package
+execution.
+
+| Suite or check | Pull request | Push |
+| --- | --- | --- |
+| Integration suite | Every pull request | Pushes to `develop` and `master` |
+| Go build and unit tests | When Go files, modules, migrations, the Makefile, geo fixtures or its workflow change | Every push to `develop` and `master` |
+| Go lint and static checks | Every pull request | Every push to `develop` and `master` |
+| Script tests | When script, deploy, test, API contract or related Go paths change | Every push to `develop` and `master` |
+| UI unit and browser tests | When UI, UI tests, E2E fixtures or npm configuration change | Every push to `develop` and `master` |
+| PR guard | Opened, edited, synchronized or reopened pull requests | Not run |
+| Develop gate: staging deploy tests, mutation check and UI coverage | Not run | Push to `develop` only (also available by manual dispatch) |
+| Staging deployment and smoke test | Not run | After the Go tests workflow succeeds on a `develop` push; it waits for the other CI checks before deployment |
+
+The pull-request path filters are owned by the corresponding workflow files;
+the integration suite and Go lint run for every pull request. The mutation
+check remains push-only through the Develop gate, while the complete tagged
+integration suite now runs before merge as well as on pushes to both configured
+branches (`develop` and `master`).
 
 ## Installer under systemd
 
