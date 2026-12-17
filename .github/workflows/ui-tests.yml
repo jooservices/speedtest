@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   ui-unit:
-    name: UI unit tests, coverage and audit
+    name: UI unit tests and Node coverage
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
