@@ -15,6 +15,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
 ### Changed
+- JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 
 ### Fixed
