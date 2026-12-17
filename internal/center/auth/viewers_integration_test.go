@@ -39,7 +39,7 @@ func signIn(t *testing.T, handler http.Handler, email, password string) signedIn
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(bootstrap.Body.Bytes(), &anonymous); err != nil || len(bootstrap.Result().Cookies()) == 0 {
-		t.Fatalf("anonymous bootstrap = %d %s", bootstrap.Code, bootstrap.Body.String())
+		t.Fatalf("anonymous bootstrap failed (HTTP %d)", bootstrap.Code)
 	}
 	login := httptest.NewRequest(http.MethodPost, "http://speedtest.local/api/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)))
 	login.AddCookie(bootstrap.Result().Cookies()[0])
@@ -56,7 +56,7 @@ func signIn(t *testing.T, handler http.Handler, email, password string) signedIn
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || response.Code != http.StatusOK || len(response.Result().Cookies()) == 0 {
-		t.Fatalf("login %s = %d %s", email, response.Code, response.Body.String())
+		t.Fatalf("login failed (HTTP %d)", response.Code)
 	}
 	return signedIn{cookie: response.Result().Cookies()[0], csrf: session.Data.CSRFToken}
 }
@@ -88,7 +88,7 @@ func TestOwnerManagesViewersAndRemovalEndsTheirSessionsIntegration(t *testing.T)
 	}
 	tag := hex.EncodeToString(suffix[:])
 	ownerEmail, viewerEmail := "owner-"+tag+"@example.test", "viewer-"+tag+"@example.test"
-	const password = "integration password one"
+	password := rand.Text()
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
@@ -199,7 +199,7 @@ func TestViewerSessionIsReadOnlyOnTheRealDatabaseIntegration(t *testing.T) {
 	}
 	tag := hex.EncodeToString(suffix[:])
 	ownerEmail, viewerEmail := "owner-ro-"+tag+"@example.test", "viewer-ro-"+tag+"@example.test"
-	const password, newPassword = "integration password one", "integration password two"
+	password, newPassword := rand.Text(), rand.Text()
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
@@ -280,11 +280,33 @@ func count(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, 
 	return n
 }
 
-// AC1 of JOOST-192, on the real database: an owner with two API access tokens, one of them with no expiry,
-// and two sessions. After the password is changed through the service the API uses, both tokens read as
-// revoked and authentication with either is refused, while the caller's own rotated session still works.
+// Exercise the owner API with two sessions and two real bearer tokens. A reset
+// ends the other session, rotates the caller and preserves both revoked token rows.
 func TestAC1PasswordChangeRevokesEveryTokenIntegration(t *testing.T) {
 	pool, ctx := integrationPool(t)
+	email := "owner-ac1-" + strings.ToLower(rand.Text()) + "@example.test"
+	password := rand.Text()
+	tokens := &apitoken.Store{DB: pool}
+	handler, userID := resetOwnerHandler(t, ctx, pool, tokens, email, password)
+	first := signIn(t, handler, email, password)
+	second := signIn(t, handler, email, password)
+	issued := issueResetTokens(t, ctx, tokens, userID)
+
+	change := httptest.NewRecorder()
+	req := first.request(http.MethodPost, "/api/auth/password", fmt.Sprintf(`{"currentPassword":%q,"newPassword":%q}`, password, rand.Text()))
+	req.RemoteAddr = "203.0.113.5:1234"
+	handler.ServeHTTP(change, req)
+	if change.Code != http.StatusNoContent || len(change.Result().Cookies()) != 1 {
+		t.Fatalf("password change did not return a rotated session (HTTP %d)", change.Code)
+	}
+	rotated := signedIn{cookie: change.Result().Cookies()[0]}
+	assertResetSessions(t, handler, first, second, rotated)
+	assertRevokedTokens(t, ctx, handler, rotated, tokens, issued)
+	assertPasswordResetAudit(t, ctx, pool, userID, email)
+}
+
+func resetOwnerHandler(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tokens *apitoken.Store, email, password string) (http.Handler, string) {
+	t.Helper()
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatal(err)
 	}
@@ -296,80 +318,94 @@ func TestAC1PasswordChangeRevokesEveryTokenIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var suffix [6]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		t.Fatal(err)
-	}
-	ownerEmail := "owner-ac1-" + hex.EncodeToString(suffix[:]) + "@example.test"
-	const password, newPassword = "integration password one", "integration password two"
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SeedAdmin(ctx, ownerEmail, hash); err != nil {
+	if err := store.SeedAdmin(ctx, email, hash); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE lower(email)=$1`, ownerEmail)
-		_, _ = pool.Exec(ctx, `DELETE FROM audit_log WHERE actor=$1`, ownerEmail)
+		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE email=$1`, email)
+		_, _ = pool.Exec(ctx, `DELETE FROM audit_log WHERE actor=$1`, email)
 	})
-
-	// A sign-in replaces an anonymous session, so each one starts from its own.
-	anonymousFirst, err := service.Bootstrap(ctx)
+	owner, err := store.FindUserByEmail(ctx, email)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := service.Login(ctx, anonymousFirst.Token, ownerEmail, password, "203.0.113.5")
-	if err != nil || first.Identity == nil {
-		t.Fatalf("first sign-in: %v", err)
-	}
-	anonymousSecond, err := service.Bootstrap(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := service.Login(ctx, anonymousSecond.Token, ownerEmail, password, "203.0.113.6")
-	if err != nil || second.Identity == nil {
-		t.Fatalf("second sign-in: %v", err)
-	}
-	userID := first.Identity.ID
+	return server.NewHandler(server.Options{Auth: service, AccessTokens: tokens, Audit: &audit.Store{DB: pool}}), owner.ID
+}
 
-	tokens := &apitoken.Store{DB: pool}
-	_, rawEndless, err := tokens.Create(ctx, userID, apitoken.CreateInput{Name: "no expiry", Scope: apitoken.Full})
-	if err != nil {
-		t.Fatalf("token without an expiry: %v", err)
-	}
+func issueResetTokens(t *testing.T, ctx context.Context, tokens *apitoken.Store, userID string) map[string]string {
+	t.Helper()
 	expiry := time.Now().Add(24 * time.Hour)
-	_, rawExpiring, err := tokens.Create(ctx, userID, apitoken.CreateInput{Name: "with expiry", Scope: apitoken.Full, ExpiresAt: &expiry})
-	if err != nil {
-		t.Fatalf("token with an expiry: %v", err)
-	}
-	for name, raw := range map[string]string{"no expiry": rawEndless, "with expiry": rawExpiring} {
+	issued := make(map[string]string)
+	for _, input := range []apitoken.CreateInput{
+		{Name: "permanent", Scope: apitoken.Full},
+		{Name: "expiring", Scope: apitoken.Full, ExpiresAt: &expiry},
+	} {
+		token, raw, err := tokens.Create(ctx, userID, input)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := tokens.Authenticate(ctx, raw); err != nil {
-			t.Fatalf("the %s token must work before the password changes: %v", name, err)
+			t.Fatalf("%s token failed before password change", input.Name)
+		}
+		issued[token.ID] = raw
+	}
+	return issued
+}
+
+func assertResetSessions(t *testing.T, handler http.Handler, first, second, rotated signedIn) {
+	t.Helper()
+	for _, test := range []struct {
+		session signedIn
+		want    int
+	}{{first, http.StatusUnauthorized}, {second, http.StatusUnauthorized}, {rotated, http.StatusOK}} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, test.session.request(http.MethodGet, "/api/auth/me", ""))
+		if response.Code != test.want {
+			t.Fatalf("session after password change: HTTP %d, want %d", response.Code, test.want)
 		}
 	}
+}
 
-	rotated, err := service.ChangePassword(ctx, first.Token, password, newPassword, "203.0.113.5")
-	if err != nil {
-		t.Fatalf("change password: %v", err)
+func assertRevokedTokens(t *testing.T, ctx context.Context, handler http.Handler, rotated signedIn, tokens *apitoken.Store, issued map[string]string) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, rotated.request(http.MethodGet, "/api/access-tokens", ""))
+	var list struct {
+		Data []apitoken.Token `json:"data"`
 	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &list) != nil || len(list.Data) != 2 {
+		t.Fatalf("expected two token records in the owner API (HTTP %d)", response.Code)
+	}
+	for _, item := range list.Data {
+		raw, ok := issued[item.ID]
+		if !ok || item.RevokedAt == nil || item.RevokedAt.IsZero() {
+			t.Fatal("each issued token must appear once with its revocation time")
+		}
+		if _, err := tokens.Authenticate(ctx, raw); err != apitoken.ErrInvalidToken {
+			t.Fatal("a revoked token must return ErrInvalidToken")
+		}
+		delete(issued, item.ID)
+	}
+}
 
-	var live int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM api_access_tokens WHERE user_id=$1 AND revoked_at IS NULL`, userID).Scan(&live); err != nil {
+func assertPasswordResetAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID, email string) {
+	t.Helper()
+	// Unequal counts detect swapped counters. Match only the allowed fields,
+	// so a leaked password, token or hash also fails without printing it.
+	const summary = "Credential reset ended sessions=1 and revoked API access tokens=2"
+	var entries, matching int
+	err := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (
+        WHERE actor=$2 AND action='auth.credentials_reset' AND target_type='user' AND remote='203.0.113.5'
+        AND auth_method='session' AND credential_id IS NULL AND summary=$3)
+        FROM audit_log WHERE target_id=$1 AND action IN ('auth.credentials_reset','auth.password')`, userID, email, summary).Scan(&entries, &matching)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if live != 0 {
-		t.Fatalf("%d tokens are still unrevoked after the password changed", live)
-	}
-	for name, raw := range map[string]string{"no expiry": rawEndless, "with expiry": rawExpiring} {
-		if _, err := tokens.Authenticate(ctx, raw); err == nil {
-			t.Fatalf("the %s token still authenticates after the password changed", name)
-		}
-	}
-	if view, err := service.Session(ctx, rotated.Token); err != nil || view.Identity == nil {
-		t.Fatalf("the caller's own rotated session must still work: %v", err)
-	}
-	if _, err := service.Session(ctx, second.Token); err == nil {
-		t.Fatal("the other session must be gone after the password changed")
+	if entries != 1 || matching != 1 {
+		t.Fatalf("password reset audit entries=%d matching=%d, want one safe entry for one session and two tokens", entries, matching)
 	}
 }
