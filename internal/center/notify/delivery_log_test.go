@@ -361,3 +361,59 @@ func TestAC2AC3WrappedSenderReason(t *testing.T) {
 		})
 	}
 }
+
+func TestAC2AC3QuietHoldKeepsLastFailure(t *testing.T) {
+	start := time.Date(2026, 12, 17, 16, 3, 18, 0, time.UTC)
+	for _, tc := range []struct {
+		name             string
+		shared           bool
+		attempts, streak int
+		wantFailure      bool
+	}{
+		{"first direct hold", false, 0, 0, false},
+		{"direct retry", false, 13, 0, true},
+		{"first shared hold", true, 0, 0, false},
+		{"shared retry", true, 1, 1, true},
+		{"shared hold without failure streak", true, 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			now := start
+			worker := Store{Logger: deliveryLogger(&logs), Service: &ServiceClient{URL: "https://marker.invalid"}}
+			d := Delivery{Channel: "email", Status: "pending", EventID: new("event"), CreatedAt: now.Add(-8 * time.Hour), Attempts: tc.attempts, Error: new("marker"), serviceFailureStreak: tc.streak}
+			if tc.attempts > 0 {
+				d.LastAttempt = new(now.Add(-time.Hour))
+			}
+			if tc.shared {
+				d.Channel, d.serviceRoute = "telegram", true
+				if tc.attempts > 0 {
+					hash := worker.Service.bindingHash()
+					d.serviceBindingHash, d.serviceText, d.serviceDestinationID = hash[:], new("marker"), new("marker")
+				}
+			}
+			for range 2 {
+				o, err := worker.decide(t.Context(), deliveryTx{}, d, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkQuietRetry(t, d, o, now, tc.wantFailure)
+				worker.logDelivery(t.Context(), d, o, true)
+				d.Error = o.safeError
+				now = o.next
+			}
+			if logs.Len() != 0 {
+				t.Error("quiet polls should not report another attempt")
+			}
+		})
+	}
+}
+
+func checkQuietRetry(t *testing.T, d Delivery, o settleOutcome, now time.Time, wantFailure bool) {
+	t.Helper()
+	if o.status != "pending" || o.reason != "quiet_hours" || o.attemptErr != nil || o.attempts != d.Attempts || o.last != d.LastAttempt || !o.next.Equal(now.Add(time.Minute)) {
+		t.Fatal("quiet check changed attempt history or retry time")
+	}
+	if (o.safeError != nil) != wantFailure || (o.safeError != nil && *o.safeError != "notification attempt failed") {
+		t.Fatal("expected a fixed failure only for a previously failed delivery")
+	}
+}

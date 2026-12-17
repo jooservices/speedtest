@@ -358,8 +358,16 @@ func (s *Store) decide(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 	return s.attemptOutcome(ctx, tx, d, now, deadline), nil
 }
 
+const attemptFailedText = "notification attempt failed"
+
 func quietHold(d Delivery, now time.Time) settleOutcome {
-	return settleOutcome{status: "pending", reason: "quiet_hours", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}
+	hold := settleOutcome{status: "pending", reason: "quiet_hours", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}
+	// A direct attempt only stays pending after failure. Shared deliveries
+	// also count receipt polls, so require a recorded failure streak.
+	if d.Status == "pending" && d.Attempts > 0 && d.LastAttempt != nil && (!d.serviceRoute || d.serviceFailureStreak > 0) {
+		hold.safeError = new(attemptFailedText)
+	}
+	return hold
 }
 
 // attemptOutcome sends the delivery and reports the row state that follows: sent, or pending
@@ -368,10 +376,9 @@ func (s *Store) attemptOutcome(ctx context.Context, tx pgx.Tx, d Delivery, now, 
 	err := s.attempt(ctx, tx, d)
 	o := settleOutcome{status: "sent", last: &now, next: now, attempts: d.Attempts + 1, attemptErr: err}
 	if err != nil {
-		text := "notification attempt failed"
 		o.status = "pending"
 		o.reason = sendReason(err)
-		o.safeError = &text
+		o.safeError = new(attemptFailedText)
 		o.next = now.Add(Backoff(o.attempts))
 		if o.next.After(deadline) {
 			o.next = deadline
