@@ -42,12 +42,22 @@ class CiStageTests(unittest.TestCase):
         stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
         stage = next(stage for stage in stages if stage["name"] == "integration")
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        command = "$(GO) test -race -p 1 -tags integration -count=1 ./..."
+        command = "$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_TEST)' ./..."
         self.assertEqual(stage["cmd"], "make test-integration")
         self.assertIn(stage["cmd"], workflow_commands(workflow_text()))
         recipe = makefile.split("test-integration:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn(command, recipe)
         self.assertEqual(makefile.count(command), 1)
+        # The measurement the integration command skips must be run by something, in its own serial
+        # stage, and both sides must read its name from one variable so they cannot drift apart.
+        perf = next(s for s in stages if s["name"] == "perf-latency")
+        self.assertEqual(perf["cmd"], "make test-perf-latency")
+        self.assertEqual(perf["parallel"], "", "a measurement in milliseconds may not share the machine")
+        self.assertEqual(stage["parallel"], "heavy")
+        self.assertIn("PERF_TEST ?= TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset", makefile)
+        perf_recipe = makefile.split("test-perf-latency:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("-run '$(PERF_TEST)'", perf_recipe)
+        self.assertIn("-tags integration", perf_recipe)
 
     def test_AC3_integration_job_requires_postgres_and_names_a_missing_ownership_marker(self):
         workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
