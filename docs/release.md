@@ -65,15 +65,17 @@ Each user-visible change adds a single line per applicable category under
 `## [Unreleased]` in `CHANGELOG.md`: `- JOOST-123: What changed for the user.`
 Use Added, Changed, Fixed, Removed, Security in that order, with ticket numbers
 descending within a category. One ticket may have distinct changes in different
-categories. Do not edit published sections. Work stays on ticket branches and
-goes through the normal reviewed pull request to `develop`.
+categories. Use LF line endings. Do not edit published sections. Work stays on
+ticket branches and goes through the normal reviewed pull request to `develop`.
 
 Use `python3 scripts/changelog.py` at the integration point. Run from the repository
 root with the **reviewed base** and each independently reviewed source revision.
-The script reads the Git snapshots, combines identical entries once and rejects
-different text for the same ticket and category, duplicate entries or headings in
-a source and any change to the introduction or released history. Resolve conflicting
-wording with its authors before continuing. It writes only to stdout.
+Each source must retain every base entry in its original category. Sources can
+add different entries independently. The script combines identical entries once
+and rejects conflicting text, duplicate entries or headings in a source, and
+any change to the introduction or released history. Resolve conflicting wording
+or intentional removals through review before choosing a new base. The script
+writes only to stdout.
 
 For example, when Git reports a conflict, inspect the base and both sides in the
 unmerged index. Before staging the resolution, generate a candidate and inspect
@@ -86,24 +88,29 @@ python3 scripts/changelog.py :1 :2 :3 --assemble > .tmp/notes.md &&
 ```
 
 A diff exits 1 for differences. If assembly failed, discard the output. After
-review, copy the approved candidate to `CHANGELOG.md` and verify against the same
-three inputs and the full expected ticket list before staging. On a clean ticket
-branch, `HEAD :0` compares the base and staged changelog. No new check is required
-for unrelated changes.
+review, copy the approved candidate to `CHANGELOG.md` and run
+`python3 scripts/changelog.py :1 :2 :3 --working-tree --check JOOST-9 JOOST-10`
+before staging, replacing the example keys with the full expected list. This
+checks only the local file. On a ticket branch use `HEAD :0` as the inputs to
+compare the working file against the base and staged changelog. No new check
+is required for unrelated changes.
 
 ### Release reconciliation (JOOST-228)
 
 Before cutting a release, freeze the independent source SHAs and the approved
 list of ticket keys with release notes. Include the current cycle's previous
-entries and use only the final versions of the intended notes. Compare the
-working file byte for byte with the assembly and compare ticket sets. Never
-derive the expected keys from the file being checked. This example checks the
-JOOST-233 branch against its reviewed base. For a later candidate supply its
-actual input SHAs, including the previous accepted integration and each pending
-ticket, and its full list of keys.
+entries and use only the final versions of the intended notes. Supply the
+committed candidate SHA or ref with `--candidate`. The check resolves it once,
+compares the committed file byte for byte with the assembly, checks the ticket
+set and prints the full commit SHA on success. Local edits cannot affect the
+comparison. Never derive the expected keys from the file being checked. This
+example checks the JOOST-233 branch against its reviewed base and original
+ticket commit. For a later candidate supply its actual reviewed inputs,
+including the previous accepted integration and each pending ticket, and its
+full list of keys.
 
 ```bash
-python3 scripts/changelog.py 83b44f3 HEAD --check \
+python3 scripts/changelog.py 83b44f3 a57cb20 --candidate HEAD --check \
   JOOST-172 JOOST-176 JOOST-189 JOOST-190 JOOST-192 JOOST-202 JOOST-204 \
   JOOST-207 JOOST-208 JOOST-212 JOOST-213 JOOST-217 JOOST-233
 ```
