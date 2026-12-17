@@ -38,7 +38,12 @@ func TestRunConnectsDatabaseAndWiresNodeAPIIntegration(t *testing.T) {
 	if err := db.CheckDestructiveAllowed(cfg.AppEnv); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	// This test asserts WIRING, not speed: it starts the command centre, applies every migration,
+	// serves HTTP and exercises the IP history. Ten seconds was enough while the final check ran one
+	// stage at a time; since the heavy stages share a machine it is not, and the test failed with
+	// "context deadline exceeded" after 19.38 s with nothing wrong. The budgets that judge speed are
+	// the performance tests, and they keep theirs; this one only needs a bound that cannot hang a run.
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	pool, err := db.Open(ctx, cfg.Database)
 	if err != nil {

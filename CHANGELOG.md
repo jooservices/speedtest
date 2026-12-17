@@ -18,11 +18,13 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 - JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
 - JOOST-208: the UI coverage gate judges the UI source tree rather than the coverage data, so a file no test loads is reported at zero per cent; a run whose coverage inputs are missing fails and names them instead of exiting zero; a file with an empty line set is not scored as covered; every exclusion is printed with its reason; and the narrower check that runs on a pull request is named for the scope it judges.
+- JOOST-176: a mutation baseline failure writes its log beside the repository rather than inside the stage's temporary checkout, so the evidence the message points at still exists after the stage is cleaned up.
 
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
 ### Changed
+- JOOST-176: the statistics latency measurement runs in its own serial stage of the final check instead of inside the concurrent integration stage, with the same build tag, database and budgets, because a measurement in milliseconds cannot share a machine with another stage.
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 
