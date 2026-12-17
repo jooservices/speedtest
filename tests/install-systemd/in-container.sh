@@ -6,8 +6,15 @@ fail() {
 	exit 1
 }
 
+attempt=0
+until systemctl is-active --quiet default.target; do
+	attempt=$((attempt + 1))
+	[ "$attempt" -lt 100 ] || fail 'systemd did not reach default.target'
+	sleep 0.1
+done
+
 # The mounted fixture is read-only. Change only a private copy inside the container.
-www="$(mktemp -d)"
+www="$(mktemp -d /root/fixture.XXXXXX)"
 cp -R /test/www/download "$www/"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$www" >/tmp/install-systemd-http.log 2>&1 &
 server_pid=$!
@@ -17,13 +24,6 @@ attempt=0
 until curl -fsS http://127.0.0.1:18080/download/SHA256SUMS >/dev/null 2>&1; do
 	attempt=$((attempt + 1))
 	[ "$attempt" -lt 50 ] || fail 'fake download server did not start'
-	sleep 0.1
-done
-
-attempt=0
-until systemctl is-active --quiet default.target; do
-	attempt=$((attempt + 1))
-	[ "$attempt" -lt 100 ] || fail 'systemd did not reach default.target'
 	sleep 0.1
 done
 
