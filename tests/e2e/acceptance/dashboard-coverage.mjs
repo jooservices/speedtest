@@ -5,6 +5,11 @@
 //   node tests/e2e/acceptance/dashboard-coverage.mjs <path-to-captured-e2e-log>
 //
 // The log must hold exactly one full run (E2E_ONLY unset). Raw log content is never printed.
+//
+// Capture (the shell, not the E2E script, appends the sentinel only after the child exits with code 0;
+// stdout+stderr of the whole group go to the file, no pipeline hides the status):
+//   { make e2e && printf '\nSPEEDTEST_E2E_EXIT=0\n'; } > e2e.log 2>&1
+// The sentinel must occur exactly once and be the final line; a truncated or failed run never has it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -20,7 +25,11 @@ const count = (lines, re) => lines.filter(line => re.test(line)).length;
 test('AC3 a saved full E2E run passed every registry scenario, with a clean API contract and all 11 evidence views', () => {
   const path = process.argv[2];
   assert.ok(path, 'usage: node dashboard-coverage.mjs <log-path>');
-  const lines = readFileSync(path, 'utf8').split(/\r?\n/);
+  const raw = readFileSync(path, 'utf8');
+  const sentinel = '\nSPEEDTEST_E2E_EXIT=0\n';
+  assert.ok(raw.split('SPEEDTEST_E2E_EXIT').length === 2 && raw.endsWith(sentinel),
+    'exactly one final SPEEDTEST_E2E_EXIT=0 sentinel (the run did not complete with exit code 0)');
+  const lines = raw.slice(0, -sentinel.length).split(/\r?\n/);
   const total = registry.length;
 
   // Every registry scenario passed exactly once, with its registered title; no other PASS line exists.
@@ -46,7 +55,8 @@ test('AC3 a saved full E2E run passed every registry scenario, with a clean API 
   // One evidence line: full coverage, PASS, all 11 required views.
   const evidence = lines.filter(line => /^evidence: /.test(line));
   assert.ok(evidence.length === 1, 'exactly one evidence summary line');
-  assert.ok(/^evidence: full PASS images=11\/11 bytes=\d+ /.test(evidence[0]), 'evidence is full, PASS, 11/11 views');
+  assert.ok(/^evidence: full PASS images=11\/11 bytes=\d+ overhead=\d+\.\d{3}s \S.*$/.test(evidence[0]),
+    'evidence is full, PASS, 11/11 views with bytes, overhead and location');
 
   // Any failure, skip or teardown marker disqualifies the run.
   const bad = /^(FAIL |INFRASTRUCTURE |UNEXECUTED |CLEANUP |CONTRACT |EVIDENCE |TEARDOWN |E2E interrupted)/;
