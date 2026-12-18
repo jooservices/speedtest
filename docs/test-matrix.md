@@ -47,7 +47,7 @@ Operations: 106. Without a test: 0.
 | exportAllCSV | GET | `/api/export/results.csv` | `internal/center/server/httpx_test.go`<br>`internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | exportAllJSON | GET | `/api/export/results.json` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/report/report_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerreport_test.go`<br>`tests/e2e/suites/isps.mjs`<br>+2 more |
-| listISPs | GET | `/api/isps` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/i18n.mjs`<br>`tests/e2e/suites/isps.mjs`<br>+4 more |
+| listISPs | GET | `/api/isps` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/i18n.mjs`<br>`tests/e2e/suites/isps.mjs`<br>+5 more |
 | compareISPs | GET | `/api/isps/compare` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui-fixtures/server.mjs` |
 | getISP | GET | `/api/isps/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>+3 more |
 | getISPTrend | GET | `/api/isps/{id}/trend` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui/smoke.mjs` |
@@ -102,8 +102,8 @@ Operations: 106. Without a test: 0.
 | rotateEnrollmentKey | POST | `/api/settings/enrolment-key` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go`<br>+4 more |
 | listIPChanges | GET | `/api/ip/history` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/ui/contract.test.mjs`<br>`tests/ui/i18n.test.mjs`<br>+2 more |
 | listIPAddresses | GET | `/api/ip/addresses` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/ui/contract.test.mjs`<br>`tests/ui/i18n.test.mjs`<br>+2 more |
-| lookupIP | GET | `/api/ip/lookup` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/e2e/suites/network.mjs` |
-| listGeoProviders | GET | `/api/ip/providers` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/e2e/suites/settings.mjs` |
+| lookupIP | GET | `/api/ip/lookup` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/e2e/steps/dbip.mjs`<br>+1 more |
+| listGeoProviders | GET | `/api/ip/providers` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerip_editions_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/e2e/suites/settings.mjs`<br>+1 more |
 | getMap | GET | `/api/ip/map` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go` |
 | getJob | GET | `/api/jobs/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`internal/center/server/ownerjobs_test.go` |
 | probeSSH | POST | `/api/installer/probes` | `internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |

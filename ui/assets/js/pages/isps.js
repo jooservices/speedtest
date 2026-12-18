@@ -145,6 +145,7 @@
       rows: list,
       empty: U.empty(tr('No ISP data yet'), tr('Run tests so public IPs get ASN lookups; ISPs appear automatically.'))
     })));
+    if (list.some(function (r) { return r.dbipCredit === true; })) root.appendChild(h('p', { class: 'muted' }, U.dbipLink()));
     root.appendChild(h('div', { class: 'grid-2', style: 'margin-top:16px' },
       h('div', null, h('h2', { class: 'section-title' }, tr('Trend')), selectedStatus, trendHost),
       h('div', null, h('h2', { class: 'section-title' }, tr('Comparison')), compareHost)));
@@ -229,7 +230,7 @@
     }
     root.appendChild(U.pageHead(tr('ISPs'), tr('Providers inferred from ASN data, with speed and reliability in the selected range.')));
     root.appendChild(h('div', { class: 'muted' }, tr('Loading ISPs…')));
-    var listPath = '/api/isps?range=' + encodeURIComponent(ST.settings().range) + ST.engineQuery();
+    var listPath = '/api/isps?range=' + encodeURIComponent(ST.settings().range) + ST.engineQuery() + '&include=attribution';
     var controller = new AbortController(), active = true;
     ST.api.request(listPath, { signal: controller.signal }).then(function (res) {
       if (!active) return;

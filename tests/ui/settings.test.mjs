@@ -194,3 +194,8 @@ test('AC3 JOOST-267 rebases channel edits on a fresh ETag and preserves unrelate
   assert.equal(settings.secrets.get('telegram'), 'local-test-token');
   assert.equal(Object.hasOwn(settings.writes.at(-1).input.notify.telegram, 'secret'), false);
 });
+
+test('settings opts in to offlineDatabases metadata on the providers request', () => {
+  assert.match(source, /ST\.api\.request\('\/api\/ip\/providers\?include=offlineDatabases'\)/);
+  assert.doesNotMatch(source, /ST\.api\.request\('\/api\/ip\/providers'\)/);
+});
