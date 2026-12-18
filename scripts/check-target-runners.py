@@ -88,40 +88,95 @@ def check_target_names(text: str) -> list[str]:
     return [name for name in makefile_targets(text) if is_check_target(name)]
 
 
-def _strip_shell_comment(line: str) -> str:
-    quote = ""
-    for index, char in enumerate(line):
-        if quote:
-            if char == quote:
-                quote = ""
-            continue
-        if char in {"'", '"'}:
+# A "#" starts a comment only at the start of a word, so "test-added#suffix" and URL fragments stay.
+WORD_BREAK = frozenset(" \t;&|()<>")
+HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|()<>'"]+))""")
+
+
+def _arith_step(line: str, index: int, depth: int) -> tuple[int, int]:
+    """Return the new parenthesis depth and the width consumed inside ``((...))`` arithmetic."""
+    if not depth:
+        return 2, 2
+    char = line[index]
+    return depth + (char == "(") - (char == ")"), 1
+
+
+def _heredoc_operator(line: str, index: int, heredocs: list[tuple[bool, str]]) -> int:
+    """Record the here-document at ``<<`` and return the width consumed; ``<<<`` is a here-string."""
+    if line.startswith("<<<", index):
+        return 3
+    found = HEREDOC.match(line, index)
+    if not found:
+        return 1
+    heredocs.append((bool(found.group(1)), next(g for g in found.groups()[1:] if g is not None)))
+    return found.end() - index
+
+
+def _scan_line(line: str, quote: str = "") -> tuple[str, str, list[tuple[bool, str]]]:
+    """Return the line without its comment, the quote still open at its end and its heredocs."""
+    kept: list[str] = []
+    heredocs: list[tuple[bool, str]] = []
+    index = 0
+    arith = 0  # open parenthesis depth of $((...)) or ((...)), where << is a shift
+    word_start = True  # the previous character was an unescaped word break
+    while index < len(line):
+        char = line[index]
+        step = 1
+        escaped = False
+        if char == "\\" and quote != "'":
+            step = 2
+            escaped = True
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
             quote = char
-            continue
-        if char == "#":
-            return line[:index]
-    return line
+        elif arith or line.startswith("((", index):
+            arith, step = _arith_step(line, index, arith)
+        elif char == "#" and word_start:
+            break
+        elif line.startswith("<<", index):
+            step = _heredoc_operator(line, index, heredocs)
+        chunk = line[index:index + step]
+        word_start = not escaped and chunk[-1] in WORD_BREAK
+        kept.append(chunk)
+        index += step
+    return "".join(kept), quote, heredocs
 
 
-def _join_continuations(script: str) -> str:
-    lines: list[str] = []
+def _skip_heredocs(lines: Iterator[str], heredocs: list[tuple[bool, str]]) -> None:
+    """Consume each heredoc body up to its delimiter line."""
+    for strip_tabs, delimiter in heredocs:
+        for body in lines:
+            if (body.lstrip("\t") if strip_tabs else body) == delimiter:
+                break
+
+
+def logical_lines(script: str) -> Iterator[str]:
+    """Shell lines with comments, heredoc bodies and continuations removed, quoted newlines joined."""
+    lines = iter(script.splitlines())
     pending = ""
-    for raw in script.splitlines():
-        stripped = _strip_shell_comment(raw).rstrip()
-        if stripped.endswith("\\"):
-            pending += stripped[:-1] + " "
-            continue
-        lines.append(pending + stripped)
-        pending = ""
+    quote = ""
+    heredocs: list[tuple[bool, str]] = []
+    for raw in lines:
+        code, quote, found = _scan_line(raw, quote)
+        heredocs.extend(found)
+        if quote:
+            pending += code + " "
+        elif code.rstrip().endswith("\\"):
+            pending += code.rstrip()[:-1] + " "
+        else:
+            yield pending + code.rstrip()
+            pending = ""
+            _skip_heredocs(lines, heredocs)
+            heredocs = []
     if pending:
-        lines.append(pending)
-    return "\n".join(lines)
+        yield pending
 
 
 # A separator ends make's own command, so what follows belongs to another program; a
 # redirection takes its operand with it and make's goals continue after it.
 COMMAND_SEPARATORS = frozenset({"&&", "||", ";", ";;", "|", "|&", "&", "(", ")"})
-REDIRECTIONS = frozenset({">", ">>", "<", "<<", "<<<", "<>", ">|", ">&", "<&"})
+REDIRECTIONS = frozenset({">", ">>", "<", "<<", "<<-", "<<<", "<>", ">|", ">&", "<&"})
 
 
 # Match longer operators first, before shlex removes quotes. A quoted "&&"
@@ -146,7 +201,7 @@ def shell_tokens(line: str) -> list[tuple[str, bool]]:
 
 def shell_commands(script: str) -> Iterator[list[str]]:
     """Split logical lines into commands before looking for make in command position."""
-    for line in _join_continuations(script).splitlines():
+    for line in logical_lines(script):
         try:
             # Keep the Make variable together when the lexer splits parentheses.
             tokens = iter(shell_tokens(line.replace("$(MAKE)", "make")))
@@ -226,36 +281,73 @@ def _unquote(value: str) -> str:
     return value
 
 
+STEP_RUN_PATH = ("jobs", None, "steps", "run")
+# Each whitespace run is followed by a different class, so no two quantifiers compete for it.
+KEY_LINE = re.compile(r"""^([ \t]*)(-[ \t]+)?("[^"]*"|'[^']*'|[\w.-]+)[ \t]*:(?:[ \t]+(\S.*)?)?$""")
+BLOCK_HEADER = re.compile(r"[|>][-+0-9]*\s*(?:#.*)?$")
+QUOTED = {"'": re.compile(r"'(?:[^']|'')*'", re.S), '"': re.compile(r'"(?:[^"\\]|\\.)*"', re.S)}
+
+
+def _block_scalar(lines: list[str], index: int, column: int) -> tuple[list[str], int]:
+    """Dedented body lines indented deeper than column, and the index after them."""
+    body: list[str] = []
+    while index < len(lines):
+        current = lines[index]
+        if current.strip() and len(current) - len(current.lstrip(" \t")) <= column:
+            break
+        body.append(current)
+        index += 1
+    indents = [len(line) - len(line.lstrip(" \t")) for line in body if line.strip()]
+    cut = min(indents, default=0)
+    return [line[cut:] if line.strip() else "" for line in body], index
+
+
+def _quoted_scalar(lines: list[str], index: int, value: str) -> tuple[str, int]:
+    """Join a quoted scalar continued on later lines; an unclosed quote is left alone."""
+    pattern = QUOTED[value[0]]
+    joined, end = value, index
+    while not pattern.match(joined) and end < len(lines):
+        joined += " " + lines[end].strip()
+        end += 1
+    return (joined, end) if pattern.match(joined) else (value, index)
+
+
+def _is_step_run(path: list[tuple[int, str]]) -> bool:
+    keys = tuple(key for _, key in path)
+    return len(keys) == len(STEP_RUN_PATH) and all(want in (None, key) for want, key in zip(STEP_RUN_PATH, keys))
+
+
+def _scalar_script(lines: list[str], index: int, column: int, value: str) -> tuple[str, int]:
+    """The text of a key's scalar value and the index after it."""
+    if BLOCK_HEADER.match(value):
+        body, index = _block_scalar(lines, index, column)
+        # A folded scalar (">") joins its lines with a space, so "make" and its goal can sit on
+        # separate lines and still be one command; a literal scalar ("|") keeps the line breaks.
+        return (" " if value.startswith(">") else "\n").join(body), index
+    if value[:1] in QUOTED:
+        value, index = _quoted_scalar(lines, index, value)
+    return _unquote(value), index
+
+
 def run_scripts(text: str) -> list[str]:
-    """Shell text of every workflow ``run`` step."""
+    """Shell text of every ``run`` key that a job step directly owns."""
     scripts: list[str] = []
+    path: list[tuple[int, str]] = []  # (key column, key) from the document root to this line
     lines = text.splitlines()
     index = 0
     while index < len(lines):
-        match = re.match(r"(\s*)(?:-\s+)?run:(.*)", lines[index])
-        if not match:
-            index += 1
-            continue
-        indent = len(match.group(1))
-        rest = match.group(2).strip()
+        match = KEY_LINE.match(lines[index])
         index += 1
-        if rest in {"|", ">", "|-", ">-", "|+", ">+"}:
-            block: list[str] = []
-            while index < len(lines):
-                current = lines[index]
-                if current.strip() == "":
-                    block.append("")
-                    index += 1
-                    continue
-                if len(current) - len(current.lstrip(" \t")) <= indent:
-                    break
-                block.append(current.strip())
-                index += 1
-            # A folded scalar (">") joins its lines with a space, so "make" and its goal can sit on
-            # separate lines and still be one command; a literal scalar ("|") keeps the line breaks.
-            scripts.append((" " if rest.startswith(">") else "\n").join(block))
+        if not match:
             continue
-        scripts.append(_unquote(rest))
+        indent, dash, key, value = match.groups()
+        column = len(indent) + len(dash or "")
+        while path and path[-1][0] >= column:
+            path.pop()
+        path.append((column, key.strip("'\"")))
+        script, index = _scalar_script(lines, index, column, (value or "").strip())
+        if _is_step_run(path):
+            scripts.append(script)
     return scripts
 
 

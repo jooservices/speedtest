@@ -102,10 +102,13 @@ A Makefile target whose name begins with `test-`, or which is named `perf`, `lin
 
 `make test-ui` is the UI unit-test job and the `unit-ui` stage. `make lint` is the `lint` stage.
 
-The local Python stage and the Script tests workflow run `make python-tests`.
-It discovers both `tests/lib` and `tests/observability`, including dashboard and
-alert checks. The separate observability job runs the Vector configuration
-tests in Docker with `make test-observability`. To run both parts locally, use
+The local Python stage runs `make python-tests`, one aggregate target that discovers
+both `tests/lib` and `tests/observability`, including dashboard and alert checks. CI
+does not run that target as a whole. In the Script tests workflow, the scripts job
+runs only the `tests/lib` suite. The observability job in the same workflow runs the
+`tests/observability` suite and then `make test-observability`, which runs the Vector
+configuration tests in Docker. Its Vector step runs even when the Python suite fails, so each outcome is
+reported. To run the local equivalent of both parts, use
 `make python-tests test-observability`.
 
 The integration job covers the former `test-db` subset. To reproduce the retired

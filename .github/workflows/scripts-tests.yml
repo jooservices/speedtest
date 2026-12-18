@@ -35,16 +35,21 @@ jobs:
       - name: Make sure ShellCheck is installed
         run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
 
-      - name: Python tooling, dashboard and alert tests
-        run: make python-tests
+      # Only the tooling suite runs here; the observability suite runs in the observability job.
+      - name: Python tooling tests
+        run: python3 -m unittest discover -s tests/lib
 
+      # The installer and staging checks run whatever the tooling suite reports: a failed Python suite
+      # must not hide them. Cancelled runs still stop.
       - name: Installer and staging script tests
+        if: ${{ !cancelled() }}
         run: make test-install test-docker-staging
 
       # Its own step, so the local scripts stage keeps a command that matches a CI step exactly, which
       # tests/lib/test_ci_stages.py requires, while the eight minutes of container work stay off the
       # fifty-minute final check that every ticket pays for.
       - name: Agent unit under systemd
+        if: ${{ !cancelled() }}
         run: make test-install-systemd
 
   api-matrix:
@@ -77,5 +82,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Its own job, so a tooling failure cannot skip it. The Python suite and Vector validation are
+      # separate steps; Vector runs even when the Python suite fails, so each outcome is reported.
+      - name: Dashboard and alert tests
+        run: python3 -m unittest discover -s tests/observability
+
       - name: Vector configuration tests
+        if: ${{ !cancelled() }}
         run: make test-observability

@@ -282,6 +282,102 @@ class CheckTargetRunnerTests(unittest.TestCase):
         script = "make lint || $(MAKE) -C build test-fallback"
         self.assertEqual(check_target_runners.make_goals(script), {"lint", "test-fallback"})
 
+    def test_AC2_a_hash_comments_only_at_an_unquoted_unescaped_word_start(self):
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals("make lint # make test-comment"), {"lint"})
+        self.assertEqual(goals("make lint;# make test-comment"), {"lint"})
+        self.assertEqual(goals("curl http://example.test/#frag && make test-real"), {"test-real"})
+        self.assertEqual(goals("make test-added#suffix"), {"test-added#suffix"})
+        self.assertEqual(goals(r"make \#test-escaped"), {"#test-escaped"})
+        self.assertEqual(goals("make 'a #b' test-real"), {"a #b", "test-real"})
+        workflow = "jobs:\n  t:\n    steps:\n      - run: make test-added#suffix\n"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_repo(root, "test-added:\n\techo added\n", {"ci.yml": workflow})
+            missing, _ = check_target_runners.orphan_check_targets(root)
+        self.assertEqual(missing, ["test-added"])
+
+    def test_AC2_an_escaped_space_keeps_a_following_hash_in_the_word(self):
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals("echo escaped\\ #word; make test-ok"), {"test-ok"})
+        self.assertEqual(goals("echo escaped\\ #word\nmake test-ok"), {"test-ok"})
+        self.assertEqual(goals("make test-ok \\\n# comment\n"), {"test-ok"})
+        self.assertEqual(goals("make lint # make test-comment"), {"lint"})
+
+    def test_AC2_an_arithmetic_shift_is_not_a_heredoc(self):
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals("echo $((1 << 2))\nmake test-ok"), {"test-ok"})
+        self.assertEqual(goals("x=$(( (1 << 2) + 1 ))\nmake test-ok"), {"test-ok"})
+        self.assertEqual(goals("((n = 1 << 2))\nmake test-ok"), {"test-ok"})
+        self.assertEqual(goals("echo $((1 << 2)) <<EOF\nmake test-body\nEOF\nmake test-after"), {"test-after"})
+
+    def test_AC2_yaml_key_lines_with_odd_whitespace(self):
+        workflow = "jobs:\n  t:\n    steps:\n      -\t run :   \n      - run:\t make test-tab\n      - run:" + " " * 5000 + "x"
+        self.assertEqual(check_target_runners.invoked_targets([workflow], {}), {"test-tab"})
+
+    def test_AC2_heredoc_bodies_are_data_and_commands_resume_after_them(self):
+        goals = check_target_runners.make_goals
+        quoted = "cat <<'EOF'\nmake test-body\nEOF\nmake test-after"
+        self.assertEqual(goals(quoted), {"test-after"})
+        self.assertEqual(goals('cat <<"EOF" > f\nmake test-body\nEOF\nmake test-after'), {"test-after"})
+        self.assertEqual(goals("cat <<-EOF\n\tmake test-body\n\tEOF\nmake test-after"), {"test-after"})
+        self.assertEqual(goals("cat <<A <<B\nmake test-a\nA\nmake test-b\nB\nmake test-after"), {"test-after"})
+        self.assertEqual(goals("make test-one <<EOF\nmake test-body\nEOF\nmake test-two"), {"test-one", "test-two"})
+        self.assertEqual(goals("cat <<EOF\n  EOF\nmake test-body\nEOF\nmake test-after"), {"test-after"})
+        self.assertEqual(goals("cat <<EOF # make test-comment\nmake test-body\nEOF\nmake test-after"), {"test-after"})
+
+    def test_AC2_multiline_quoted_data_is_not_a_command(self):
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals('echo "first\nmake test-quoted\nlast"\nmake test-after'), {"test-after"})
+        self.assertEqual(goals("echo 'a\n# b\nmake test-quoted'; make test-after"), {"test-after"})
+
+    def test_AC2_a_heredoc_in_a_workflow_run_block_is_skipped(self):
+        workflow = (
+            "jobs:\n  t:\n    steps:\n      - run: |\n          cat <<'EOF'\n          make test-body\n"
+            "          EOF\n          make test-real\n"
+        )
+        self.assertEqual(check_target_runners.invoked_targets([workflow], {}), {"test-real"})
+
+    def test_AC2_only_a_step_run_key_is_a_runner(self):
+        workflow = "\n".join([
+            "# run: make test-comment",
+            "jobs:",
+            "  t:",
+            "    env:",
+            "      run: make test-env",
+            "    steps:",
+            "      - name: Example",
+            "        env:",
+            "          run: make test-step-env",
+            "        with:",
+            "          run: make test-with",
+            "          script: |",
+            "            - run: make test-embedded",
+            "            run: make test-embedded-too",
+            "          note: 'text",
+            "            run: make test-quoted'",
+            "      - run: make test-real",
+            "        shell: bash",
+            "      - name: Folded",
+            "        run: >-",
+            "          make",
+            "          test-folded",
+            "        env:",
+            "          run: make test-after-folded",
+            "      - name: Literal",
+            "        run: |",
+            "          make test-literal && echo ok",
+            "          make test-second",
+            "  other:",
+            "    steps:",
+            "    - run: make test-same-indent",
+            "",
+        ])
+        self.assertEqual(
+            check_target_runners.invoked_targets([workflow], {}),
+            {"test-real", "test-folded", "test-literal", "test-second", "test-same-indent"},
+        )
+
     def test_AC1_every_documented_make_command_exists(self):
         # A document that names a retired target sends a developer to "No rule to make target".
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
