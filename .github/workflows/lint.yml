@@ -44,6 +44,10 @@ jobs:
       - name: Secrets (gitleaks, whole history)
         run: gitleaks git --no-banner --redact .
 
+      - name: Makefile check targets have a runner
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-target-runners.py
+
   go-lint:
     name: Go vet and lint
     runs-on: ubuntu-latest
