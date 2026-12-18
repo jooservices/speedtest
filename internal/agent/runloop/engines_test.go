@@ -142,22 +142,65 @@ func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	t.Run("AC4 live engine fallback", testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun)
 }
 
+// automaticTimeoutEngine forwards to the same real engine and grants the
+// caller's 250ms budget only to the automatic retry; pinned runs keep the
+// engine's own 25ms cap.
+// It also records each call synchronously (the runner invokes it serially).
+type automaticTimeoutEngine struct {
+	engine.Engine
+	calls []engine.Options
+	errs  []error
+}
+
+func (e *automaticTimeoutEngine) Run(ctx context.Context, options engine.Options) (engine.Result, error) {
+	if options.ServerID == 0 {
+		options.Timeout = 250 * time.Millisecond
+	}
+	result, err := e.Engine.Run(ctx, options)
+	e.calls = append(e.calls, options)
+	e.errs = append(e.errs, err)
+	return result, err
+}
+
 func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
-	fixture, err := filepath.Abs("../engine/testdata/legacy.json")
+	fixture, err := os.ReadFile("../engine/testdata/legacy.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) cat " + shellQuote(fixture) + ";;\nesac\n"
-	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), 25*time.Millisecond)
+	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) printf '%s\\n' " + shellQuote(string(fixture)) + ";;\nesac\n"
+	measurement, err := engine.NewOokla(engine.Config{Binary: writeFallbackEngine(t, script), Timeout: 25 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &automaticTimeoutEngine{Engine: measurement}
+	runner, closeCenter := newFallbackRunner(t, recorder)
 	defer closeCenter()
 	out, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 250*time.Millisecond, false)
-	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
-		t.Fatalf("timed-out pinned run did not fall back: result=%+v err=%v", out, err)
-	}
-	if got := strings.Count(readFallbackArgs(t, argsLog), "\n"); got != 2 {
-		t.Fatalf("engine invocations=%d, want pinned attempt and one automatic retry", got)
-	}
+	t.Run("AC1 pinned process timed out before automatic success", func(t *testing.T) {
+		if len(recorder.calls) != 2 || recorder.calls[0].ServerID != 54321 || recorder.calls[1].ServerID != 0 {
+			t.Fatalf("engine calls=%+v, want pinned 54321 then automatic", recorder.calls)
+		}
+		var runErr *engine.RunError
+		pinnedErr := recorder.errs[0]
+		if !errors.As(pinnedErr, &runErr) || runErr.Class != engine.Timeout || !errors.Is(pinnedErr, context.DeadlineExceeded) {
+			t.Fatalf("pinned error=%v, want engine.Timeout wrapping context.DeadlineExceeded", pinnedErr)
+		}
+		if recorder.errs[1] != nil {
+			t.Fatalf("automatic error=%v, want success", recorder.errs[1])
+		}
+	})
+	t.Run("AC2", func(t *testing.T) {
+		if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
+			t.Fatalf("timed-out pinned run did not fall back: result=%+v err=%v", out, err)
+		}
+	})
+	t.Run("AC3", func(t *testing.T) {
+		lines := strings.Split(strings.TrimSuffix(readFallbackArgs(t, argsLog), "\n"), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[0], "--server-id 54321") || strings.Contains(lines[1], "--server-id") {
+			t.Fatalf("engine argv=%q, want pinned --server-id 54321 then automatic without --server-id", lines)
+		}
+	})
 }
 
 func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
@@ -208,6 +251,11 @@ func newOoklaFallbackRunner(t *testing.T, binary string, timeout time.Duration) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newFallbackRunner(t, measurement)
+}
+
+func newFallbackRunner(t *testing.T, measurement engine.Engine) (*netpath.Runner, func()) {
+	t.Helper()
 	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"ip":"198.51.100.7"}}`))
