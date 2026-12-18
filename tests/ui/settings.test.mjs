@@ -112,7 +112,7 @@ for (const [label, value, channel] of [
   ['Bot token for Telegram', 'local-test-token', 'telegram'],
   ['URL for Webhook', webhook, 'webhook'],
 ]) {
-  test(`JOOST-267 preserves the Telegram destination when a pending reload overlaps a ${channel} edit`, { timeout: 2000 }, async () => {
+  test(`AC1/AC2 JOOST-267 preserves the Telegram destination when a pending reload overlaps a ${channel} edit`, { timeout: 2000 }, async () => {
     const settings = notificationSettings();
     settings.draw();
     const reload = settings.holdReload();
@@ -144,7 +144,7 @@ for (const [label, value, channel] of [
   });
 }
 
-test('JOOST-267 retains pending fields, keeps omitted or blank secrets, and allows an empty destination and disabled channel', async () => {
+test('AC3 JOOST-267 retains pending fields, keeps omitted or blank secrets, and allows an empty destination and disabled channel', async () => {
   const settings = notificationSettings();
   settings.draw();
   settings.input('Chat ID for Telegram', destination);
@@ -174,7 +174,7 @@ test('JOOST-267 retains pending fields, keeps omitted or blank secrets, and allo
   assert.equal(Object.hasOwn(lastWrite.notify.webhook, 'secret'), false);
 });
 
-test('JOOST-267 rebases channel edits on a fresh ETag and preserves unrelated Settings changes', async () => {
+test('AC3 JOOST-267 rebases channel edits on a fresh ETag and preserves unrelated Settings changes', async () => {
   const settings = notificationSettings();
   settings.draw();
   settings.concurrentChange(current => {
