@@ -232,7 +232,7 @@ def run_scripts(text: str) -> list[str]:
     lines = text.splitlines()
     index = 0
     while index < len(lines):
-        match = re.match(r"^(\s*)(?:-\s+)?run:\s*(.*)$", lines[index])
+        match = re.match(r"(\s*)(?:-\s+)?run:(.*)", lines[index])
         if not match:
             index += 1
             continue
