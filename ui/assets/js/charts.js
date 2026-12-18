@@ -324,7 +324,13 @@
   /* Adds a tile layer unless the map is stale (redrawn, removed or detached while the grant was loading). */
   function attachTiles(host, map, el, url, goOffline) {
     if (host._map !== map || !el.isConnected) return;
-    var layer = createTileLayer(url, goOffline);
+    var layer = null;
+    layer = createTileLayer(url, function () { // first tile error: detach the layer (no more tile requests) before going offline
+      var l = layer; if (!l) return;
+      layer = null; l.off('tileerror');
+      if (map.hasLayer(l)) map.removeLayer(l);
+      goOffline();
+    });
     if (layer) layer.addTo(map); else goOffline();
   }
   /* Real map (Leaflet, vendored). Tiles are opt-in (see tileConfig); the default is a plain background. */
@@ -359,7 +365,7 @@
       var colors = pin.colors && pin.colors.length ? pin.colors : ['var(--accent)'];
       var dot = h('span', { class: 'map-pin' }, colors.map(function (c) { return h('i', { style: { background: c } }); }));
       var name = h('span', { class: 'pin-name', 'aria-hidden': 'true' }, pin.label); // text node only: the label is never parsed as HTML
-      var icon = (/** @type {any} */ (window)).L.divIcon({ html: dot.outerHTML + name.outerHTML, className: 'map-pin-wrap', iconSize: [14 + colors.length * 6, 20], iconAnchor: [(14 + colors.length * 6) / 2, 10] });
+      var icon = (/** @type {any} */ (window)).L.divIcon({ html: dot.outerHTML + name.outerHTML, className: 'map-pin-wrap', iconSize: [4 + colors.length * 14, 20], iconAnchor: [(4 + colors.length * 14) / 2, 10] }); // = visible .map-pin width (padding 3*2, dots 12, gap 2)
       var marker = (/** @type {any} */ (window)).L.marker([pin.lat, pin.lon], { icon: icon, keyboard: true, title: tr('{label}: {names}', { label: pin.label, names: pin.names }), alt: pin.label }).addTo(map);
       var body = h('div', { class: 'map-tip' }, h('b', null, pin.label), (pin.tip || []).map(function (t) { return h('div', null, h('span', { class: 'dot', style: { background: t.color } }), ' ' + t.label + ' ', h('span', { class: 'mono' }, t.value)); }));
       marker.bindTooltip(body, { direction: 'top', offset: [0, -8] });

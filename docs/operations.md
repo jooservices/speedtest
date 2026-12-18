@@ -179,9 +179,14 @@ prefetch tiles.
 
 To change the setting:
 
-1. Edit `SPEEDTEST_MAP_TILES` in the Center's private `.env` (see `.env.example`).
-2. Restart the Center.
-3. Reload the dashboard in every open browser tab. A tab that was already open keeps the answer it fetched earlier.
+1. Edit `SPEEDTEST_MAP_TILES` where the Center actually reads it (see `.env.example`):
+   - Native service: the private `.env` the service loads. Restart the service.
+   - Docker (as `deploy/prod/prod.sh` runs it, `docker run --env-file` on the host): edit the host env file, then
+     recreate the container with the same image, mounts and options. `docker restart` is not enough: the container
+     keeps the environment it was created with.
+   - Check which one you have: a value injected into the container environment is not read from a `.env` file.
+2. Reload (or close) the dashboard in every open browser tab. A tab that was already open keeps the answer it
+   fetched earlier.
 
 Verify: open the IP & location page and check that the basemap appears (`osm`) or that only markers show (unset).
 `GET /map-tiles.json` should return an empty `tiles` or the standard template, with `Cache-Control: no-store`. The
@@ -190,8 +195,10 @@ browser's network panel should show tile requests only to the OpenStreetMap tile
 If tiles are blocked (for example a firewall, proxy or content blocker stops the OpenStreetMap host), the markers
 still draw on the plain background and the rest of the page works. Allow the host for those viewers or roll back.
 
-Rollback: unset `SPEEDTEST_MAP_TILES` (or set it empty), restart the Center and reload the dashboard. Already-open tabs
-keep drawing tiles until they are reloaded. The demo preview keeps the illustrative drawn map.
+Rollback: unset `SPEEDTEST_MAP_TILES` (or set it empty), apply it as in the steps above (restart the native service, or
+recreate the Docker container), then reload or close every open tab. Already-open tabs keep drawing tiles until then.
+Do not call it rolled back until `GET /map-tiles.json` returns an empty `tiles` and the network panel shows no new
+tile requests after a reload. The demo preview keeps the illustrative drawn map.
 
 ## Rotate APP_KEY
 

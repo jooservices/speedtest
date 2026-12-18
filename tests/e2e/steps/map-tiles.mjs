@@ -95,6 +95,52 @@ function inspectLabels() {
   };
 }
 
+// Synthetic fixture: a detached-then-mounted sized div, one grouped pin per size. Measured and removed synchronously, so
+// the async /map-tiles.json grant finds a disconnected map and requests nothing.
+function measurePins() {
+  const out = {};
+  for (const n of [3, 4]) {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:0;top:0;width:400px;height:300px';
+    document.body.appendChild(host);
+    const colors = Array.from({ length: n }, (_, i) => `rgb(${i * 40},100,200)`);
+    const map = window.ST.charts.map(host, { pins: [{ lat: 16, lon: 106, label: `P${n}`, names: `P${n}`, colors, tip: [] }] });
+    const wrap = host.querySelector('.leaflet-marker-icon').getBoundingClientRect();
+    const pin = host.querySelector('.map-pin').getBoundingClientRect();
+    out[n] = { dw: Math.abs(wrap.width - pin.width), dc: Math.abs((wrap.left + wrap.width / 2) - (pin.left + pin.width / 2)), w: pin.width };
+    map.remove(); host._map = null; host.remove();
+  }
+  return out;
+}
+
+async function assertPinBounds(T) {
+  const { page, assert } = T;
+  const r = await page.evaluate(measurePins);
+  for (const n of [3, 4]) {
+    assert.ok(r[n].w > 0, `grouped pin (${n} dots) is rendered`);
+    assert.ok(r[n].dw <= 0.5, `grouped pin (${n} dots): marker wrapper width matches the visible pin`);
+    assert.ok(r[n].dc <= 0.5, `grouped pin (${n} dots): pin is centered on its anchor`);
+  }
+}
+
+// First tileerror on the mounted tile layer: tiles are detached, offline labels appear, zoom requests nothing more.
+async function assertTileErrorFallback(T, ctx, flags, blocked) {
+  const { page, assert } = T;
+  await page.evaluate(() => {
+    const map = document.querySelector('.map-canvas').parentElement._map, L = window.L;
+    map.eachLayer(l => { if (l instanceof L.TileLayer) l.fire('tileerror', { tile: document.querySelector('img.leaflet-tile'), coords: { x: 0, y: 0, z: map.getZoom() } }); });
+  });
+  await page.waitForFunction(() => !document.querySelector('img.leaflet-tile') && document.querySelector('.map-offline .map-note:not([hidden])'));
+  const before = flags.length;
+  const z = await page.evaluate(() => { const m = document.querySelector('.map-canvas').parentElement._map, z = m.getZoom() + 1; m.setZoom(z, { animate: false }); return z; });
+  await page.waitForFunction(zoom => document.querySelector('.map-canvas').parentElement._map.getZoom() === zoom, z);
+  await T.settled();
+  assert.equal(await page.evaluate(() => { const m = document.querySelector('.map-canvas').parentElement._map; let n = 0; m.eachLayer(l => { if (l instanceof window.L.TileLayer) n++; }); return n; }), 0, 'tileerror: the tile layer is detached');
+  assert.equal(await page.locator('.leaflet-tile').count(), 0, 'tileerror: no tile images remain');
+  assert.equal(flags.length, before, 'tileerror: zoom after fallback makes no tile request');
+  assert.equal(ctx.tileRequests.length, blocked, 'tileerror: no tile request escaped');
+}
+
 // AC3: restored to off. The server-wide Referrer-Policy stays no-referrer; only the opted-in tile images send an origin.
 async function assertOffAgain(T, ctx, blocked) {
   const { page, assert } = T;
@@ -130,6 +176,8 @@ export async function tileOptInControl(T, ctx) {
   try {
     await page.reload();
     await assertOptedIn(T, ctx, flags, blocked);
+    await assertPinBounds(T);
+    await assertTileErrorFallback(T, ctx, flags, blocked);
   } finally {
     await cleanup();
   }
