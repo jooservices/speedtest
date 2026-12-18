@@ -19,6 +19,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
 ### Fixed
+- JOOST-191: verify the pinned server timeout and one automatic retry with separate test budgets. The agent keeps its existing deadlines.
 - JOOST-267: notification channel edits preserve changes saved while Settings is still refreshing, and a blank credential field keeps the saved credential.
 - JOOST-266: keep the Dashboard rate-limit hint in sync with the success percentage when the comparison arrives.
 - JOOST-261: the dashboard KPI test reselects LibreSpeed after reload and checks the filtered response before reading the IP change count.
