@@ -80,7 +80,7 @@ function checkSelection(group, active) {
 const en = ['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'];
 const vi = ['Chung', 'Kiểm tra tốc độ', 'Vị trí', 'Thông báo', 'Dữ liệu', 'Băng thông', 'Truy cập', 'Nhật ký hoạt động', 'Lịch sử gửi'];
 for (const [language, labels, theme] of [['en', en, ['Dark', 'Light']], ['vi', vi, ['Tối', 'Sáng']]]) {
-  test(`Settings tabs expose exactly one selected tab on mount, activation and redraw (${language})`, () => {
+  test(`AC1 AC2 Settings tabs expose exactly one selected tab on mount, activation and redraw (${language})`, () => {
     const page = settingsPage(language);
     const tabs = () => page.root.children[1].children[0];
     assert.deepEqual(tabs().children.map(button => button.textContent), labels);
@@ -95,7 +95,7 @@ for (const [language, labels, theme] of [['en', en, ['Dark', 'Light']], ['vi', v
     checkSelection(tabs(), 1);
   });
 
-  test(`Settings theme exposes exactly one selected option on mount, activation and redraw (${language})`, () => {
+  test(`AC1 AC2 Settings theme exposes exactly one selected option on mount, activation and redraw (${language})`, () => {
     const page = settingsPage(language);
     const segment = () => page.root.querySelectorAll('div').find(element => element.classList.contains('seg'));
     assert.deepEqual(segment().children.map(button => button.textContent), theme);
