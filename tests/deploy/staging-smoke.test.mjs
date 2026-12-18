@@ -46,7 +46,7 @@ function server({ progress = () => ({ status: 'succeeded', resultId }), result =
 }
 const base = { baseUrl: 'http://x', email: 'o@x', password: 'secret', timeoutMs: 10_000 };
 
-test('a healthy center with a completing measurement passes and the sign-in carries the CSRF token and the origin', async () => {
+test('AC3 a healthy center with a completing measurement passes and the sign-in carries the CSRF token and the origin', async () => {
   const s = server();
   const out = await smoke({ ...base, ...s });
   assert.deepEqual(out, { node: 7, result: resultId });
@@ -98,7 +98,7 @@ test('an offline node is never asked to run', async () => {
   assert.ok(!s.seen.some((x) => x.path.includes('/nodes/1/run')));
 });
 
-test('provider rate limit exits on the first terminal poll with a matching failed result', async () => {
+test('AC1 provider rate limit exits on the first terminal poll with a matching failed result', async () => {
   let observedAt;
   const s = server({
     listStatus: 'failed',
@@ -116,7 +116,7 @@ test('provider rate limit exits on the first terminal poll with a matching faile
   assert.equal(s.now(), observedAt);
 });
 
-test('backoff, rejection and other terminal errors have distinct sanitized diagnostics', async () => {
+test('AC2 backoff, rejection and other terminal errors have distinct sanitized diagnostics', async () => {
   const cases = [
     [{ phase: 'rate limited' }, /provider rate limited/],
     [{ phase: 'done', error: 'result rejected by center' }, /result rejected by center/],
@@ -130,7 +130,7 @@ test('backoff, rejection and other terminal errors have distinct sanitized diagn
   }
 });
 
-test('undelivered, unstarted and started commands time out independently', async () => {
+test('AC2 undelivered, unstarted and started commands time out independently', async () => {
   const cases = [
     [{ status: 'pending' }, /command delivery was not acknowledged/],
     [{ status: 'running', phase: 'waiting', pct: 0 }, /measurement did not start/],
@@ -144,7 +144,7 @@ test('undelivered, unstarted and started commands time out independently', async
   }
 });
 
-test('a result must match the terminal command and be a successful manual measurement', async () => {
+test('AC3 a result must match the terminal command and be a successful manual measurement', async () => {
   for (const changes of [{ id: 'old' }, { nodeId: 8 }, { status: 'failed' }, { manual: false }]) {
     const s = server({ result: { id: resultId, status: 'ok', manual: true, ...changes } });
     await assert.rejects(smoke({ ...base, ...s }), /result did not match|did not complete successfully/);
