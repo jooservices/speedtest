@@ -47,7 +47,7 @@ Operations: 106. Without a test: 0.
 | exportAllCSV | GET | `/api/export/results.csv` | `internal/center/server/httpx_test.go`<br>`internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | exportAllJSON | GET | `/api/export/results.json` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/report/report_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerreport_test.go`<br>`tests/e2e/suites/isps.mjs`<br>+2 more |
-| listISPs | GET | `/api/isps` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/i18n.mjs`<br>`tests/e2e/suites/isps.mjs`<br>+4 more |
+| listISPs | GET | `/api/isps` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/i18n.mjs`<br>`tests/e2e/suites/isps.mjs`<br>+5 more |
 | compareISPs | GET | `/api/isps/compare` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui-fixtures/server.mjs` |
 | getISP | GET | `/api/isps/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>+3 more |
 | getISPTrend | GET | `/api/isps/{id}/trend` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui/smoke.mjs` |

@@ -188,13 +188,21 @@ It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPE
 
 The City and ASN readers are independent, so one lookup can mix sources. Each
 offline field records `db-ip` or `geolite2` according to the loaded database edition.
-Settings shows the editions in the Location tab. Clients can read them from the optional
-`meta.offlineDatabases` object (`city`, `asn`) on `GET /api/ip/providers`. A key is missing when that reader is not
-available. Wherever data from DB-IP is used, the UI shows a fixed link to https://db-ip.com/ as attribution.
+Only the offline City and ASN readers can attribute a field to DB-IP. IPinfo Lite (online) is an independent provider:
+its values are never labelled `db-ip` and never trigger the DB-IP credit.
+Settings shows the editions in the Location tab. Clients read them from the opt-in
+`meta.offlineDatabases` object (`city`, `asn`) by calling `GET /api/ip/providers?include=offlineDatabases`; without
+`?include=offlineDatabases` the object is not returned. A key is missing when that reader is not available.
+Wherever a displayed field comes from DB-IP, the UI shows a fixed link to https://db-ip.com/ as attribution. Each
+screen counts only the fields it actually renders: for example the lookup card shows no credit when only the region or
+the time zone is from DB-IP, because it displays neither.
+The ISP list with `?include=attribution` returns `dbipCredit: true` for an entry when the credit applies. No legacy
+migration backfills this: rows stored before the labels existed get no `dbipCredit` until a new lookup updates them.
 
 Labels already stored in the cache are not rewritten automatically when the database changes, so older values can keep
-their previous label. To verify labels, run a fresh lookup or a controlled re-ingestion and check the source on the new
-result. Do not delete databases for this purpose. A refresh does not rewrite old values.
+their previous label. To verify labels, run a fresh lookup for an unused, uncached address (one never looked up before
+and not in the durable cache; a cached address returns the stored labels) and check the source on the new result, or use
+a controlled re-ingestion. Do not delete databases for this purpose. A refresh does not rewrite old values.
 
 Provider settings remain environment-controlled; the owner Settings page reports each provider's
 on/off state, whether a key is configured, and today's usage without returning key values.

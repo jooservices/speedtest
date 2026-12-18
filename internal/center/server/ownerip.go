@@ -68,10 +68,11 @@ type offlineDatabaseReporter interface {
 	OfflineDatabases(ctx context.Context) map[string]string
 }
 
-// writeProviders answers GET /api/ip/providers: the provider array plus meta.offlineDatabases when the store reports it.
+// writeProviders answers GET /api/ip/providers: the provider array, plus meta.offlineDatabases only
+// when the caller opts in with ?include=offlineDatabases and the store reports it.
 func writeProviders(w http.ResponseWriter, r *http.Request, providers []geo.ProviderStatus, store OwnerIPStore) {
 	meta := map[string]any{}
-	if reporter, ok := store.(offlineDatabaseReporter); ok {
+	if reporter, ok := store.(offlineDatabaseReporter); ok && r.URL.Query().Get("include") == "offlineDatabases" {
 		meta["offlineDatabases"] = cleanEditions(reporter.OfflineDatabases(r.Context()))
 	}
 	writeJSON(w, http.StatusOK, apiEnvelope{Success: true, Code: http.StatusOK, Message: "Success", Data: providers, Meta: meta})

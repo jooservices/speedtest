@@ -137,7 +137,7 @@ test('AC2 result detail has no link for stock-only data or an unknown location',
 
 // ---- Settings: active offline editions ----
 function settings(response, { lang = 'en' } = {}) {
-  const { ST, context } = browser({ lang, request: async path => { assert.equal(path, '/api/ip/providers'); return response(); } });
+  const { ST, context } = browser({ lang, request: async path => { assert.equal(path, '/api/ip/providers?include=offlineDatabases'); return response(); } });
   const U = ST.ui;
   let select;
   U.tabs = (items, active, onChange) => { select = onChange; return new FakeNode('div'); };
@@ -194,7 +194,9 @@ test('AC2 Vietnamese settings labels the offline editions', async () => {
 });
 
 // ---- Network (IP & location) view ----
-function network(g, { lang = 'en' } = {}) {
+const LOOKUP_IP = '198.51.100.7';
+// lookupGeo: what the lookup box finds for LOOKUP_IP (the page itself keeps showing g). Typing and clicking "Look up" is simulated.
+function network(g, { lang = 'en', lookupGeo } = {}) {
   const { ST, context } = browser({ lang });
   const U = ST.ui;
   let drawer;
@@ -204,15 +206,23 @@ function network(g, { lang = 'en' } = {}) {
   const node = { id: 'n1', name: 'Node', label: 'A' };
   const ips = [{ ip: '203.0.113.9', first: 0, last: 1, tests: 1, avgDown: 1, avgUp: 1, geo: g }];
   Object.assign(ST, { demo: true, nodes: () => [node], node: () => node, nodeTitle: () => 'Node', nodeColor: () => '#000', latest: () => ({ ip: '203.0.113.9' }),
-    geo: () => g, ipHistory: () => ({ ips, changes: [] }), charts: { map() {} }, stats: {}, refresh() {},
+    geo: ip => (ip === LOOKUP_IP ? lookupGeo : g), ipHistory: () => ({ ips, changes: [] }), charts: { map() {} }, stats: {}, refresh() {},
     fmt: { num: String, date: String, dur: String, speed: String, rel: String } });
   vm.runInContext(load('pages/network.js'), context);
   const root = new FakeNode('main');
   ST.pages.network(root);
   const row = root.find(n => n.listeners.click && n.tag === 'tr')[0];
   if (row) row.listeners.click();
+  if (lookupGeo !== undefined) {
+    const input = root.find(n => n.tag === 'input')[0];
+    input.value = LOOKUP_IP;
+    input.listeners.input();
+    root.find(n => n.tag === 'button' && n.textContent === 'Look up')[0].listeners.click();
+  }
   return { root, drawer };
 }
+const plain = geo({});
+const hanoi = (fieldSources, extra) => geo(fieldSources, { ip: LOOKUP_IP, ...extra });
 
 test('AC2 network view credits DB-IP once for a displayed DB-IP field and again in the address details', () => {
   const { root, drawer } = network(geo({ city: 'db-ip' }));
@@ -227,6 +237,39 @@ test('AC2 network view shows no credit for stock sources, missing fieldSources o
     assert.equal(links(root).length, 0);
     if (drawer) assert.equal(links(drawer).length, 0);
   }
+});
+
+// ---- Network: the credit follows what each surface actually renders ----
+test('AC2 lookup credits DB-IP only for fields its card displays', () => {
+  const credited = (sources, extra) => links(network(plain, { lookupGeo: hanoi(sources, extra) }).root).length;
+  assert.equal(credited({ city: 'db-ip' }), 1, 'city is in the location line');
+  assert.equal(credited({ country: 'db-ip' }), 1, 'country is in the location line');
+  assert.equal(credited({ coordinates: 'db-ip' }), 1, 'coordinates are shown');
+  assert.equal(credited({ asn: 'db-ip' }), 1, 'ASN is shown in the provider row');
+  assert.equal(credited({ organisation: 'db-ip' }), 1, 'ISP is shown in the provider row');
+  assert.equal(credited({ accuracy_radius: 'db-ip' }, { radiusKm: 5 }), 1, 'accuracy is shown');
+  // Concealed in the lookup card: region, time zone, country code without a country, organisation name, unusable values.
+  assert.equal(credited({ region: 'db-ip' }), 0, 'region is not displayed');
+  assert.equal(credited({ time_zone: 'db-ip' }, { timezone: 'Asia/Ho_Chi_Minh' }), 0, 'time zone is not displayed');
+  assert.equal(credited({ organisation: 'db-ip' }, { isp: '' }), 0, 'only the ASN organisation name is DB-IP and it is not displayed');
+  assert.equal(credited({ accuracy_radius: 'db-ip' }, { radiusKm: 'n/a' }), 0, 'an unusable radius is not displayed');
+  assert.equal(credited({ coordinates: 'db-ip' }, { lat: 21, lon: '' }), 0, 'coordinates need both values');
+  assert.equal(credited({ country: 'db-ip' }, { country: '', city: '' }), 0, 'a country code alone is not displayed');
+  assert.equal(credited({ city: 'geolite2', region: 'db-ip', time_zone: 'db-ip' }, { timezone: 'Asia/Ho_Chi_Minh' }), 0);
+});
+
+test('AC2 page and map credit only displayed fields while the drawer lists everything it renders', () => {
+  const seen = (sources, extra) => { const { root, drawer } = network(geo(sources, extra)); return [links(root).length, links(drawer).length]; };
+  assert.deepEqual(seen({ city: 'db-ip' }), [1, 1]);
+  assert.deepEqual(seen({ coordinates: 'db-ip' }), [1, 1], 'the map is placed by coordinates');
+  assert.deepEqual(seen({ asn: 'db-ip' }), [1, 1], 'the table shows the ASN');
+  assert.deepEqual(seen({ region: 'db-ip' }), [0, 1], 'region is only in the drawer');
+  assert.deepEqual(seen({ time_zone: 'db-ip' }, { timezone: 'Asia/Ho_Chi_Minh' }), [0, 1], 'time zone is only in the drawer');
+  assert.deepEqual(seen({ accuracy_radius: 'db-ip' }, { radiusKm: 5 }), [0, 1], 'accuracy is only in the drawer');
+  assert.deepEqual(seen({ organisation: 'db-ip' }, { isp: '' }), [0, 1], 'the ASN organisation name is only in the drawer');
+  assert.deepEqual(seen({ coordinates: 'db-ip' }, { lat: '', lon: '' }), [0, 0], 'no coordinates are shown anywhere');
+  assert.deepEqual(seen({ country: 'db-ip' }, { country: '', city: '' }), [0, 0], 'a country code alone is not displayed');
+  assert.deepEqual(seen({ organisation: 'db-ip' }, { isp: '', asn: '' }), [0, 0], 'no ASN, so no organisation name in the drawer');
 });
 
 test('AC2 Vietnamese network view renders the localized accessible hint on the credit', () => {

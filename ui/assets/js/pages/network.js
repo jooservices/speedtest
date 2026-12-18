@@ -19,10 +19,35 @@
     return ST.i18n.localize(value, { type: 'number', maximumFractionDigits: 20, useGrouping: true });
   }
   // One DB-IP credit per view: the first geo object that shows a DB-IP field (null when none does).
-  var DRAWER_FIELDS = ['city', 'region', 'country', 'countryCode', 'lat', 'lon', 'radiusKm', 'timezone', 'isp', 'asn', 'asnOrg'];
-  var PAGE_FIELDS = ['city', 'country', 'lat', 'lon', 'isp', 'asn'];
-  function credit(geos, fields) {
-    for (var i = 0; i < geos.length; i++) { var link = U.dbipCredit(geos[i], fields); if (link) return h('p', { class: 'hint' }, link); }
+  // Each surface lists only the fields it really renders, so a hidden DB-IP field (for example region or time zone in the
+  // lookup card) never produces a credit. Keep these lists in step with the markup below.
+  function coordinatesShown(g) { return finite(g.lat) && finite(g.lon); }
+  // Address details drawer: everything it renders. The country code only appears beside a country, the organisation only beside an ASN.
+  function drawerFields(g) {
+    var f = ['city', 'region', 'country', 'timezone', 'isp', 'asn'];
+    if (has(g.country)) f.push('countryCode');
+    if (coordinatesShown(g)) f.push('lat', 'lon');
+    if (finite(g.radiusKm)) f.push('radiusKm');
+    if (has(g.asn)) f.push('asnOrg');
+    return f;
+  }
+  // Lookup result card: location line (city, country), coordinates, provider (isp, asn) and accuracy.
+  function lookupFields(g) {
+    var f = ['city', 'country', 'isp', 'asn'];
+    if (coordinatesShown(g)) f.push('lat', 'lon');
+    if (finite(g.radiusKm)) f.push('radiusKm');
+    return f;
+  }
+  // "Every address seen" table: location column (city, country) and provider column (isp, asn).
+  function tableFields() { return ['city', 'country', 'isp', 'asn']; }
+  // Map pin: labelled with the city, else the country, and placed by coordinates.
+  function mapFields(g) { return [has(g.city) ? 'city' : 'country', 'lat', 'lon']; }
+  // items: [{ geo, fields }]. A missing geo shows nothing.
+  function credit(items) {
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i]; if (!item.geo) continue;
+      var link = U.dbipCredit(item.geo, item.fields(item.geo)); if (link) return h('p', { class: 'hint' }, link);
+    }
     return null;
   }
   function coordinates(geo) { return localizedNumber(geo.lat) + ', ' + localizedNumber(geo.lon); }
@@ -36,7 +61,7 @@
         [tr('Average download'), F.speed(entry.avgDown)], [tr('Average upload'), F.speed(entry.avgUp)]]),
       g ? h('div', null, h('h3', { style: 'margin:6px 0' }, tr('Location')), U.kv(rows([row(tr('City'), g.city), row(tr('Region'), g.region), row(tr('Country'), has(g.country) ? g.country + (has(g.countryCode) ? ' (' + g.countryCode + ')' : '') : null),
         finite(g.lat) && finite(g.lon) ? [tr('Coordinates'), coordinates(g)] : null, finite(g.radiusKm) ? [tr('Accuracy'), tr('About {radius} km', { radius: localizedNumber(g.radiusKm) })] : null, row(tr('Time zone'), g.timezone), row(tr('Provider'), g.isp),
-        has(g.asn) ? [tr('Network'), 'AS' + g.asn + (has(g.asnOrg) ? ' · ' + g.asnOrg : '')] : null, row(tr('Connection'), g.connection), row(tr('Looked up with'), g.source), finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])), credit([g], DRAWER_FIELDS))
+        has(g.asn) ? [tr('Network'), 'AS' + g.asn + (has(g.asnOrg) ? ' · ' + g.asnOrg : '')] : null, row(tr('Connection'), g.connection), row(tr('Looked up with'), g.source), finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])), credit([{ geo: g, fields: drawerFields }]))
         : U.callout(tr('No location data is available for this address.'), 'warn', 'alert')) });
   }
 
@@ -92,7 +117,8 @@
 
     /* ---- IP table ---- */
     entries.sort(function (a, b) { return b.e.last - a.e.last; });
-    var pageCredit = credit(entries.map(function (x) { return x.e.geo; }).concat(Object.keys(cities).map(function (k) { return cities[k].geo; })), PAGE_FIELDS);
+    var pageCredit = credit(entries.map(function (x) { return { geo: x.e.geo, fields: tableFields }; })
+      .concat(Object.keys(cities).map(function (k) { return { geo: cities[k].geo, fields: mapFields }; })));
     root.appendChild(h('div', { class: 'mt' }, U.card(tr('Every address seen'), tr('Click a row for the full location record.'), h('div', null, h('div', { style: 'margin:-8px -18px -18px' }, U.table({
       columns: [
         { key: 'ip', label: tr('Address'), render: function (r) { return h('span', { class: 'mono' }, r.e.ip); } },
@@ -109,7 +135,7 @@
     var resBox = h('div', { class: 'mt' });
     function showGeo(g) {
       resBox.appendChild(g ? h('div', { class: 'card card-pad' }, h('div', { class: 'row between' }, h('b', { class: 'mono' }, g.ip), U.chip(g.source || tr('database'), 'info')),
-        U.kv(rows([[tr('Location'), geoLine(g) + (finite(g.lat) && finite(g.lon) ? ' (' + coordinates(g) + ')' : '')], has(g.isp) || has(g.asn) ? [tr('Provider'), [g.isp, has(g.asn) ? 'AS' + g.asn : ''].filter(Boolean).join(' · ')] : null, finite(g.radiusKm) ? [tr('Accuracy'), tr('About {radius} km', { radius: localizedNumber(g.radiusKm) })] : null, finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])), credit([g], DRAWER_FIELDS))
+        U.kv(rows([[tr('Location'), geoLine(g) + (finite(g.lat) && finite(g.lon) ? ' (' + coordinates(g) + ')' : '')], has(g.isp) || has(g.asn) ? [tr('Provider'), [g.isp, has(g.asn) ? 'AS' + g.asn : ''].filter(Boolean).join(' · ')] : null, finite(g.radiusKm) ? [tr('Accuracy'), tr('About {radius} km', { radius: localizedNumber(g.radiusKm) })] : null, finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])), credit([{ geo: g, fields: lookupFields }]))
         : U.callout(ST.demo ? tr('This preview only knows the sample addresses used by the demo nodes. The real service looks up any public address.') : tr('No location is known for this address.'), 'warn', 'info'));
     }
     function doLookup(v) {

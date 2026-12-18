@@ -74,7 +74,7 @@
       panel.appendChild(U.kv([[tr('Providers'), tr('Demo data')], [tr('Daily usage'), tr('Available on a connected command center')] ]));
       return panel;
     }
-    ST.api.request('/api/ip/providers').then(function (result) {
+    ST.api.request('/api/ip/providers?include=offlineDatabases').then(function (result) {
       U.clear(panel);
       (result.data || []).forEach(function (provider) {
         var labels = { 'ip-api': tr('ip-api.com'), 'ipinfo-lite': tr('IPinfo Lite'), ipwho: tr('ipwho.is'), freeipapi: tr('freeipapi.com'), geojs: tr('GeoJS'), 'ipapi-co': tr('ipapi.co'), ipgeolocation: tr('ipgeolocation.io'), ripestat: tr('RIPEstat') };

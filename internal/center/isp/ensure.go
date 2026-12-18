@@ -48,7 +48,19 @@ func hasIdentity(asn uint, _ string) bool {
 }
 
 // Ensure upserts an ISP for the ASN and returns it. Missing organisations use an AS-number fallback.
+// It leaves any stored DB-IP credit unchanged.
 func Ensure(ctx context.Context, db DB, asn uint, organisation string) (*Entity, error) {
+	return ensure(ctx, db, asn, organisation, nil)
+}
+
+// EnsureWithCredit is Ensure that also replaces the stored DB-IP credit flag, which records
+// whether DB-IP supplied the ASN or organisation. Insert and update write it atomically.
+func EnsureWithCredit(ctx context.Context, db DB, asn uint, organisation string, dbipCredit bool) (*Entity, error) {
+	return ensure(ctx, db, asn, organisation, &dbipCredit)
+}
+
+// ensure treats a nil credit as "keep the stored value" (false on insert).
+func ensure(ctx context.Context, db DB, asn uint, organisation string, credit *bool) (*Entity, error) {
 	organisation = strings.TrimSpace(organisation)
 	if !hasIdentity(asn, "") {
 		return nil, nil
@@ -65,9 +77,10 @@ func Ensure(ctx context.Context, db DB, asn uint, organisation string) (*Entity,
 		return nil, err
 	}
 	var e Entity
-	err = db.QueryRow(ctx, `INSERT INTO isps(id,asn,organisation,name) VALUES ($1::uuid,$2,$3,$4)
-		ON CONFLICT (asn) DO UPDATE SET organisation=EXCLUDED.organisation, name=EXCLUDED.name, updated_at=now()
-		RETURNING id::text, asn, organisation, name`, id, asn, organisation, name).
+	err = db.QueryRow(ctx, `INSERT INTO isps(id,asn,organisation,name,dbip_credit) VALUES ($1::uuid,$2,$3,$4,COALESCE($5::boolean,false))
+		ON CONFLICT (asn) DO UPDATE SET organisation=EXCLUDED.organisation, name=EXCLUDED.name,
+			dbip_credit=COALESCE($5::boolean, isps.dbip_credit), updated_at=now()
+		RETURNING id::text, asn, organisation, name`, id, asn, organisation, name, credit).
 		Scan(&e.ID, &e.ASN, &e.Organisation, &e.Name)
 	return &e, err
 }
@@ -80,13 +93,22 @@ func LockAddress(ctx context.Context, db DB, ip string) error {
 
 // LinkAddress sets ip_addresses.isp_id for the address when an ISP can be derived.
 func LinkAddress(ctx context.Context, db DB, ip string, asn uint, organisation string) (*Entity, error) {
+	return linkAddress(ctx, db, ip, asn, organisation, nil)
+}
+
+// LinkAddressWithCredit is LinkAddress that also replaces the ISP's DB-IP credit flag.
+func LinkAddressWithCredit(ctx context.Context, db DB, ip string, asn uint, organisation string, dbipCredit bool) (*Entity, error) {
+	return linkAddress(ctx, db, ip, asn, organisation, &dbipCredit)
+}
+
+func linkAddress(ctx context.Context, db DB, ip string, asn uint, organisation string, credit *bool) (*Entity, error) {
 	if !hasIdentity(asn, "") {
 		return nil, nil
 	}
 	if err := LockAddress(ctx, db, ip); err != nil {
 		return nil, err
 	}
-	e, err := Ensure(ctx, db, asn, organisation)
+	e, err := ensure(ctx, db, asn, organisation, credit)
 	if err != nil || e == nil {
 		return e, err
 	}

@@ -24,7 +24,12 @@ type providersBody struct {
 
 func getProviders(t *testing.T, store OwnerIPStore) (int, providersBody) {
 	t.Helper()
-	rec := do(ipHandlerFor(store), http.MethodGet, "/api/ip/providers", "", ownerRead)
+	return getProvidersAt(t, store, "/api/ip/providers?include=offlineDatabases")
+}
+
+func getProvidersAt(t *testing.T, store OwnerIPStore, target string) (int, providersBody) {
+	t.Helper()
+	rec := do(ipHandlerFor(store), http.MethodGet, target, "", ownerRead)
 	var body providersBody
 	if rec.Code == http.StatusOK {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -84,5 +89,15 @@ func TestProvidersMetaRolesAC2(t *testing.T) {
 	}
 	if code, _ := getProviders(t, &fakeEditionsIP{}); code != http.StatusOK {
 		t.Fatalf("AC2 owner read = %d", code)
+	}
+}
+
+func TestProvidersDefaultOmitsOfflineDatabasesAC2(t *testing.T) {
+	store := &fakeEditionsIP{fakeOwnerIP: fakeOwnerIP{providers: []geo.ProviderStatus{{}}}, editions: map[string]string{"city": "DBIP-City-Lite"}}
+	for _, target := range []string{"/api/ip/providers", "/api/ip/providers?include=", "/api/ip/providers?include=other", "/api/ip/providers?include=x,offlineDatabases"} {
+		code, body := getProvidersAt(t, store, target)
+		if _, present := body.Meta["offlineDatabases"]; code != http.StatusOK || present || len(body.Data) != 1 || len(body.Meta) != 0 {
+			t.Fatalf("AC2 %s: %d meta %v data %v", target, code, body.Meta, body.Data)
+		}
 	}
 }

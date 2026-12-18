@@ -178,6 +178,81 @@ func TestISPMigrationAndQueriesIntegration(t *testing.T) {
 	}
 }
 
+func listCredits(t *testing.T, ctx context.Context, store *isp.Store, include bool) map[string]bool {
+	t.Helper()
+	rows, err := store.List(ctx, isp.Query{From: time.Now().Add(-time.Hour), To: time.Now().Add(time.Hour), IncludeAttribution: include})
+	if err != nil {
+		t.Fatal("list:", err)
+	}
+	credits := map[string]bool{}
+	for _, row := range rows {
+		value, present := row["dbipCredit"]
+		if present && value != true {
+			t.Fatalf("dbipCredit=%v, want only true", value)
+		}
+		credits[row["id"].(string)] = present
+	}
+	return credits
+}
+
+func seedCreditISPs(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (creditedID, stockID string) {
+	t.Helper()
+	credited, err := isp.LinkAddressWithCredit(ctx, pool, "203.0.113.90", 64530, "Credited Net", true)
+	if err != nil || credited == nil {
+		t.Fatal("credited ISP:", err)
+	}
+	stock, err := isp.Ensure(ctx, pool, 64531, "Stock Net")
+	if err != nil || stock == nil {
+		t.Fatal("stock ISP:", err)
+	}
+	return credited.ID, stock.ID
+}
+
+func assertDefaultListHidesCredits(t *testing.T, ctx context.Context, store *isp.Store) {
+	t.Helper()
+	for id, present := range listCredits(t, ctx, store, false) {
+		if present {
+			t.Fatalf("default list exposed credit for %s", id)
+		}
+	}
+}
+
+func assertOptedInCredits(t *testing.T, ctx context.Context, store *isp.Store, creditedID, stockID string) {
+	t.Helper()
+	if got := listCredits(t, ctx, store, true); !got[creditedID] || got[stockID] {
+		t.Fatalf("opted-in credits=%v, want only %s", got, creditedID)
+	}
+}
+
+func assertCreditAfterEnsure(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *isp.Store, creditedID string) {
+	t.Helper()
+	if _, err := isp.Ensure(ctx, pool, 64530, "Credited Net Ltd"); err != nil {
+		t.Fatal("plain ensure:", err)
+	}
+	if got := listCredits(t, ctx, store, true); !got[creditedID] {
+		t.Fatal("plain Ensure must keep credit")
+	}
+}
+
+func assertCreditClearedByReplace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *isp.Store, creditedID string) {
+	t.Helper()
+	if _, err := isp.EnsureWithCredit(ctx, pool, 64530, "Credited Net", false); err != nil {
+		t.Fatal("replace sources:", err)
+	}
+	if got := listCredits(t, ctx, store, true); got[creditedID] {
+		t.Fatal("replaced sources must clear credit")
+	}
+}
+
+func TestISPDBIPCreditIntegration(t *testing.T) {
+	pool, ctx, store := openISPStore(t)
+	creditedID, stockID := seedCreditISPs(t, ctx, pool)
+	assertDefaultListHidesCredits(t, ctx, store)
+	assertOptedInCredits(t, ctx, store, creditedID, stockID)
+	assertCreditAfterEnsure(t, ctx, pool, store, creditedID)
+	assertCreditClearedByReplace(t, ctx, pool, store, creditedID)
+}
+
 func TestPlanUpdatesPreserveExplicitEqualAndDifferentSpeedsIntegration(t *testing.T) {
 	pool, ctx, store := openISPStore(t)
 	entity, err := isp.Ensure(ctx, pool, 64501, "Plan Provenance ISP")
