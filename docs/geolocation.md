@@ -198,6 +198,10 @@ screen counts only the fields it actually renders: for example the lookup card s
 the time zone is from DB-IP, because it displays neither.
 The ISP list with `?include=attribution` returns `dbipCredit: true` for an entry when the credit applies. No legacy
 migration backfills this: rows stored before the labels existed get no `dbipCredit` until a new lookup updates them.
+The credit is the `isps.dbip_credited_at` timestamp and counts only while it equals `updated_at`. Rolling back to an
+image from before migration 00040 (keeping the migration applied) is safe: that image rewrites an ISP's
+organisation and `updated_at` without knowing the column, which silently voids the credit, so a changed ISP shows no
+`dbipCredit` until a new lookup credits it again. A void credit is never revived by a later uncredited update.
 
 Labels already stored in the cache are not rewritten automatically when the database changes, so older values can keep
 their previous label. To verify labels, run a fresh lookup for an unused, uncached address (one never looked up before

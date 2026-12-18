@@ -76,7 +76,7 @@ func (s *Store) List(ctx context.Context, q Query) ([]map[string]any, error) {
 	args := append([]any{q.From, q.To}, extra...)
 	columns := ispAggSelect
 	if q.IncludeAttribution {
-		columns += ", i.dbip_credit"
+		columns += ", COALESCE(i.dbip_credited_at=i.updated_at,false)"
 	}
 	rows, err := s.DB.Query(ctx, `SELECT `+columns+`
 FROM isps i
@@ -112,7 +112,7 @@ func scanISP(row pgx.Row) (map[string]any, error) {
 	return scanISPFields(row, nil)
 }
 
-// scanISPCredit scans the aggregate columns plus a trailing dbip_credit column.
+// scanISPCredit scans the aggregate columns plus a trailing valid-credit boolean.
 func scanISPCredit(row pgx.Row) (map[string]any, error) {
 	var credit bool
 	item, err := scanISPFields(row, &credit)

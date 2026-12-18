@@ -226,7 +226,7 @@ func assertOptedInCredits(t *testing.T, ctx context.Context, store *isp.Store, c
 
 func assertCreditAfterEnsure(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *isp.Store, creditedID string) {
 	t.Helper()
-	if _, err := isp.Ensure(ctx, pool, 64530, "Credited Net Ltd"); err != nil {
+	if _, err := isp.Ensure(ctx, pool, 64530, "Credited Net"); err != nil {
 		t.Fatal("plain ensure:", err)
 	}
 	if got := listCredits(t, ctx, store, true); !got[creditedID] {
@@ -251,6 +251,45 @@ func TestISPDBIPCreditIntegration(t *testing.T) {
 	assertOptedInCredits(t, ctx, store, creditedID, stockID)
 	assertCreditAfterEnsure(t, ctx, pool, store, creditedID)
 	assertCreditClearedByReplace(t, ctx, pool, store, creditedID)
+}
+
+// oldISPWriter is the verbatim upsert of the image before migration 00040: it bumps
+// updated_at but knows nothing about dbip_credited_at.
+const oldISPWriter = `INSERT INTO isps(id,asn,organisation,name) VALUES ($1::uuid,$2,$3,$4)
+	ON CONFLICT (asn) DO UPDATE SET organisation=EXCLUDED.organisation, name=EXCLUDED.name, updated_at=now()`
+
+func assertCreditState(t *testing.T, ctx context.Context, store *isp.Store, id string, want bool) {
+	t.Helper()
+	if got := listCredits(t, ctx, store, true)[id]; got != want {
+		t.Fatalf("opted-in credit=%v, want %v", got, want)
+	}
+}
+
+// An old image may run against the migrated schema after a rollback; its write must
+// leave no credit, and no later uncredited write may bring the stale one back.
+func TestOldImageWriteLeavesNoStaleDBIPCreditIntegration(t *testing.T) {
+	pool, ctx, store := openISPStore(t)
+	e, err := isp.EnsureWithCredit(ctx, pool, 64540, "Rollback Net", true)
+	if err != nil || e == nil {
+		t.Fatal("credited ISP:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, true)
+	if _, err = pool.Exec(ctx, oldISPWriter, e.ID, 64540, "Rollback Net Renamed", "Rollback Net Renamed"); err != nil {
+		t.Fatal("old writer:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, false)
+	if err = db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal("re-apply:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, false)
+	if _, err = isp.Ensure(ctx, pool, 64540, "Rollback Net Renamed"); err != nil {
+		t.Fatal("uncredited update:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, false)
+	if _, err = isp.EnsureWithCredit(ctx, pool, 64540, "Rollback Net Renamed", true); err != nil {
+		t.Fatal("recredit:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, true)
 }
 
 func TestPlanUpdatesPreserveExplicitEqualAndDifferentSpeedsIntegration(t *testing.T) {

@@ -46,13 +46,17 @@ func (f *fakeDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 		id, asn := args[0].(string), args[1].(uint)
 		organisation, name := args[2].(string), args[3].(string)
 		e := f.isps[asn]
+		changed := e != nil && (e.Organisation != organisation || e.Name != name)
 		if e == nil {
 			e = &Entity{ID: id, ASN: asn}
 			f.put(e)
 		}
 		e.Organisation, e.Name = organisation, name
+		// Mirrors the SQL: an explicit value replaces; nil keeps a credit only if identity is unchanged.
 		if c, _ := args[4].(*bool); c != nil {
 			f.credit[asn] = *c
+		} else if changed {
+			f.credit[asn] = false
 		}
 		return scanRow{vals: []any{e.ID, e.ASN, e.Organisation, e.Name}}
 	case strings.Contains(sql, "FROM isps WHERE asn"):

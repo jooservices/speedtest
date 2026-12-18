@@ -19,18 +19,28 @@ func TestEnsureCreditPreservedOrReplaced(t *testing.T) {
 	}
 }
 
+func TestEnsureNilCreditClearsWhenIdentityChanges(t *testing.T) {
+	ctx, db := context.Background(), newFake()
+	if _, err := EnsureWithCredit(ctx, db, 7552, "Viettel", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(ctx, db, 7552, "Viettel Telecom"); err != nil || db.credit[7552] {
+		t.Fatalf("changed organisation must drop the credit: %v", err)
+	}
+}
+
 func TestStoreListAttribution(t *testing.T) {
 	db := newFake()
 	row := []any{"00000000-0000-4000-8000-000000000001", uint(7552), "Viettel", "Viettel", 1, nil, nil, nil, nil, nil}
 	db.listRows = [][]any{row}
 	store := &Store{DB: db}
 	list, err := store.List(context.Background(), Query{})
-	if _, has := list[0]["dbipCredit"]; err != nil || has || strings.Contains(db.lastSQL, "dbip_credit") {
+	if _, has := list[0]["dbipCredit"]; err != nil || has || strings.Contains(db.lastSQL, "dbip_credited_at") {
 		t.Fatalf("default list must not expose credit: %#v %v", list, err)
 	}
 	db.listRows = [][]any{append(append([]any{}, row...), true), append(append([]any{}, row...), false)}
 	list, err = store.List(context.Background(), Query{IncludeAttribution: true})
-	if err != nil || len(list) != 2 || list[0]["dbipCredit"] != true || !strings.Contains(db.lastSQL, "i.dbip_credit") {
+	if err != nil || len(list) != 2 || list[0]["dbipCredit"] != true || !strings.Contains(db.lastSQL, "i.dbip_credited_at=i.updated_at") {
 		t.Fatalf("opted-in list: %#v %v", list, err)
 	}
 	if _, has := list[1]["dbipCredit"]; has {
