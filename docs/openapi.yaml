@@ -5456,6 +5456,17 @@ components:
       properties:
         pagination:
           $ref: "#/components/schemas/Pagination"
+        offlineDatabases:
+          type: object
+          description: Active offline database editions; only on GET /api/ip/providers. A key is omitted when unavailable.
+          additionalProperties: false
+          properties:
+            city:
+              type: string
+              enum: [DBIP-City-Lite, GeoLite2-City, GeoIP2-City]
+            asn:
+              type: string
+              enum: [DBIP-ASN-Lite, GeoLite2-ASN]
       required: []
     Success:
       type: object

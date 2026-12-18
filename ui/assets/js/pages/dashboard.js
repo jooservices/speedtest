@@ -148,6 +148,9 @@
     if (ST.can.write()) cards.appendChild(h('a', { class: 'card node-card', href: '#/nodes', style: 'place-items:center;align-content:center;text-align:center;color:var(--text-2);text-decoration:none;min-height:220px;border-style:dashed' },
       h('div', { class: 'ev-ico info', style: 'width:38px;height:38px;margin:0 auto 8px' }, U.icon('plus', 20)), h('b', null, tr('Add a node')), h('span', { class: 'muted' }, tr('Measure another connection'))));
     root.appendChild(cards);
+    // One credit for the node-card city; the speed-test server's city is unrelated to it.
+    var cityCredit = nodes.map(function (n) { var l = ST.latest(n.id); return l ? U.dbipCredit(ST.geo(l.ip), ['city']) : null; }).filter(Boolean)[0];
+    if (cityCredit) root.appendChild(h('p', { class: 'hint' }, cityCredit));
 
     ST.bandwidth.panel(root);
 
@@ -233,6 +236,11 @@
 
   function C_spark(values, color) { return h('div', { 'aria-hidden': 'true' }, ST.charts.spark(values, color)); }
 
+  function locationCredit(geo) {
+    var link = U.dbipCredit(geo, ['city', 'country', 'isp', 'asn']);
+    return link ? h('div', { class: 'hint' }, link) : null;
+  }
+
   /* Result detail drawer, shared with the Results page. */
   ST.openResult = function (r) {
     var n = ST.node(r.nodeId), srv = r.server || ST.server(r.serverId), geo = ST.geo(r.ip);
@@ -253,7 +261,7 @@
         [tr('Latency under load'), r.status === 'failed' ? '—' : tr('Down {down} · Up {up}', { down: F.ms(r.dLat), up: F.ms(r.uLat) })],
         [tr('Data used'), tr('{down} down · {up} up · {total} total', { down: F.bytes(r.bytesDown), up: F.bytes(r.bytesUp), total: F.bytes(F.bytesTotal(r.bytesDown, r.bytesUp)) })], [tr('Duration'), F.num(r.duration, 0) + ' s'], [tr('Connections'), r.threads],
         [tr('Test server'), srv.name + ', ' + srv.city + ' (#' + srv.id + ')'], [tr('Public IP'), h('span', { class: 'mono' }, r.ip)],
-        [tr('Location'), geo ? geo.city + ', ' + geo.country + ' · ' + geo.isp + ' (AS' + geo.asn + ')' : tr('Unknown')], [tr('Started by'), r.manual ? tr('You (manual test)') : tr('Schedule')]]),
+        [tr('Location'), geo ? h('div', null, geo.city + ', ' + geo.country + ' · ' + geo.isp + ' (AS' + geo.asn + ')', locationCredit(geo)) : tr('Unknown')], [tr('Started by'), r.manual ? tr('You (manual test)') : tr('Schedule')]]),
       h('div', null, h('div', { class: 'label', style: 'margin-bottom:6px' }, tr('Raw result')), U.code(json)));
     U.drawer({ title: tr('Result details'), body: body });
   };

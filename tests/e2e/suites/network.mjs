@@ -1,3 +1,5 @@
+import { checkDbipCredit } from '../steps/dbip.mjs';
+
 export function networkSuite(T) {
   const { page, assert } = T;
   return {
@@ -31,6 +33,7 @@ export function networkSuite(T) {
       await T.see('Quality score', page.locator('.drawer'));
       await T.press('Copy', page.locator('.drawer'));
       await T.dismiss();
+      await checkDbipCredit(T);
     },
 
     // Per-node view, longer history and the node filter.

@@ -57,10 +57,35 @@ func (h *ownerIP) serve(w http.ResponseWriter, r *http.Request) {
 			writeIPError(w, r, err)
 			return
 		}
-		writeEnvelope(w, http.StatusOK, "Success", providers)
+		writeProviders(w, r, providers, h.store)
 	default:
 		h.list(w, r)
 	}
+}
+
+// offlineDatabaseReporter is optionally implemented by an OwnerIPStore that can report its active offline editions.
+type offlineDatabaseReporter interface {
+	OfflineDatabases(ctx context.Context) map[string]string
+}
+
+// writeProviders answers GET /api/ip/providers: the provider array plus meta.offlineDatabases when the store reports it.
+func writeProviders(w http.ResponseWriter, r *http.Request, providers []geo.ProviderStatus, store OwnerIPStore) {
+	meta := map[string]any{}
+	if reporter, ok := store.(offlineDatabaseReporter); ok {
+		meta["offlineDatabases"] = cleanEditions(reporter.OfflineDatabases(r.Context()))
+	}
+	writeJSON(w, http.StatusOK, apiEnvelope{Success: true, Code: http.StatusOK, Message: "Success", Data: providers, Meta: meta})
+}
+
+// cleanEditions keeps only the city and asn keys, so a store cannot add other keys to the response.
+func cleanEditions(in map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, key := range []string{geo.EditionCity, geo.EditionASN} {
+		if value, ok := in[key]; ok && value != "" {
+			out[key] = value
+		}
+	}
+	return out
 }
 
 // ipNodeFilter reads the optional single-node filter.

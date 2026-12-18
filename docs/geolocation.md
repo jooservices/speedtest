@@ -184,9 +184,19 @@ disagree, a warning lists the competing countries (never the IP). Location sourc
 from the free DB-IP Lite files (same format, CC BY 4.0). It checks every 24 hours and replaces a file only when it is
 missing or older than 25 days, tries the previous month when the current month is not published yet, verifies the
 database before the atomic swap, and keeps the old file and reader when anything fails.
-It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPEEDTEST_GEO_DBIP_AUTO_UPDATE=true|false` overrides; with a MaxMind key the GeoLite2 updater runs instead. Wherever the
-data is shown, the attribution **IP Geolocation by DB-IP** (https://db-ip.com) applies; this page and the application
-documentation carry it. Provider settings remain environment-controlled; the owner Settings page reports each provider's
+It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPEEDTEST_GEO_DBIP_AUTO_UPDATE=true|false` overrides; with a MaxMind key the GeoLite2 updater runs instead.
+
+The City and ASN readers are independent, so one lookup can mix sources. Each
+offline field records `db-ip` or `geolite2` according to the loaded database edition.
+Settings shows the editions in the Location tab. Clients can read them from the optional
+`meta.offlineDatabases` object (`city`, `asn`) on `GET /api/ip/providers`. A key is missing when that reader is not
+available. Wherever data from DB-IP is used, the UI shows a fixed link to https://db-ip.com/ as attribution.
+
+Labels already stored in the cache are not rewritten automatically when the database changes, so older values can keep
+their previous label. To verify labels, run a fresh lookup or a controlled re-ingestion and check the source on the new
+result. Do not delete databases for this purpose. A refresh does not rewrite old values.
+
+Provider settings remain environment-controlled; the owner Settings page reports each provider's
 on/off state, whether a key is configured, and today's usage without returning key values.
 
 ## Quota-aware quality and backfill (JOOST-88)

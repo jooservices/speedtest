@@ -18,6 +18,13 @@
     if (ST.i18n.lang() !== 'vi') return String(value);
     return ST.i18n.localize(value, { type: 'number', maximumFractionDigits: 20, useGrouping: true });
   }
+  // One DB-IP credit per view: the first geo object that shows a DB-IP field (null when none does).
+  var DRAWER_FIELDS = ['city', 'region', 'country', 'countryCode', 'lat', 'lon', 'radiusKm', 'timezone', 'isp', 'asn', 'asnOrg'];
+  var PAGE_FIELDS = ['city', 'country', 'lat', 'lon', 'isp', 'asn'];
+  function credit(geos, fields) {
+    for (var i = 0; i < geos.length; i++) { var link = U.dbipCredit(geos[i], fields); if (link) return h('p', { class: 'hint' }, link); }
+    return null;
+  }
   function coordinates(geo) { return localizedNumber(geo.lat) + ', ' + localizedNumber(geo.lon); }
 
   function openIp(entry, node) {
@@ -29,7 +36,7 @@
         [tr('Average download'), F.speed(entry.avgDown)], [tr('Average upload'), F.speed(entry.avgUp)]]),
       g ? h('div', null, h('h3', { style: 'margin:6px 0' }, tr('Location')), U.kv(rows([row(tr('City'), g.city), row(tr('Region'), g.region), row(tr('Country'), has(g.country) ? g.country + (has(g.countryCode) ? ' (' + g.countryCode + ')' : '') : null),
         finite(g.lat) && finite(g.lon) ? [tr('Coordinates'), coordinates(g)] : null, finite(g.radiusKm) ? [tr('Accuracy'), tr('About {radius} km', { radius: localizedNumber(g.radiusKm) })] : null, row(tr('Time zone'), g.timezone), row(tr('Provider'), g.isp),
-        has(g.asn) ? [tr('Network'), 'AS' + g.asn + (has(g.asnOrg) ? ' · ' + g.asnOrg : '')] : null, row(tr('Connection'), g.connection), row(tr('Looked up with'), g.source), finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])))
+        has(g.asn) ? [tr('Network'), 'AS' + g.asn + (has(g.asnOrg) ? ' · ' + g.asnOrg : '')] : null, row(tr('Connection'), g.connection), row(tr('Looked up with'), g.source), finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])), credit([g], DRAWER_FIELDS))
         : U.callout(tr('No location data is available for this address.'), 'warn', 'alert')) });
   }
 
@@ -59,7 +66,7 @@
       var g = ST.geo(cur.ip); if (!g || !finite(g.lat) || !finite(g.lon)) return;
       var place = g.city || g.country;
       var key = place || 'Unknown location';
-      var c = cities[key] || (cities[key] = { lat: +g.lat, lon: +g.lon, label: place || tr('Unknown location'), colors: [], nodes: [], ips: [] });
+      var c = cities[key] || (cities[key] = { geo: g, lat: +g.lat, lon: +g.lon, label: place || tr('Unknown location'), colors: [], nodes: [], ips: [] });
       c.colors.push(ST.nodeColor(n)); c.nodes.push(n.name); c.ips.push(cur.ip);
     });
     var pins = Object.keys(cities).map(function (k) { var c = cities[k]; return { lat: c.lat, lon: c.lon, label: c.label, colors: c.colors, names: c.nodes.join(', '), tip: c.nodes.map(function (nm, i) { return { label: nm, value: c.ips[i], color: c.colors[i] }; }) }; });
@@ -85,7 +92,8 @@
 
     /* ---- IP table ---- */
     entries.sort(function (a, b) { return b.e.last - a.e.last; });
-    root.appendChild(h('div', { class: 'mt' }, U.card(tr('Every address seen'), tr('Click a row for the full location record.'), h('div', { style: 'margin:-8px -18px -18px' }, U.table({
+    var pageCredit = credit(entries.map(function (x) { return x.e.geo; }).concat(Object.keys(cities).map(function (k) { return cities[k].geo; })), PAGE_FIELDS);
+    root.appendChild(h('div', { class: 'mt' }, U.card(tr('Every address seen'), tr('Click a row for the full location record.'), h('div', null, h('div', { style: 'margin:-8px -18px -18px' }, U.table({
       columns: [
         { key: 'ip', label: tr('Address'), render: function (r) { return h('span', { class: 'mono' }, r.e.ip); } },
         { key: 'node', label: tr('Node'), render: function (r) { return h('span', { class: 'row' }, U.dot(ST.nodeColor(r.n)), r.n.name); } },
@@ -95,13 +103,13 @@
         { key: 'last', label: tr('Last seen'), render: function (r) { return F.rel(r.e.last); } },
         { key: 'tests', label: tr('Tests'), num: true, render: function (r) { return F.num(r.e.tests); } },
         { key: 'avg', label: tr('Avg download'), num: true, render: function (r) { return F.speed(r.e.avgDown); } }],
-      rows: entries, onRow: function (r) { openIp(r.e, r.n); } })))));
+      rows: entries, onRow: function (r) { openIp(r.e, r.n); } })), pageCredit && h('div', { style: 'margin-top:26px' }, pageCredit)))));
 
     /* ---- lookup + provider ---- */
     var resBox = h('div', { class: 'mt' });
     function showGeo(g) {
       resBox.appendChild(g ? h('div', { class: 'card card-pad' }, h('div', { class: 'row between' }, h('b', { class: 'mono' }, g.ip), U.chip(g.source || tr('database'), 'info')),
-        U.kv(rows([[tr('Location'), geoLine(g) + (finite(g.lat) && finite(g.lon) ? ' (' + coordinates(g) + ')' : '')], has(g.isp) || has(g.asn) ? [tr('Provider'), [g.isp, has(g.asn) ? 'AS' + g.asn : ''].filter(Boolean).join(' · ')] : null, finite(g.radiusKm) ? [tr('Accuracy'), tr('About {radius} km', { radius: localizedNumber(g.radiusKm) })] : null, finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])))
+        U.kv(rows([[tr('Location'), geoLine(g) + (finite(g.lat) && finite(g.lon) ? ' (' + coordinates(g) + ')' : '')], has(g.isp) || has(g.asn) ? [tr('Provider'), [g.isp, has(g.asn) ? 'AS' + g.asn : ''].filter(Boolean).join(' · ')] : null, finite(g.radiusKm) ? [tr('Accuracy'), tr('About {radius} km', { radius: localizedNumber(g.radiusKm) })] : null, finite(g.qualityScore) ? [tr('Quality score'), localizedNumber(g.qualityScore) + ' / 100'] : null])), credit([g], DRAWER_FIELDS))
         : U.callout(ST.demo ? tr('This preview only knows the sample addresses used by the demo nodes. The real service looks up any public address.') : tr('No location is known for this address.'), 'warn', 'info'));
     }
     function doLookup(v) {
