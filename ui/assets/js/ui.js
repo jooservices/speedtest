@@ -129,7 +129,8 @@
     var wrap = h('div', { class: 'seg', role: 'tablist' });
     items.forEach(function (it) {
       it = typeof it === 'object' ? it : { value: it, label: it };
-      var b = h('button', { type: 'button', role: 'tab', class: String(it.value) === String(active) ? 'on' : '', 'aria-selected': String(it.value) === String(active), onClick: function () {
+      var selected = String(it.value) === String(active);
+      var b = h('button', { type: 'button', role: 'tab', class: selected ? 'on' : '', 'aria-selected': String(selected), onClick: function () {
         Array.prototype.forEach.call(wrap.children, function (c) { c.classList.remove('on'); c.setAttribute('aria-selected', 'false'); });
         b.classList.add('on'); b.setAttribute('aria-selected', 'true'); onChange(it.value);
       } }, it.label);
@@ -140,7 +141,8 @@
   U.tabs = function (items, active, onChange) {
     var wrap = h('div', { class: 'tabs', role: 'tablist' });
     items.forEach(function (it) {
-      var b = h('button', { type: 'button', role: 'tab', class: it.value === active ? 'on' : '', onClick: function () { onChange(it.value); } }, it.label, it.count != null ? h('span', { class: 'muted', style: 'margin-left:6px' }, ST.fmt.count(it.count)) : null);
+      var selected = it.value === active;
+      var b = h('button', { type: 'button', role: 'tab', class: selected ? 'on' : '', 'aria-selected': String(selected), onClick: function () { onChange(it.value); } }, it.label, it.count != null ? h('span', { class: 'muted', style: 'margin-left:6px' }, ST.fmt.count(it.count)) : null);
       wrap.appendChild(b);
     });
     return wrap;
