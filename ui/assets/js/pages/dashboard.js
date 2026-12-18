@@ -14,6 +14,14 @@
     return path === '/' && !ST.demo;
   }
 
+  function rateLimitedText(cur) {
+    var noEligible = cur.rateLimited > 0 && cur.count - cur.rateLimited === 0;
+    var limitedKey = cur.rateLimited === 1
+      ? (noEligible ? '{count} rate-limited test excluded from success rate · no eligible tests' : '{count} rate-limited test excluded from success rate')
+      : (noEligible ? '{count} rate-limited tests excluded from success rate · no eligible tests' : '{count} rate-limited tests excluded from success rate');
+    return tr(limitedKey, { count: F.num(cur.rateLimited || 0) });
+  }
+
   function displayComparison(key, data, error) {
     var display = activeComparisonDisplay;
     if (!dashboardIsActive() || !display || display.key !== key) return;
@@ -23,6 +31,7 @@
       if (!error) {
         var current = data.current[name], previous = data.previous[name];
         field.value.textContent = field.format(current);
+        if (name === 'success' && field.detail) field.detail.textContent = rateLimitedText(data.current);
         nextDelta = U.deltaTag(current, previous, field.goodHigh);
       }
       field.delta.replaceWith(nextDelta);
@@ -95,20 +104,16 @@
     function tile(label, icon, value, unit, delta, hint, field, format, goodHigh, detail) {
       var valueText = h('span', null, value), deltaContent = delta || h('span', { class: 'delta flat' }, ' ');
       var deltaValue = deltaContent.classList && deltaContent.classList.contains('delta') ? deltaContent : deltaContent.querySelector('.delta');
-      if (field && comparisonDisplay.key) comparisonDisplay.fields[field] = { value: valueText, delta: deltaValue, format: format, goodHigh: goodHigh };
+      var detailElement = detail ? h('div', { class: 'stat-hint' }, detail) : null;
+      if (field && comparisonDisplay.key) comparisonDisplay.fields[field] = { value: valueText, delta: deltaValue, format: format, goodHigh: goodHigh, detail: detailElement };
       return h('div', { class: 'card stat', title: hint }, h('div', { class: 'stat-label' }, U.icon(icon, 15), label),
         h('div', { class: 'stat-value tabnum' }, valueText, unit ? h('small', null, unit) : null), h('div', { style: 'margin-top:2px' }, deltaContent),
-        detail ? h('div', { class: 'stat-hint' }, detail) : null);
+        detailElement);
     }
     tiles.appendChild(tile(tr('Download vs. expected'), 'down', cur.down == null ? '—' : F.num(cur.down, 0), '%', delta(cur.down, prev.down, true), tr('Average of each node’s download compared with the speed you expect from it'), 'down', function (v) { return v == null ? '—' : F.num(v, 0); }, true));
     tiles.appendChild(tile(tr('Upload vs. expected'), 'up', cur.up == null ? '—' : F.num(cur.up, 0), '%', delta(cur.up, prev.up, true), tr('Average of each node’s upload compared with the speed you expect from it'), 'up', function (v) { return v == null ? '—' : F.num(v, 0); }, true));
     tiles.appendChild(tile(tr('Median latency'), 'activity', cur.ping == null ? '—' : F.num(cur.ping, 1), 'ms', delta(cur.ping, prev.ping, false), null, 'ping', function (v) { return v == null ? '—' : F.num(v, 1); }, false));
-    var noEligible = cur.rateLimited > 0 && cur.count - cur.rateLimited === 0;
-    var limitedKey = cur.rateLimited === 1
-      ? (noEligible ? '{count} rate-limited test excluded from success rate · no eligible tests' : '{count} rate-limited test excluded from success rate')
-      : (noEligible ? '{count} rate-limited tests excluded from success rate · no eligible tests' : '{count} rate-limited tests excluded from success rate');
-    var limitedText = tr(limitedKey, { count: F.num(cur.rateLimited || 0) });
-    tiles.appendChild(tile(tr('Tests succeeded'), 'check', cur.success == null ? '—' : F.num(cur.success, 1), '%', delta(cur.success, prev.success, true), tr('{count} tests in this range', { count: F.num(cur.count) }), 'success', function (v) { return v == null ? '—' : F.num(v, 1); }, true, limitedText));
+    tiles.appendChild(tile(tr('Tests succeeded'), 'check', cur.success == null ? '—' : F.num(cur.success, 1), '%', delta(cur.success, prev.success, true), tr('{count} tests in this range', { count: F.num(cur.count) }), 'success', function (v) { return v == null ? '—' : F.num(v, 1); }, true, rateLimitedText(cur)));
     tiles.appendChild(tile(tr('IP changes'), 'swap', F.count(cur.ips), cur.ips === 1 ? tr('change') : tr('changes'),
       h('span', { class: 'row wrap', style: 'gap:8px' }, delta(cur.ips, prev.ips, false), h('a', { href: '#/network', class: 'hint' }, tr('See history'))), null, 'ips', F.count, false));
     root.appendChild(tiles);
