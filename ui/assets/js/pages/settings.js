@@ -353,8 +353,7 @@
       return box;
     }
     function withChannel(key, patch) {
-      var notify = JSON.parse(JSON.stringify(pending.notify || s.notify));
-      Object.keys(notify).forEach(function (k) { delete notify[k].configured; });
+      var notify = Object.assign({}, pending.notify);
       notify[key] = Object.assign({}, notify[key], patch);
       return notify;
     }
