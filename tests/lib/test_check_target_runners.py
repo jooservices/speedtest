@@ -326,6 +326,68 @@ class CheckTargetRunnerTests(unittest.TestCase):
         self.assertEqual(goals("cat <<EOF\n  EOF\nmake test-body\nEOF\nmake test-after"), {"test-after"})
         self.assertEqual(goals("cat <<EOF # make test-comment\nmake test-body\nEOF\nmake test-after"), {"test-after"})
 
+    def test_AC2_joined_heredoc_delimiter_words_are_decoded(self):
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals("cat <<'E'OF\nmake test-body\nEOF\nmake test-x"), {"test-x"})
+        self.assertEqual(goals('cat <<"E"\'O\'F\nmake test-body\nEOF\nmake test-x'), {"test-x"})
+        self.assertEqual(goals("cat <<-'E'OF\n\tmake test-body\n\tEOF\nmake test-x"), {"test-x"})
+        self.assertEqual(goals("cat <<'A'1 <<B\\2\nmake test-a\nA1\nmake test-b\nB2\nmake test-x"), {"test-x"})
+        self.assertEqual(goals("cat <<'E O'F\nmake test-body\nE OF\nmake test-x"), {"test-x"})
+        self.assertEqual(goals("cat <<E\\ OF\nmake test-body\nE OF\nmake test-x"), {"test-x"})
+        self.assertEqual(goals("cat <<\\EOF\nmake test-body\nEOF\nmake test-x"), {"test-x"})
+        # The raw text of the word is not the delimiter, so this body line does not end the document.
+        self.assertEqual(goals("cat <<'E'OF\n'E'OF\nmake test-body\nEOF\nmake test-x"), {"test-x"})
+
+    def test_AC2_an_escaped_newline_joins_words_without_a_space(self):
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals("make test-\\\nreal"), {"test-real"})
+        self.assertEqual(goals("make test-one \\\n  test-two"), {"test-one", "test-two"})
+        self.assertEqual(goals("make test-one\\\n test-two"), {"test-one", "test-two"})
+        self.assertEqual(goals("echo a\\\\\nmake test-real"), {"test-real"})
+        self.assertEqual(goals("make 'a\\' test-real\\\n-more"), {"a\\", "test-real-more"})
+
+    def test_AC2_a_backslash_then_space_before_newline_is_not_a_continuation(self):
+        # The space is escaped, so the next line starts a new command and does not extend the goal.
+        goals = check_target_runners.make_goals
+        self.assertEqual(goals("make test-\\ \nreal"), {"test- "})
+        self.assertNotIn("test-real", goals("make test-\\  \nreal"))
+
+    def test_AC2_an_escaped_newline_inside_double_quotes_joins_the_word(self):
+        goals = check_target_runners.make_goals
+        # Bash removes backslash-newline inside double quotes; single quotes keep it literal.
+        self.assertEqual(goals('make "test-\\\nreal"'), {"test-real"})
+        self.assertEqual(goals("make 'test-\\\nreal'"), {"test-\\ real"})
+        # An even run of backslashes is literal, so the line break is data and not a continuation.
+        self.assertNotIn("test-real", goals('make "test-\\\\\nreal"'))
+
+    def test_AC2_a_folded_run_keeps_blank_and_indented_line_breaks(self):
+        def targets(*body: str, header: str = ">") -> set[str]:
+            lines = ["jobs:", "  t:", "    steps:", f"      - run: {header}", *(f"          {b}" if b else "" for b in body)]
+            return check_target_runners.invoked_targets(["\n".join(lines) + "\n"], {})
+
+        self.assertEqual(targets("make test-a", "", "make test-b"), {"test-a", "test-b"})
+        self.assertEqual(targets("make test-a", "  --flag", "make test-b"), {"test-a", "test-b"})
+        self.assertEqual(targets("make test-a", "", "  make test-b"), {"test-a", "test-b"})
+        self.assertEqual(targets("echo", "  make test-in-indent", "make test-b"), {"test-in-indent", "test-b"})
+        self.assertEqual(targets("make", "test-folded"), {"test-folded"})
+        self.assertEqual(targets("make", "test-folded", header=">- # fold"), {"test-folded"})
+        self.assertEqual(targets("make test-a", "", "", "make test-b", header=">+ # keep"), {"test-a", "test-b"})
+        self.assertEqual(check_target_runners._fold(["make", "test-a", "", "echo", "  x", "make"]), "make test-a\necho\n  x\nmake")
+
+    def test_AC2_a_quoted_run_drops_the_yaml_comment_before_unquoting(self):
+        def targets(value: str) -> set[str]:
+            return check_target_runners.invoked_targets([f"jobs:\n  t:\n    steps:\n      - run: {value}\n"], {})
+
+        self.assertEqual(targets('"make test-real" # CI check'), {"test-real"})
+        self.assertEqual(targets("'make test-real' # CI check"), {"test-real"})
+        self.assertEqual(targets("'make test-real'  #no-space"), {"test-real"})
+        self.assertEqual(targets("'make test-real' # it's 'quoted'"), {"test-real"})
+        self.assertEqual(targets('"make test-real" # "quoted"'), {"test-real"})
+        self.assertEqual(targets('"make test-a#b"'), {"test-a#b"})
+        self.assertEqual(targets("'make \"x #y\" test-real' # note"), {"x #y", "test-real"})
+        self.assertEqual(targets('"make \\"a # b\\" test-real" # note'), {"a # b", "test-real"})
+        self.assertEqual(targets("""'make "it\'\'s" test-real' # note"""), {"it's", "test-real"})
+
     def test_AC2_multiline_quoted_data_is_not_a_command(self):
         goals = check_target_runners.make_goals
         self.assertEqual(goals('echo "first\nmake test-quoted\nlast"\nmake test-after'), {"test-after"})
@@ -377,6 +439,27 @@ class CheckTargetRunnerTests(unittest.TestCase):
             check_target_runners.invoked_targets([workflow], {}),
             {"test-real", "test-folded", "test-literal", "test-second", "test-same-indent"},
         )
+
+    def test_AC2_the_real_ui_recipe_runs_unit_tests_and_coverage(self):
+        # The workflow only names "make test-ui", so the recipe itself must run both commands.
+        def recipe(makefile: str) -> list[str]:
+            lines = makefile.splitlines()
+            start = lines.index("test-ui:") + 1
+            body = []
+            for line in lines[start:]:
+                if line and not line.startswith("\t"):
+                    break
+                body.append(line.strip())
+            return body
+
+        def runs_both(commands: list[str]) -> bool:
+            return "npm test" in commands and "npm run test:coverage" in commands
+
+        self.assertTrue(runs_both(recipe((ROOT / "Makefile").read_text(encoding="utf-8"))))
+        for body in ("@true", "echo npm test\n\techo npm run test:coverage", "npm test", "npm run test:coverage",
+                     "npm test || true\n\tnpm run test:coverage || true", "-npm test\n\t-npm run test:coverage"):
+            with self.subTest(body=body):
+                self.assertFalse(runs_both(recipe(f"test-ui:\n\t{body}\n\nlint:\n\tnpm test\n")))
 
     def test_AC1_every_documented_make_command_exists(self):
         # A document that names a retired target sends a developer to "No rule to make target".

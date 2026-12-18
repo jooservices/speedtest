@@ -90,7 +90,13 @@ def check_target_names(text: str) -> list[str]:
 
 # A "#" starts a comment only at the start of a word, so "test-added#suffix" and URL fragments stay.
 WORD_BREAK = frozenset(" \t;&|()<>")
-HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|()<>'"]+))""")
+# The delimiter is one shell word: quoted, escaped and plain parts that touch are joined.
+HEREDOC = re.compile(r"""<<(-?)[ \t]*((?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s;&|()<>'"\\])+)""")
+
+
+def _heredoc_delimiter(word: str) -> str:
+    """The delimiter text after the shell removes quotes and backslashes from ``word``."""
+    return "".join(shlex.split(word))
 
 
 def _arith_step(line: str, index: int, depth: int) -> tuple[int, int]:
@@ -108,7 +114,7 @@ def _heredoc_operator(line: str, index: int, heredocs: list[tuple[bool, str]]) -
     found = HEREDOC.match(line, index)
     if not found:
         return 1
-    heredocs.append((bool(found.group(1)), next(g for g in found.groups()[1:] if g is not None)))
+    heredocs.append((bool(found.group(1)), _heredoc_delimiter(found.group(2))))
     return found.end() - index
 
 
@@ -151,6 +157,14 @@ def _skip_heredocs(lines: Iterator[str], heredocs: list[tuple[bool, str]]) -> No
                 break
 
 
+def _continues(code: str) -> bool:
+    """True when an odd run of backslashes ends the line; an even run is literal backslashes.
+
+    The line is not trimmed first: a backslash before a space is an escaped space, not a continuation.
+    """
+    return (len(code) - len(code.rstrip("\\"))) % 2 == 1
+
+
 def logical_lines(script: str) -> Iterator[str]:
     """Shell lines with comments, heredoc bodies and continuations removed, quoted newlines joined."""
     lines = iter(script.splitlines())
@@ -160,12 +174,15 @@ def logical_lines(script: str) -> Iterator[str]:
     for raw in lines:
         code, quote, found = _scan_line(raw, quote)
         heredocs.extend(found)
-        if quote:
+        if quote == '"' and _continues(code):
+            # Bash removes an escaped newline inside double quotes, so the word continues with no space.
+            pending += code[:-1]
+        elif quote:
             pending += code + " "
-        elif code.rstrip().endswith("\\"):
-            pending += code.rstrip()[:-1] + " "
+        elif _continues(code):
+            pending += code[:-1]
         else:
-            yield pending + code.rstrip()
+            yield pending + code
             pending = ""
             _skip_heredocs(lines, heredocs)
             heredocs = []
@@ -275,10 +292,6 @@ def make_goals(script: str) -> set[str]:
     return goals
 
 
-def _unquote(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-        return value[1:-1]
-    return value
 
 
 STEP_RUN_PATH = ("jobs", None, "steps", "run")
@@ -302,6 +315,16 @@ def _block_scalar(lines: list[str], index: int, column: int) -> tuple[list[str],
     return [line[cut:] if line.strip() else "" for line in body], index
 
 
+def _decode_quoted(token: str) -> str:
+    """The text of a closed YAML quoted scalar; a trailing comment is not part of ``token``."""
+    if token[0] == "'":
+        return token[1:-1].replace("''", "'")
+    try:
+        return json.loads(token, strict=False)
+    except ValueError:
+        return token[1:-1]
+
+
 def _quoted_scalar(lines: list[str], index: int, value: str) -> tuple[str, int]:
     """Join a quoted scalar continued on later lines; an unclosed quote is left alone."""
     pattern = QUOTED[value[0]]
@@ -309,7 +332,25 @@ def _quoted_scalar(lines: list[str], index: int, value: str) -> tuple[str, int]:
     while not pattern.match(joined) and end < len(lines):
         joined += " " + lines[end].strip()
         end += 1
-    return (joined, end) if pattern.match(joined) else (value, index)
+    found = pattern.match(joined)
+    return (_decode_quoted(found.group(0)), end) if found else (value, index)
+
+
+def _fold(body: list[str]) -> str:
+    """Fold a ``>`` scalar: blank and more-indented lines keep their line breaks."""
+    text, previous, blanks = "", None, 0
+    for line in body:
+        if not line:
+            blanks += 1
+            continue
+        if previous is None:
+            text += "\n" * blanks
+        elif line[0] in " \t" or previous[0] in " \t":
+            text += "\n" * (blanks + 1)
+        else:
+            text += "\n" * blanks or " "
+        text, previous, blanks = text + line, line, 0
+    return text
 
 
 def _is_step_run(path: list[tuple[int, str]]) -> bool:
@@ -321,12 +362,12 @@ def _scalar_script(lines: list[str], index: int, column: int, value: str) -> tup
     """The text of a key's scalar value and the index after it."""
     if BLOCK_HEADER.match(value):
         body, index = _block_scalar(lines, index, column)
-        # A folded scalar (">") joins its lines with a space, so "make" and its goal can sit on
+        # A folded scalar (">") joins plain lines with a space, so "make" and its goal can sit on
         # separate lines and still be one command; a literal scalar ("|") keeps the line breaks.
-        return (" " if value.startswith(">") else "\n").join(body), index
+        return (_fold(body) if value.startswith(">") else "\n".join(body)), index
     if value[:1] in QUOTED:
-        value, index = _quoted_scalar(lines, index, value)
-    return _unquote(value), index
+        return _quoted_scalar(lines, index, value)
+    return value, index
 
 
 def run_scripts(text: str) -> list[str]:
