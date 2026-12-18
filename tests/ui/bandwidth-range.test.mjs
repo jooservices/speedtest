@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../../ui/assets/js/pages/bandwidth.js', import.meta.url), 'utf8');
 const hour = 3600000;
 const day = 24 * hour;
+const gib = 1024 ** 3;
 const now = Date.parse('2026-12-04T12:00:00Z');
 const ranges = { '6h': 6 * hour, '24h': day, '7d': 7 * day, '30d': 30 * day };
 
@@ -54,11 +55,11 @@ function row(ts, bytes, engine = 'ookla', isp = 'isp-a') {
   return { ts, bytesDown: bytes, nodeId: 'vm', engine, isp };
 }
 
-test('demo shows one recent unit in 6h and all three units in 30d', () => {
-  const app = fixture({ samples: [row(now - hour, 1), row(now - 7 * day, 2)] });
-  assert.equal(app.render().cards['Selected range'], 1);
+test('AC1 demo shows 1 GiB in 6h and 3 GiB in 30d', () => {
+  const app = fixture({ samples: [row(now - hour, gib), row(now - 7 * day - hour, 2 * gib)] });
+  assert.equal(app.render().cards['Selected range'], gib);
   app.range('30d');
-  assert.equal(app.render().cards['Selected range'], 3);
+  assert.equal(app.render().cards['Selected range'], 3 * gib);
 });
 
 test('demo uses half-open UTC windows and leaves calendar measures independent', () => {
@@ -108,6 +109,24 @@ function usage(total) {
     comparison: { changePercent: null }, series: [],
   } };
 }
+
+test('AC3 a late 30d reply never replaces the selected 6h total', async () => {
+  const app = fixture({ demo: false });
+  app.range('30d'); app.render();
+  app.range('6h'); app.render();
+  assert.equal(app.requests.length, 2);
+  const [late, selected] = app.requests;
+
+  selected.resolve(usage(gib));
+  await Promise.resolve();
+  assert.equal(app.render().cards['Selected range'], gib);
+  const refreshes = app.refreshes();
+  late.resolve(usage(3 * gib));
+  await Promise.resolve();
+
+  assert.equal(app.render().cards['Selected range'], gib);
+  assert.equal(app.refreshes(), refreshes);
+});
 
 test('remote uses the same bounds and discards stale replies after A → B → A', async () => {
   const app = fixture({ demo: false });

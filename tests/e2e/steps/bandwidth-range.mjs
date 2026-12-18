@@ -150,14 +150,17 @@ export async function verifySeededBandwidthSwitch(T) {
         await T.choose(range, '30d');
         // Playwright waits are bounded and provide a diagnostic for a missing delayed request.
         await T.eventually(() => held, 'the 30-day fixture request is held');
-        await verifyTotal(await selectWindow('6h', 6 * HOUR), GIB, [GIB]);
-        step = heading + ' receive and discard the late 30-day reply';
+        const selected = await selectWindow('6h', 6 * HOUR);
+        await verifyTotal(selected, GIB, [GIB]);
+        step = heading + ' AC3 receive and discard the late 30-day reply';
         const late = page.waitForResponse(response => fixtureUsage(response, 720 * HOUR));
         release();
         assert.equal((await (await late).json()).data.totals.totalBytes, 3 * GIB);
         await page.waitForFunction(() => window.joost220LateSettled > 0);
         const displayed = await page.evaluate(value => ST.fmt.bytes(value), GIB);
+        assert.equal(await range.inputValue(), '6h', heading + ' keeps the most recent range selection');
         assert.equal(await T.bandwidthRangeNumber(), displayed, heading + ' ignores the late 30-day usage');
+        await verifyTotal(selected, GIB, [GIB]);
       } finally {
         release();
         await page.unroute(ROUTE, delay);
