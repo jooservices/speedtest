@@ -7,9 +7,12 @@ and what happens when parts fail.
 ## Security posture
 
 - Every response carries a strict `Content-Security-Policy` (no inline script or
-  style elements, only style attributes for chart geometry; `connect-src 'self'`; map tiles only from `*.tile.openstreetmap.org`),
-  `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`,
-  `Permissions-Policy` and `Cross-Origin-Opener-Policy`.
+  style elements, only style attributes for chart geometry; `connect-src 'self'`, and an `img-src` that always permits
+  `https://tile.openstreetmap.org` and `https://*.tile.openstreetmap.org`),
+  `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy` and `Cross-Origin-Opener-Policy`. The policy does not turn tiles on. Only the application
+  performs the opt-in check through `SPEEDTEST_MAP_TILES=osm`, see [Map tiles](#map-tiles). This describes the updated
+  disk UI, so when serving the UI from disk (`SPEEDTEST_UI_DIR`) replace the old UI assets on upgrade.
 - `Strict-Transport-Security` is sent only when the request is HTTPS (direct TLS
   or `X-Forwarded-Proto: https` from a trusted proxy), so plain-HTTP LAN installs
   are not pinned.
@@ -151,11 +154,44 @@ JOOST-48 browser suite without changing browser flows or the UI.
 
 ## Map tiles
 
-The IP & location page uses Leaflet (vendored in `ui/assets/vendor/leaflet`, BSD-2-Clause, no CDN) with
-OpenStreetMap tiles. The tile URL is the `map-tiles` meta tag in `ui/index.html`; set `content=""` to draw pins
-on a plain background with no outside request, or point it at your own tile server (then allow that host in
-`img-src` in `internal/center/server/headers.go`). Respect the OpenStreetMap tile usage policy; a single owner's
-traffic is well within it. The demo preview keeps the illustrative drawn map.
+The IP & location page uses Leaflet (vendored in `ui/assets/vendor/leaflet`, BSD-2-Clause, no CDN). This applies
+to both the embedded UI and a UI served from disk (`SPEEDTEST_UI_DIR`). The Center setting `SPEEDTEST_MAP_TILES`
+decides whether a basemap is drawn:
+
+| Value | Result |
+|---|---|
+| unset or empty (default) | Markers only, on a plain background. No external basemap and no outside request. This is the default after a fresh install or an upgrade. |
+| `osm` (exact value) | Standard HTTPS OpenStreetMap tiles for every viewer of the dashboard. |
+| anything else (including `off`) | Invalid: the Center refuses to start. Leave the variable unset or empty to stay on markers only. |
+
+The browser learns the choice from `GET /map-tiles.json`, which returns `tiles` empty or the standard tile template
+and is sent `no-store`. The setting is not tied to geolocation settings: enabling or disabling geolocation does not
+change it.
+
+**Approve before enabling `osm`.** Enabling it discloses viewer activity to a third party, the OpenStreetMap tile
+service. Get the operator's approval of that disclosure first. The provider can see the viewer's browser IP address,
+the Center's origin (the tile requests use `strict-origin`) and the tile coordinates being viewed. It does not see
+the private path or query string of the dashboard. The global `Referrer-Policy: no-referrer` stays in place. Tile
+images are requested with anonymous CORS, and the map shows the required OpenStreetMap attribution.
+
+Follow the [OSMF tile usage policy](https://operations.osmfoundation.org/policies/tiles/). Do not bulk download or
+prefetch tiles.
+
+To change the setting:
+
+1. Edit `SPEEDTEST_MAP_TILES` in the Center's private `.env` (see `.env.example`).
+2. Restart the Center.
+3. Reload the dashboard in every open browser tab. A tab that was already open keeps the answer it fetched earlier.
+
+Verify: open the IP & location page and check that the basemap appears (`osm`) or that only markers show (unset).
+`GET /map-tiles.json` should return an empty `tiles` or the standard template, with `Cache-Control: no-store`. The
+browser's network panel should show tile requests only to the OpenStreetMap tile host, and none when unset.
+
+If tiles are blocked (for example a firewall, proxy or content blocker stops the OpenStreetMap host), the markers
+still draw on the plain background and the rest of the page works. Allow the host for those viewers or roll back.
+
+Rollback: unset `SPEEDTEST_MAP_TILES` (or set it empty), restart the Center and reload the dashboard. Already-open tabs
+keep drawing tiles until they are reloaded. The demo preview keeps the illustrative drawn map.
 
 ## Rotate APP_KEY
 

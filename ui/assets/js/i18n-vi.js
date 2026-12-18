@@ -24,6 +24,8 @@
     'A plan can be assigned after this node reports an ISP.': 'Có thể gán gói sau khi node này báo về nhà mạng.',
     'A short name you will recognise.': 'Một tên ngắn để bạn nhận ra.',
     'A viewer can sign in and read the dashboard, but cannot change it.': 'Người xem có thể đăng nhập và xem bảng điều khiển, nhưng không thể thay đổi nó.',
+    'Background map unavailable or turned off. Pins show approximate locations.': 'Bản đồ nền không khả dụng hoặc đã tắt. Các ghim hiển thị vị trí gần đúng.',
+    'Not labelled in this view: {names}': 'Chưa gắn nhãn trong khung nhìn này: {names}',
     'API access tokens': 'Token truy cập API',
     'API token created': 'Đã tạo token API',
     'API token revoked': 'Đã thu hồi token API',

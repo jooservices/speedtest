@@ -259,27 +259,113 @@
 
   /* ---------- Illustrative map of Vietnam ---------- */
   var OUTLINE = [[102.15,22.40],[102.70,22.75],[103.30,22.70],[104.00,22.80],[104.60,23.10],[105.40,23.30],[106.10,22.95],[106.75,22.85],[107.35,22.00],[108.05,21.50],[107.40,21.00],[106.80,20.65],[106.35,20.25],[106.10,19.75],[105.70,19.05],[105.80,18.55],[106.35,18.00],[106.85,17.40],[107.20,16.85],[107.65,16.40],[108.20,16.10],[108.70,15.55],[109.00,15.10],[109.25,14.20],[109.25,13.50],[109.30,12.60],[109.20,11.80],[108.90,11.30],[108.15,10.85],[107.55,10.45],[107.05,10.35],[106.75,10.40],[106.60,9.90],[106.20,9.55],[105.65,9.05],[105.15,8.65],[104.80,8.62],[104.80,9.20],[105.05,9.80],[104.85,10.15],[104.45,10.40],[104.95,10.70],[105.30,11.25],[105.85,11.60],[106.15,11.15],[106.60,11.55],[106.90,12.05],[107.50,12.35],[107.55,13.40],[107.60,14.15],[107.55,14.90],[107.15,15.40],[106.65,15.85],[106.55,16.50],[105.95,17.20],[105.45,17.95],[104.70,18.45],[104.15,19.10],[104.55,19.70],[103.90,20.35],[103.00,21.15],[102.30,21.75]];
-  /* Real map (Leaflet, vendored). Tiles come from the map-tiles meta tag; empty means a plain background. */
+  /* Tile URL granted by the Center (same-origin /map-tiles.json), or '' for a plain background. Only the exact OSM
+     template is accepted; any failure (static preview, 404, bad JSON) means no tiles. Not cached: every map open asks
+     again, so switching the opt-in off at the server stops tile requests on the next open. */
+  var OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  function tileConfig() {
+    if (!/^https?:$/.test(location.protocol) || !window.fetch) return Promise.resolve('');
+    return fetch('map-tiles.json', { credentials: 'omit', cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { return j && j.tiles === OSM_TILES ? OSM_TILES : ''; })
+      .catch(function () { return ''; });
+  }
+  /* Offline labels: with no background map, each pin gets a persistent place name on the side (right, left, above,
+     below) that stays inside the map and clear of other pins, labels and the map controls. Names that fit nowhere are
+     listed in the note under the map, so every name stays discoverable (the tooltips are unchanged). */
+  var LBL = { h: 16, gap: 4, max: 150 };
+  function overlaps(a, b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
+  function inside(r, box) { return r.x >= 0 && r.y >= 0 && r.x + r.w <= box.w && r.y + r.h <= box.h; }
+  function spotsFor(p, pw, lw) {
+    var hw = pw / 2, g = LBL.gap, lh = LBL.h;
+    return [
+      { s: 'r', x: p.x + hw + g, y: p.y - lh / 2 }, { s: 'l', x: p.x - hw - g - lw, y: p.y - lh / 2 },
+      { s: 't', x: p.x - lw / 2, y: p.y - 10 - g - lh }, { s: 'b', x: p.x - lw / 2, y: p.y + 10 + g }
+    ].map(function (r) { return Object.assign({}, r, { w: lw, h: lh }); });
+  }
+  function pickSpot(spots, box, taken) {
+    for (var i = 0; i < spots.length; i++) {
+      var r = spots[i];
+      if (inside(r, box) && !taken.some(function (t) { return overlaps(r, t); })) return r;
+    }
+    return null;
+  }
+  function controlRects(el) {
+    var base = el.getBoundingClientRect();
+    return ['.leaflet-control-zoom', '.leaflet-control-attribution'].map(function (q) { return el.querySelector(q); }).filter(Boolean).map(function (n) {
+      var r = n.getBoundingClientRect();
+      return { x: r.left - base.left - 4, y: r.top - base.top - 4, w: r.width + 8, h: r.height + 8 };
+    });
+  }
+  function measurePin(map, it) {
+    var n = it.marker.getElement(); if (!n) return null;
+    var p = map.latLngToContainerPoint(it.marker.getLatLng()), pw = n.offsetWidth;
+    return { it: it, p: p, pw: pw, lbl: n.querySelector('.pin-name'), rect: { x: p.x - pw / 2, y: p.y - 10, w: pw, h: 20 } };
+  }
+  /* Returns the names that could not be labelled in the current view. */
+  function layoutLabels(map, el, items) {
+    var box = { w: el.clientWidth, h: el.clientHeight };
+    var live = items.map(function (it) { return measurePin(map, it); }).filter(function (m) { return m && m.lbl; });
+    var taken = controlRects(el).concat(live.map(function (m) { return m.rect; })), off = [];
+    live.forEach(function (m) {
+      var lw = Math.min(m.lbl.offsetWidth, LBL.max), r = pickSpot(spotsFor(m.p, m.pw, lw), box, taken);
+      if (r) { taken.push(r); m.lbl.setAttribute('data-side', r.s); }
+      else { m.lbl.removeAttribute('data-side'); off.push(m.it.label); }
+    });
+    return off;
+  }
+  /* Tile layer for a granted URL, or null when there is no URL or Leaflet is too old.
+     referrerPolicy needs Leaflet >= 1.9; without it the browser would apply the page policy, so refuse tiles instead. */
+  function createTileLayer(url, onError) {
+    var L = (/** @type {any} */ (window)).L, v = /^(\d+)\.(\d+)/.exec(L.version || '');
+    if (!url || !v || +v[1] < 1 || (+v[1] === 1 && +v[2] < 9)) return null;
+    return L.tileLayer(url, { maxZoom: 18, crossOrigin: 'anonymous', referrerPolicy: 'strict-origin', attribution: '© <a href="https://www.openstreetmap.org/copyright" rel="noopener noreferrer" target="_blank">OpenStreetMap</a> contributors' }).on('tileerror', onError);
+  }
+  /* Adds a tile layer unless the map is stale (redrawn, removed or detached while the grant was loading). */
+  function attachTiles(host, map, el, url, goOffline) {
+    if (host._map !== map || !el.isConnected) return;
+    var layer = createTileLayer(url, goOffline);
+    if (layer) layer.addTo(map); else goOffline();
+  }
+  /* Real map (Leaflet, vendored). Tiles are opt-in (see tileConfig); the default is a plain background. */
   function leafletMap(host, o) {
     if (host._map) { host._map.remove(); host._map = null; } // release the previous map's listeners before redrawing
-    U.clear(host); host.classList.add('map', 'map-live');
+    U.clear(host); host.classList.remove('map-offline'); host.classList.add('map', 'map-live'); // a reused host starts online
     var el = h('div', { class: 'map-canvas', role: 'region', 'aria-label': tr('Map of connection locations') });
     host.appendChild(el);
     var pins = (o.pins || []).filter(function (p) { return Number.isFinite(+p.lat) && Number.isFinite(+p.lon); });
     var map = (/** @type {any} */ (window)).L.map(el, { zoomControl: true, attributionControl: true, worldCopyJump: false, minZoom: 2 });
-    var meta = document.querySelector('meta[name="map-tiles"]'), url = meta ? meta.getAttribute('content') : '';
-    if (url) (/** @type {any} */ (window)).L.tileLayer(url, { maxZoom: 18, attribution: '© <a href="https://www.openstreetmap.org/copyright" rel="noopener noreferrer" target="_blank">OpenStreetMap</a> contributors' }).addTo(map);
+    // Tiles are opt-in only: nothing is requested unless the Center says so (SPEEDTEST_MAP_TILES=osm).
+    var items = [], offline = false;
+    var hintText = h('span', null, tr('Background map unavailable or turned off. Pins show approximate locations.'));
+    var namesText = h('span', null);
+    var note = h('p', { class: 'map-note', role: 'note' }, hintText, namesText);
+    note.hidden = true;
+    host.appendChild(note);
+    function relayout() {
+      if (!offline || host._map !== map) return;
+      var off = layoutLabels(map, el, items);
+      namesText.textContent = off.length ? ' ' + tr('Not labelled in this view: {names}', { names: off.join(', ') }) : '';
+    }
+    function goOffline() { // no tiles: plain themed surface, hint and persistent place labels
+      if (offline || host._map !== map) return;
+      offline = true; host.classList.add('map-offline'); note.hidden = !pins.length; relayout(); // no hint without pins
+    }
+    map.on('moveend resize', relayout);
+    tileConfig().then(function (url) { attachTiles(host, map, el, url, goOffline); });
     map.attributionControl.setPrefix(false); // the OpenStreetMap credit stays; the Leaflet prefix only crowds the corner
     var bounds = [];
     pins.forEach(function (pin) {
       var colors = pin.colors && pin.colors.length ? pin.colors : ['var(--accent)'];
       var dot = h('span', { class: 'map-pin' }, colors.map(function (c) { return h('i', { style: { background: c } }); }));
-      var icon = (/** @type {any} */ (window)).L.divIcon({ html: dot.outerHTML, className: 'map-pin-wrap', iconSize: [14 + colors.length * 6, 20], iconAnchor: [(14 + colors.length * 6) / 2, 10] });
+      var name = h('span', { class: 'pin-name', 'aria-hidden': 'true' }, pin.label); // text node only: the label is never parsed as HTML
+      var icon = (/** @type {any} */ (window)).L.divIcon({ html: dot.outerHTML + name.outerHTML, className: 'map-pin-wrap', iconSize: [14 + colors.length * 6, 20], iconAnchor: [(14 + colors.length * 6) / 2, 10] });
       var marker = (/** @type {any} */ (window)).L.marker([pin.lat, pin.lon], { icon: icon, keyboard: true, title: tr('{label}: {names}', { label: pin.label, names: pin.names }), alt: pin.label }).addTo(map);
       var body = h('div', { class: 'map-tip' }, h('b', null, pin.label), (pin.tip || []).map(function (t) { return h('div', null, h('span', { class: 'dot', style: { background: t.color } }), ' ' + t.label + ' ', h('span', { class: 'mono' }, t.value)); }));
       marker.bindTooltip(body, { direction: 'top', offset: [0, -8] });
       marker.on('keypress', function () { marker.openTooltip(); });
       marker.on('focus', function () { marker.openTooltip(); });
+      items.push({ marker: marker, label: pin.label });
       bounds.push([pin.lat, pin.lon]);
     });
     if (bounds.length === 1) map.setView(bounds[0], 9);

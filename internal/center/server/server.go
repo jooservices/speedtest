@@ -54,9 +54,11 @@ type Options struct {
 	TrustedProxyCIDRs string
 	Logger            *slog.Logger
 	UI                fs.FS
-	ReadinessTimeout  time.Duration
-	NodeCredentials   NodeCredentialService
-	AgentRateLimit    int
+	// MapTiles is "" (default: the dashboard never requests tiles) or MapTilesOSM.
+	MapTiles         string
+	ReadinessTimeout time.Duration
+	NodeCredentials  NodeCredentialService
+	AgentRateLimit   int
 	// OwnerNodes optionally serves the dashboard node API (list, detail, update, delete, commands).
 	OwnerNodes OwnerNodesStore
 	// OwnerServers optionally serves per-engine server catalogs and pin selection.
@@ -129,7 +131,7 @@ func newRouter(options Options) http.Handler {
 	areas = append(areas, owners...)
 	areas = append(areas, platform...)
 
-	handler := withAudit(dispatcher(areas, uiHandler(options.UI)), options.Audit, auth, options.NotificationEvents, logger)
+	handler := withAudit(dispatcher(areas, newUIHandler(options.UI, options.MapTiles)), options.Audit, auth, options.NotificationEvents, logger)
 	handler = withAPITokenAuth(handler, owners, auth)
 	handler = withSecurityHeaders(handler)
 	handler = recoverPanics(handler, logger)
@@ -141,15 +143,39 @@ func newRouter(options Options) http.Handler {
 	return handler
 }
 
-// uiHandler serves the single-page UI files; GET only, anything else under it is a 404/405 from the file server.
-func uiHandler(files fs.FS) http.Handler {
+// MapTilesOSM is the only map-tile provider an operator can opt into (SPEEDTEST_MAP_TILES=osm).
+const MapTilesOSM = "osm"
+
+const (
+	mapTilesPath   = "/map-tiles.json"
+	osmTileURL     = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+	mapTilesNoTile = ""
+)
+
+// newUIHandler serves the single-page UI files (GET only) plus the map-tile switch. Static files are untouched; the
+// opt-in is a separate tiny JSON resource so file serving, ETags and cache semantics stay exactly as they were.
+func newUIHandler(files fs.FS, mapTiles string) http.Handler {
 	handler := http.NotFoundHandler()
 	if files != nil {
 		handler = http.FileServer(http.FS(files))
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /", handler)
+	mux.HandleFunc("GET "+mapTilesPath, mapTilesHandler(mapTiles))
 	return mux
+}
+
+// mapTilesHandler reports the tile URL template. Anything but the exact opt-in value means no tiles (fail closed).
+func mapTilesHandler(mapTiles string) http.HandlerFunc {
+	tiles := mapTilesNoTile
+	if mapTiles == MapTilesOSM {
+		tiles = osmTileURL
+	}
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, struct {
+			Tiles string `json:"tiles"`
+		}{Tiles: tiles})
+	}
 }
 
 // Serve runs an HTTP server on listener until it returns an error or ctx is
