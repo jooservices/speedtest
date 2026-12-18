@@ -397,7 +397,9 @@ export function dashboardSuite(T, ctx) {
         const nodeId = T.db("SELECT id::text FROM nodes WHERE name='VM1'");
         await T.open('#/nodes/' + nodeId, 'VM1');
         let nodeSuccess = page.locator('.stat').filter({ hasText: 'Success rate' });
-        assert.match(await nodeSuccess.innerText(), /—[\s\S]*3 failed; 3 rate-limited excluded of 3/, 'node detail explains an all-rate-limited range');
+        const allRateLimitedText = await nodeSuccess.innerText();
+        const allRateLimitedDash = allRateLimitedText.indexOf('—');
+        assert.ok(allRateLimitedDash !== -1 && allRateLimitedText.includes('3 failed; 3 rate-limited excluded of 3', allRateLimitedDash + 1), 'node detail explains an all-rate-limited range');
 
         T.db(`UPDATE results SET status='ok',down_mbps=100,up_mbps=50,ping_ms=10,error=NULL,failure_class='other',
           server_id=1,server='{"name":"Fixture"}'::jsonb,ip=(SELECT ip FROM ip_addresses LIMIT 1)
