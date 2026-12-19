@@ -1104,3 +1104,105 @@ func TestNestedOnlyServerMismatchIntegration(t *testing.T) {
 		t.Fatalf("server_differs events = %d, want 1", n)
 	}
 }
+
+type serverMismatchCase struct {
+	name, engine string
+	known        bool
+	pinned       *int64
+	nested       int
+	expected     string // empty means no event
+}
+
+// checkServerMismatchCases saves each case twice, once directly and once with a prepared batch context,
+// and counts network.server_differs events for that exact result.
+func checkServerMismatchCases(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, agent *agentapi.Postgres, prefix string, cases []serverMismatchCase) {
+	t.Helper()
+	ip, start := "203.0.113.32", time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	for i, c := range cases {
+		for j, batch := range []bool{false, true} {
+			n := i*2 + j + 1
+			result := testResult(fmt.Sprintf("%s000000-0000-4000-8000-%012d", prefix, n), start.Add(time.Duration(n)*time.Minute), "ok", &ip, 100)
+			nested := c.nested
+			result.Engine, result.ServerID, result.Server.ID = c.engine, nil, &nested
+			result.ServerSelectionKnown, result.PinnedServerID = c.known, c.pinned
+			saveCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				saveCtx = prepared
+			}
+			saveAlertResult(t, saveCtx, agent, result)
+			want := 0
+			if c.expected != "" {
+				want = 1
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND ($2='' OR payload->>'expected'=$2)`, result.ID, c.expected); got != want {
+				t.Fatalf("%s (batch=%t): server_differs events = %d, want %d", c.name, batch, got, want)
+			}
+		}
+	}
+}
+
+func setupServerMismatchNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, statements ...string) (*alerts.Store, *agentapi.Postgres) {
+	t.Helper()
+	addNode(t, ctx, pool, testNodeID, "server-pin-edge", time.Now().UTC().Add(-time.Hour), 30)
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels,thresholds) VALUES ('network.server_differs',true,'warn',ARRAY['email'],'{}')`); err != nil {
+		t.Fatalf("enable network.server_differs: %v", err)
+	}
+	for _, statement := range statements {
+		if _, err := pool.Exec(ctx, statement, testNodeID); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	store := integrationAlertStore(t, pool)
+	return store, &agentapi.Postgres{Pool: pool, Hook: store}
+}
+
+func TestServerMismatchUsesEnginePinIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=2 WHERE id=$1`)
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, testNodeID); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	// No engine rows: the primary engine keeps the legacy node pin and other engines have no pin.
+	checkServerMismatchCases(t, ctx, pool, store, agent, "32", []serverMismatchCase{
+		{name: "absent primary row differs from the node pin", engine: "ookla", nested: 1, expected: "2"},
+		{name: "absent primary row matches the node pin", engine: "ookla", nested: 2},
+		{name: "absent secondary row has no pin", engine: "librespeed", nested: 8},
+	})
+	// Same-engine rows take precedence over the node pin.
+	exec(`INSERT INTO node_engine_servers(node_id,engine,pinned_server_id) VALUES($1,'librespeed',7),($1,'ookla',5)`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "33", []serverMismatchCase{
+		{name: "secondary matches its own pin", engine: "librespeed", nested: 7},
+		{name: "secondary differs from its own pin", engine: "librespeed", nested: 8, expected: "7"},
+		{name: "primary row overrides the node pin", engine: "ookla", nested: 2, expected: "5"},
+		{name: "primary matches its own row pin", engine: "ookla", nested: 5},
+	})
+	// An existing row with a NULL pin is explicit automatic selection, also for the primary engine.
+	exec(`UPDATE node_engine_servers SET pinned_server_id=NULL WHERE node_id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "34", []serverMismatchCase{
+		{name: "explicit automatic secondary", engine: "librespeed", nested: 9},
+		{name: "explicit automatic primary ignores the node pin", engine: "ookla", nested: 9},
+	})
+}
+
+func TestServerMismatchUsesMeasurementSnapshotIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool,
+		`UPDATE nodes SET server_id=2 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,pinned_server_id) VALUES($1,'ookla',2),($1,'librespeed',3)`)
+	captured := int64(7)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "35", []serverMismatchCase{
+		{name: "captured pin matches after a later pin change", engine: "ookla", known: true, pinned: &captured, nested: 7},
+		{name: "captured pin differs", engine: "ookla", known: true, pinned: &captured, nested: 9, expected: "7"},
+		{name: "captured automatic selection ignores the later pin", engine: "ookla", known: true, nested: 9},
+		{name: "captured secondary pin matches after a later pin change", engine: "librespeed", known: true, pinned: &captured, nested: 7},
+		{name: "captured secondary pin differs", engine: "librespeed", known: true, pinned: &captured, nested: 8, expected: "7"},
+		{name: "captured secondary automatic ignores the later pin", engine: "librespeed", known: true, nested: 8},
+	})
+}

@@ -15,8 +15,7 @@ type observedBatchContextKey struct{}
 
 type observedBatchState struct {
 	lastISP        map[string]observedISP
-	pinnedLoaded   bool
-	pinnedServerID *int
+	serverPins     map[string]*int
 	medianSettings map[string]effectiveEventSettings
 }
 
@@ -27,16 +26,16 @@ type observedISP struct {
 }
 
 func (s *Store) prepareObservedBatch(ctx context.Context, node string, results []agentapi.Result) (context.Context, error) {
-	state := &observedBatchState{lastISP: make(map[string]observedISP), medianSettings: make(map[string]effectiveEventSettings)}
-	needsPinnedServer := false
+	state := &observedBatchState{lastISP: make(map[string]observedISP), serverPins: make(map[string]*int), medianSettings: make(map[string]effectiveEventSettings)}
+	pinEngines := make(map[string]bool)
 	medianEngines := make(map[string]bool)
 	needsCache := false
 	for _, result := range results {
 		if result.EngineISP != nil && *result.EngineISP != "" {
 			needsCache = true
 		}
-		if observedServerID(result) != nil {
-			needsPinnedServer, needsCache = true, true
+		if observedServerID(result) != nil && !result.ServerSelectionKnown {
+			pinEngines[measurementEngine(result.Engine)], needsCache = true, true
 		}
 		if result.Status == "ok" && result.Down != nil && result.Up != nil {
 			engine := measurementEngine(result.Engine)
@@ -46,11 +45,12 @@ func (s *Store) prepareObservedBatch(ctx context.Context, node string, results [
 	if !needsCache {
 		return ctx, nil
 	}
-	if needsPinnedServer {
-		if err := s.DB.QueryRow(ctx, `SELECT server_id FROM nodes WHERE id=$1`, node).Scan(&state.pinnedServerID); err != nil {
+	for engine := range pinEngines {
+		pin, err := loadEngineServerPin(ctx, s.DB, node, engine)
+		if err != nil {
 			return ctx, err
 		}
-		state.pinnedLoaded = true
+		state.serverPins[engine] = pin
 	}
 	for engine := range medianEngines {
 		config, err := resolveEventSettings(ctx, s.DB, "quality.drop_vs_median", node, "warn", []string{"telegram"})
@@ -130,21 +130,59 @@ func observedServerID(result agentapi.Result) *int {
 	return nil
 }
 
+// serverPinQuerier is the read-only part of the store and transaction used for pin lookups.
+type serverPinQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// observedServerPinQuery returns the expected pin, for alerts only, when a result has no measurement-time
+// snapshot. The same engine's row is authoritative and a NULL pin there is explicit automatic selection.
+// Only when the engine has no row does the primary engine fall back to the legacy node pin.
+const observedServerPinQuery = `SELECT CASE WHEN ns.node_id IS NOT NULL THEN ns.pinned_server_id WHEN n.primary_engine=$2 THEN n.server_id END
+	FROM nodes n LEFT JOIN node_engine_servers ns ON ns.node_id=n.id AND ns.engine=$2 WHERE n.id=$1`
+
+func loadEngineServerPin(ctx context.Context, db serverPinQuerier, node, engine string) (*int, error) {
+	var pin *int
+	err := db.QueryRow(ctx, observedServerPinQuery, node, engine).Scan(&pin)
+	return pin, err
+}
+
+// expectedServerPin is the server the result was meant to use. A measurement-time snapshot is
+// authoritative, and a nil snapshot pin means automatic selection, so a later pin never applies.
+func expectedServerPin(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
+	if result.ServerSelectionKnown {
+		if result.PinnedServerID == nil {
+			return 0, false, nil
+		}
+		return int(*result.PinnedServerID), true, nil
+	}
+	engine := measurementEngine(result.Engine)
+	var pin *int
+	var err error
+	state, _ := ctx.Value(observedBatchContextKey{}).(*observedBatchState)
+	cached := false
+	if state != nil {
+		pin, cached = state.serverPins[engine]
+	}
+	if !cached {
+		pin, err = loadEngineServerPin(ctx, tx, node, engine)
+	}
+	if err != nil || pin == nil {
+		return 0, false, err
+	}
+	return *pin, true, nil
+}
+
 func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
 	serverID := observedServerID(result)
 	if serverID == nil {
 		return nil
 	}
-	state, _ := ctx.Value(observedBatchContextKey{}).(*observedBatchState)
-	var pinned *int
-	if state != nil && state.pinnedLoaded {
-		pinned = state.pinnedServerID
-	} else {
-		if err := tx.QueryRow(ctx, `SELECT server_id FROM nodes WHERE id=$1`, node).Scan(&pinned); err != nil {
-			return err
-		}
+	pinned, pinnedSet, err := expectedServerPin(ctx, tx, node, result)
+	if err != nil {
+		return err
 	}
-	if pinned == nil || *pinned == *serverID {
+	if !pinnedSet || pinned == *serverID {
 		return nil
 	}
 	server := "unknown"
@@ -152,7 +190,7 @@ func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, 
 		server = result.Server.Name
 	}
 	return s.emitObservedCatalogEvent(ctx, tx, "network.server_differs", node, result, ts,
-		map[string]string{"server": server, "expected": strconv.Itoa(*pinned)})
+		map[string]string{"server": server, "expected": strconv.Itoa(pinned)})
 }
 
 func (s *Store) emitMedianDrop(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {

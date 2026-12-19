@@ -123,7 +123,7 @@ func (f *fakeTx) countQueryRow(sql string, args []any) {
 	if strings.Contains(sql, "engine_isp FROM results") {
 		f.ispReads++
 	}
-	if strings.Contains(sql, "SELECT server_id FROM nodes") {
+	if strings.Contains(sql, "LEFT JOIN node_engine_servers ns") {
 		f.serverReads++
 	}
 	if strings.Contains(sql, "SELECT enabled,severity,channels,thresholds") && len(args) > 0 && args[0] == "quality.drop_vs_median" {
@@ -228,7 +228,7 @@ func (f *fakeTx) queryNodeResultRow(sql string, args []any) (pgx.Row, bool) {
 			return alertRow{err: errors.New("node")}, true
 		}
 		return alertRow{vals: []any{f.nodeName, 300.0, 100.0}}, true
-	case strings.Contains(sql, "SELECT server_id FROM nodes"):
+	case strings.Contains(sql, "LEFT JOIN node_engine_servers ns"):
 		pinned := 7
 		return alertRow{vals: []any{&pinned}}, true
 	case strings.Contains(sql, "FROM nodes"):
@@ -638,7 +638,8 @@ func TestPrepareObservedBatchCachesStableSettings(t *testing.T) {
 		t.Fatalf("observed batch state was not prepared: %#v", prepared.Value(observedBatchContextKey{}))
 	}
 	median, hasMedian := state.medianSettings["ookla"]
-	if !state.pinnedLoaded || state.pinnedServerID == nil || *state.pinnedServerID != serverID || !hasMedian || median.Enabled {
+	pin, pinLoaded := state.serverPins["ookla"]
+	if !pinLoaded || pin == nil || *pin != serverID || !hasMedian || median.Enabled {
 		t.Fatalf("observed batch settings = %+v", state)
 	}
 	if tx.serverReads != 1 || tx.medianConfigReads != 1 {
@@ -650,8 +651,8 @@ func TestObservedBatchCachesOrderedISPAndPinnedServer(t *testing.T) {
 	store, tx, ctx := newEmitFixture()
 	first := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)
 	state := &observedBatchState{
-		lastISP:      map[string]observedISP{"ookla": {ts: first, id: "a", value: "Example ISP"}},
-		pinnedLoaded: true, pinnedServerID: intPointer(7),
+		lastISP:        map[string]observedISP{"ookla": {ts: first, id: "a", value: "Example ISP"}},
+		serverPins:     map[string]*int{"ookla": intPointer(7)},
 		medianSettings: map[string]effectiveEventSettings{"ookla": {Enabled: false}},
 	}
 	ctx = context.WithValue(ctx, observedBatchContextKey{}, state)
@@ -701,11 +702,68 @@ func TestNestedOnlyServerLoadsPinnedServerCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, ok := prepared.Value(observedBatchContextKey{}).(*observedBatchState)
-	if !ok || !state.pinnedLoaded || state.pinnedServerID == nil || *state.pinnedServerID != nestedID || tx.serverReads != 1 {
-		t.Fatalf("nested-only result did not load the pinned server: ok=%t reads=%d", ok, tx.serverReads)
+	if !ok {
+		t.Fatal("observed batch state was not prepared")
+	}
+	if pin, loaded := state.serverPins["ookla"]; !loaded || pin == nil || *pin != nestedID || tx.serverReads != 1 {
+		t.Fatalf("nested-only result did not load the pinned server: reads=%d", tx.serverReads)
 	}
 	if err := store.emitServerMismatch(prepared, tx, "n1", result, time.Now().UTC()); err != nil || tx.inserted != 0 || tx.serverReads != 1 {
 		t.Fatalf("matching nested pin = %v, inserted=%d reads=%d", err, tx.inserted, tx.serverReads)
+	}
+}
+
+func TestServerMismatchUsesMeasurementSnapshot(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	store.DB = tx
+	nestedID, otherID, captured := 7, 9, int64(7)
+	snapshot := agentapi.Result{ID: "00000000-0000-4000-8000-000000000010", Status: "failed", ServerSelectionKnown: true,
+		PinnedServerID: &captured, Server: &agentapi.Server{ID: &nestedID, Name: "x"}}
+	automatic := snapshot
+	automatic.ID, automatic.PinnedServerID = "00000000-0000-4000-8000-000000000011", nil
+	automatic.Server = &agentapi.Server{ID: &otherID, Name: "x"}
+	prepared, err := store.PrepareResultBatch(ctx, "n1", []agentapi.Result{snapshot, automatic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []agentapi.Result{snapshot, automatic} {
+		for _, evalCtx := range []context.Context{ctx, prepared} {
+			if err := store.emitServerMismatch(evalCtx, tx, "n1", result, time.Now().UTC()); err != nil || tx.inserted != 0 {
+				t.Fatalf("%s: snapshot comparison = %v, inserted=%d", result.ID, err, tx.inserted)
+			}
+		}
+	}
+	if tx.serverReads != 0 {
+		t.Fatalf("snapshot results read the current pin %d times", tx.serverReads)
+	}
+}
+
+func TestPrepareObservedBatchLoadsOnePinPerLegacyEngine(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	store.DB = tx
+	nestedID, captured := 7, int64(7)
+	ookla := agentapi.Result{ID: "00000000-0000-4000-8000-000000000012", Status: "failed", Server: &agentapi.Server{ID: &nestedID, Name: "x"}}
+	libre := ookla
+	libre.ID, libre.Engine = "00000000-0000-4000-8000-000000000013", "librespeed"
+	snapshot := ookla
+	snapshot.ID, snapshot.Engine = "00000000-0000-4000-8000-000000000014", "librespeed"
+	snapshot.ServerSelectionKnown, snapshot.PinnedServerID = true, &captured
+	results := []agentapi.Result{ookla, ookla, libre, snapshot}
+	prepared, err := store.PrepareResultBatch(ctx, "n1", results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, ok := prepared.Value(observedBatchContextKey{}).(*observedBatchState)
+	if !ok || len(state.serverPins) != 2 || tx.serverReads != 2 {
+		t.Fatalf("legacy engine pins: ok=%t reads=%d", ok, tx.serverReads)
+	}
+	for _, result := range results {
+		if err := store.emitServerMismatch(prepared, tx, "n1", result, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tx.serverReads != 2 {
+		t.Fatalf("cached evaluation read pins again: reads=%d", tx.serverReads)
 	}
 }
 
