@@ -167,7 +167,7 @@ func failingConfig(context.Context) (map[string]any, error) {
 	return nil, errors.New("down " + outcomeSentinel)
 }
 
-func TestServerErrorOutcomesCorrelateAcrossLogEventsAndMetrics(t *testing.T) {
+func TestAC1ServerErrorOutcomesCorrelateAcrossLogEventsAndMetricsIntegration(t *testing.T) {
 	rec := trackErrors(t)
 	cause := ""
 	h := newOutcomeHarness(outcomeStore{config: configFailingWith(&cause)})
@@ -187,25 +187,20 @@ func TestServerErrorOutcomesCorrelateAcrossLogEventsAndMetrics(t *testing.T) {
 	assertNoSentinel(t, h.logs.String(), events)
 }
 
-func TestRepeatedServerErrorKeepsFingerprintWithNewRequestID(t *testing.T) {
+func TestAC2RepeatedServerErrorKeepsFingerprintWithNewRequestID(t *testing.T) {
 	rec := trackErrors(t)
 	h := newOutcomeHarness(outcomeStore{config: failingConfig})
 	h.get(context.Background(), nil)
+	firstSeries := metricSeries(t, h.tel)
 	h.get(context.Background(), map[string]string{requestIDHeader: "client_chosen_" + "id"})
+	assertSameMetricSeries(t, firstSeries, metricSeries(t, h.tel))
 	if !errtrack.FlushOutcomes(2 * time.Second) {
 		t.Fatal("outcome queue did not drain")
 	}
-	events := outcomeEvents(rec)
-	if len(events) != 2 || strings.Join(events[0].Fingerprint, " ") != strings.Join(events[1].Fingerprint, " ") {
-		t.Fatalf("events = %d", len(events))
-	}
-	first, second := events[0].Contexts[errtrack.OutcomeContext]["request_id"], events[1].Contexts[errtrack.OutcomeContext]["request_id"]
-	if first == second || second == "client_chosen_id" {
-		t.Fatalf("request ids %v and %v", first, second)
-	}
+	assertRepeatedOutcomeEvents(t, outcomeEvents(rec))
 }
 
-func TestHealthyConditionalConfigRecordsNoOutcome(t *testing.T) {
+func TestAC1HealthyConditionalConfigRecordsNoOutcomeIntegration(t *testing.T) {
 	rec := trackErrors(t)
 	h := newOutcomeHarness(outcomeStore{config: func(context.Context) (map[string]any, error) { return map[string]any{"revision": "1.1"}, nil }})
 	first := h.get(context.Background(), nil)
@@ -244,31 +239,26 @@ func (b *blockingTransport) SendEvent(e *sentry.Event) {
 	b.eventRecorder.SendEvent(e)
 }
 
-func TestSlowCollectorDoesNotDelayServerErrors(t *testing.T) {
-	slow := &blockingTransport{release: make(chan struct{})}
-	if _, err := errtrack.Init(errtrack.Options{DSN: "https://public@sentry.example.test/1", Component: "center", SampleRate: 1, Transport: slow}); err != nil {
-		t.Fatal(err)
-	}
-	var once sync.Once
-	release := func() { once.Do(func() { close(slow.release) }) }
-	t.Cleanup(func() { release(); _, _ = errtrack.Init(errtrack.Options{}) })
+func TestAC3SlowCollectorDoesNotDelayServerErrorsIntegration(t *testing.T) {
+	slow, release := startBlockedCollector(t)
 	h := newOutcomeHarness(outcomeStore{config: failingConfig})
-	started := time.Now()
-	for i := 0; i < 2; i++ {
-		assertGenericProblem(t, h.get(context.Background(), nil))
-	}
-	if time.Since(started) > time.Second {
-		t.Fatal("server errors waited for the collector")
-	}
-	for _, line := range outcomeLines(t, h.logs.String()) {
-		if line["error_tracking"] != errtrack.ExportQueued {
-			t.Fatalf("outcome = %v", line)
-		}
+	before := serverErrorCount(t, h.tel)
+	sendFailuresWithin(t, h, 2, time.Second)
+	assertOutcomeExports(t, h.logs.String(), errtrack.ExportQueued, 2)
+	assertServerErrorDelta(t, h.tel, before, 2)
+	// Both events are still pending while the collector is stalled.
+	if errtrack.FlushOutcomes(20*time.Millisecond) || slow.count() != 0 {
+		t.Fatalf("delivered %d while the collector was stalled", slow.count())
 	}
 	release()
 	if !errtrack.FlushOutcomes(2*time.Second) || slow.count() != 2 {
 		t.Fatalf("delivered %d of 2 outcomes", slow.count())
 	}
+	// A second flush sends nothing new and the request count is unchanged: nothing is counted twice.
+	if !errtrack.FlushOutcomes(100*time.Millisecond) || slow.count() != 2 {
+		t.Fatalf("delivered %d after a second flush", slow.count())
+	}
+	assertServerErrorDelta(t, h.tel, before, 2)
 }
 
 func TestOutcomeValuesStayWithinFixedLists(t *testing.T) {
@@ -528,5 +518,124 @@ func assertEventMethodsFolded(t *testing.T, rec *eventRecorder) {
 		if e.Tags["method"] != "other" {
 			t.Fatalf("event method tag %q", e.Tags["method"])
 		}
+	}
+}
+
+// A disabled or unreachable collector changes nothing for the client: same problem response, an outcome line that
+// says the event was not sent, and the usual 5xx count.
+func TestAC3DisabledCollectorKeepsOutcomeAndHTTPSemanticsIntegration(t *testing.T) {
+	rec := trackErrors(t)
+	if _, err := errtrack.Init(errtrack.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	h := newOutcomeHarness(outcomeStore{config: failingConfig})
+	before := serverErrorCount(t, h.tel)
+	sendFailuresWithin(t, h, 2, time.Second)
+	assertOutcomeExports(t, h.logs.String(), errtrack.ExportDisabled, 2)
+	assertServerErrorDelta(t, h.tel, before, 2)
+	errtrack.FlushOutcomes(time.Second)
+	if got := len(outcomeEvents(rec)); got != 0 {
+		t.Fatalf("a disabled collector received %d events", got)
+	}
+}
+
+// metricSeries lists every request metric series by name and labels and fails if a label carries the sentinel.
+func metricSeries(t *testing.T, tel *telemetry.Telemetry) map[string]bool {
+	t.Helper()
+	families, err := tel.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	series := map[string]bool{}
+	for _, family := range families {
+		if !strings.HasPrefix(family.GetName(), "http_request") {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			key := family.GetName()
+			for _, label := range metric.GetLabel() {
+				if strings.Contains(label.GetValue(), outcomeSentinel) {
+					t.Fatalf("metric label %s carries a secret", label.GetName())
+				}
+				key += "{" + label.GetName() + "=" + label.GetValue() + "}"
+			}
+			series[key] = true
+		}
+	}
+	return series
+}
+
+// assertSameMetricSeries fails when a repeated failure created any new request metric series.
+func assertSameMetricSeries(t *testing.T, before, after map[string]bool) {
+	t.Helper()
+	if len(before) == 0 || len(after) != len(before) {
+		t.Fatalf("request metric series changed from %d to %d", len(before), len(after))
+	}
+	for key := range after {
+		if !before[key] {
+			t.Fatalf("repeated failure added metric series %s", key)
+		}
+	}
+}
+
+// assertRepeatedOutcomeEvents expects two events with one fingerprint and two distinct server request IDs.
+func assertRepeatedOutcomeEvents(t *testing.T, events []*sentry.Event) {
+	t.Helper()
+	if len(events) != 2 || strings.Join(events[0].Fingerprint, " ") != strings.Join(events[1].Fingerprint, " ") {
+		t.Fatalf("events = %d", len(events))
+	}
+	first, second := events[0].Contexts[errtrack.OutcomeContext]["request_id"], events[1].Contexts[errtrack.OutcomeContext]["request_id"]
+	if first == second || second == "client_chosen_id" {
+		t.Fatalf("request ids %v and %v", first, second)
+	}
+}
+
+// startBlockedCollector turns tracking on with a collector that holds events until release is called; cleanup
+// releases it and turns tracking off again.
+func startBlockedCollector(t *testing.T) (*blockingTransport, func()) {
+	t.Helper()
+	slow := &blockingTransport{release: make(chan struct{})}
+	if _, err := errtrack.Init(errtrack.Options{DSN: "https://public@sentry.example.test/1", Component: "center", SampleRate: 1, Transport: slow}); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release := func() { once.Do(func() { close(slow.release) }) }
+	t.Cleanup(func() { release(); _, _ = errtrack.Init(errtrack.Options{}) })
+	return slow, release
+}
+
+// sendFailuresWithin sends count failing requests, checks each answer is the generic problem and that all of them
+// finish within limit.
+func sendFailuresWithin(t *testing.T, h outcomeHarness, count int, limit time.Duration) {
+	t.Helper()
+	started := time.Now()
+	for i := 0; i < count; i++ {
+		assertGenericProblem(t, h.get(context.Background(), nil))
+	}
+	if time.Since(started) > limit {
+		t.Fatal("server errors waited for the collector")
+	}
+}
+
+// assertOutcomeExports expects exactly count safe outcome lines, each with the given error_tracking result.
+func assertOutcomeExports(t *testing.T, logs, export string, count int) {
+	t.Helper()
+	lines := outcomeLines(t, logs)
+	if len(lines) != count {
+		t.Fatalf("outcome lines = %d, want %d", len(lines), count)
+	}
+	for _, line := range lines {
+		assertSafeOutcomeLine(t, line)
+		if line["error_tracking"] != export {
+			t.Fatalf("outcome = %v, want error_tracking %q", line, export)
+		}
+	}
+}
+
+// assertServerErrorDelta checks the existing 5xx request counter rose by exactly want since before.
+func assertServerErrorDelta(t *testing.T, tel *telemetry.Telemetry, before, want float64) {
+	t.Helper()
+	if got := serverErrorCount(t, tel) - before; got != want {
+		t.Fatalf("5xx counter rose by %v, want %v", got, want)
 	}
 }

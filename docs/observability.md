@@ -204,7 +204,7 @@ Count `error_tracking` values separately. Disabled tracking produces `disabled`,
 For `queued`, wait for delivery and count missing matches separately. Check sampling and collector health. Count
 each completed HTTP request once even if a panic also generated an exception event.
 
-For a controlled check, run `go test ./internal/center/server -run 'Test(ServerErrorOutcomesCorrelateAcrossLogEventsAndMetrics|HealthyConditionalConfigRecordsNoOutcome)$' -count=1`.
+For a controlled check, run `go test ./internal/center/server -run 'TestAC1(ServerErrorOutcomesCorrelateAcrossLogEventsAndMetrics|HealthyConditionalConfigRecordsNoOutcome)Integration$' -count=1`.
 The store, encoding and authentication failures produce three correlated outcomes. The 304 control adds none.
 For a local replay with no other traffic and no counter resets, the change in
 `http_requests_total{method="GET",route="/api/agent/config",status_class="5xx"}` should equal three.
