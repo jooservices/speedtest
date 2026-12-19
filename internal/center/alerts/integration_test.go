@@ -1067,3 +1067,40 @@ func fixtureRuleID(ruleIDs map[string]string, id string) (string, bool) {
 	}
 	return "", false
 }
+
+func TestNestedOnlyServerMismatchIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	addNode(t, ctx, pool, testNodeID, "nested-edge", time.Now().UTC().Add(-time.Hour), 30)
+	if _, err := pool.Exec(ctx, `UPDATE nodes SET server_id=2 WHERE id=$1`, testNodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels,thresholds) VALUES ('network.server_differs',true,'warn',ARRAY['email'],'{}')`); err != nil {
+		t.Fatal(err)
+	}
+	agent := &agentapi.Postgres{Pool: pool, Hook: integrationAlertStore(t, pool)}
+	start, ip, pinned := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC), "203.0.113.31", 2
+	cases := []struct {
+		name           string
+		serverID       *int
+		nested, events int
+	}{
+		{"nested-only mismatch", nil, 1, 1},
+		{"nested-only matches pin", nil, 2, 0},
+		{"scalar takes precedence", &pinned, 1, 0},
+	}
+	for i, c := range cases {
+		result := testResult(fmt.Sprintf("31000000-0000-4000-8000-%012d", i+1), start.Add(time.Duration(i)*time.Hour), "ok", &ip, 100)
+		nested := c.nested
+		result.ServerID, result.Server.ID = c.serverID, &nested
+		saveAlertResult(t, ctx, agent, result)
+		if n := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE node_id=$1 AND event_key='network.server_differs' AND trigger_result_id=$2 AND payload->>'expected'='2'`, testNodeID, result.ID); n != c.events {
+			t.Fatalf("%s: server_differs events = %d, want %d", c.name, n, c.events)
+		}
+		if n := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NOT DISTINCT FROM $2::integer AND (server->>'id')::integer=$3`, result.ID, c.serverID, c.nested); n != 1 {
+			t.Fatalf("%s: stored server identity changed", c.name)
+		}
+	}
+	if n := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE node_id=$1 AND event_key='network.server_differs'`, testNodeID); n != 1 {
+		t.Fatalf("server_differs events = %d, want 1", n)
+	}
+}

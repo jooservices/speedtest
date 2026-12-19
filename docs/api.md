@@ -228,11 +228,15 @@ per-item 409 conflict with a generic diagnostic that reveals no other-node data.
 never discard unacknowledged spool entries. Failed results require an error and
 allow null measurements and `ip: null` when the address is unavailable. They also
 carry `failureClass` (omitted values are classified from the error text). Never invent an IP or reuse a stale one. IP history hooks skip null-IP results; consumers display "unavailable".
-Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. A supplied nested `server.id` is preserved even when `serverId` is null.
+Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. A supplied nested `server.id` is preserved even when `serverId` is null.
 When both IDs are missing, a unique catalog match by endpoint, or by host if no
 endpoint is present, can supply them. A duplicate is checked against the stored
 identity even if the catalog changes. A matching nested ID can still identify a
-historically enriched result. A mismatched nested ID returns item 409. Engines may omit
+historically enriched result. A mismatched nested ID returns item 409.
+Across an upgrade or rollback, an unacknowledged retry of a hosted nested-only
+result can return item 409 when the two Center versions stored its server ID
+differently. Direct API clients that send nested-only results should confirm their
+pending deliveries are acknowledged before Center changes version. Engines may omit
 loss/jitter/loaded latency even on success; preserve those as null. Optional
 loadedDown/loadedUp retain low/iqm/high; engine details retain ISP, result ID/URL,
 external IP and mismatch warnings, with remaining original fields in raw.

@@ -35,7 +35,7 @@ func (s *Store) prepareObservedBatch(ctx context.Context, node string, results [
 		if result.EngineISP != nil && *result.EngineISP != "" {
 			needsCache = true
 		}
-		if result.ServerID != nil {
+		if observedServerID(result) != nil {
 			needsPinnedServer, needsCache = true, true
 		}
 		if result.Status == "ok" && result.Down != nil && result.Up != nil {
@@ -118,8 +118,21 @@ func resultBefore(leftTS time.Time, leftID string, rightTS time.Time, rightID st
 	return leftTS.Before(rightTS) || (leftTS.Equal(rightTS) && leftID < rightID)
 }
 
+// observedServerID is the server a result reports. Nested-only results keep a
+// null serverId in storage, so the nested ID is used when no scalar ID exists.
+func observedServerID(result agentapi.Result) *int {
+	if result.ServerID != nil {
+		return result.ServerID
+	}
+	if result.Server != nil {
+		return result.Server.ID
+	}
+	return nil
+}
+
 func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
-	if result.ServerID == nil {
+	serverID := observedServerID(result)
+	if serverID == nil {
 		return nil
 	}
 	state, _ := ctx.Value(observedBatchContextKey{}).(*observedBatchState)
@@ -131,7 +144,7 @@ func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, 
 			return err
 		}
 	}
-	if pinned == nil || *pinned == *result.ServerID {
+	if pinned == nil || *pinned == *serverID {
 		return nil
 	}
 	server := "unknown"

@@ -671,6 +671,44 @@ func TestObservedBatchCachesOrderedISPAndPinnedServer(t *testing.T) {
 	}
 }
 
+func TestObservedServerIDPrefersScalarThenNested(t *testing.T) {
+	scalarID, nestedID := 5, 7
+	for _, tc := range []struct {
+		name string
+		in   agentapi.Result
+		want *int
+	}{
+		{"none", agentapi.Result{}, nil},
+		{"server without id", agentapi.Result{Server: &agentapi.Server{Name: "x"}}, nil},
+		{"nested only", agentapi.Result{Server: &agentapi.Server{ID: &nestedID}}, &nestedID},
+		{"scalar wins", agentapi.Result{ServerID: &scalarID, Server: &agentapi.Server{ID: &nestedID}}, &scalarID},
+	} {
+		got := observedServerID(tc.in)
+		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Fatalf("%s: observedServerID = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestNestedOnlyServerLoadsPinnedServerCache(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	store.DB = tx
+	down, up, nestedID := 100.0, 50.0, 7
+	result := agentapi.Result{ID: "00000000-0000-4000-8000-000000000009", Status: "ok", Down: &down, Up: &up,
+		Server: &agentapi.Server{ID: &nestedID, Name: "x"}}
+	prepared, err := store.PrepareResultBatch(ctx, "n1", []agentapi.Result{result})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, ok := prepared.Value(observedBatchContextKey{}).(*observedBatchState)
+	if !ok || !state.pinnedLoaded || state.pinnedServerID == nil || *state.pinnedServerID != nestedID || tx.serverReads != 1 {
+		t.Fatalf("nested-only result did not load the pinned server: ok=%t reads=%d", ok, tx.serverReads)
+	}
+	if err := store.emitServerMismatch(prepared, tx, "n1", result, time.Now().UTC()); err != nil || tx.inserted != 0 || tx.serverReads != 1 {
+		t.Fatalf("matching nested pin = %v, inserted=%d reads=%d", err, tx.inserted, tx.serverReads)
+	}
+}
+
 func intPointer(value int) *int { return &value }
 
 func floatPointer(value float64) *float64 { return &value }
