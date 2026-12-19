@@ -218,20 +218,30 @@ func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	})
 }
 
+// The caller deadline expires while the real pinned CLI subprocess is still
+// starting or sleeping, so the test never reads files the shell may not have
+// written. The engine wrapper counts real calls instead.
 func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
-	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\nexec sleep 1\n"
-	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
+	binary := writeFallbackEngine(t, "#!/bin/sh\nexec sleep 1\n")
+	measurement, err := engine.NewOokla(engine.Config{Binary: binary, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &automaticTimeoutEngine{Engine: measurement}
+	runner, closeCenter := newFallbackRunner(t, recorder)
 	defer closeCenter()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
-	_, err := runWithServerFallbackForEngine(ctx, runner, 54321, 250*time.Millisecond, false)
+	_, err = runWithServerFallbackForEngine(ctx, runner, 54321, 250*time.Millisecond, false)
+	if ctx.Err() != context.DeadlineExceeded {
+		t.Fatalf("caller context error=%v, want deadline exceeded", ctx.Err())
+	}
 	var runErr *engine.RunError
 	if !errors.As(err, &runErr) || runErr.Class != engine.Timeout {
 		t.Fatalf("caller deadline error=%v, want engine timeout", err)
 	}
-	if got := strings.Count(readFallbackArgs(t, argsLog), "\n"); got != 1 {
-		t.Fatalf("engine invocations after caller deadline=%d, want 1", got)
+	if len(recorder.calls) != 1 || recorder.calls[0].ServerID != 54321 {
+		t.Fatalf("engine calls=%+v, want exactly one pinned call for 54321 and no automatic retry", recorder.calls)
 	}
 }
 
