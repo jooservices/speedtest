@@ -1,6 +1,8 @@
 import { checkDbipCredit } from '../steps/dbip.mjs';
 
-export function networkSuite(T) {
+import { tileOptInControl } from '../steps/map-tiles.mjs';
+
+export function networkSuite(T, ctx) {
   const { page, assert } = T;
   return {
     async mapLookupAndDetails() {
@@ -12,7 +14,13 @@ export function networkSuite(T) {
       assert.ok(await markers.count() >= 1, 'the map shows the node locations');
       await markers.first().hover();
       await page.locator('.leaflet-tooltip').first().waitFor();
-      await page.getByRole('link', { name: 'OpenStreetMap' }).waitFor();
+      // Default is tiles off: no tile request and no OpenStreetMap credit (the credit appears only on opt-in).
+      await T.settled();
+      assert.equal(await markers.count(), 3, 'AC1: the 5 node fixture shows exactly three location markers');
+      assert.equal(ctx.tileRequests.length, 0, 'AC1: fresh Center must request no map tiles');
+      assert.equal(await page.locator('.leaflet-tile').count(), 0, 'AC1: no tile images are created by default');
+      assert.equal(await page.getByRole('link', { name: 'OpenStreetMap' }).count(), 0, 'AC1: no OpenStreetMap credit without the opt-in');
+      await tileOptInControl(T, ctx);
       await page.getByRole('cell', { name: '203.0.113.11' }).first().waitFor();
       await T.fill('IP address to look up', 'not an address');
       await T.press('Look up');
