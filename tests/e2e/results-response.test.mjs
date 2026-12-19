@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { scenarios } from './scenarios/index.mjs';
 import { resultsSuite } from './suites/results.mjs';
 
 const phrase = 'JOOST-73 failure class fixture';
@@ -107,7 +108,7 @@ function pageWithResponses({ code = 200, wrongChip, triggerError, invalidData } 
   };
 }
 
-test('SC-RES-03 waits for the completed exact request and subsequent paint under a deterministic delay', async () => {
+test('AC1 SC-RES-03 waits for the completed exact request and subsequent paint under a deterministic delay', async () => {
   const stub = pageWithResponses();
   await resultsSuite(stub.T).failureClassChip();
   await stub.checkCleaned();
@@ -120,9 +121,24 @@ for (const [options, detail] of [
   [{ wrongChip: 'Other' }, 'failureClass no_network maps to the exact Results chip'],
   [{ triggerError: true }, 'private tab state'],
 ]) {
-  test(`SC-RES-03 cleans up after ${Object.keys(options)[0]}`, async () => {
+  test(`AC2 SC-RES-03 cleans up after ${Object.keys(options)[0]}`, async () => {
     const stub = pageWithResponses(options);
     await assert.rejects(resultsSuite(stub.T).failureClassChip(), error => error.message.startsWith(detail));
     await stub.checkCleaned();
   });
 }
+
+test('AC3 full registry includes the filtered check exactly once and runs it', async () => {
+  const stub = pageWithResponses();
+  const factory = resultsSuite(stub.T);
+  const S = new Proxy({}, { get: (_, prop) => (prop === 'results' ? factory : {}) });
+
+  const registry = scenarios({ T: stub.T, S });
+  const matches = registry.filter((check) => check.id === 'SC-RES-03');
+
+  assert.equal(matches.length, 1);
+  assert.strictEqual(matches[0].run, factory.failureClassChip);
+
+  await matches[0].run();
+  await stub.checkCleaned();
+});
