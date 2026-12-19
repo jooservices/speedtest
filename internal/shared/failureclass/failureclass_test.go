@@ -52,3 +52,29 @@ func TestFromText(t *testing.T) {
 		}
 	}
 }
+
+func TestAC4LegacyInferenceAndConsent(t *testing.T) {
+	tests := []struct {
+		name       string
+		in         string
+		wantMatch  string
+		wantLegacy string
+	}{
+		{"bare specified server", "specified server", failureclass.Other, failureclass.Other},
+		{"invalid specified server id", "invalid specified server id", failureclass.Other, failureclass.Other},
+		{"specified server unavailable", "specified server unavailable", failureclass.ServerUnreachable, failureclass.ServerUnreachable},
+		{"licence refused timeout", "licence refused: timeout", failureclass.LicenseReason, failureclass.Timeout},
+		{"license network unreachable", "license: network unreachable", failureclass.LicenseReason, failureclass.NoNetwork},
+		{"HTTP 429 license", "HTTP 429 license", failureclass.RateLimited, failureclass.RateLimited},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failureclass.Match(tc.in); got != tc.wantMatch {
+				t.Errorf("Match(%q) = %q, want %q", tc.in, got, tc.wantMatch)
+			}
+			if got := failureclass.FromText(tc.in); got != tc.wantLegacy {
+				t.Errorf("FromText(%q) = %q, want %q", tc.in, got, tc.wantLegacy)
+			}
+		})
+	}
+}
