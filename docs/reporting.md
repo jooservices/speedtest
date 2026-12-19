@@ -46,7 +46,8 @@ failure needs operator action and remains in the owner’s `other` filter.
 | Example output | Engine reason | Result filter | Retry on an automatic server |
 | --- | --- | --- | --- |
 | `timeout`, `context deadline exceeded` | `timeout` | `timeout` | Yes |
-| `specified server` | `server_unavailable` | `server_unreachable` | Yes |
+| `specified server`, `invalid specified server id` | `execution` | `other` | No |
+| `specified server unavailable` | `server_unavailable` | `server_unreachable` | Yes |
 | `no route` | `no_route` | `no_network` | Yes |
 | `HTTP 429` | `rate_limited` | `rate_limited` | No |
 | `executable file not found` | `binary_missing` | `engine_missing` | No |
@@ -57,6 +58,10 @@ Only a pinned server with an active caller context is eligible for one automatic
 retry. The final attempt supplies the report. For example, a pinned deadline
 followed by HTTP 429 produces one `rate_limited` result. Delivery retries reuse
 the report UUID and contents.
+
+Legacy replay with an omitted class keeps the old behavior, so a mixed licence
+and timeout error is classified as timeout. Modern normalization treats licence
+as requiring operator action with no retry, so the stored class is other.
 
 ## Durability and delivery
 

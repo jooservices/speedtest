@@ -40,21 +40,30 @@ func Normalize(class string) string {
 	return Other
 }
 
-// FromText classifies a free-form engine or process message into the vocabulary.
-func FromText(s string) string {
-	return Normalize(Match(s))
-}
-
 // LicenseReason requires operator action but maps to Other in the fixed result vocabulary.
 const LicenseReason = "license"
 
-// Match returns the agent's failure reason. Use FromText for the stored class.
+// Match classifies error text that came from a provider call. Provider-only
+// rules, including licence precedence, apply.
 func Match(s string) string {
+	return match(s, true)
+}
+
+// FromText infers a class from persisted legacy records whose class was
+// omitted. Provider-only rules are skipped.
+func FromText(s string) string {
+	return match(s, false)
+}
+
+// match is the single matcher for provider consent and known phrases.
+// Re-ranking an omitted class on replay could make an identical
+// resubmission look like a conflict.
+func match(s string, provider bool) string {
 	lower := strings.ToLower(s)
 	switch {
 	case IsRateLimitedText(s):
 		return RateLimited
-	case containsAny(lower, "license", "licence", "gdpr"):
+	case provider && containsAny(lower, "license", "licence", "gdpr"):
 		return LicenseReason
 	case containsAny(lower, "speedtest: binary_missing", "binary_missing", "executable file not found", "not found in $path"):
 		return EngineMissing
@@ -66,7 +75,7 @@ func Match(s string) string {
 		return NoNetwork
 	case containsAny(lower, "speedtest: server_unavailable", "server_unreachable", "server unavailable",
 		"server is unavailable", "server is unreachable", "no server is currently available", "unable to connect to server",
-		"server is not responding", "server not responding", "specified server", "connection refused"):
+		"server is not responding", "server not responding", "connection refused"):
 		return ServerUnreachable
 	default:
 		return Other

@@ -157,7 +157,7 @@ func checkNormalizedFailureFilters(t *testing.T, handler http.Handler, token, no
 	for _, tc := range []struct{ message, class string }{
 		{"timeout", "timeout"},
 		{"HTTP 429", "rate_limited"},
-		{"specified server", "server_unreachable"},
+		{"specified server unavailable", "server_unreachable"},
 		{"licence refused", "other"},
 		{"context deadline exceeded", "timeout"},
 	} {

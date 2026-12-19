@@ -31,11 +31,11 @@ func TestAC2AC4FailureClassAndPinnedRetry(t *testing.T) {
 			"no such host", "lookup host", "speedtest: no_route", "no_network", "public_ip_unavailable", "network path unavailable"}},
 		{engine.ServerUnavailable, "server_unreachable", true, []string{
 			"server unavailable", "server is unavailable", "no server is currently available", "unable to connect to server",
-			"server is not responding", "server not responding", "specified server", "specified server unavailable",
+			"server is not responding", "server not responding", "specified server unavailable",
 			"connection refused", "speedtest: server_unavailable", "server_unreachable", "server is unreachable"}},
 		{engine.BinaryMissing, "engine_missing", false, []string{
 			"speedtest: binary_missing", "binary_missing", "executable file not found", "not found in $path"}},
-		{engine.Execution, "other", false, []string{"unexpected exit"}},
+		{engine.Execution, "other", false, []string{"unexpected exit", "specified server", "invalid specified server id"}},
 	} {
 		for _, message := range tc.messages {
 			t.Run(message, func(t *testing.T) {
