@@ -1111,6 +1111,7 @@ type serverMismatchCase struct {
 	pinned       *int64
 	nested       int
 	expected     string // empty means no event
+	scalar       bool   // report the observed server as scalar serverId instead of nested only
 }
 
 // checkServerMismatchCases saves each case twice, once directly and once with a prepared batch context,
@@ -1124,6 +1125,9 @@ func checkServerMismatchCases(t *testing.T, ctx context.Context, pool *pgxpool.P
 			result := testResult(fmt.Sprintf("%s000000-0000-4000-8000-%012d", prefix, n), start.Add(time.Duration(n)*time.Minute), "ok", &ip, 100)
 			nested := c.nested
 			result.Engine, result.ServerID, result.Server.ID = c.engine, nil, &nested
+			if c.scalar {
+				result.ServerID = &nested
+			}
 			result.ServerSelectionKnown, result.PinnedServerID = c.known, c.pinned
 			saveCtx := ctx
 			if batch {
@@ -1188,6 +1192,39 @@ func TestServerMismatchUsesEnginePinIntegration(t *testing.T) {
 	checkServerMismatchCases(t, ctx, pool, store, agent, "34", []serverMismatchCase{
 		{name: "explicit automatic secondary", engine: "librespeed", nested: 9},
 		{name: "explicit automatic primary ignores the node pin", engine: "ookla", nested: 9},
+	})
+}
+
+func TestScalarServerMismatchIgnoresReportedSnapshotIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool,
+		`UPDATE nodes SET server_id=2 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,pinned_server_id) VALUES($1,'ookla',2),($1,'librespeed',3)`)
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, testNodeID); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	captured, claimed := int64(7), int64(9)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "36", []serverMismatchCase{
+		{name: "scalar known automatic snapshot still alerts", engine: "ookla", known: true, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar snapshot pin equal to the observation still alerts", engine: "ookla", known: true, pinned: &claimed, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar matching Center pin does not alert despite a differing snapshot", engine: "ookla", known: true, pinned: &captured, nested: 2, scalar: true},
+		{name: "scalar secondary uses its own row, not the node pin", engine: "librespeed", known: true, pinned: &claimed, nested: 9, scalar: true, expected: "3"},
+		{name: "scalar secondary matching its own row does not alert", engine: "librespeed", known: true, pinned: &captured, nested: 3, scalar: true},
+	})
+	// An existing row with a NULL pin is explicit automatic selection, whatever the node reports.
+	exec(`UPDATE node_engine_servers SET pinned_server_id=NULL WHERE node_id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "37", []serverMismatchCase{
+		{name: "scalar explicit automatic primary does not alert", engine: "ookla", known: true, pinned: &claimed, nested: 9, scalar: true},
+		{name: "scalar explicit automatic secondary does not alert", engine: "librespeed", known: true, nested: 9, scalar: true},
+	})
+	// Without rows only the primary engine falls back to the node pin; the secondary has none.
+	exec(`DELETE FROM node_engine_servers WHERE node_id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "38", []serverMismatchCase{
+		{name: "scalar primary without a row uses the node pin", engine: "ookla", known: true, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar secondary without a row has no pin", engine: "librespeed", known: true, pinned: &captured, nested: 9, scalar: true},
 	})
 }
 

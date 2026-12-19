@@ -4,6 +4,7 @@ package ownerapi
 
 import (
 	"encoding/json"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -45,9 +46,12 @@ func ScanResult(row pgx.Row, extra ...any) (ResultView, error) {
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return ResultView{}, err
 	}
+	serverValue := jsonOrNil(server)
 	var serverIDValue any
 	if sid != nil {
 		serverIDValue = int64(*sid)
+	} else {
+		serverIDValue = hostedNestedServerID(serverValue)
 	}
 	obj := map[string]any{
 		"engine": engine, "id": id, "nodeId": nodeID, "ts": ts.UTC().Format(time.RFC3339Nano), "status": status,
@@ -55,7 +59,7 @@ func ScanResult(row pgx.Row, extra ...any) (ResultView, error) {
 		"dLat": nullable(dLat), "uLat": nullable(uLat), "loss": nullable(loss), "serverId": serverIDValue,
 		"ip": nullable(ip), "threads": int64(threads), "bytesDown": nullable(bytesDown), "bytesUp": nullable(bytesUp),
 		"duration": nullable(duration), "error": nullable(errText), "failureClass": failureClass, "manual": manual,
-		"raw": jsonObject(raw), "server": jsonOrNil(server), "geo": nil,
+		"raw": jsonObject(raw), "server": serverValue, "geo": nil,
 		"loadedDown": jsonOrNil(loadedDown), "loadedUp": jsonOrNil(loadedUp),
 		"engineISP": nullable(engineISP), "engineResultId": nullable(engineResultID),
 		"engineResultUrl": nullable(engineResultURL), "engineIp": nullable(engineIP), "warnings": jsonArray(warnings), "pinnedServerId": nullable(pinnedSID),
@@ -67,6 +71,23 @@ func ScanResult(row pgx.Row, extra ...any) (ResultView, error) {
 		view.IP = *ip
 	}
 	return view, nil
+}
+
+// hostedNestedServerID returns the nested server.id as the scalar serverId for a hosted result (nonblank
+// server.host) whose scalar column is NULL. Storage keeps the scalar NULL; only the read model changes.
+func hostedNestedServerID(server any) any {
+	object, ok := server.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if host, _ := object["host"].(string); strings.TrimSpace(host) == "" {
+		return nil
+	}
+	id, ok := object["id"].(float64)
+	if !ok || id < 1 || id > math.MaxInt32 || id != math.Trunc(id) {
+		return nil
+	}
+	return int64(id)
 }
 
 func totalBytes(down, up *int64) any {

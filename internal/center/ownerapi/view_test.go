@@ -249,6 +249,61 @@ func ptrFloat(value float64) *float64 { return &value }
 func ptrInt64(value int64) *int64     { return &value }
 func ptrString(value string) *string  { return &value }
 
+// serverIdentityRow reuses ownerScanRow but overrides the scalar server_id and stored server JSON.
+type serverIdentityRow struct {
+	sid    *int32
+	server []byte
+}
+
+func (r serverIdentityRow) Scan(dest ...any) error {
+	if err := (ownerScanRow{}).Scan(dest...); err != nil {
+		return err
+	}
+	*dest[11].(**int32) = r.sid
+	*dest[12].(*[]byte) = r.server
+	return nil
+}
+
+func TestScanResultProjectsHostedNestedServerID(t *testing.T) {
+	three := int32(3)
+	for _, tc := range []struct {
+		name   string
+		sid    *int32
+		server string
+		want   any
+	}{
+		{"hosted nested only", nil, `{"id":52,"name":"S","host":"h.example.test"}`, int64(52)},
+		{"scalar wins over nested", &three, `{"id":52,"host":"h.example.test"}`, int64(3)},
+		{"non-hosted nested only stays null", nil, `{"id":52,"name":"S"}`, nil},
+		{"blank host stays null", nil, `{"id":52,"host":"  "}`, nil},
+		{"missing nested id", nil, `{"host":"h.example.test"}`, nil},
+		{"zero nested id", nil, `{"id":0,"host":"h.example.test"}`, nil},
+		{"negative nested id", nil, `{"id":-4,"host":"h.example.test"}`, nil},
+		{"fractional nested id", nil, `{"id":1.5,"host":"h.example.test"}`, nil},
+		{"string nested id", nil, `{"id":"52","host":"h.example.test"}`, nil},
+		{"id above int32", nil, `{"id":9999999999,"host":"h.example.test"}`, nil},
+		{"null server", nil, `null`, nil},
+		{"non-object server", nil, `[1]`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view, err := ScanResult(serverIdentityRow{sid: tc.sid, server: []byte(tc.server)}, new(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := view.Object["serverId"]; got != tc.want {
+				t.Fatalf("serverId = %#v, want %#v", got, tc.want)
+			}
+			var want any
+			if err := json.Unmarshal([]byte(tc.server), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(view.Object["server"], want) {
+				t.Fatalf("server = %#v, want it unchanged %#v", view.Object["server"], want)
+			}
+		})
+	}
+}
+
 func TestScanResultMapsColumnsAndErrors(t *testing.T) {
 	var extra string
 	view, err := ScanResult(ownerScanRow{}, &extra)

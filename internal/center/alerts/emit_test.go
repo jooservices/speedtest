@@ -767,6 +767,42 @@ func TestPrepareObservedBatchLoadsOnePinPerLegacyEngine(t *testing.T) {
 	}
 }
 
+func TestScalarServerMismatchUsesCenterPinNotReportedSnapshot(t *testing.T) {
+	// fakeTx answers Center's engine pin with 7. A scalar report must be compared with it,
+	// whatever selection snapshot the node reports.
+	claimed := int64(9)
+	for _, tc := range []struct {
+		name   string
+		known  bool
+		pinned *int64
+	}{
+		{"known automatic snapshot", true, nil},
+		{"snapshot pin differs from Center pin", true, &claimed},
+		{"unknown selection", false, nil},
+	} {
+		for _, batch := range []bool{false, true} {
+			store, tx, ctx := newEmitFixture()
+			store.DB = tx
+			serverID := 7
+			result := agentapi.Result{ID: "00000000-0000-4000-8000-0000000000a1", Status: "failed", ServerID: &serverID,
+				ServerSelectionKnown: tc.known, PinnedServerID: tc.pinned, Server: &agentapi.Server{Name: "x"}}
+			evalCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, "n1", []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				evalCtx = prepared
+			}
+			err := store.emitServerMismatch(evalCtx, tx, "n1", result, time.Now().UTC())
+			if err != nil || tx.inserted != 0 || tx.serverReads != 1 {
+				t.Fatalf("%s (batch=%t): err=%v inserted=%d pin reads=%d, want Center pin read once and no event",
+					tc.name, batch, err, tx.inserted, tx.serverReads)
+			}
+		}
+	}
+}
+
 func intPointer(value int) *int { return &value }
 
 func floatPointer(value float64) *float64 { return &value }

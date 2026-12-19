@@ -34,7 +34,8 @@ func (s *Store) prepareObservedBatch(ctx context.Context, node string, results [
 		if result.EngineISP != nil && *result.EngineISP != "" {
 			needsCache = true
 		}
-		if observedServerID(result) != nil && !result.ServerSelectionKnown {
+		// Scalar reports always use Center's pin; only nested-only reports may use the snapshot.
+		if observedServerID(result) != nil && (result.ServerID != nil || !result.ServerSelectionKnown) {
 			pinEngines[measurementEngine(result.Engine)], needsCache = true, true
 		}
 		if result.Status == "ok" && result.Down != nil && result.Up != nil {
@@ -135,8 +136,8 @@ type serverPinQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// observedServerPinQuery returns the expected pin, for alerts only, when a result has no measurement-time
-// snapshot. The same engine's row is authoritative and a NULL pin there is explicit automatic selection.
+// observedServerPinQuery returns the expected pin, for alerts only, for scalar reports and for nested-only
+// results without a measurement-time snapshot. The same engine's row is authoritative and a NULL pin there is explicit automatic selection.
 // Only when the engine has no row does the primary engine fall back to the legacy node pin.
 const observedServerPinQuery = `SELECT CASE WHEN ns.node_id IS NOT NULL THEN ns.pinned_server_id WHEN n.primary_engine=$2 THEN n.server_id END
 	FROM nodes n LEFT JOIN node_engine_servers ns ON ns.node_id=n.id AND ns.engine=$2 WHERE n.id=$1`
@@ -147,10 +148,12 @@ func loadEngineServerPin(ctx context.Context, db serverPinQuerier, node, engine 
 	return pin, err
 }
 
-// expectedServerPin is the server the result was meant to use. A measurement-time snapshot is
-// authoritative, and a nil snapshot pin means automatic selection, so a later pin never applies.
+// expectedServerPin is the server the result was meant to use. A scalar serverId report never trusts the
+// node-reported snapshot: Center compares it with its own same-engine pin, so monitoring stays independent.
+// A nested-only report uses its measurement-time snapshot when selection is known (a nil snapshot pin means
+// automatic selection, so a later pin never applies) and falls back to Center's pin otherwise.
 func expectedServerPin(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
-	if result.ServerSelectionKnown {
+	if result.ServerID == nil && result.ServerSelectionKnown {
 		if result.PinnedServerID == nil {
 			return 0, false, nil
 		}
