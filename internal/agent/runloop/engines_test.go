@@ -156,13 +156,16 @@ func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 // It also records each call synchronously (the runner invokes it serially).
 type automaticTimeoutEngine struct {
 	engine.Engine
-	calls []engine.Options
-	errs  []error
+	calls          []engine.Options
+	errs           []error
+	pinnedDeadline time.Time
 }
 
 func (e *automaticTimeoutEngine) Run(ctx context.Context, options engine.Options) (engine.Result, error) {
 	if options.ServerID == 0 {
 		options.Timeout = 250 * time.Millisecond
+	} else {
+		e.pinnedDeadline, _ = ctx.Deadline()
 	}
 	result, err := e.Engine.Run(ctx, options)
 	e.calls = append(e.calls, options)
@@ -232,6 +235,7 @@ func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
 	defer closeCenter()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
+	wantDeadline, _ := ctx.Deadline()
 	_, err = runWithServerFallbackForEngine(ctx, runner, 54321, 250*time.Millisecond, false)
 	if ctx.Err() != context.DeadlineExceeded {
 		t.Fatalf("caller context error=%v, want deadline exceeded", ctx.Err())
@@ -240,8 +244,11 @@ func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
 	if !errors.As(err, &runErr) || runErr.Class != engine.Timeout {
 		t.Fatalf("caller deadline error=%v, want engine timeout", err)
 	}
-	if len(recorder.calls) != 1 || recorder.calls[0].ServerID != 54321 {
-		t.Fatalf("engine calls=%+v, want exactly one pinned call for 54321 and no automatic retry", recorder.calls)
+	if len(recorder.calls) != 1 || recorder.calls[0].ServerID != 54321 || recorder.calls[0].Timeout != 0 {
+		t.Fatalf("engine calls=%+v, want exactly one pinned call for 54321 with Timeout 0 and no automatic retry", recorder.calls)
+	}
+	if !recorder.pinnedDeadline.Equal(wantDeadline) {
+		t.Fatalf("pinned call deadline=%v, want caller deadline %v", recorder.pinnedDeadline, wantDeadline)
 	}
 }
 
