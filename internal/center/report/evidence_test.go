@@ -154,3 +154,49 @@ func TestAC2SummaryMissingMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestAC2EmptyExportKeepsEvidence(t *testing.T) {
+	read := func(r Report) [][]string {
+		raw, err := CSV(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return records
+	}
+
+	r := sample()
+	r.Rows = nil
+	records := read(r)
+	if len(records) != 1 {
+		t.Fatalf("want 1 record, got %d", len(records))
+	}
+	row := records[0]
+	n := len(csvHeader)
+	if len(row) != n+1 || !slices.Equal(row[:n], csvHeader) {
+		t.Fatalf("unexpected headers: %q", row)
+	}
+	extra := row[n]
+	for _, want := range []string{
+		"No matching records / Không có bản ghi phù hợp",
+		"2026-10-01T00:00:00Z",
+		"2026-11-01T00:00:00Z",
+		"Availability unknown",
+		"Chưa xác định khả năng kết nối",
+	} {
+		if !strings.Contains(extra, want) {
+			t.Errorf("extra header missing %q: %q", want, extra)
+		}
+	}
+	if strings.ContainsAny(extra, "\r\n") {
+		t.Errorf("extra header contains CR/LF: %q", extra)
+	}
+
+	records = read(sample())
+	if len(records) != 3 || !slices.Equal(records[0], csvHeader) {
+		t.Fatalf("non-empty export changed: %q", records)
+	}
+}

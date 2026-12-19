@@ -34,6 +34,10 @@ Only failed tests contribute minutes. Empty slots and alerts are counts, even wh
 
 Use `rows[].measurementGapMinutes`, `estimatedEmptySlots` and `heartbeatAlerts`. A JSON null, empty CSV cell or dash means the row has no tests, no comparable scheduled pair or no recorded alert respectively. Zero gap minutes with tests can mean no failures or a rounded total of less than half a minute. The deprecated numeric `downtimeMinutes` remains readable and returns zero for a row without tests. The first 17 CSV headers keep their original order. Column 16, `downtime_minutes`, is a deprecated alias with the same zero fallback as JSON. Use column 18, `measurement_gap_minutes`, to distinguish missing data. Each row includes availability and the confirmed interval count. The first data row carries the bilingual report definition once in `evidence`. Neither legacy field proves an outage. When an older center omits the evidence definition, the preview labels the missing details and omits both the cap and the confirmed count.
 
+When there are no matching rows, one extra header cell follows the standard headers. It starts with a fixed bilingual prefix, "No matching records / Không có bản ghi phù hợp" followed by the single-line bilingual note. The note carries the reporting period and the availability caveat. No placeholder or fake data row is created.
+
+Boundary timestamps (RFC 3339, UTC) are shown as full dates in the UI locale and always use the UTC time zone, whatever the browser's local zone. If the source value has fractional seconds (1 to 9 digits), those digits are appended exactly as received. The separator is a comma for Vietnamese and a dot for every other language.
+
 ## Where
 - UI: ISPs page, "Monthly report": month picker, preview table, Download CSV and Download PDF.
 - API: `GET /api/reports/monthly?month=2026-10&format=json|csv|pdf&isp=<id>&engine=ookla` (signed-in owner; default month is the previous one; a future month is refused with 422).

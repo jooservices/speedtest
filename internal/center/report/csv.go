@@ -46,12 +46,16 @@ func planName(p *string) string {
 func CSV(r Report) ([]byte, error) {
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
-	if err := w.Write(csvHeader); err != nil {
+	// Keep the original 17 columns, including the numeric alias for old readers.
+	// The report-wide bilingual definition appears once, on the first data row or in a trailing header for an empty report.
+	note := "Deprecated downtime_minutes: use measurement_gap_minutes. Cột downtime_minutes đã cũ, hãy dùng measurement_gap_minutes. " + strings.ReplaceAll(r.evidenceNote(), "\n", " ")
+	headers := csvHeader
+	if len(r.Rows) == 0 {
+		headers = append(headers[:len(headers):len(headers)], "No matching records / Không có bản ghi phù hợp: "+note)
+	}
+	if err := w.Write(headers); err != nil {
 		return nil, err
 	}
-	// Keep the original 17 columns, including the numeric alias for old readers.
-	// The report-wide bilingual definition appears only once, on the first row.
-	note := "Deprecated downtime_minutes: use measurement_gap_minutes. Cột downtime_minutes đã cũ, hãy dùng measurement_gap_minutes. " + strings.ReplaceAll(r.evidenceNote(), "\n", " ")
 	for _, row := range r.Rows {
 		rec := []string{r.Month, safeCell(row.ISP), strconv.FormatInt(row.ASN, 10), safeCell(row.Node), safeCell(planName(row.Plan)),
 			num(row.AdvertisedDown), num(row.AdvertisedUp), strconv.Itoa(row.Tests), strconv.Itoa(row.Failures),

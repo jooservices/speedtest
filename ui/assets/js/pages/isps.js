@@ -195,13 +195,22 @@
     ];
   }
 
+  function formatBoundary(value) {
+    var m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(value);
+    var base = m && m[1] + 'Z';
+    if (!m || isNaN(new Date(base).getTime())) { return '\u2014'; }
+    var text = ST.i18n.localize(base, { type: 'date', kind: 'full', timeZone: 'UTC' });
+    var sep = ST.i18n.lang() === 'vi' ? ',' : '.';
+    return m[2] ? text.replace(/\d{2}:\d{2}:\d{2}/, function (t) { return t + sep + m[2]; }) : text;
+  }
+
   function reportEvidence(data) {
     var evidence = data.evidence;
     if (!evidence || !evidence.through || !Number.isInteger(evidence.capMinutes) || !Number.isInteger(evidence.confirmedOutageIntervals)) {
       return h('p', { class: 'muted' }, tr('Measurement details unavailable. A gap alone cannot confirm an outage.'));
     }
     var windowText = tr('UTC [{from}, {through}) · {engine}', {
-      from: data.from, through: evidence.through, engine: data.engine || tr('Primary engine')
+      from: formatBoundary(data.from), through: formatBoundary(evidence.through), engine: data.engine || tr('Primary engine')
     });
     return h('div', { class: 'muted', style: 'overflow-wrap:anywhere' },
       h('p', null, tr('Availability unknown. Confirmed outage intervals: {count}.', { count: evidence.confirmedOutageIntervals }), ' ', windowText),
