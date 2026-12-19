@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -53,7 +52,9 @@ type Options struct {
 	RequireHTTPS      bool
 	TrustedProxyCIDRs string
 	Logger            *slog.Logger
-	UI                fs.FS
+	// Release is the build version recorded with every server-error outcome, also when error tracking is off.
+	Release string
+	UI      fs.FS
 	// MapTiles is "" (default: the dashboard never requests tiles) or MapTilesOSM.
 	MapTiles         string
 	ReadinessTimeout time.Duration
@@ -135,7 +136,7 @@ func newRouter(options Options) http.Handler {
 	handler = withAPITokenAuth(handler, owners, auth)
 	handler = withSecurityHeaders(handler)
 	handler = recoverPanics(handler, logger)
-	handler = logRequests(handler, logger)
+	handler = logRequests(handler, logger, options.Release)
 	handler = withRequestID(handler)
 	if options.Telemetry != nil {
 		handler = options.Telemetry.Middleware(handler)
@@ -334,19 +335,23 @@ func serveGetRoute(w http.ResponseWriter, r *http.Request, handler http.Handler)
 
 type requestIDKey struct{}
 
+// generatedRequestIDKey marks a request ID the server created itself.
+type generatedRequestIDKey struct{}
+
 var requestIDFallbackSequence atomic.Uint64
 
 func withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestIDs := r.Header.Values(requestIDHeader)
-		requestID := ""
+		requestID, generated := "", false
 		if len(requestIDs) == 1 && validRequestID(requestIDs[0]) {
 			requestID = requestIDs[0]
 		} else {
-			requestID = newRequestID()
+			requestID, generated = newRequestID(), true
 		}
 		w.Header().Set(requestIDHeader, requestID)
 		ctx := context.WithValue(r.Context(), requestIDKey{}, requestID)
+		ctx = context.WithValue(ctx, generatedRequestIDKey{}, generated)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -393,11 +398,13 @@ func recoverPanics(next http.Handler, logger *slog.Logger) http.Handler {
 			}
 
 			requestID := requestIDFromContext(r.Context())
-			errtrack.CapturePanic(recovered, map[string]string{"route": routeLabel(r.URL.Path), "method": r.Method})
+			method := safeMethod(r.Method)
+			errtrack.CapturePanic(recovered, map[string]string{"route": routeLabel(r.URL.Path), "method": method})
 			logger.ErrorContext(r.Context(), "request panic recovered",
-				slog.String("request_id", requestID),
-				slog.String("method", r.Method),
+				slog.String("request_id", failureRequestID(r.Context())),
+				slog.String("method", method),
 			)
+			agentapi.NoteFailure(r.Context(), stagePanic, reasonPanic)
 			writePanicProblem(w, requestID)
 		}()
 		next.ServeHTTP(w, r)
@@ -429,19 +436,21 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func logRequests(next http.Handler, logger *slog.Logger) http.Handler {
+// logRequests writes the access log for every request except server errors. Each 5xx instead becomes one
+// outcome: an error log line and a Sentry event that share a server-generated request ID and carry fixed values.
+func logRequests(next http.Handler, logger *slog.Logger, release string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
+		failure := &requestFailure{}
 		response := &statusWriter{ResponseWriter: w}
-		next.ServeHTTP(response, r)
+		next.ServeHTTP(response, r.WithContext(withRequestFailure(r.Context(), failure)))
 		status := response.status
 		if status == 0 {
 			status = http.StatusOK
 		}
 		if status >= http.StatusInternalServerError {
-			route := routeLabel(r.URL.Path)
-			errtrack.CaptureMessage(fmt.Sprintf("%s %s answered %d", r.Method, route, status), []string{r.Method, route, strconv.Itoa(status)},
-				map[string]string{"route": route, "method": r.Method, "status": strconv.Itoa(status)})
+			reportServerError(r.Context(), logger, newServerOutcome(r, status, time.Since(started), release, failure))
+			return
 		}
 		logger.InfoContext(r.Context(), "http request",
 			slog.String("request_id", requestIDFromContext(r.Context())),

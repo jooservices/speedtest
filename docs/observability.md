@@ -179,6 +179,36 @@ in messages is scrubbed of passwords and tokens (`password=...`, `Bearer ...`, n
 if you want agent errors too, into each agent's environment (`SPEEDTEST_SENTRY_DSN`). In Sentry add an alert rule "new issue" to your
 channel. The center logs `error tracking is on` (never the DSN) at startup, or `error tracking is off` with the reason.
 
+### Reconcile failed agent configuration requests
+
+Choose the same release and time window for logs, Sentry and metrics. In OpenObserve, count completed requests by
+numeric status. This includes older access logs that recorded a failure at INFO. If the stream has only one of the two
+fields, use that field in place of both occurrences of `coalesce(route, path)`.
+
+```sql
+SELECT coalesce(route, path) AS endpoint, status, count(*) AS n
+FROM speedtest_logs
+WHERE method = 'GET'
+  AND coalesce(route, path) = '/api/agent/config'
+  AND status >= 500
+GROUP BY coalesce(route, path), status
+ORDER BY status;
+```
+
+Match the log's `request_id` to the Sentry event context `http_outcome.request_id`. Keep it out of tags, fingerprints
+and metric labels. The center generates a separate correlation ID for diagnostics when the caller supplies its own ID.
+Use `stage` and `reason` to distinguish authentication, store and encoding failures. A legacy row without a matching
+event ID needs independent evidence before assigning a cause.
+
+Count `error_tracking` values separately. Disabled tracking produces `disabled`, and a full queue produces `dropped`.
+For `queued`, wait for delivery and count missing matches separately. Check sampling and collector health. Count
+each completed HTTP request once even if a panic also generated an exception event.
+
+For a controlled check, run `go test ./internal/center/server -run 'Test(ServerErrorOutcomesCorrelateAcrossLogEventsAndMetrics|HealthyConditionalConfigRecordsNoOutcome)$' -count=1`.
+The store, encoding and authentication failures produce three correlated outcomes. The 304 control adds none.
+For a local replay with no other traffic and no counter resets, the change in
+`http_requests_total{method="GET",route="/api/agent/config",status_class="5xx"}` should equal three.
+
 ## Logs and metrics in OpenObserve
 
 `deploy/observability` ships both to OpenObserve with Vector and creates the dashboard and alert rules.

@@ -1,0 +1,141 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/jooservices/speedtest/internal/center/agentapi"
+	"github.com/jooservices/speedtest/internal/shared/errtrack"
+)
+
+// Stages and reasons owned by the HTTP layer; the agent API defines the store-side ones.
+const (
+	stageAuth    = "auth"
+	stagePanic   = "panic"
+	reasonPanic  = "panic"
+	unclassified = "unclassified"
+)
+
+// failureStages and failureReasons are the only values an outcome may carry; anything else is "unclassified".
+var (
+	failureStages = map[string]bool{stageAuth: true, stagePanic: true, agentapi.StageStore: true, agentapi.StageConfigQuery: true,
+		agentapi.StageConfigDecode: true, agentapi.StageReleaseLookup: true, agentapi.StageEncode: true}
+	failureReasons = map[string]bool{reasonPanic: true, agentapi.ReasonCanceled: true, agentapi.ReasonDeadline: true,
+		agentapi.ReasonDependency: true, agentapi.ReasonEncoding: true}
+)
+
+type requestFailureKey struct{}
+
+// requestFailure holds what one request needs for its outcome: the first failure noted and one opaque request ID
+// shared by the outcome line, its Sentry event and any panic log line.
+type requestFailure struct {
+	mu        sync.Mutex
+	stage     string
+	reason    string
+	requestID string
+}
+
+func withRequestFailure(ctx context.Context, failure *requestFailure) context.Context {
+	return context.WithValue(agentapi.WithFailureObserver(ctx, failure.note), requestFailureKey{}, failure)
+}
+
+func (f *requestFailure) note(stage, reason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stage == "" {
+		f.stage, f.reason = stage, reason
+	}
+}
+
+func (f *requestFailure) values() (string, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return fixedValue(failureStages, f.stage), fixedValue(failureReasons, f.reason)
+}
+
+// id creates the request's outcome ID once, so every record of the same failure carries it.
+func (f *requestFailure) id(ctx context.Context) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.requestID == "" {
+		f.requestID = outcomeRequestID(ctx)
+	}
+	return f.requestID
+}
+
+// failureRequestID is the shared outcome ID inside logRequests and a fresh opaque ID anywhere else.
+func failureRequestID(ctx context.Context) string {
+	if failure, ok := ctx.Value(requestFailureKey{}).(*requestFailure); ok {
+		return failure.id(ctx)
+	}
+	return outcomeRequestID(ctx)
+}
+
+func fixedValue(values map[string]bool, value string) string {
+	if values[value] {
+		return value
+	}
+	return unclassified
+}
+
+// serverOutcome is everything recorded about one 5xx: no path, query, remote address, header or error text.
+type serverOutcome struct {
+	requestID, method, route, release, stage, reason string
+	status                                           int
+	durationMS                                       int64
+}
+
+func newServerOutcome(r *http.Request, status int, duration time.Duration, release string, failure *requestFailure) serverOutcome {
+	stage, reason := failure.values()
+	return serverOutcome{requestID: failure.id(r.Context()), method: safeMethod(r.Method), route: routeLabel(r.URL.Path),
+		release: release, stage: stage, reason: reason, status: status, durationMS: duration.Milliseconds()}
+}
+
+// reportServerError writes the outcome's log line and hands its event to error tracking without waiting. The
+// error_tracking field (queued, dropped or disabled) accounts for every event Sentry may not receive.
+func reportServerError(ctx context.Context, logger *slog.Logger, o serverOutcome) {
+	status := strconv.Itoa(o.status)
+	export := errtrack.ExportOutcome(errtrack.Outcome{
+		Message:     fmt.Sprintf("%s %s answered %d", o.method, o.route, o.status),
+		Fingerprint: []string{o.method, o.route, status},
+		Tags:        map[string]string{"route": o.route, "method": o.method, "status": status},
+		Context: map[string]any{"request_id": o.requestID, "method": o.method, "route": o.route, "status": o.status,
+			"stage": o.stage, "reason": o.reason, "duration_ms": o.durationMS, "release": o.release},
+	})
+	logger.ErrorContext(ctx, "http request",
+		slog.String("request_id", o.requestID),
+		slog.String("method", o.method),
+		slog.String("route", o.route),
+		slog.Int("status", o.status),
+		slog.Int64("duration_ms", o.durationMS),
+		slog.String("release", o.release),
+		slog.String("stage", o.stage),
+		slog.String("reason", o.reason),
+		slog.String("error_tracking", export),
+	)
+}
+
+// safeMethod keeps standard methods and folds anything else into "other", as the request metrics do.
+func safeMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodOptions, http.MethodConnect, http.MethodTrace:
+		return method
+	default:
+		return "other"
+	}
+}
+
+// outcomeRequestID returns the request ID when the server generated it, so the client's trace_id joins the
+// outcome. A client-supplied ID is never recorded with an outcome; a fresh opaque ID is used instead.
+func outcomeRequestID(ctx context.Context) string {
+	if generated, _ := ctx.Value(generatedRequestIDKey{}).(bool); generated {
+		return requestIDFromContext(ctx)
+	}
+	return newRequestID()
+}
