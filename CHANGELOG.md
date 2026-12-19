@@ -19,6 +19,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
 ### Fixed
+- JOOST-279: check all six failure labels on Results after the filtered response and table render complete.
 - JOOST-277: Fix a flaky test for no retry after caller expiry, with no user behavior change.
 - JOOST-276: the map basemap is now opt-in through `SPEEDTEST_MAP_TILES`, so by default the map shows markers only and makes no outside request.
 - JOOST-275: show the source of DB-IP location data and report the active City and ASN databases in Settings.
