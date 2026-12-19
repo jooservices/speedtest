@@ -116,8 +116,27 @@ func (r Result) values(node string) []any {
 	return []any{r.ID, node, ts, r.Status, r.Down, r.Up, r.Ping, r.Jitter, r.DLat, r.ULat, r.Loss, r.ServerID, r.IP, r.Threads, r.BytesDown, r.BytesUp, r.Duration, r.Error, r.Manual, jsonValue(r.Raw), jsonValue(r.LoadedDown), jsonValue(r.LoadedUp), jsonValue(r.Server), r.EngineISP, r.EngineResultID, r.EngineResultURL, r.EngineIP, jsonValue(r.Warnings), resultEngine(r.Engine), r.PinnedServerID, r.ServerSelectionKnown, class}
 }
 
+// The nested Server is replaced with a modified copy and never mutated in
+// place. Keep the original request intact for replays after catalog changes.
+func applyResolvedServerID(result *Result, value *int) {
+	if value == nil {
+		return
+	}
+	if result.Server.ID != nil && *result.Server.ID != *value {
+		return
+	}
+	id := *value
+	serverCopy := *result.Server
+	serverCopy.ID = &id
+	result.ServerID = &id
+	result.Server = &serverCopy
+}
+
 func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
-	if result.ServerID != nil || result.Server == nil || result.Server.Host == "" {
+	if result.ServerID != nil ||
+		result.Server == nil ||
+		result.Server.Host == "" ||
+		result.Server.ID != nil {
 		return nil
 	}
 	var id *int64
@@ -133,8 +152,7 @@ func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result 
 		return err
 	}
 	serverID := int(*id)
-	result.ServerID = &serverID
-	result.Server.ID = &serverID
+	applyResolvedServerID(result, &serverID)
 	return nil
 }
 
@@ -154,7 +172,7 @@ func alignServerIdentityWithStoredResult(ctx context.Context, tx pgx.Tx, node st
 	}
 	if result.Server.Endpoint != "" && endpoint != nil && *endpoint == result.Server.Endpoint ||
 		result.Server.Endpoint == "" && host != nil && strings.EqualFold(*host, result.Server.Host) {
-		result.ServerID, result.Server.ID = serverID, serverID
+		applyResolvedServerID(result, serverID)
 	}
 	return nil
 }
@@ -183,6 +201,7 @@ func resultReplayMatches(ctx context.Context, tx pgx.Tx, node string, result *Re
 }
 
 func (s *Postgres) SaveResult(ctx context.Context, node string, r Result) (bool, error) {
+	original := r
 	serverIdentityMissing := r.ServerID == nil && r.Server != nil && r.Server.Host != ""
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -210,7 +229,7 @@ func (s *Postgres) SaveResult(ctx context.Context, node string, r Result) (bool,
 	if tag.RowsAffected() == 0 {
 		// A new READ COMMITTED statement sees a concurrent insert after ON CONFLICT
 		// waits for it. Compare every stored field, never return foreign row data.
-		identical, compareErr := resultReplayMatches(ctx, tx, node, &r, serverIdentityMissing)
+		identical, compareErr := resultReplayMatches(ctx, tx, node, &original, serverIdentityMissing)
 		if compareErr != nil {
 			return false, compareErr
 		}
