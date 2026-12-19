@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Speedtest — network speed monitor</title>
-  <!-- Map tiles. Set content="" to draw pins on a plain background without any outside request. -->
-  <meta name="map-tiles" content="https://tile.openstreetmap.org/{z}/{x}/{y}.png">
+  <!-- Map tiles are off by default: pins are drawn on a plain background with no outside request. The operator opts in
+       with SPEEDTEST_MAP_TILES=osm on the Center, which the UI reads from /map-tiles.json. -->
   <meta name="description" content="Monitor the real speed of every internet connection you own, around the clock.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232a78d6'/%3E%3Cpath d='M7 21a9 9 0 0 1 18 0M16 21l5-7' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
   <script src="assets/js/theme.js"></script>

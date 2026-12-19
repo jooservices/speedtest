@@ -5,7 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1" //nolint:gosec // RFC 6238 authenticator apps use HMAC-SHA1.
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
@@ -44,8 +44,11 @@ func newTOTPSecret() (string, error) {
 
 // totpAt computes the code of one time step.
 func totpAt(secret []byte, step int64) string {
+	if step < 0 {
+		return ""
+	}
 	var counter [8]byte
-	binary.BigEndian.PutUint64(counter[:], uint64(step)) //nolint:gosec // step is a positive Unix time quotient.
+	binary.BigEndian.PutUint64(counter[:], uint64(step))
 	mac := hmac.New(sha1.New, secret)
 	_, _ = mac.Write(counter[:])
 	sum := mac.Sum(nil)

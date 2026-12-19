@@ -9,26 +9,37 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
-### Fixed
+### Changed
 - JOOST-251: monthly ISP reports label failed-test intervals as measurement gaps and show availability as unknown. Estimated empty schedule slots and recorded heartbeat alerts are counted separately. JSON keeps `downtimeMinutes` and CSV keeps `downtime_minutes` in column 16 as deprecated aliases. Read `measurementGapMinutes` or `measurement_gap_minutes` to distinguish a missing sample from zero.
+- JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
+- JOOST-203: the two suppression comments in the TOTP code are gone. The required HMAC-SHA1 of RFC 6238 is stated once in the linter configuration, scoped to that one file and that one rule with its reason, and the time-step conversion is made non-negative in code instead of excused in a comment. The algorithm is unchanged, so existing authenticator enrollments keep working.
+- JOOST-176: the statistics latency measurement runs in its own serial stage of the final check instead of inside the concurrent integration stage, with the same build tag, database and budgets, because a measurement in milliseconds cannot share a machine with another stage.
+- JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
+
+### Fixed
+- JOOST-277: Fix a flaky test for no retry after caller expiry, with no user behavior change.
+- JOOST-276: the map basemap is now opt-in through `SPEEDTEST_MAP_TILES`, so by default the map shows markers only and makes no outside request.
+- JOOST-275: show the source of DB-IP location data and report the active City and ASN databases in Settings.
+- JOOST-191: Make the pinned server timeout retry test reliably check the engine calls and both command lines.
+- JOOST-267: notification channel edits preserve changes saved while Settings is still refreshing, and a blank credential field keeps the saved credential.
+- JOOST-266: keep the Dashboard rate-limit hint in sync with the success percentage when the comparison arrives.
+- JOOST-261: the dashboard KPI test reselects LibreSpeed after reload and checks the filtered response before reading the IP change count.
 - JOOST-217: the mutation check no longer runs the statistics latency measurement. That measurement's budget is a 300 ms median, so JOOST-176 gave it a serial stage of its own, but the mutation baseline and every mutant run of the statistics package still ran it under the mutation stage's load - on one final it reported a median of 306.14 ms with all five samples between 303 and 308 ms and cost the whole run. The test name is read from the Makefile, so it is still declared in one place, and the script's entry point is guarded so its evidence handling can be tested without running a single Go test.
 - JOOST-213: the stale-loop alert is split by how often a loop runs, so the nightly geolocation backfill and the retention loop are judged against 26 hours instead of 15 minutes. One threshold over every loop reported the backfill as stale for about 23 hours of every day, and retention was quiet only because the rule excluded it by name; nothing is excluded now, a timestamp that is still unset after a restart is filtered out so neither rule reports time since the epoch, and a loop added to the product without a rule fails a test.
+- JOOST-209: every Makefile check target is run by a CI job or a declared stage, or it is gone. The systemd installer test runs with the other installer checks and fails when the Docker CLI is missing. The per-package timing budget runs in the Go tests workflow. The UI job and the `unit-ui` stage run `make test-ui`, and the observability job runs `make test-observability`. The dashboard load recorded on staging on 2026-11-03 is a measurement. `test-db` and `integration-e2e` are removed. CI runs the full tagged suite in separate integration and latency steps. `scripts/check-target-runners.py` fails when a later check target has no runner.
+- JOOST-208: the UI coverage gate judges the UI source tree rather than the coverage data, so a file no test loads is reported at zero per cent; a run whose coverage inputs are missing fails and names them instead of exiting zero; a file with an empty line set is not scored as covered; every exclusion is printed with its reason; and the narrower check that runs on a pull request is named for the scope it judges.
+- JOOST-206: the installer verifies the downloaded systemd unit against SHA256SUMS before installing any artifacts, rejects missing or mismatched entries, and reports checksum verification for the agent, unit, and LibreSpeed payload.
 - JOOST-204: retire test-only `setSessionCookie` → `serverAuth.setCookie`, `usageFilters` → `usageFilterConditions`, `metricMatches` → `metricObservation`, `newSecret` → `Service.secret`, `newUUID` → `Service.uuid`, `runWithServerFallback` and `runWithServerFallbackTimeout` → `runWithServerFallbackForEngine`, and `catalogEnabled` → `resolveEventSettings`; unknown event keys stay enabled by the live emitter fallback so catalog membership does not block delivery.
+- JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
-- JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
-- JOOST-208: the UI coverage gate judges the UI source tree rather than the coverage data, so a file no test loads is reported at zero per cent; a run whose coverage inputs are missing fails and names them instead of exiting zero; a file with an empty line set is not scored as covered; every exclusion is printed with its reason; and the narrower check that runs on a pull request is named for the scope it judges.
 - JOOST-176: a mutation baseline failure writes its log beside the repository rather than inside the stage's temporary checkout, so the evidence the message points at still exists after the stage is cleaned up.
 
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
-
-### Changed
-- JOOST-176: the statistics latency measurement runs in its own serial stage of the final check instead of inside the concurrent integration stage, with the same build tag, database and budgets, because a measurement in milliseconds cannot share a machine with another stage.
-- JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
-- JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 
 ## [1.1.0] - 2026-12-16
 

@@ -59,11 +59,129 @@ non-root refusal. The Go side is covered by `internal/center/install`.
 
 ## Release notes and changelog
 
-Every user-visible change adds a line under `## [Unreleased]` in `CHANGELOG.md`
-(Added, Changed, Fixed, Removed, Security). To release: pick the version (SemVer),
-rename `Unreleased` to `## [x.y.z] - YYYY-MM-DD`, add a fresh `Unreleased`, run
-`make ci && make release VERSION=x.y.z`, tag `vx.y.z` and publish the notes below.
-The owner decides when to release; this repository never tags or publishes by itself.
+### Integrating concurrent changes
+
+Each user-visible change adds a single line per applicable category under
+`## [Unreleased]` in `CHANGELOG.md`: `- JOOST-123: What changed for the user.`
+Use Added, Changed, Fixed, Removed, Security in that order, with ticket numbers
+descending within a category. One ticket may have distinct changes in different
+categories. Use LF line endings. Do not edit published sections. Work stays on
+ticket branches and goes through the normal reviewed pull request to `develop`.
+
+Use `python3 scripts/changelog.py` at the integration point. Run from the repository
+root with the **reviewed base** and each independently reviewed source revision.
+Each source must retain every base entry in its original category. Sources can
+add different entries independently. The script combines identical entries once
+and rejects conflicting text, duplicate entries or headings in a source, and
+any change to the introduction or released history. Resolve conflicting wording
+or intentional removals through review before choosing a new base. The script
+writes only to stdout.
+
+For example, when Git reports a conflict, inspect the base and both sides in the
+unmerged index. Before staging the resolution, generate a candidate and inspect
+its diff. Use this only when all three snapshots contain the same release history.
+
+```bash
+mkdir -p .tmp
+python3 scripts/changelog.py :1 :2 :3 --assemble > .tmp/notes.md &&
+  git diff --no-index -- CHANGELOG.md .tmp/notes.md
+```
+
+A diff exits 1 for differences. If assembly failed, discard the output. After
+review, copy the approved candidate to `CHANGELOG.md` and run
+`python3 scripts/changelog.py :1 :2 :3 --working-tree --check JOOST-9 JOOST-10`
+before staging, replacing the example keys with the full expected list. This
+checks only the local file. On a ticket branch use `HEAD :0` as the inputs to
+compare the working file against the base and staged changelog. No new check
+is required for unrelated changes.
+
+### Release reconciliation (JOOST-228)
+
+Before cutting a release, freeze the independent source SHAs and the approved
+list of ticket keys with release notes. Include the current cycle's previous
+entries and use only the final versions of the intended notes. Supply the
+committed candidate SHA or ref with `--candidate`. The check resolves it once,
+compares the committed file byte for byte with the assembly, checks the ticket
+set and prints the full commit SHA on success. Local edits cannot affect the
+comparison. Never derive the expected keys from the file being checked. This
+example checks the JOOST-233 branch against its reviewed base and original
+ticket commit. For a later candidate supply its actual reviewed inputs,
+including the previous accepted integration and each pending ticket, and its
+full list of keys.
+
+```bash
+python3 scripts/changelog.py 83b44f3 a57cb20 --candidate HEAD --check \
+  JOOST-172 JOOST-176 JOOST-189 JOOST-190 JOOST-192 JOOST-202 JOOST-204 \
+  JOOST-207 JOOST-208 JOOST-212 JOOST-213 JOOST-217 JOOST-233
+```
+
+Retain the command, inputs, candidate SHA and result. A difference stops the
+release. For a history discrepancy compare with the last tag and request an
+explicit disposition. At `83b44f3`, commit `273ba90` had already placed JOOST-183
+in the 1.1.0 section after the tag. The check preserves that existing baseline.
+Track this exception in the release review. Do not silently repeat the entry or
+rewrite the published section.
+
+To roll back an uncommitted resolution, restore the saved inputs and reassemble
+from the reviewed snapshots. After merge, use a corrective pull request from
+current `develop`, reconcile all retained entries and rerun the check. Never
+rewrite shared branches or tags.
+
+### Carrying the verified notes into a release
+
+The owner decides when to release. There is no automatic tag or publication.
+Save the full approved commit ID as `CANDIDATE` alongside the reconciliation
+result. Set `VERSION` to the approved SemVer without the v prefix and `DAY`
+to the approved ISO date. Use the recorded values again if resuming later.
+Before editing, start from a clean checkout at that exact commit. Run from
+the repository root and stop on any error.
+
+```bash
+test -n "$CANDIDATE" && test "$(git rev-parse HEAD)" = "$CANDIDATE" &&
+  test -z "$(git status --porcelain --untracked-files=normal)" &&
+  git diff --exit-code "$CANDIDATE" -- CHANGELOG.md
+```
+
+On the release branch, insert the heading `## [x.y.z] - YYYY-MM-DD` and a
+blank line immediately below the existing blank line after `## [Unreleased]`.
+Keep the entries and history byte-identical. Submit the versioned changelog
+through the normal reviewed pull request. Record the approved release commit
+as `RELEASE`. In a clean checkout of that commit, run this comparison before
+building and again before tagging, including after any interruption.
+
+```bash
+python3 - "$CANDIDATE" "$RELEASE" "$VERSION" "$DAY" <<'PY'
+import subprocess
+import sys
+
+candidate, release, version, day = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+if not all((candidate, release, version, day)):
+    sys.exit("Missing recorded release inputs")
+for sha in (candidate, release):
+    if git("rev-parse", "--verify", "--end-of-options", sha + "^{commit}").decode().strip() != sha:
+        sys.exit("Use the full recorded commit ID")
+if git("rev-parse", "HEAD").decode().strip() != release or git("status", "--porcelain"):
+    sys.exit("Expected a clean checkout of the approved release commit")
+if git("diff", "--name-only", candidate, release) != b"CHANGELOG.md\n":
+    sys.exit("Candidate content changed. Reconcile the new candidate first.")
+notes = git("show", candidate + ":CHANGELOG.md")
+marker = b"## [Unreleased]\n\n"
+heading = f"## [{version}] - {day}\n\n".encode()
+if notes.count(marker) != 1 or git("show", release + ":CHANGELOG.md") != notes.replace(marker, marker + heading):
+    sys.exit("Versioned notes differ from the approved changelog")
+print("Verified release notes", candidate, release, version, day)
+PY
+```
+
+If a check fails, retain local work separately and restart from the recorded
+commits. Reconcile again if the candidate changes. After verification run
+`make ci && make release VERSION="$VERSION"`. Verify the manifest commit is
+`$RELEASE` and check the published checksums. Tag the verified release commit
+explicitly as `v$VERSION`. Publish the entries from its versioned section
+using the format below.
 
 ```markdown
 ## x.y.z - YYYY-MM-DD

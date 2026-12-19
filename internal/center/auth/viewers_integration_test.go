@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/speedtest/internal/center/apitoken"
 	"github.com/jooservices/speedtest/internal/center/audit"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db"
@@ -38,7 +39,7 @@ func signIn(t *testing.T, handler http.Handler, email, password string) signedIn
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(bootstrap.Body.Bytes(), &anonymous); err != nil || len(bootstrap.Result().Cookies()) == 0 {
-		t.Fatalf("anonymous bootstrap = %d %s", bootstrap.Code, bootstrap.Body.String())
+		t.Fatalf("anonymous bootstrap failed (HTTP %d)", bootstrap.Code)
 	}
 	login := httptest.NewRequest(http.MethodPost, "http://speedtest.local/api/auth/login", strings.NewReader(fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)))
 	login.AddCookie(bootstrap.Result().Cookies()[0])
@@ -55,7 +56,7 @@ func signIn(t *testing.T, handler http.Handler, email, password string) signedIn
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || response.Code != http.StatusOK || len(response.Result().Cookies()) == 0 {
-		t.Fatalf("login %s = %d %s", email, response.Code, response.Body.String())
+		t.Fatalf("login failed (HTTP %d)", response.Code)
 	}
 	return signedIn{cookie: response.Result().Cookies()[0], csrf: session.Data.CSRFToken}
 }
@@ -87,7 +88,7 @@ func TestOwnerManagesViewersAndRemovalEndsTheirSessionsIntegration(t *testing.T)
 	}
 	tag := hex.EncodeToString(suffix[:])
 	ownerEmail, viewerEmail := "owner-"+tag+"@example.test", "viewer-"+tag+"@example.test"
-	const password = "integration password one"
+	password := rand.Text()
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +199,7 @@ func TestViewerSessionIsReadOnlyOnTheRealDatabaseIntegration(t *testing.T) {
 	}
 	tag := hex.EncodeToString(suffix[:])
 	ownerEmail, viewerEmail := "owner-ro-"+tag+"@example.test", "viewer-ro-"+tag+"@example.test"
-	const password, newPassword = "integration password one", "integration password two"
+	password, newPassword := rand.Text(), rand.Text()
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +266,7 @@ func TestViewerSessionIsReadOnlyOnTheRealDatabaseIntegration(t *testing.T) {
 	if reset := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action='auth.credentials_reset'`, viewerEmail); reset != 1 {
 		t.Fatalf("the audit log holds %d credential-reset entries of the viewer, want 1", reset)
 	}
-	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action NOT IN ('role.rejected', 'auth.password', 'auth.credentials_reset')`, viewerEmail); other != 0 {
+	if other := count(t, ctx, pool, `SELECT count(*) FROM audit_log WHERE actor=$1 AND action NOT IN ('role.rejected', 'auth.credentials_reset')`, viewerEmail); other != 0 {
 		t.Fatalf("the audit log holds %d other entries of the viewer", other)
 	}
 }
@@ -277,4 +278,133 @@ func count(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, 
 		t.Fatal(err)
 	}
 	return n
+}
+
+// Exercise the owner API with two sessions and two real bearer tokens. A reset
+// ends the other session, rotates the caller and preserves both revoked token rows.
+func TestAC1PasswordChangeRevokesEveryTokenIntegration(t *testing.T) {
+	pool, ctx := integrationPool(t)
+	email := "owner-ac1-" + strings.ToLower(rand.Text()) + "@example.test"
+	password := rand.Text()
+	tokens := &apitoken.Store{DB: pool}
+	handler, userID := resetOwnerHandler(t, ctx, pool, tokens, email, password)
+	first := signIn(t, handler, email, password)
+	second := signIn(t, handler, email, password)
+	issued := issueResetTokens(t, ctx, tokens, userID)
+
+	change := httptest.NewRecorder()
+	req := first.request(http.MethodPost, "/api/auth/password", fmt.Sprintf(`{"currentPassword":%q,"newPassword":%q}`, password, rand.Text()))
+	req.RemoteAddr = "203.0.113.5:1234"
+	handler.ServeHTTP(change, req)
+	if change.Code != http.StatusNoContent || len(change.Result().Cookies()) != 1 {
+		t.Fatalf("password change did not return a rotated session (HTTP %d)", change.Code)
+	}
+	rotated := signedIn{cookie: change.Result().Cookies()[0]}
+	assertResetSessions(t, handler, first, second, rotated)
+	assertRevokedTokens(t, ctx, handler, rotated, tokens, issued)
+	assertPasswordResetAudit(t, ctx, pool, userID, email, "Credential reset ended sessions=1 and revoked API access tokens=2")
+}
+
+func resetOwnerHandler(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tokens *apitoken.Store, email, password string) (http.Handler, string) {
+	t.Helper()
+	if err := db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := auth.NewPostgresStore(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := auth.NewService(store, auth.Config{SessionTTL: time.Hour, LoginMaxAttempts: 20, LoginWindow: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SeedAdmin(ctx, email, hash); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE email=$1`, email)
+		_, _ = pool.Exec(ctx, `DELETE FROM audit_log WHERE actor=$1`, email)
+	})
+	owner, err := store.FindUserByEmail(ctx, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server.NewHandler(server.Options{Auth: service, AccessTokens: tokens, Audit: &audit.Store{DB: pool}}), owner.ID
+}
+
+func issueResetTokens(t *testing.T, ctx context.Context, tokens *apitoken.Store, userID string) map[string]string {
+	t.Helper()
+	expiry := time.Now().Add(24 * time.Hour)
+	issued := make(map[string]string)
+	for _, input := range []apitoken.CreateInput{
+		{Name: "permanent", Scope: apitoken.Full},
+		{Name: "expiring", Scope: apitoken.Full, ExpiresAt: &expiry},
+	} {
+		token, raw, err := tokens.Create(ctx, userID, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tokens.Authenticate(ctx, raw); err != nil {
+			t.Fatalf("%s token failed before password change", input.Name)
+		}
+		issued[token.ID] = raw
+	}
+	return issued
+}
+
+func assertResetSessions(t *testing.T, handler http.Handler, first, second, rotated signedIn) {
+	t.Helper()
+	for _, test := range []struct {
+		session signedIn
+		want    int
+	}{{first, http.StatusUnauthorized}, {second, http.StatusUnauthorized}, {rotated, http.StatusOK}} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, test.session.request(http.MethodGet, "/api/auth/me", ""))
+		if response.Code != test.want {
+			t.Fatalf("session after password change: HTTP %d, want %d", response.Code, test.want)
+		}
+	}
+}
+
+func assertRevokedTokens(t *testing.T, ctx context.Context, handler http.Handler, rotated signedIn, tokens *apitoken.Store, issued map[string]string) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, rotated.request(http.MethodGet, "/api/access-tokens", ""))
+	var list struct {
+		Data []apitoken.Token `json:"data"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &list) != nil || len(list.Data) != 2 {
+		t.Fatalf("expected two token records in the owner API (HTTP %d)", response.Code)
+	}
+	for _, item := range list.Data {
+		raw, ok := issued[item.ID]
+		if !ok || item.RevokedAt == nil || item.RevokedAt.IsZero() {
+			t.Fatal("each issued token must appear once with its revocation time")
+		}
+		if _, err := tokens.Authenticate(ctx, raw); err != apitoken.ErrInvalidToken {
+			t.Fatal("a revoked token must return ErrInvalidToken")
+		}
+		delete(issued, item.ID)
+	}
+}
+
+func assertPasswordResetAudit(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID, email, summary string) {
+	t.Helper()
+	// A fallback auth.password entry has no target ID. Count by actor first,
+	// then validate the sole allowed reset entry without printing its contents.
+	var entries, matching int
+	err := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (
+        WHERE target_id=$1 AND action='auth.credentials_reset' AND target_type='user' AND remote='203.0.113.5'
+        AND auth_method='session' AND credential_id IS NULL AND summary=$3)
+        FROM audit_log WHERE actor=$2 AND action IN ('auth.credentials_reset','auth.password')`, userID, email, summary).Scan(&entries, &matching)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries != 1 || matching != 1 {
+		t.Fatalf("password reset audit entries=%d matching=%d, want one exact entry with no extra fields", entries, matching)
+	}
 }

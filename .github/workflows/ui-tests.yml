@@ -1,4 +1,4 @@
-# UI unit tests with coverage and the browser smoke, in two jobs that run side by side. On a pull request it runs only when UI files, UI tests or the npm setup change; a push to develop or master always runs it.
+# UI unit tests with coverage and browser smoke run side by side. Include the Makefile that owns test-ui.
 name: UI tests
 
 on:
@@ -10,6 +10,7 @@ on:
       - tests/ui/**
       - tests/ui-fixtures/**
       - tests/e2e/**
+      - Makefile
       - package.json
       - package-lock.json
       - jsconfig.json
@@ -38,6 +39,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Cache the Playwright browser
@@ -49,13 +51,11 @@ jobs:
       - name: Install Chromium (some UI unit tests drive a real browser)
         run: npx playwright install --with-deps chromium
 
-      - name: UI unit tests
-        run: npm test
-
-      - name: UI coverage
-        run: npm run test:coverage
+      - name: UI unit tests and coverage
+        run: make test-ui
 
       - name: Dependency audit
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm audit
 
   ui-smoke:

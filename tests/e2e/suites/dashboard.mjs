@@ -1,3 +1,5 @@
+import { primePrimaryDashboard, reloadKpiDashboard, selectKpiEngine } from '../steps/dashboard-kpi.mjs';
+
 const KPI_IP = '203.0.113.82';
 
 function refuseManualRun(route) {
@@ -75,6 +77,28 @@ async function assertKpi(T, label, value, delta) {
   T.assert.ok((await change.getAttribute('class')).split(/\s+/).includes('up'), `${label} delta uses the good direction`);
 }
 
+function describePhaseError(error) {
+  try {
+    const name = typeof error === 'object' && error !== null ? error.name : undefined;
+    return typeof name === 'string' && ['AssertionError', 'TimeoutError', 'TypeError', 'Error'].includes(name) ? name : 'ScenarioError';
+  } catch {
+    return 'ScenarioError';
+  }
+}
+
+// Runs one named phase of a scenario and says which phase failed, because the runner reports only the error class and the image.
+async function test(name, run) {
+  const label = name.slice(0, 100);
+  try {
+    const value = await run();
+    console.log(`PHASE SC-DASH-07 ok: ${label}`);
+    return value;
+  } catch (error) {
+    console.log(`PHASE SC-DASH-07 FAILED: ${label} :: ${describePhaseError(error)}`);
+    throw error;
+  }
+}
+
 export function dashboardSuite(T, ctx) {
   const { page, assert } = T;
   const { browser, stack } = ctx;
@@ -108,50 +132,57 @@ export function dashboardSuite(T, ctx) {
     },
 
     async comparesExactKpis() {
+      const staleRequested = process.env.E2E_DASH_STALE_PRIMARY === '1';
+      const stalePrimary = staleRequested ? await primePrimaryDashboard(T) : null;
+      console.log(`PHASE SC-DASH-07 stale primary replay ${staleRequested ? 'enabled' : 'disabled (set E2E_DASH_STALE_PRIMARY=1 to cover it)'}`);
       seedKpiFixture(T);
       try {
-        await T.open('#/', 'Dashboard');
-        await T.choose(page.locator('#topbar select').first(), '24h');
-        await T.settled();
-        await T.choose(page.getByLabel('Engine', { exact: true }), 'librespeed');
-        await T.settled();
-        await T.see('Download vs. expected', page.locator('#view'));
-        await T.eventually(async () => {
-          const cards = page.locator('.grid.cols-5 .stat'), values = await cards.locator('.delta').allInnerTexts();
-          return await cards.count() === 5 && values.length === 5 && values.every(value => value !== 'Loading comparison…');
-        }, 'the dashboard comparison has loaded');
-        // The center caches the dashboard snapshot for 5 s, so an earlier scenario's figures can still be served: reload until the fixture shows.
-        await T.eventually(async () => {
-          const shown = (await page.locator('.stat').filter({ hasText: 'Download vs. expected' }).first().locator('.stat-value').innerText()).replace(/\s/g, '');
-          if (shown === '80%') return true;
-          await page.reload();
+        await test('KPI fixture snapshot loads under the 24-hour range with the LibreSpeed engine', async () => {
+          await T.open('#/', 'Dashboard');
+          await T.choose(page.locator('#topbar select').first(), '24h');
           await T.settled();
-          return shown;
-        }, 'the dashboard snapshot shows the KPI fixture', 20000);
-        await assertKpi(T, 'Download vs. expected', '80%', '▲ 33.3%');
-        await assertKpi(T, 'Upload vs. expected', '70%', '▲ 40.0%');
-        await assertKpi(T, 'Median latency', '30.0 ms', '▼ 25.0%');
-        await assertKpi(T, 'Tests succeeded', '83.3%', '▲ 33.3%');
-        await assertKpi(T, 'IP changes', '2 changes', '▼ 50.0%');
-        await page.getByRole('link', { name: 'See history' }).waitFor();
+          await selectKpiEngine(T, '24h');
+          await T.see('Download vs. expected', page.locator('#view'));
+          await T.eventually(async () => {
+            const cards = page.locator('.grid.cols-5 .stat'), values = await cards.locator('.delta').allInnerTexts();
+            return await cards.count() === 5 && values.length === 5 && values.every(value => value !== 'Loading comparison…');
+          }, 'the dashboard comparison has loaded');
+          // The center caches the dashboard snapshot for 5 s, so an earlier scenario's figures can still be served: reload until the fixture shows.
+          await T.eventually(async () => {
+            const shown = (await page.locator('.stat').filter({ hasText: 'Download vs. expected' }).first().locator('.stat-value').innerText()).replace(/\s/g, '');
+            if (shown === '80%') return true;
+            await reloadKpiDashboard(T, '24h');
+            return shown;
+          }, 'the dashboard snapshot shows the KPI fixture', 20000);
+        });
 
-        const zeroBaseline = await T.api('/api/dashboard?range=6h&engine=librespeed');
-        assert.equal(zeroBaseline.status, 200, 'the fresh dashboard snapshot is available');
-        assert.equal(zeroBaseline.body.data.previous.ips, 0, 'the fresh dashboard snapshot sees zero previous IP changes');
-        assert.equal(zeroBaseline.body.data.current.ips, 2, 'the fresh dashboard snapshot sees two current IP changes');
-        // The topbar starts an asynchronous settings save. Reloading before the PUT finishes can restore the old range.
-        const savedRange = page.waitForResponse(response => response.url().includes('/api/settings') && response.request().method() === 'PUT' && response.ok());
-        await T.choose(page.locator('#topbar select').first(), '6h');
-        await savedRange;
-        await T.settled();
-        await page.reload();
-        await T.heading('Dashboard').waitFor();
-        await T.settled();
-        assert.equal(await page.locator('#topbar select').first().inputValue(), '6h', 'the saved range survives reload');
-        const ipCard = page.locator('.stat').filter({ hasText: 'IP changes' }).first();
-        await T.eventually(async () => (await ipCard.locator('.delta').innerText()).trim() === 'New this period', 'the 6-hour comparison has loaded');
-        assert.equal((await ipCard.locator('.stat-value').innerText()).replace(/\s/g, ''), '2changes');
-        assert.equal((await ipCard.locator('.delta').innerText()).trim(), 'New this period', 'zero baseline is explained');
+        await test('AC2 all five fixture KPIs match their exact values and directions', async () => {
+          await assertKpi(T, 'Download vs. expected', '80%', '▲ 33.3%');
+          await assertKpi(T, 'Upload vs. expected', '70%', '▲ 40.0%');
+          await assertKpi(T, 'Median latency', '30.0 ms', '▼ 25.0%');
+          await assertKpi(T, 'Tests succeeded', '83.3%', '▲ 33.3%');
+          await assertKpi(T, 'IP changes', '2 changes', '▼ 50.0%');
+          await page.getByRole('link', { name: 'See history' }).waitFor();
+        });
+
+        await test('AC1 filtered request after a stale 0/0 primary snapshot and reload shows LibreSpeed 2/0 and New this period; AC2 saved range survives that reload before engine re-selection', async () => {
+          if (staleRequested) assert.ok(stalePrimary, 'the stale primary snapshot was captured for the replay');
+          const zeroBaseline = await T.api('/api/dashboard?range=6h&engine=librespeed');
+          assert.equal(zeroBaseline.status, 200, 'the fresh dashboard snapshot is available');
+          assert.equal(zeroBaseline.body.data.previous.ips, 0, 'the fresh dashboard snapshot sees zero previous IP changes');
+          assert.equal(zeroBaseline.body.data.current.ips, 2, 'the fresh dashboard snapshot sees two current IP changes');
+          // The topbar starts an asynchronous settings save. Reloading before the PUT finishes can restore the old range.
+          const savedRange = page.waitForResponse(response => response.url().includes('/api/settings') && response.request().method() === 'PUT' && response.ok());
+          await T.choose(page.locator('#topbar select').first(), '6h');
+          await savedRange;
+          await T.settled();
+          const filtered = await reloadKpiDashboard(T, '6h', stalePrimary);
+          assert.deepEqual([filtered.current.ips, filtered.previous.ips], [2, 0], 'the browser received the LibreSpeed IP change counts');
+          const ipCard = page.locator('.stat').filter({ hasText: 'IP changes' }).first();
+          await T.eventually(async () => (await ipCard.locator('.delta').innerText()).trim() === 'New this period', 'the 6-hour comparison has loaded');
+          assert.equal((await ipCard.locator('.stat-value').innerText()).replace(/\s/g, ''), '2changes');
+          assert.equal((await ipCard.locator('.delta').innerText()).trim(), 'New this period', 'zero baseline is explained');
+        });
       } catch (error) {
         await T.evidence?.captureFailure(page);
         throw error;
@@ -163,6 +194,7 @@ export function dashboardSuite(T, ctx) {
           await T.choose(page.getByLabel('Engine', { exact: true }), '');
           await T.settled();
           await T.choose(page.locator('#topbar select').first(), '7d');
+          await T.settled();
         });
       }
     },
@@ -365,7 +397,9 @@ export function dashboardSuite(T, ctx) {
         const nodeId = T.db("SELECT id::text FROM nodes WHERE name='VM1'");
         await T.open('#/nodes/' + nodeId, 'VM1');
         let nodeSuccess = page.locator('.stat').filter({ hasText: 'Success rate' });
-        assert.match(await nodeSuccess.innerText(), /—[\s\S]*3 failed; 3 rate-limited excluded of 3/, 'node detail explains an all-rate-limited range');
+        const allRateLimitedText = await nodeSuccess.innerText();
+        const allRateLimitedDash = allRateLimitedText.indexOf('—');
+        assert.ok(allRateLimitedDash !== -1 && allRateLimitedText.includes('3 failed; 3 rate-limited excluded of 3', allRateLimitedDash + 1), 'node detail explains an all-rate-limited range');
 
         T.db(`UPDATE results SET status='ok',down_mbps=100,up_mbps=50,ping_ms=10,error=NULL,failure_class='other',
           server_id=1,server='{"name":"Fixture"}'::jsonb,ip=(SELECT ip FROM ip_addresses LIMIT 1)

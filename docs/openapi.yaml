@@ -1892,6 +1892,14 @@ paths:
         - $ref: "#/components/parameters/Range"
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
+        - name: include
+          in: query
+          required: false
+          description: Pass `attribution` to add the optional `dbipCredit` boolean to credited ISP items.
+          schema:
+            type: string
+            enum:
+              - attribution
       responses:
         "200":
           description: Success
@@ -4446,6 +4454,14 @@ paths:
         - IP
       summary: Read configured geolocation providers and daily usage
       description: Returns enabled state, whether a key is configured, and persisted UTC-day usage; secret values are never returned.
+      parameters:
+        - name: include
+          in: query
+          required: false
+          description: Opt-in extra metadata. Only offlineDatabases is recognised; without it meta is unchanged and omits meta.offlineDatabases.
+          schema:
+            type: string
+            enum: [offlineDatabases]
       security:
         - SessionCookie: []
       responses:
@@ -5459,6 +5475,17 @@ components:
       properties:
         pagination:
           $ref: "#/components/schemas/Pagination"
+        offlineDatabases:
+          type: object
+          description: Active offline database editions; only on GET /api/ip/providers when requested with ?include=offlineDatabases (omitted by default). A key is omitted when unavailable.
+          additionalProperties: false
+          properties:
+            city:
+              type: string
+              enum: [DBIP-City-Lite, GeoLite2-City, GeoIP2-City]
+            asn:
+              type: string
+              enum: [DBIP-ASN-Lite, GeoLite2-ASN]
       required: []
     Success:
       type: object
@@ -9318,6 +9345,9 @@ components:
           anyOf:
             - $ref: "#/components/schemas/Milliseconds"
             - type: "null"
+        dbipCredit:
+          type: boolean
+          description: Present only on GET /api/isps?include=attribution. True when the row's data requires the DB-IP credit.
       required:
         - id
         - asn

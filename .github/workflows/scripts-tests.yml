@@ -27,7 +27,7 @@ jobs:
   scripts:
     name: Python, installer and staging scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -35,11 +35,22 @@ jobs:
       - name: Make sure ShellCheck is installed
         run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
 
-      - name: Python unit tests
-        run: make python-tests
+      # Only the tooling suite runs here; the observability suite runs in the observability job.
+      - name: Python tooling tests
+        run: python3 -m unittest discover -s tests/lib
 
+      # The installer and staging checks run whatever the tooling suite reports: a failed Python suite
+      # must not hide them. Cancelled runs still stop.
       - name: Installer and staging script tests
+        if: ${{ !cancelled() }}
         run: make test-install test-docker-staging
+
+      # Its own step, so the local scripts stage keeps a command that matches a CI step exactly, which
+      # tests/lib/test_ci_stages.py requires, while the eight minutes of container work stay off the
+      # fifty-minute final check that every ticket pays for.
+      - name: Agent unit under systemd
+        if: ${{ !cancelled() }}
+        run: make test-install-systemd
 
   api-matrix:
     name: Every API operation has a test
@@ -71,10 +82,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Dashboard and alert definitions
+      # Its own job, so a tooling failure cannot skip it. The Python suite and Vector validation are
+      # separate steps; Vector runs even when the Python suite fails, so each outcome is reported.
+      - name: Dashboard and alert tests
         run: python3 -m unittest discover -s tests/observability
 
-      - name: Vector configuration
-        run: |
-          docker run --rm -e OPENOBSERVE_URL=http://127.0.0.1:5080 -e OPENOBSERVE_USER=u -e OPENOBSERVE_PASSWORD=p \
-            -v "$PWD/deploy/observability/vector.yaml":/etc/vector/vector.yaml:ro timberio/vector:0.43.1-alpine test /etc/vector/vector.yaml
+      - name: Vector configuration tests
+        if: ${{ !cancelled() }}
+        run: make test-observability

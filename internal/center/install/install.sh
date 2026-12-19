@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://CENTER/install.sh | sudo sh -s -- --token TOKEN --name NAME
 #
-# It downloads the agent for this machine from the command center, verifies its
-# SHA-256 checksum, installs it as a systemd service under a dedicated user and
+# It downloads the agent for this machine from the command center, checks the
+# SHA-256 sums of the agent, unit and LibreSpeed archive, installs it as a systemd service under a dedicated user and
 # enrols it with the one-time token. The token is single use and expires; it is
 # briefly visible in the process list while enrolling.
 #
@@ -95,11 +95,16 @@ fetch "$CENTER_URL/download/$binary" "$tmp/$binary" || die "could not download t
 fetch "$CENTER_URL/download/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download the checksum list"
 fetch "$CENTER_URL/download/speedtest-agent.service" "$tmp/speedtest-agent.service" || die "could not download the service unit"
 
-expected="$(awk -v f="$binary" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")"
-[ -n "$expected" ] || die "no checksum listed for $binary"
-actual="$(sha256sum "$tmp/$binary" | awk '{ print $1 }')"
-[ "$expected" = "$actual" ] || die "checksum mismatch for $binary; nothing was installed"
-printf 'Checksum verified.\n'
+verify_center_file() {
+	expected="$(awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")"
+	[ -n "$expected" ] || die "no checksum listed for $1"
+	actual="$(sha256sum "$tmp/$1" | awk '{ print $1 }')"
+	[ "$expected" = "$actual" ] || die "checksum mismatch for $1; nothing was installed"
+	printf 'Checksum verified for %s.\n' "$1"
+}
+
+verify_center_file "$binary"
+verify_center_file speedtest-agent.service
 
 # Verify LibreSpeed before installing either executable.
 libre_version="${SPEEDTEST_LIBRESPEED_INSTALL_VERSION:-1.0.14}"
@@ -111,6 +116,7 @@ fetch "$libre_base/checksums.txt" "$tmp/libre-checksums" || die "could not downl
 expected="$(awk -v f="$libre_archive" '$2 == f || $2 == "*" f { print $1 }' "$tmp/libre-checksums")"
 actual="$(sha256sum "$tmp/$libre_archive" | awk '{ print $1 }')"
 if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then die "checksum mismatch for LibreSpeed; nothing was installed"; fi
+printf 'Checksum verified for librespeed-cli (from checksummed archive %s).\n' "$libre_archive"
 tar -xOzf "$tmp/$libre_archive" librespeed-cli >"$tmp/librespeed-cli" || die "invalid LibreSpeed archive"
 [ -s "$tmp/librespeed-cli" ] || die "empty LibreSpeed executable"
 

@@ -430,7 +430,18 @@ pre.code { background: var(--surface-2); border: 1px solid var(--line); border-r
 /* Live map (Leaflet) */
 .map-live { background: var(--surface-2); }
 .map-live .map-canvas { height: 460px; width: 100%; border-radius: var(--radius); z-index: 0; }
-.map-pin-wrap { background: none; border: 0; }
+/* Surface behind (or instead of) tiles: theme tokens and a subtle grid, no geography. */
+.map-live .map-canvas.leaflet-container { background-color: var(--surface-2); background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px); background-size: 48px 48px; }
+.map-note { margin: 8px 2px 0; font-size: 12.5px; line-height: 1.4; color: var(--text-2); }
+/* Offline place labels: placed beside the pin (data-side r/l/t/b) by charts.js, which hides them when no spot is clear. */
+.pin-name { display: none; position: absolute; box-sizing: border-box; height: 16px; max-width: 150px; padding: 0 5px; overflow: hidden; border: 1px solid var(--line); border-radius: 4px; background: color-mix(in srgb, var(--surface) 90%, transparent); color: var(--text); font-size: 11.5px; line-height: 14px; white-space: nowrap; text-overflow: ellipsis; pointer-events: none; visibility: hidden; }
+.map-offline .pin-name { display: block; }
+.map-offline .pin-name[data-side] { visibility: visible; }
+.pin-name[data-side="r"] { left: 100%; top: 50%; margin: -8px 0 0 4px; }
+.pin-name[data-side="l"] { right: 100%; top: 50%; margin: -8px 4px 0 0; }
+.pin-name[data-side="t"] { bottom: 100%; left: 50%; margin-bottom: 4px; transform: translateX(-50%); }
+.pin-name[data-side="b"] { top: 100%; left: 50%; margin-top: 4px; transform: translateX(-50%); }
+.map-pin-wrap { display: flex; align-items: center; justify-content: center; background: none; border: 0; }
 .map-pin { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--surface); box-shadow: 0 1px 4px rgb(0 0 0 / .45); }
 .map-pin i { display: block; width: 12px; height: 12px; border-radius: 50%; }
 .map-tip .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }
