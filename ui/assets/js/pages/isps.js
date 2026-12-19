@@ -169,10 +169,14 @@
 
   function reportColumns() {
     function reportCount(value) {
+      if (value == null) return '—';
       return ST.i18n.localize(value, { type: 'number', useGrouping: ST.i18n.lang() === 'vi', maximumFractionDigits: 0 });
     }
     return [
-      { key: 'isp', label: tr('ISP'), render: function (r) { return h('span', null, r.isp, h('span', { class: 'muted' }, tr(' AS{asn}', { asn: r.asn }))); } },
+      { key: 'isp', label: tr('ISP'), render: function (r) {
+        if (r.ispId === null) return tr('Unknown ISP');
+        return h('span', null, r.isp, h('span', { class: 'muted' }, tr(' AS{asn}', { asn: r.asn })));
+      } },
       { key: 'node', label: tr('Node') },
       { key: 'plan', label: tr('Plan'), render: function (r) { return r.plan || '—'; } },
       { key: 'avgDownMbps', label: tr('Avg down'), num: true, render: function (r) { return F.speed(r.avgDownMbps); } },
@@ -180,9 +184,39 @@
       { key: 'deliveredPercent', label: tr('Delivered'), num: true, render: function (r) { return r.deliveredPercent == null ? '—' : F.num(r.deliveredPercent, 0) + '%'; } },
       { key: 'worstHoursUtc', label: tr('Worst hours (UTC)'), render: function (r) { return r.worstHoursUtc.length ? r.worstHoursUtc.join(', ') : '—'; } },
       { key: 'failures', label: tr('Failures'), num: true, render: function (r) { return reportCount(r.failures); } },
-      { key: 'downtimeMinutes', label: tr('Downtime (min)'), num: true, render: function (r) { return reportCount(r.downtimeMinutes); } },
-      { key: 'ipChanges', label: tr('IP changes'), num: true, render: function (r) { return reportCount(r.ipChanges); } }
+      { key: 'measurementGapMinutes', label: tr('Measurement gap (min)'), num: true, render: function (r) {
+        // Older centers only sent downtimeMinutes, including zero for rows without tests.
+        if (r.tests === 0) return '—';
+        return reportCount(r.measurementGapMinutes === undefined ? r.downtimeMinutes : r.measurementGapMinutes);
+      } },
+      { key: 'ipChanges', label: tr('IP changes'), num: true, render: function (r) { return reportCount(r.ipChanges); } },
+      { key: 'estimatedEmptySlots', label: tr('Est. empty slots'), num: true, render: function (r) { return reportCount(r.estimatedEmptySlots); } },
+      { key: 'heartbeatAlerts', label: tr('Heartbeat alerts'), num: true, render: function (r) { return reportCount(r.heartbeatAlerts); } }
     ];
+  }
+
+  function formatBoundary(value) {
+    var m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(value);
+    var base = m && m[1] + 'Z';
+    if (!m || isNaN(new Date(base).getTime())) { return '\u2014'; }
+    var text = ST.i18n.localize(base, { type: 'date', kind: 'full', timeZone: 'UTC' });
+    var sep = ST.i18n.lang() === 'vi' ? ',' : '.';
+    return m[2] ? text.replace(/\d{2}:\d{2}:\d{2}/, function (t) { return t + sep + m[2]; }) : text;
+  }
+
+  function reportEvidence(data) {
+    var evidence = data.evidence;
+    if (!evidence || !evidence.through || !Number.isInteger(evidence.capMinutes) || !Number.isInteger(evidence.confirmedOutageIntervals)) {
+      return h('p', { class: 'muted' }, tr('Measurement details unavailable. A gap alone cannot confirm an outage.'));
+    }
+    var windowText = tr('UTC [{from}, {through}) · {engine}', {
+      from: formatBoundary(data.from), through: formatBoundary(evidence.through), engine: data.engine || tr('Primary engine')
+    });
+    return h('div', { class: 'muted', style: 'overflow-wrap:anywhere' },
+      h('p', null, tr('Availability unknown. Confirmed outage intervals: {count}.', { count: evidence.confirmedOutageIntervals }), ' ', windowText),
+      h('p', null, tr('Measurement gap: failed test to next test on the same node and engine or cutoff. Cap {cap} min per failure. Round each ISP/node total to the nearest minute.', { cap: evidence.capMinutes })),
+      h('p', null, tr('Speed tests and heartbeats cannot prove Internet availability. Assign gaps to the ISP at failure. Estimated empty slots and alerts add no minutes. A dash means unknown.')),
+      h('p', null, tr('Heartbeat alerts apply to the node across all engines. Do not sum across engines. Use IP history at alert opening, then the recorded ISP only if history is absent.')));
   }
 
   function reportCard() {
@@ -204,7 +238,8 @@
         var data = res.data || { rows: [] };
         U.clear(host);
         if (data.partial) host.appendChild(h('p', { class: 'muted' }, tr('This month is not over yet; figures cover the days so far.')));
-        host.appendChild(U.table({ columns: reportColumns(), rows: data.rows, empty: U.empty(tr('No data for this month'), tr('Pick another month, or wait until tests with a known ISP have run.')) }));
+        host.appendChild(reportEvidence(data));
+        host.appendChild(U.table({ columns: reportColumns(), rows: data.rows, empty: U.empty(tr('No data for this month'), tr('Pick another month, or wait for more results.')) }));
       }).catch(function (err) {
         if (generation !== requestGeneration || err.name === 'AbortError') return;
         U.clear(host);
@@ -218,7 +253,7 @@
     load();
     return h('div', { class: 'card', style: 'margin-top:16px' },
       h('h2', { class: 'section-title' }, tr('Monthly report')),
-      h('p', { class: 'muted' }, tr('Delivered against advertised speed, p95, worst hours, failures, downtime and IP changes per ISP and node. Set SPEEDTEST_MONTHLY_REPORT_EMAIL=true to e-mail the previous month on the first of each month.')),
+      h('p', { class: 'muted' }, tr('Compare speeds against the plan and review failed tests, measurement gaps and IP changes by ISP and node.')),
       h('div', { class: 'row', style: 'gap:8px;align-items:center;margin-bottom:12px' }, U.field(tr('Month'), picker), csv, pdf),
       host);
   }
