@@ -26,7 +26,6 @@ func TestAC1AC2AC3ResultIdentityReplayIntegration(t *testing.T) {
 	_, otherToken := enrollIngestionNode(t, ctx, service, "other-edge")
 	hook := &recordingHook{}
 	store := &agentapi.Postgres{Pool: pool, Hook: hook}
-	handler := NewHandler(Options{NodeCredentials: service, AgentAPI: store, AgentRateLimit: 10000, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
 
 	seq := 709 // first id is ...710
 
@@ -55,12 +54,20 @@ func TestAC1AC2AC3ResultIdentityReplayIntegration(t *testing.T) {
 		return `{"results":[` + string(b) + `]}`
 	}
 
-	// post checks the envelope and item status, then returns the raw response body.
-	post := func(t *testing.T, tok, b string, want int) string {
-		t.Helper()
-		resp := ingestRequest(t, handler, tok, http.MethodPost, "/api/agent/results", b)
-		outcomes(t, resp, want)
-		return resp.Body.String()
+	newPost := func() func(t *testing.T, tok, b string, want int) string {
+		handler := NewHandler(Options{NodeCredentials: service, AgentAPI: store,
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+		sent := map[string]int{}
+		return func(t *testing.T, tok, b string, want int) string {
+			t.Helper()
+			// Requests are rate limited per node; staying within the burst keeps this subtest independent of timing.
+			if sent[tok]++; sent[tok] > defaultAgentBurst {
+				t.Fatalf("%d requests for one node on one handler exceed burst %d", sent[tok], defaultAgentBurst)
+			}
+			resp := ingestRequest(t, handler, tok, http.MethodPost, "/api/agent/results", b)
+			outcomes(t, resp, want)
+			return resp.Body.String()
+		}
 	}
 
 	// stored asserts exactly one row carries the expected scalar and nested identity.
@@ -107,6 +114,7 @@ SET servers=EXCLUDED.servers,refreshed_at=EXCLUDED.refreshed_at`, node, n); err 
 	for _, sh := range shapes {
 		for _, msg := range errTexts {
 			t.Run("AC1AC2 "+sh.name+"/"+msg, func(t *testing.T) {
+				post := newPost()
 				item := newFailed(t, msg)
 				item["server"], item["serverId"] = sh.server, sh.scalar
 				original := body(t, item)
@@ -134,6 +142,7 @@ SET servers=EXCLUDED.servers,refreshed_at=EXCLUDED.refreshed_at`, node, n); err 
 	}
 
 	t.Run("AC3 catalog identity replay", func(t *testing.T) {
+		post := newPost()
 		hostOnly := func() map[string]any {
 			it := newFailed(t, "timeout")
 			it["failureClass"], it["engine"] = "timeout", "ookla"
