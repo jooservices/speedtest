@@ -155,22 +155,26 @@ func TestAC2SummaryMissingMetrics(t *testing.T) {
 	}
 }
 
-func TestAC2EmptyExportKeepsEvidence(t *testing.T) {
-	read := func(r Report) [][]string {
-		raw, err := CSV(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		records, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return records
+func readExportRecords(t *testing.T, r Report) [][]string {
+	t.Helper()
+
+	raw, err := CSV(r)
+	if err != nil {
+		t.Fatal(err)
 	}
 
+	records, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return records
+}
+
+func TestAC2EmptyExportKeepsEvidence(t *testing.T) {
 	r := sample()
 	r.Rows = nil
-	records := read(r)
+	records := readExportRecords(t, r)
 	if len(records) != 1 {
 		t.Fatalf("want 1 record, got %d", len(records))
 	}
@@ -195,7 +199,7 @@ func TestAC2EmptyExportKeepsEvidence(t *testing.T) {
 		t.Errorf("extra header contains CR/LF: %q", extra)
 	}
 
-	records = read(sample())
+	records = readExportRecords(t, sample())
 	if len(records) != 3 || !slices.Equal(records[0], csvHeader) {
 		t.Fatalf("non-empty export changed: %q", records)
 	}
