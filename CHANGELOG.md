@@ -21,7 +21,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ### Fixed
 - JOOST-276: the map basemap is now opt-in through `SPEEDTEST_MAP_TILES`, so by default the map shows markers only and makes no outside request.
 - JOOST-275: show the source of DB-IP location data and report the active City and ASN databases in Settings.
-- JOOST-191: verify the pinned server timeout and one automatic retry with separate test budgets. The agent keeps its existing deadlines.
+- JOOST-191: Make the pinned server timeout retry test reliably check the engine calls and both command lines.
 - JOOST-267: notification channel edits preserve changes saved while Settings is still refreshing, and a blank credential field keeps the saved credential.
 - JOOST-266: keep the Dashboard rate-limit hint in sync with the success percentage when the comparison arrives.
 - JOOST-261: the dashboard KPI test reselects LibreSpeed after reload and checks the filtered response before reading the IP change count.

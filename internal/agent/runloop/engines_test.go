@@ -20,6 +20,12 @@ import (
 	"github.com/jooservices/speedtest/internal/agent/testutil"
 )
 
+// Exact argv ("$*") the real Ookla engine passes with its default flags.
+const (
+	automaticArgv = "--accept-license --accept-gdpr -f json"
+	pinnedArgv    = automaticArgv + " --server-id 54321"
+)
+
 type pinnedFailureEngine struct{ calls []engine.Options }
 
 func (e *pinnedFailureEngine) Run(_ context.Context, options engine.Options) (engine.Result, error) {
@@ -120,6 +126,8 @@ func TestPinnedServerFallbackIsLimitedToUnavailableFailures(t *testing.T) {
 	}
 }
 
+// This independent test reports the timeout only after argv is stored, so both
+// real CLI invocations are always logged and are checked exactly, in order.
 func TestAC4PinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 	fixture, err := filepath.Abs("../engine/testdata/legacy.json")
 	if err != nil {
@@ -133,8 +141,8 @@ func TestAC4PinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
 		t.Fatalf("CLI timeout did not fall back: result=%+v err=%v", out, err)
 	}
-	if got := strings.Count(readFallbackArgs(t, argsLog), "\n"); got != 2 {
-		t.Fatalf("engine invocations=%d, want pinned attempt and one automatic retry", got)
+	if got := fallbackArgvLines(t, argsLog); !reflect.DeepEqual(got, []string{pinnedArgv, automaticArgv}) {
+		t.Fatalf("engine argv=%q, want pinned %q then automatic %q", got, pinnedArgv, automaticArgv)
 	}
 }
 
@@ -196,9 +204,16 @@ func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 		}
 	})
 	t.Run("AC3", func(t *testing.T) {
-		lines := strings.Split(strings.TrimSuffix(readFallbackArgs(t, argsLog), "\n"), "\n")
-		if len(lines) != 2 || !strings.Contains(lines[0], "--server-id 54321") || strings.Contains(lines[1], "--server-id") {
-			t.Fatalf("engine argv=%q, want pinned --server-id 54321 then automatic without --server-id", lines)
+		// The engine-call boundary (AC1) proves the pinned attempt happened. Its
+		// shell is killed at the 25ms deadline and may die before logging, so the
+		// pinned line is optional; the finished automatic run's line is required.
+		want := []string{pinnedArgv, automaticArgv}
+		lines := fallbackArgvLines(t, argsLog)
+		if len(lines) == 1 {
+			want = want[1:]
+		}
+		if !reflect.DeepEqual(lines, want) {
+			t.Fatalf("engine argv=%q, want optional pinned %q then automatic %q without --server-id", lines, pinnedArgv, automaticArgv)
 		}
 	})
 }
@@ -275,6 +290,16 @@ func readFallbackArgs(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// fallbackArgvLines returns the logged argv lines in order, or nil for an empty log.
+func fallbackArgvLines(t *testing.T, path string) []string {
+	t.Helper()
+	data := strings.TrimSuffix(readFallbackArgs(t, path), "\n")
+	if data == "" {
+		return nil
+	}
+	return strings.Split(data, "\n")
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
