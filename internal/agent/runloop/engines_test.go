@@ -150,18 +150,16 @@ func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	t.Run("AC4 live engine fallback", testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun)
 }
 
-// automaticTimeoutEngine forwards to the same real engine and grants the
-// caller's 250ms budget only to the automatic retry; pinned runs keep the
-// engine's own 25ms cap.
-// It also records each call synchronously (the runner invokes it serially).
-type automaticTimeoutEngine struct {
+// fallbackRecordingEngine records each engine call and the pinned deadline it receives.
+// It leaves the pinned engine timeout untouched and sets 250 ms only for the automatic retry.
+type fallbackRecordingEngine struct {
 	engine.Engine
 	calls          []engine.Options
 	errs           []error
 	pinnedDeadline time.Time
 }
 
-func (e *automaticTimeoutEngine) Run(ctx context.Context, options engine.Options) (engine.Result, error) {
+func (e *fallbackRecordingEngine) Run(ctx context.Context, options engine.Options) (engine.Result, error) {
 	if options.ServerID == 0 {
 		options.Timeout = 250 * time.Millisecond
 	} else {
@@ -184,7 +182,7 @@ func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := &automaticTimeoutEngine{Engine: measurement}
+	recorder := &fallbackRecordingEngine{Engine: measurement}
 	runner, closeCenter := newFallbackRunner(t, recorder)
 	defer closeCenter()
 	out, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 250*time.Millisecond, false)
@@ -230,7 +228,7 @@ func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := &automaticTimeoutEngine{Engine: measurement}
+	recorder := &fallbackRecordingEngine{Engine: measurement}
 	runner, closeCenter := newFallbackRunner(t, recorder)
 	defer closeCenter()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
