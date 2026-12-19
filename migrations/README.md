@@ -213,7 +213,6 @@ No local database server or runtime container is started. After the safety
 check, run against the worktree/test database named in `.env`:
 
 ```bash
-make test-db
 go test -race -p 1 -tags integration ./... -count=1 -coverprofile=.tmp/coverage-db.out
 go tool cover -func=.tmp/coverage-db.out
 make ci

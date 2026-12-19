@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { startStack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, stopAll, query, root } from './lib.mjs';
 import { coreSteps } from './steps/core.mjs';
+import { TILE_HOST } from './steps/map-tiles.mjs';
 import { enginesSuite } from './suites/engines.mjs';
 import { authSuite } from './suites/auth.mjs';
 import { dashboardSuite } from './suites/dashboard.mjs';
@@ -52,9 +53,11 @@ const page = await context.newPage();
 await page.route('**/__e2e_axe.js', route => route.fulfill({ status: 200, contentType: 'text/javascript', headers: { 'cache-control': 'public, max-age=3600' }, body: axeSource }));
 const coverage = await trackCoverage(page);
 const problems = [];
-// Map tiles come from the internet in production; the suite answers them locally with a blank tile.
-const BLANK_TILE = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
-await context.route('https://tile.openstreetmap.org/**', route => route.fulfill({ status: 200, contentType: 'image/png', body: BLANK_TILE }));
+// Map tiles are opt-in and off by default, so the suite must make zero tile requests. Any attempt is recorded and
+// aborted (never answered), and the network suite asserts the list is empty.
+const tileRequests = [];
+// Only a sanitized count is kept (one `true` per blocked request), never the raw URL.
+await context.route(TILE_HOST, route => { tileRequests.push(true); return route.abort(); });
 const contractRecorder = recordContract(page, stack.browserOrigin);
 page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') problems.push(`${m.type()}: ${m.text()}`); });
 page.on('pageerror', e => problems.push(`pageerror: ${e.message}`));
@@ -67,7 +70,7 @@ await new Promise(resolve => receiverWorker.on('message', function onMessage(mes
   receiver.url = `http://127.0.0.1:${message.port}/hook`;
   resolve();
 }));
-const ctx = { page, stack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, query, problems, receiver, browser };
+const ctx = { page, stack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, query, problems, receiver, browser, tileRequests };
 const T = coreSteps(ctx);
 const S = { engines: enginesSuite(T, ctx), auth: authSuite(T, ctx), dashboard: dashboardSuite(T, ctx), nodes: nodesSuite(T, ctx), results: resultsSuite(T, ctx), statistics: statisticsSuite(T, ctx),
   network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), viewers: viewersSuite(T), quality: qualitySuite(T, ctx), i18n: i18nSuite(T) };

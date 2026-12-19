@@ -572,9 +572,11 @@
       delete input.geoKeyConfigured; delete input.enrollKeyConfigured;
       delete input.enrollToken;
       if (!input.geoKey) delete input.geoKey;
+      input.notify = Object.assign({}, response.data.notify);
       Object.keys(input.notify).forEach(function (key) {
-        input.notify[key] = Object.assign({}, input.notify[key]);
+        input.notify[key] = Object.assign({}, input.notify[key], patch.notify && patch.notify[key]);
         delete input.notify[key].configured;
+        if (input.notify[key].secret === '') delete input.notify[key].secret;
       });
       return input;
     }
