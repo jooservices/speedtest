@@ -348,6 +348,7 @@ func (s *Store) insertEvent(ctx context.Context, tx pgx.Tx, rule Rule, node stri
 		config = resolved
 		rule.Severity, channels = config.Severity, config.Channels
 	}
+	informational := config.Severity == "info"
 	payload, err := s.rulePayload(ctx, tx, eventKey, rule, node, resultID, detail, onset)
 	if err != nil {
 		return "", false, err
@@ -355,15 +356,15 @@ func (s *Store) insertEvent(ctx context.Context, tx pgx.Tx, rule Rule, node stri
 	raw := PayloadJSON(payload)
 	var created string
 	if resultID == "" {
-		err = tx.QueryRow(ctx, `INSERT INTO alert_events(id,rule_id,node_id,severity,ts,title,detail,event_key,payload,isp_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
+		err = tx.QueryRow(ctx, `INSERT INTO alert_events(id,rule_id,node_id,severity,ts,resolved_at,title,detail,acked,event_key,payload,isp_id)
+			VALUES ($1,$2,$3,$4,$5,CASE WHEN $10 THEN $5::timestamptz ELSE NULL END,$6,$7,$10,$8,$9,
 				(SELECT r.isp_id FROM results r WHERE r.node_id=$3 AND r.ts<=$5 AND r.isp_id IS NOT NULL ORDER BY r.ts DESC,r.id DESC LIMIT 1))
-			RETURNING id::text`, id, rule.ID, node, rule.Severity, ts, rule.Name, detail, eventKey, raw).Scan(&created)
+			RETURNING id::text`, id, rule.ID, node, rule.Severity, ts, rule.Name, detail, eventKey, raw, informational).Scan(&created)
 	} else {
-		err = tx.QueryRow(ctx, `INSERT INTO alert_events(id,rule_id,node_id,severity,ts,title,detail,trigger_result_id,event_key,payload,isp_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,(SELECT r.isp_id FROM results r WHERE r.id=$8))
+		err = tx.QueryRow(ctx, `INSERT INTO alert_events(id,rule_id,node_id,severity,ts,resolved_at,title,detail,acked,trigger_result_id,event_key,payload,isp_id)
+			VALUES ($1,$2,$3,$4,$5,CASE WHEN $11 THEN $5::timestamptz ELSE NULL END,$6,$7,$11,$8,$9,$10,(SELECT r.isp_id FROM results r WHERE r.id=$8))
 			ON CONFLICT (rule_id,node_id,trigger_result_id) WHERE trigger_result_id IS NOT NULL DO NOTHING
-			RETURNING id::text`, id, rule.ID, node, rule.Severity, ts, rule.Name, detail, resultID, eventKey, raw).Scan(&created)
+			RETURNING id::text`, id, rule.ID, node, rule.Severity, ts, rule.Name, detail, resultID, eventKey, raw, informational).Scan(&created)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if err = tx.QueryRow(ctx, `SELECT id::text FROM alert_events WHERE rule_id=$1 AND node_id=$2 AND trigger_result_id=$3`, rule.ID, node, resultID).Scan(&created); err != nil {
 				return "", false, err

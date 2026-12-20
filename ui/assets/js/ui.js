@@ -346,6 +346,29 @@
     return dl;
   };
 
+  /* DB-IP attribution. Shared by every view that shows geolocation. Returns a link, or null unless a field this view
+     displays (API names: city, region, country, countryCode, lat, lon, timezone, radiusKm, asn, isp, asnOrg) is attributed
+     to "db-ip" in geo.fieldSources. The URL is a constant, never read from data, and nothing is requested before the click. */
+  var DBIP_URL = 'https://db-ip.com/';
+  var DBIP_SOURCE_KEY = { city: 'city', region: 'region', country: 'country', countryCode: 'country', lat: 'coordinates', lon: 'coordinates',
+    timezone: 'time_zone', radiusKm: 'accuracy_radius', asn: 'asn', isp: 'organisation', asnOrg: 'organisation' };
+  // The only place the credit anchor is built: fixed URL, label and rel, never data-driven.
+  U.dbipLink = function () {
+    return h('a', { class: 'dbip-credit', href: DBIP_URL, target: '_blank', rel: 'noopener noreferrer',
+      'aria-label': translate('IP Geolocation by DB-IP (opens in a new tab)') }, translate('IP Geolocation by DB-IP'));
+  };
+  U.dbipCredit = function (geo, fields) {
+    var sources = geo && typeof geo === 'object' ? geo.fieldSources : null;
+    if (!sources || typeof sources !== 'object' || Array.isArray(sources) || !Array.isArray(fields)) return null;
+    var used = fields.some(function (field) {
+      if (!Object.prototype.hasOwnProperty.call(DBIP_SOURCE_KEY, field) || geo[field] == null || geo[field] === '') return false;
+      var key = DBIP_SOURCE_KEY[field];
+      return Object.prototype.hasOwnProperty.call(sources, key) && sources[key] === 'db-ip';
+    });
+    if (!used) return null;
+    return U.dbipLink();
+  };
+
   /* ---------- Domain components ---------- */
   U.meter = function (value, expected, color) {
     var max = Math.max(expected * 1.1, value || 0), pct = value == null ? 0 : Math.min(100, value / max * 100);

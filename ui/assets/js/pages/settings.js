@@ -52,6 +52,21 @@
   function fail(error) {
     U.toast(error.status === 412 ? tr('Settings were changed elsewhere. Reload the page and try again.') : error.status === 422 ? invalidMessage(error) : error.message, 'error');
   }
+  // Edition names come from the API: keep short printable text only (the DOM insert is textContent-safe anyway).
+  function editionName(value) {
+    if (typeof value !== 'string') return '';
+    return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 80);
+  }
+  function offlineDatabasesView(meta) {
+    var databases = meta && typeof meta === 'object' && meta.offlineDatabases && typeof meta.offlineDatabases === 'object' && !Array.isArray(meta.offlineDatabases) ? meta.offlineDatabases : null;
+    if (!databases) return null;
+    var city = editionName(databases.city), asn = editionName(databases.asn);
+    if (!city && !asn) return null;
+    var dbip = /^db-?ip(?![a-z0-9])/i;
+    var pairs = [city ? [tr('City database'), city] : null, asn ? [tr('ASN database'), asn] : null];
+    var credit = dbip.test(city) || dbip.test(asn) ? U.dbipLink() : null;
+    return h('div', { class: 'stack' }, h('b', null, tr('Active offline databases')), U.kv(pairs), credit ? h('p', { class: 'hint' }, credit) : null);
+  }
   function geoProvidersView() {
     var panel = h('div', { class: 'stack', 'aria-live': 'polite' }, h('p', { role: 'status' }, tr('Loading provider status…')));
     if (!real) {
@@ -59,7 +74,7 @@
       panel.appendChild(U.kv([[tr('Providers'), tr('Demo data')], [tr('Daily usage'), tr('Available on a connected command center')] ]));
       return panel;
     }
-    ST.api.request('/api/ip/providers').then(function (result) {
+    ST.api.request('/api/ip/providers?include=offlineDatabases').then(function (result) {
       U.clear(panel);
       (result.data || []).forEach(function (provider) {
         var labels = { 'ip-api': tr('ip-api.com'), 'ipinfo-lite': tr('IPinfo Lite'), ipwho: tr('ipwho.is'), freeipapi: tr('freeipapi.com'), geojs: tr('GeoJS'), 'ipapi-co': tr('ipapi.co'), ipgeolocation: tr('ipgeolocation.io'), ripestat: tr('RIPEstat') };
@@ -77,6 +92,8 @@
           U.chip(provider.enabled ? tr('On') : tr('Off'), provider.enabled ? 'good' : 'warn')));
       });
       if (!(result.data || []).length) panel.appendChild(U.empty(tr('No providers configured'), tr('Check the command center environment configuration.')));
+      var offline = offlineDatabasesView(result.meta);
+      if (offline) panel.appendChild(offline);
     }, function () {
       U.clear(panel); panel.appendChild(U.callout(tr('Provider status is unavailable. Retry after the command center database is reachable.'), 'warn', 'info'));
     });
@@ -353,8 +370,7 @@
       return box;
     }
     function withChannel(key, patch) {
-      var notify = JSON.parse(JSON.stringify(pending.notify || s.notify));
-      Object.keys(notify).forEach(function (k) { delete notify[k].configured; });
+      var notify = Object.assign({}, pending.notify);
       notify[key] = Object.assign({}, notify[key], patch);
       return notify;
     }

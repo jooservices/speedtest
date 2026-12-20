@@ -21,10 +21,10 @@ import (
 )
 
 type fakePool struct {
-	main, worst, down, changes [][]any
-	err                        error
-	failOn                     string
-	args                       [][]any
+	main, worst, changes [][]any
+	err                  error
+	failOn               string
+	args                 [][]any
 }
 
 func (f *fakePool) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
@@ -35,8 +35,6 @@ func (f *fakePool) Query(_ context.Context, sql string, args ...any) (pgx.Rows, 
 	switch {
 	case strings.Contains(sql, "row_number()"):
 		return &rows{data: f.worst, err: f.rowErr("worst")}, nil
-	case strings.Contains(sql, "LEAD("):
-		return &rows{data: f.down, err: f.rowErr("down")}, nil
 	case strings.Contains(sql, "FROM node_ip_history\nWHERE"):
 		return &rows{data: f.changes, err: f.rowErr("changes")}, nil
 	}
@@ -78,6 +76,11 @@ func (r *rows) Scan(dest ...any) error {
 			*p = row[i].(int)
 		case *int64:
 			*p = row[i].(int64)
+		case **int:
+			if row[i] != nil {
+				v := row[i].(int)
+				*p = &v
+			}
 		case **string:
 			if row[i] != nil {
 				if v, ok := row[i].(*string); ok {
@@ -102,7 +105,7 @@ func (r *rows) Scan(dest ...any) error {
 var now = time.Date(2026, 11, 2, 3, 0, 0, 0, time.UTC)
 
 func mainRow(isp, node string, plan *string, adv, avg any) []any {
-	return []any{"i-1", isp, int64(7552), node, node + "-name", plan, adv, adv, 100, 5, avg, avg, avg, avg}
+	return []any{"i-1", isp, int64(7552), node, node + "-name", plan, adv, adv, 100, 5, avg, avg, avg, avg, 25, nil, nil}
 }
 
 func TestWindowAndPreviousMonth(t *testing.T) {
@@ -125,7 +128,6 @@ func TestBuildMergesSections(t *testing.T) {
 	f := &fakePool{
 		main:    [][]any{mainRow("Viettel", "n1", &plan, 300.0, 270.0), mainRow("Viettel", "n2", nil, nil, nil)},
 		worst:   [][]any{{"i-1", "n1", 3}, {"i-1", "n1", 4}},
-		down:    [][]any{{"i-1", "n1", 25}},
 		changes: [][]any{{"i-1", "n2", 2}},
 	}
 	s := &Store{DB: f, Now: func() time.Time { return now }}
@@ -158,14 +160,14 @@ func TestBuildPartialEmptyAndErrors(t *testing.T) {
 	}
 	plan := "p"
 	good := [][]any{mainRow("A", "n1", &plan, 100.0, 90.0)}
-	for _, name := range []string{"main", "worst", "down", "changes"} {
-		bad := &Store{DB: &fakePool{main: good, worst: [][]any{{"i-1", "n1", 1}}, down: [][]any{{"i-1", "n1", 1}}, changes: [][]any{{"i-1", "n1", 1}}, failOn: name}, Now: s.Now}
+	for _, name := range []string{"main", "worst", "changes"} {
+		bad := &Store{DB: &fakePool{main: good, worst: [][]any{{"i-1", "n1", 1}}, changes: [][]any{{"i-1", "n1", 1}}, failOn: name}, Now: s.Now}
 		if _, err = bad.Build(context.Background(), "2026-10", "", ""); err == nil {
 			t.Fatalf("%s: error swallowed", name)
 		}
 	}
-	for _, name := range []string{"main", "worst", "down", "changes"} {
-		f := &fakePool{main: [][]any{{"short"}}, worst: [][]any{{"short"}}, down: [][]any{{"short"}}, changes: [][]any{{"short"}}}
+	for _, name := range []string{"main", "worst", "changes"} {
+		f := &fakePool{main: [][]any{{"short"}}, worst: [][]any{{"short"}}, changes: [][]any{{"short"}}}
 		if name != "main" {
 			f.main = good
 		}
@@ -185,9 +187,10 @@ func sample() Report {
 	plan := "=Fast"
 	v := 270.0
 	pct := 90.0
-	return Report{Month: "2026-10", Rows: []Row{
-		{ISP: "@Viettel (VN)", ASN: 7552, Node: "n1", Plan: &plan, AvgDown: &v, P95Down: &v, DeliveredPct: &pct, Tests: 10, Failures: 1, WorstHours: []int{3, 14}, DowntimeMin: 30, IPChanges: 1},
-		{ISP: "FPT, Telecom", ASN: 18403, Node: "n2", Tests: 2, WorstHours: []int{}},
+	from, to, _ := Window("2026-10", now)
+	return Report{Month: "2026-10", From: from, To: to, Generated: now, Evidence: measurementEvidence(now, to), Rows: []Row{
+		{ISP: "@Viettel (VN)", ASN: 7552, Node: "n1", Plan: &plan, AvgDown: &v, P95Down: &v, DeliveredPct: &pct, Tests: 10, Failures: 1, WorstHours: []int{3, 14}, DowntimeMin: 30, MeasurementGapMin: new(30), IPChanges: 1},
+		{ISP: "FPT, Telecom", ASN: 18403, Node: "n2", Tests: 2, MeasurementGapMin: new(0), WorstHours: []int{}},
 	}}
 }
 
