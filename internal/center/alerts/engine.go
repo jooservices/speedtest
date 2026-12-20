@@ -85,6 +85,11 @@ func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, r
 	return nil
 }
 
+// evaluateResult share-locks each matching rule row (FOR SHARE OF r; the nullable
+// settings join is not locked) until the result transaction ends. ReplaceRule and
+// DeleteRule take FOR UPDATE on the rule before resetting its streak. So a replacement
+// either waits for this evaluation to commit, or commits first and this query then
+// re-checks the committed row. No streak is written for a replaced configuration.
 func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
 	rows, err := tx.Query(ctx, `SELECT r.id::text,r.name,r.metric,r.op,
 		CASE WHEN r.node_ids IS NULL AND r.engine IS NULL AND es.thresholds_updated_at>r.updated_at
@@ -101,7 +106,7 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 			WHEN 'jitter' THEN 'quality.jitter_high' WHEN 'loss' THEN 'quality.loss_high' ELSE '' END
 		WHERE r.enabled AND COALESCE(r.engine,n.primary_engine)=$2 AND r.metric NOT IN ('ip_changed','offline')
 		AND (r.node_ids IS NULL OR $1=ANY(r.node_ids))
-		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id`, node, measurementEngine(result.Engine))
+		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id FOR SHARE OF r`, node, measurementEngine(result.Engine))
 	if err != nil {
 		return err
 	}
@@ -461,7 +466,7 @@ func (s *Store) processSignal(ctx context.Context, tx pgx.Tx, item signal) error
 	rows, err := tx.Query(ctx, `SELECT id::text,name,metric,op,value,for_tests,node_ids IS NULL,
 		COALESCE(node_ids::text[],ARRAY[]::text[]),severity,channels,enabled,revision
 		FROM alert_rules WHERE enabled AND metric='ip_changed' AND COALESCE(engine,(SELECT primary_engine FROM nodes WHERE id=$1))=(SELECT engine FROM results WHERE id=$2)
-		AND (node_ids IS NULL OR $1=ANY(node_ids)) ORDER BY id`, item.NodeID, item.ResultID)
+		AND (node_ids IS NULL OR $1=ANY(node_ids)) ORDER BY id FOR SHARE`, item.NodeID, item.ResultID)
 	if err != nil {
 		return err
 	}
@@ -563,7 +568,7 @@ func (s *Store) EvaluateOffline(ctx context.Context) error {
 		n.id::text,n.enabled,s.enabled,s.interval_minutes,COALESCE(n.last_seen_at,n.created_at)
 		FROM alert_rules r JOIN nodes n ON r.node_ids IS NULL OR n.id=ANY(r.node_ids)
 		JOIN engine_schedules s ON s.node_id=n.id AND s.engine=COALESCE(r.engine,n.primary_engine) WHERE r.enabled AND r.metric='offline'
-		ORDER BY r.id,n.id`)
+		ORDER BY r.id,n.id FOR SHARE OF r`)
 	if err != nil {
 		return err
 	}

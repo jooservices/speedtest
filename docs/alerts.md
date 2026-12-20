@@ -56,6 +56,43 @@ and `page`/`size` provide pagination. `PUT /api/alerts/events/{id}/ack` accepts
 does not change the underlying rule streak. Event writes also require the
 current `If-Match` ETag.
 
+## Engine pins, evaluation locking and rollback
+
+A rule may pin `engine` to `ookla` or `librespeed`. An unpinned rule follows
+each node's primary engine. `POST` without `engine` creates an unpinned rule.
+`PUT` without `engine` keeps the stored pin of the revision named by `If-Match`.
+`PUT` with `engine` sets or changes the pin. `null`, `""` and other values
+return 422, so the API cannot clear a pin. Channels and event history behave
+as for any replacement.
+
+Result evaluation, IP-signal draining and the offline check lock the rule rows
+they matched with `FOR SHARE` until their transaction commits. Replacing or
+deleting a rule first takes `FOR UPDATE` on that one rule. As a result:
+
+- a replacement waits for evaluations that already read the rule, then resets
+  the streak;
+- an evaluation that starts during a replacement waits for it, then uses the
+  committed configuration with a fresh streak, or skips the rule if it is now
+  disabled, deleted or out of scope.
+
+Concurrent evaluations share these locks. Other rules and their streaks are
+not locked or changed.
+
+Rollback to the previous release: that API rejects `engine` in rule bodies and
+clears the pin whenever it replaces a rule. Before rolling back, count pinned
+rules. The query returns only a number:
+
+```sql
+SELECT count(*) FROM alert_rules WHERE engine IS NOT NULL;
+```
+
+If the count is not zero, list the pinned rules before rolling back. The rule
+editor does not show `engine`, so use the owner API: `GET /api/alerts/rules`
+includes `engine` only on pinned rules. Read every page and record the `id` and
+`name` of each rule that has `engine`. Do not edit or re-save those rules while
+the previous release runs. Rollback needs no migration and deletes nothing. The
+`engine` column and its values stay, and the next upgrade uses them as stored.
+
 ## IP changes and notification handoff
 
 `ipwatch` records newest-only IP changes in `ip_change_signals`. The alert

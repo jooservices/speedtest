@@ -378,6 +378,8 @@ pre.code { background: var(--surface-2); border: 1px solid var(--line); border-r
 .list-row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
 .list-row:last-child { border-bottom: 0; }
 .list-row .grow { flex: 1; min-width: 0; }
+/* Unbroken rule names (up to 200 characters) wrap in the rule row, the delete confirmation and toasts at every width. */
+.alert-rules .grow, .modal-body > p, .toast { overflow-wrap: anywhere; }
 .ev-ico { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; flex: none; }
 .ev-ico.crit { background: var(--crit-soft); color: var(--crit); }
 .ev-ico.warn { background: var(--warn-soft); color: var(--warn); }

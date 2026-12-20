@@ -298,3 +298,20 @@ func TestRuleEngineAndEventThresholdValidation(t *testing.T) {
 		t.Errorf("invalid event threshold returned %d", status)
 	}
 }
+
+// AC3: PUT without engine keeps the stored pin, an explicit engine changes it, and POST is unchanged.
+func TestAC3OwnerRuleReplaceWithoutEngineKeepsPin(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	h := alertsHandlerFor(store)
+	path := "/api/alerts/rules/" + nodeID
+	if rec := do(h, http.MethodPut, path, alertRuleJSON, ownerWriteWith(map[string]string{"If-Match": `"rule-1"`})); rec.Code != http.StatusOK || !store.input.KeepEngine || store.input.Engine != "" {
+		t.Fatalf("omitted engine = %d keep=%t engine=%q", rec.Code, store.input.KeepEngine, store.input.Engine)
+	}
+	pinned := strings.TrimSuffix(alertRuleJSON, "}") + `,"engine":"ookla"}`
+	if rec := do(h, http.MethodPut, path, pinned, ownerWriteWith(map[string]string{"If-Match": `"rule-1"`})); rec.Code != http.StatusOK || store.input.KeepEngine || store.input.Engine != "ookla" {
+		t.Fatalf("explicit engine = %d keep=%t engine=%q", rec.Code, store.input.KeepEngine, store.input.Engine)
+	}
+	if rec := do(h, http.MethodPost, "/api/alerts/rules", alertRuleJSON, ownerWriteWith(map[string]string{"Idempotency-Key": "alert-create-ac3"})); rec.Code != http.StatusCreated || store.input.KeepEngine {
+		t.Fatalf("create = %d keep=%t", rec.Code, store.input.KeepEngine)
+	}
+}

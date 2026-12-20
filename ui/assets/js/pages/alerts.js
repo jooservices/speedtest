@@ -30,6 +30,18 @@
     return METRICS.find(function (item) { return item.value === name; });
   }
 
+  // The demo simulates results but no heartbeats, so it cannot evaluate offline rules. Offer offline only in the real
+  // app, but keep an existing demo offline rule legible in its editor.
+  function metricOptions(current) {
+    return METRICS.filter(function (item) { return !ST.demo || item.value !== 'offline' || item.value === current; });
+  }
+
+  // A 409 means the rule changed since the user saw it: load the newest rule instead of keeping the stale view.
+  function reloadAfter(error) {
+    if (error && error.status === 409 && ST.load) ST.load();
+    else ST.refresh();
+  }
+
   function selectMetric(rule, name) {
     var selected = metric(name);
     rule.metric = name;
@@ -48,7 +60,7 @@
       if (pendingToggles.get(rule.id) !== change) return;
       pendingToggles.delete(rule.id);
       if (error) {
-        ST.refresh();
+        reloadAfter(error);
         U.toast(friendly(error), 'error');
         return;
       }
@@ -85,7 +97,7 @@
       U.clear(err);
       var m = metric(r.metric);
       body.appendChild(U.field(tr('Name'), U.input(r.name, function (v) { r.name = v; }, { placeholder: tr('e.g. Evening slowdown') })));
-      body.appendChild(U.field(tr('Alert me when'), U.select(METRICS, r.metric, function (v) { selectMetric(r, v); draw(); })));
+      body.appendChild(U.field(tr('Alert me when'), U.select(metricOptions(rule && rule.metric), r.metric, function (v) { selectMetric(r, v); draw(); })));
       if (m.ops.length) body.appendChild(h('div', { class: 'field-row' },
         U.field(tr('Threshold'), U.suffix(U.input(r.value, function (v) { r.value = v === '' ? null : +v; }, { type: 'number', min: 0, step: 'any' }), m.unit === '%' ? '%' : 'ms')),
         U.field(tr('For this many tests in a row'), streakInput(r), tr('Avoids alerts from one odd result.'))));
@@ -183,7 +195,7 @@
           write ? U.toggle(r.enabled, function (v) { toggleRule(r, v); }, tr('Enable {name}', { name: r.name })) : U.chip(r.enabled ? tr('On') : tr('Off'), r.enabled ? 'good' : ''),
           h('div', { class: 'grow' }, h('div', { class: 'row wrap', style: 'gap:8px' }, h('b', null, r.name), U.chip(si.label, si.cls)), h('div', { class: 'text-2' }, ST.ruleText(r)), h('div', { class: 'muted' }, scope + ' · ' + r.channels.join(', '))),
           write ? U.btn(tr('Edit'), { id: 'edit-rule-' + r.id, size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
-          write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r.id), function () { U.toast(tr('Rule deleted')); }); }); } }) : null));
+          write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r), function () { U.toast(tr('Rule deleted')); }, function (error) { reloadAfter(error); U.toast(friendly(error), 'error'); }); }); } }) : null));
       });
       root.appendChild(rc);
       root.appendChild(h('div', { class: 'mt alert-rules-info' }, U.callout(ST.demo ? tr('Rules are checked against every new result. Alerts in this preview are worked out from the sample data, so editing a rule changes the Activity tab immediately.') : tr('Speed and failure rules use consecutive tests. IP changes trigger once per change. Offline rules use the time since the last heartbeat.'), null, 'info')));

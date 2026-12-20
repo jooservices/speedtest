@@ -665,11 +665,10 @@ test('a stale editor cannot overwrite another edit with a fresh ETag', async t =
   assert.equal(control.requests.filter(r => r.method === 'PUT').length, 0);
 });
 
-test('a switch updates only enabled and preserves the latest rule and scope', async t => {
+test('AC3 a switch updates only enabled and keeps the rule as read, including its engine', async t => {
   const { ST, data, control } = await setup(t);
-  const old = { ...data.rule };
-  Object.assign(data.rule, { engine: 'librespeed', nodes: ['node-contract'], value: 42, forTests: 1000 });
-  await ST.setRuleEnabled(old, false);
+  data.rule.engine = 'librespeed';
+  await ST.setRuleEnabled({ ...data.rule }, false);
   const put = control.requests.find(r => r.method === 'PUT');
   assert.equal(put.headers['if-match'], '"fixture-v1"');
   const { id, ...current } = data.rule;
@@ -686,26 +685,10 @@ test('demo switches persist a new snapshot and unrecognized local rule names sta
   assert.equal(ST.ruleText({ metric: 'custom_metric' }), 'custom_metric');
 });
 
-test('after a 412, preserve newly read fields on a switch and reject a stale edit', async t => {
-  for (const action of ['switch', 'edit']) {
-    const { origin, data, control, close } = await startServer();
-    t.after(close);
-    const original = structuredClone(data.rule);
-    control.failWrites = 1;
-    const { ST } = runtime(origin, { fetch: async (url, options) => {
-      const response = await fetch(url, options);
-      if (response.status === 412) Object.assign(data.rule, { engine: 'ookla', value: 43 });
-      return response;
-    } });
-    if (action === 'switch') await ST.setRuleEnabled(original, false);
-    else await assert.rejects(ST.saveRule({ ...original, value: 15 }, original), { status: 409 });
-    const writes = control.requests.filter(request => request.method === 'PUT');
-    assert.equal(writes.length, action === 'switch' ? 2 : 1);
-    assert.equal(writes[0].body.value, action === 'switch' ? original.value : 15);
-    if (action === 'switch') {
-      assert.equal(writes[1].body.value, 43);
-      assert.equal(writes[1].body.engine, 'ookla');
-      assert.equal(writes[1].body.enabled, false);
-    }
-  }
+test('AC3 demo deletion accepts the rule as shown or its ID', () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const [first, second] = ST.rules();
+  ST.deleteRule(first);
+  ST.deleteRule(second.id);
+  assert.ok(!ST.rules().some(r => r.id === first.id || r.id === second.id));
 });

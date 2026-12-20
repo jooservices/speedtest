@@ -7646,6 +7646,9 @@ components:
       properties:
         engine:
           $ref: "#/components/schemas/Engine"
+          description: Optional engine pin. Omitted on create, the rule is unpinned and follows each node's
+            primary engine. Omitted on replace (PUT), the pin of the If-Match revision is kept. A value sets
+            or changes the pin. null and empty strings are rejected (422), so a pin cannot be cleared here.
         name:
           type: string
           minLength: 1

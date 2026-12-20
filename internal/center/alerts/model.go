@@ -36,6 +36,11 @@ type RuleInput struct {
 	Severity string
 	Channels []string
 	Enabled  bool
+
+	// KeepEngine makes ReplaceRule keep the engine pin of the locked revision
+	// when Engine is empty (the owner API omitted it). CreateRule ignores it and
+	// it is excluded from the idempotency request hash.
+	KeepEngine bool `json:"-"`
 }
 
 // Rule is the public rule representation. Nodes is either "all" or a UUID list.

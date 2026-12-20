@@ -152,6 +152,7 @@ func (s *Store) GetRule(ctx context.Context, id string) (Rule, string, error) {
 }
 
 // ReplaceRule atomically replaces a rule only if its ETag still matches.
+// With in.KeepEngine and an empty in.Engine it keeps the stored engine pin.
 func (s *Store) ReplaceRule(ctx context.Context, id string, in RuleInput, ifMatch string) (Rule, string, error) {
 	if !validUUID(id) {
 		return Rule{}, "", ErrNotFound
@@ -182,8 +183,9 @@ func (s *Store) ReplaceRule(ctx context.Context, id string, in RuleInput, ifMatc
 		return Rule{}, "", err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE alert_rules SET name=$2,metric=$3,op=$4,value=$5,for_tests=$6,node_ids=$7,
-		severity=$8,channels=$9,enabled=$10,engine=NULLIF($11,''),revision=revision+1,updated_at=now() WHERE id=$1`,
-		id, clean.Name, clean.Metric, clean.Op, clean.Value, clean.ForTests, ruleNodeIDs(clean), clean.Severity, clean.Channels, clean.Enabled, clean.Engine); err != nil {
+		severity=$8,channels=$9,enabled=$10,engine=CASE WHEN $12::boolean AND $11::text='' THEN engine ELSE NULLIF($11::text,'') END,
+		revision=revision+1,updated_at=now() WHERE id=$1`,
+		id, clean.Name, clean.Metric, clean.Op, clean.Value, clean.ForTests, ruleNodeIDs(clean), clean.Severity, clean.Channels, clean.Enabled, clean.Engine, clean.KeepEngine); err != nil {
 		return Rule{}, "", err
 	}
 	r, err := scanRule(tx.QueryRow(ctx, `SELECT `+ruleColumns+` FROM alert_rules WHERE id=$1`, id))

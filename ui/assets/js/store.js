@@ -141,7 +141,7 @@
     persist(); ST.recomputeEvents(); ST.emit('data');
   };
   ST.setRuleEnabled = function (rule, enabled) { return ST.saveRule(Object.assign({}, rule, { enabled: enabled })); };
-  ST.deleteRule = function (id) { state.rules = state.rules.filter(function (r) { return r.id !== id; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
+  ST.deleteRule = function (rule) { var id = typeof rule === 'object' ? rule.id : rule; state.rules = state.rules.filter(function (r) { return r.id !== id; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
 
   ST.selectedEngine = '';
   ST.engineQuery = function () { return ST.selectedEngine ? '&engine=' + encodeURIComponent(ST.selectedEngine) : ''; };
@@ -602,6 +602,14 @@
         return mutation(path + '?confirm=true', 'DELETE', undefined, { ifMatch: response.etag });
       });
     };
+    // A rule is changed or deleted only as the user saw it. A fresh read, including the re-read after a 412, that differs
+    // in any field is a conflict, so a retry never lands on a new scope.
+    function sameRule(seen, current) {
+      return Object.keys(Object.assign({}, seen, current)).every(function (key) {
+        return JSON.stringify(seen[key]) === JSON.stringify(current[key]);
+      });
+    }
+    function conflict() { return Object.assign(new Error(), { status: 409 }); }
     function replaceRule(id, build) {
       var path = '/api/alerts/rules/' + encodeURIComponent(id);
       return conditional(path, function (response) {
@@ -611,21 +619,31 @@
       });
     }
     ST.setRuleEnabled = function (rule, enabled) {
-      return replaceRule(rule.id, function (current) { return Object.assign({}, current, { enabled: enabled }); });
+      return replaceRule(rule.id, function (current) {
+        // Only the switch itself may differ from what the user saw; anything else is a conflict, never an overlay.
+        if (!sameRule(Object.assign({}, rule, { enabled: current.enabled }), current)) throw conflict();
+        return Object.assign({}, current, { enabled: enabled });
+      });
     };
     ST.saveRule = function (rule, original) {
       var input = structuredClone(rule);
       if (rule.id) return replaceRule(rule.id, function (current) {
         // A new ETag only protects the interval since the GET, not the time spent in the editor.
-        if (original && Object.keys(Object.assign({}, original, current)).some(function (key) {
-          return JSON.stringify(original[key]) !== JSON.stringify(current[key]);
-        })) throw Object.assign(new Error(), { status: 409 });
+        if (original && !sameRule(original, current)) throw conflict();
         return input;
       });
       delete input.id;
       return mutation('/api/alerts/rules', 'POST', input, { idempotencyKey: API.key() });
     };
-    ST.deleteRule = function (id) { return editable('/api/alerts/rules/' + encodeURIComponent(id), 'DELETE'); };
+    // Given the rule as shown, delete it only if it is unchanged. A bare ID keeps the previous unchecked call working.
+    ST.deleteRule = function (rule) {
+      var seen = typeof rule === 'object' ? rule : null;
+      var path = '/api/alerts/rules/' + encodeURIComponent(seen ? seen.id : rule);
+      return conditional(path, function (response) {
+        if (seen && !sameRule(seen, response.data)) throw conflict();
+        return mutation(path, 'DELETE', undefined, { ifMatch: response.etag });
+      });
+    };
     ST.ack = function (id, on) {
       var path = '/api/alerts/events/' + encodeURIComponent(id);
       return conditional(path, function (response) {

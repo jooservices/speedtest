@@ -189,6 +189,9 @@ func (h *ownerAlerts) ruleResource(w http.ResponseWriter, r *http.Request, id st
 		if !ok {
 			return
 		}
+		// decodeAlertRule rejects an explicit null, empty or unknown engine, so an empty
+		// engine here means the field was omitted: keep the pin of the If-Match revision.
+		in.KeepEngine = in.Engine == ""
 		rule, etag, err := h.store.ReplaceRule(r.Context(), strings.ToLower(id), in, ifMatch)
 		if err != nil {
 			writeAlertError(w, r, err)
