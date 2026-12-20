@@ -263,6 +263,29 @@ func TestWeakLinkedCacheStillRefreshes(t *testing.T) {
 	}
 }
 
+func TestDBIPCredited(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sources geo.FieldSources
+		want    bool
+	}{
+		{"ASN", geo.FieldSources{ASN: "db-ip"}, true},
+		{"Organisation", geo.FieldSources{Organisation: "db-ip"}, true},
+		{"both", geo.FieldSources{ASN: "db-ip", Organisation: "db-ip"}, true},
+		{"mixed ASN from DB-IP", geo.FieldSources{ASN: "db-ip", Organisation: "geolite2"}, true},
+		{"mixed organisation from DB-IP", geo.FieldSources{ASN: "geolite2", Organisation: "db-ip"}, true},
+		{"stock", geo.FieldSources{ASN: "geolite2", Organisation: "geolite2"}, false},
+		{"other fields only", geo.FieldSources{City: "db-ip", Country: "db-ip", Coordinates: "db-ip"}, false},
+		{"empty", geo.FieldSources{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dbipCredited(geo.Location{FieldSources: tc.sources}); got != tc.want {
+				t.Fatalf("dbipCredited(%+v) = %v, want %v", tc.sources, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOpen(t *testing.T) {
 	t.Setenv("SPEEDTEST_GEO_IPAPI_ENABLED", "false")
 	t.Setenv("SPEEDTEST_GEO_IPINFO_ENABLED", "false")

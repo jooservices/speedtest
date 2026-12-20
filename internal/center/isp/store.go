@@ -42,6 +42,8 @@ type Query struct {
 	Engine   string
 	From, To time.Time
 	ISPIDs   []string
+	// IncludeAttribution adds dbipCredit:true to credited rows in List only.
+	IncludeAttribution bool
 }
 
 // engineJoin returns "r.engine = …" and optional argument for an explicit engine.
@@ -72,7 +74,11 @@ WHERE r.ts >= $%d AND r.ts < $%d`, join, fromIdx, toIdx)
 func (s *Store) List(ctx context.Context, q Query) ([]map[string]any, error) {
 	scoped, extra := scopedResults(1, 2, 3, q.Engine)
 	args := append([]any{q.From, q.To}, extra...)
-	rows, err := s.DB.Query(ctx, `SELECT `+ispAggSelect+`
+	columns := ispAggSelect
+	if q.IncludeAttribution {
+		columns += ", COALESCE(i.dbip_credited_at=i.updated_at,false)"
+	}
+	rows, err := s.DB.Query(ctx, `SELECT `+columns+`
 FROM isps i
 LEFT JOIN (`+scoped+`) r ON r.isp_id = i.id
 GROUP BY i.id
@@ -81,13 +87,19 @@ ORDER BY COUNT(r.id) DESC, lower(i.name), i.asn`, args...)
 		return nil, err
 	}
 	defer rows.Close()
-	return scanISPRows(rows)
+	return scanISPRows(rows, q.IncludeAttribution)
 }
 
-func scanISPRows(rows pgx.Rows) ([]map[string]any, error) {
+func scanISPRows(rows pgx.Rows, attribution bool) ([]map[string]any, error) {
 	items := []map[string]any{}
 	for rows.Next() {
-		item, err := scanISP(rows)
+		var item map[string]any
+		var err error
+		if attribution {
+			item, err = scanISPCredit(rows)
+		} else {
+			item, err = scanISP(rows)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -97,11 +109,29 @@ func scanISPRows(rows pgx.Rows) ([]map[string]any, error) {
 }
 
 func scanISP(row pgx.Row) (map[string]any, error) {
+	return scanISPFields(row, nil)
+}
+
+// scanISPCredit scans the aggregate columns plus a trailing valid-credit boolean.
+func scanISPCredit(row pgx.Row) (map[string]any, error) {
+	var credit bool
+	item, err := scanISPFields(row, &credit)
+	if err == nil && credit {
+		item["dbipCredit"] = true
+	}
+	return item, err
+}
+
+func scanISPFields(row pgx.Row, credit *bool) (map[string]any, error) {
 	var id, org, name string
 	var asn uint
 	var nodes int
 	var avgDown, p95, pct, success, ping *float64
-	if err := row.Scan(&id, &asn, &org, &name, &nodes, &avgDown, &p95, &pct, &success, &ping); err != nil {
+	dest := []any{&id, &asn, &org, &name, &nodes, &avgDown, &p95, &pct, &success, &ping}
+	if credit != nil {
+		dest = append(dest, credit)
+	}
+	if err := row.Scan(dest...); err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -193,7 +223,7 @@ ORDER BY lower(i.name), i.asn`, args...)
 		return nil, err
 	}
 	defer rows.Close()
-	return scanISPRows(rows)
+	return scanISPRows(rows, false)
 }
 
 // ListPlans returns plans for one ISP.

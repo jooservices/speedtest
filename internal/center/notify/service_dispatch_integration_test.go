@@ -458,6 +458,11 @@ func TestAC3SharedTelegramServiceUncertainOutcomesAndDisabledMode(t *testing.T) 
 
 func TestSharedTelegramMigrationRollbackGuard(t *testing.T) {
 	p, ctx := database(t)
+	// Pin the schema to migration 39: Migrate(..., "down") only rolls back the newest version, so a later
+	// migration would make it silently target that one and bypass the guard under test.
+	if err := db.MigrateDownTo(ctx, p, 39); err != nil {
+		t.Fatal("pin schema to migration 39:", err)
+	}
 	execute(t, p, `INSERT INTO notification_deliveries(id,channel,service_route,service_text,service_destination_id,service_binding_hash)
 		VALUES('30000000-0000-4000-8000-000000000006','telegram',true,'possibly accepted','10000000-0000-4000-8000-000000000001',decode(repeat('00',32),'hex'))`)
 	if err := db.Migrate(ctx, p, "down"); err == nil {
