@@ -1,4 +1,5 @@
 import { primePrimaryDashboard, reloadKpiDashboard, selectKpiEngine } from '../steps/dashboard-kpi.mjs';
+import { chooseSavedRange } from '../steps/range-save.mjs';
 
 const KPI_IP = '203.0.113.82';
 
@@ -329,13 +330,13 @@ export function dashboardSuite(T, ctx) {
     async timeRange() {
       await T.open('#/', 'Dashboard');
       await T.settled();
-      await T.choose(page.locator('#topbar select').first(), '24h');
+      await chooseSavedRange(T, '24h');
       await T.see('last 24 hours', page.locator('#view'));
       await T.open('#/stats', 'Statistics');
       await T.see('last 24 hours', page.locator('#view'));
-      await T.choose(page.locator('#topbar select').first(), '30d');
+      await chooseSavedRange(T, '30d');
       await T.see('last 30 days', page.locator('#view'));
-      await T.choose(page.locator('#topbar select').first(), '7d');
+      await chooseSavedRange(T, '7d');
     },
 
     async comparisonRecoversFromFailure() {
@@ -362,7 +363,7 @@ export function dashboardSuite(T, ctx) {
       const ids = ['73000000-0000-4000-8000-000000000001', '73000000-0000-4000-8000-000000000002', '73000000-0000-4000-8000-000000000003'];
       const originalViewport = page.viewportSize();
       const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
-      let originalRange = '7d';
+      let originalRange = null; // only a range the scenario actually read is ever restored
       T.db(`CREATE TABLE ${saved} AS SELECT id,ts FROM results WHERE ts >= now()-interval '6 hours';
         UPDATE results SET ts=now()-interval '7 hours' WHERE ts >= now()-interval '6 hours';
         INSERT INTO results(id,node_id,ts,status,threads,error,engine,failure_class,bytes_down,bytes_up,duration_seconds)
@@ -373,7 +374,7 @@ export function dashboardSuite(T, ctx) {
         assert.equal(T.db("SELECT count(*) FROM results WHERE ts >= now()-interval '6 hours'"), '3', 'the fixture range contains only the three rate-limited results');
         await T.open('#/', 'Dashboard');
         originalRange = await page.locator('#topbar select').first().inputValue();
-        await T.choose(page.locator('#topbar select').first(), '6h');
+        await chooseSavedRange(T, '6h');
         await T.settled();
         await T.expectNoLoadError();
         const success = page.locator('.stat').filter({ hasText: 'Tests succeeded' });
@@ -391,7 +392,7 @@ export function dashboardSuite(T, ctx) {
         assert.equal((await success.locator('.stat-value').innerText()).trim(), '—%', 'an all-rate-limited range has no success percentage');
         assert.equal((await hint.innerText()).replaceAll(/\s+/g, ' ').trim(), '3 rate-limited tests excluded from success rate · no eligible tests');
         await T.open('#/stats', 'Statistics');
-        await T.choose(page.locator('#topbar select').first(), '6h');
+        await chooseSavedRange(T, '6h');
         await T.settled();
         assert.match(await T.summaryRow('VM1').innerText(), /3\s+—\s+3 rate-limited excluded/, 'all-rate-limited statistics show the excluded count');
         const nodeId = T.db("SELECT id::text FROM nodes WHERE name='VM1'");
@@ -410,19 +411,19 @@ export function dashboardSuite(T, ctx) {
           await page.reload();
           await page.waitForFunction(() => ST.remote.status === 'ready');
           await T.open('#/', 'Dashboard');
-          await T.choose(page.locator('#topbar select').first(), '6h');
+          await chooseSavedRange(T, '6h');
           await T.settled();
           return /100\.0%[\s\S]*1 rate-limited test excluded from success rate/.test(await mixedKPI.innerText());
         }, 'the mixed dashboard KPI shows one eligible success and the excluded rate limit', 20000);
         await T.open('#/stats', 'Statistics');
-        await T.choose(page.locator('#topbar select').first(), '6h');
+        await chooseSavedRange(T, '6h');
         await T.settled();
         assert.match(await T.summaryRow('VM1').innerText(), /2\s+100\.0%\s+1 rate-limited excluded/, 'mixed statistics show one eligible success and the excluded rate limit');
         await T.open('#/nodes/' + nodeId, 'VM1');
         nodeSuccess = page.locator('.stat').filter({ hasText: 'Success rate' });
         assert.match(await nodeSuccess.innerText(), /100\.0%[\s\S]*1 failed; 1 rate-limited excluded of 2/, 'node detail explains the mixed success rate');
         await T.open('#/', 'Dashboard');
-        await T.choose(page.locator('#topbar select').first(), '6h');
+        await chooseSavedRange(T, '6h');
         await T.settled();
         for (const theme of ['dark', 'light']) {
           await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
@@ -475,10 +476,15 @@ export function dashboardSuite(T, ctx) {
           T.db(`DELETE FROM results WHERE id IN (${ids.map(id => `'${id}'`).join(',')});
             UPDATE results r SET ts=s.ts FROM ${saved} s WHERE r.id=s.id;
             DROP TABLE IF EXISTS ${saved}`);
-          await page.locator('#topbar select').first().selectOption(originalRange).catch(() => {});
-          await page.setViewportSize(originalViewport);
+        });
+        // Each restore is its own cleanup, so one failure (recorded by evidence) never skips the others.
+        await T.evidence?.cleanup(async () => { await page.setViewportSize(originalViewport); });
+        await T.evidence?.cleanup(async () => {
           await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
         });
+        if (originalRange !== null) {
+          await T.evidence?.cleanup(async () => { await chooseSavedRange(T, originalRange); });
+        }
       }
     },
   };
