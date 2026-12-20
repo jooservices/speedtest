@@ -163,6 +163,14 @@ func editionMatches(databaseType, kind string) bool {
 	return strings.HasSuffix(databaseType, "-"+kind) || strings.HasSuffix(databaseType, "-"+kind+"-Lite")
 }
 
+// databaseSource names the provider from the loaded database's own metadata, never from config or file paths.
+func databaseSource(db *geoip2.Reader) string {
+	if strings.HasPrefix(strings.ToLower(db.Metadata().DatabaseType), "dbip-") {
+		return "db-ip"
+	}
+	return GeoLiteSource
+}
+
 func (r *Reader) warnMissing() {
 	r.missing.Do(func() { r.log.Warn("GeoLite2 database unavailable; geolocation returns not found") })
 }
@@ -182,6 +190,7 @@ func (r *Reader) Lookup(ctx context.Context, address string) (Location, error) {
 		return Location{}, ErrNotFound
 	}
 	var result Location
+	var sources FieldSources
 	if r.city != nil {
 		city, err := r.city.City(ip)
 		if err != nil {
@@ -193,6 +202,7 @@ func (r *Reader) Lookup(ctx context.Context, address string) (Location, error) {
 		if len(city.Subdivisions) > 0 {
 			result.Region = city.Subdivisions[0].Names["en"]
 		}
+		sources = sourcesFor(result, databaseSource(r.city))
 	}
 	if r.asn != nil {
 		asn, err := r.asn.ASN(ip)
@@ -200,8 +210,10 @@ func (r *Reader) Lookup(ctx context.Context, address string) (Location, error) {
 			return Location{}, errors.New("ASN lookup failed")
 		}
 		result.ASN, result.Organisation = asn.AutonomousSystemNumber, asn.AutonomousSystemOrganization
+		asnSources := sourcesFor(Location{ASN: result.ASN, Organisation: result.Organisation}, databaseSource(r.asn))
+		sources.ASN, sources.Organisation = asnSources.ASN, asnSources.Organisation
 	}
-	result.FieldSources = sourcesFor(result, GeoLiteSource)
+	result.FieldSources = sources
 	if r.info != nil {
 		var record struct {
 			CountryCode string `maxminddb:"country_code"`

@@ -41,6 +41,13 @@ streak, so a center restart does not create a second event. A rule replacement
 resets its streak and resolves any active event before applying the new
 configuration. Deleting a rule preserves its history with `ruleId=null`.
 
+A new rule event with effective severity `info` (including an event override)
+is acknowledged and resolved at its timestamp. It remains in Activity and
+can still notify eligible channels. Acknowledge all clears older unacknowledged
+events from Open without deleting them or changing their resolution times.
+Acknowledging a critical offline event removes it from Open while the condition
+can remain active. Recovery records `resolved_at` independently of acknowledgment.
+
 `GET /api/alerts/events` returns newest first. `state=open` (the default) means
 unacknowledged activity and includes resolved events; `state=all` also includes
 acknowledged events. `severity` filters the importance (`info`, `warn`, `crit`),
@@ -58,8 +65,9 @@ drain pending signals in batches of 100, so a restart or failed transaction
 leaves work available for retry. Late IP observations continue to repair
 history without creating alerts, as specified in [IP history](ip-history.md).
 
-Each created alert event inserts one `alert_notification_outbox` row keyed by
-`event_id` in the same transaction. The row snapshots the selected channels.
+An event eligible for delivery inserts one `alert_notification_outbox` row keyed
+by `event_id` in the same transaction. The row snapshots the configured subset
+of selected channels.
 JOOST-30 claims pending rows and creates its channel delivery records in its
 own transaction before marking a handoff consumed. This is the durable,
 deduplicated boundary between deciding that an alert exists and sending it;

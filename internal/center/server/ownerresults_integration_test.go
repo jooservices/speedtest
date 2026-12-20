@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/speedtest/internal/agent/engine"
+	"github.com/jooservices/speedtest/internal/agent/report"
+	"github.com/jooservices/speedtest/internal/center/agentapi"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db/dbtest"
 	"github.com/jooservices/speedtest/internal/center/nodes"
@@ -44,7 +47,8 @@ func TestOwnerResultsHTTPFlowIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := &ownerapi.Store{DB: pool}
-	handler := NewHandler(Options{Auth: authService, NodeCredentials: nodes.NewService(pool, appKey), OwnerNodes: owner, OwnerResults: owner})
+	credentials := nodes.NewService(pool, appKey)
+	handler := NewHandler(Options{Auth: authService, NodeCredentials: credentials, AgentAPI: &agentapi.Postgres{Pool: pool}, OwnerNodes: owner, OwnerResults: owner})
 	session, _ := loginIntegrationOwner(t, handler)
 
 	node := "00000000-0000-4000-8000-000000000a01"
@@ -139,7 +143,65 @@ VALUES ($1,$2,$3,'failed',4,'Too many requests','ookla','rate_limited',0,0,0)`, 
 		t.Fatalf("full CSV export = %d %v %v", fullCSV.Code, rows, err)
 	}
 	t.Run("AC1AC2AC4FailureClassHTTP", func(t *testing.T) { checkFailureClassHTTP(t, ctx, pool, node, now, get) })
+	t.Run("AC2AC4NormalizedFailureFilters", func(t *testing.T) {
+		node, token := enrollIngestionNode(t, ctx, credentials, "failure-mapping")
+		checkNormalizedFailureFilters(t, handler, token, node, get)
+	})
 	t.Log("PASS: result list, detail exposes failureClass, and CSV/full exports work over HTTP against PostgreSQL")
+}
+
+func checkNormalizedFailureFilters(t *testing.T, handler http.Handler, token, node string, get func(string, bool) *httptest.ResponseRecorder) {
+	t.Helper()
+	var rows []report.Result
+	expected := map[string]map[string]bool{}
+	for _, tc := range []struct{ message, class string }{
+		{"timeout", "timeout"},
+		{"HTTP 429", "rate_limited"},
+		{"specified server unavailable", "server_unreachable"},
+		{"licence refused", "other"},
+		{"context deadline exceeded", "timeout"},
+	} {
+		measurement, runErr := engine.ParseOokla([]byte(fmt.Sprintf(`{"type":"error","message":%q}`, tc.message)))
+		if runErr == nil {
+			t.Fatalf("%q unexpectedly succeeded", tc.message)
+		}
+		measurement.Timestamp = time.Now().Add(-time.Duration(len(rows)+1) * time.Minute)
+		row, err := report.FromEngine(measurement, report.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.Engine = "ookla"
+		rows = append(rows, row)
+		if expected[tc.class] == nil {
+			expected[tc.class] = map[string]bool{}
+		}
+		expected[tc.class][row.ID] = true
+	}
+	body, err := json.Marshal(map[string][]report.Result{"results": rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingestFailureReports(t, handler, token, body)
+	for class, ids := range expected {
+		rec := get("/api/results?status=failed&nodes="+node+"&failureClass="+class, true)
+		checkFilteredFailureIDs(t, rec, class, ids)
+	}
+}
+
+func checkFilteredFailureIDs(t *testing.T, rec *httptest.ResponseRecorder, class string, ids map[string]bool) {
+	t.Helper()
+	var page struct {
+		Data []struct{ ID, FailureClass string }
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil || len(page.Data) != len(ids) {
+		t.Fatalf("filter %s returned HTTP %d, %d rows, want %d", class, rec.Code, len(page.Data), len(ids))
+	}
+	for _, row := range page.Data {
+		if !ids[row.ID] || row.FailureClass != class {
+			t.Fatalf("filter %s returned unexpected row %+v", class, row)
+		}
+		delete(ids, row.ID)
+	}
 }
 
 // countingWriter discards the body so the test measures the server, not a recorder that keeps everything.

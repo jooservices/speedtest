@@ -215,6 +215,7 @@ export function resultsSuite(T) {
       const ids = fixtures.map(([id]) => `'${id}'`).join(',');
       const status = T.selectWith('Any status');
       const search = page.getByRole('searchbox', { name: 'Search results' });
+      const request = new AbortController();
       try {
         T.db(`DELETE FROM results WHERE id IN (${ids});
           INSERT INTO results(id,node_id,ts,status,threads,error,engine,failure_class,bytes_down,bytes_up,duration_seconds)
@@ -233,8 +234,24 @@ export function resultsSuite(T) {
         await T.open('#/history', 'Results');
         await T.settled();
         await status.selectOption('failed');
-        await search.fill('JOOST-73 failure class fixture');
-        await T.settled();
+        const phrase = 'JOOST-73 failure class fixture';
+        const target = new URL('/api/results', T.url('#/history'));
+        const [response] = await Promise.all([
+          page.waitForResponse(async response => {
+            const url = new URL(response.url());
+            const query = url.searchParams;
+            return response.request().method() === 'GET' && url.origin === target.origin && url.pathname === target.pathname
+              && query.getAll('status').length === 1 && query.get('status') === 'failed'
+              && query.getAll('q').length === 1 && query.get('q') === phrase
+              && !(await response.finished());
+          }, { signal: request.signal }),
+          search.fill(phrase),
+        ]);
+        assert.equal(response.status(), 200, 'the filtered Results request succeeds');
+        const { data } = await response.json();
+        assert.deepEqual(Array.isArray(data) ? data.map(({ id, failureClass }) => [id, failureClass]) : [],
+          fixtures.map(([id, failureClass]) => [id, failureClass]), 'the Results response has the exact ordered failure fixtures');
+        await page.getByText(`${fixtures.length} results`, { exact: true }).waitFor();
         const rows = page.locator('table.data tbody tr');
         assert.equal(await rows.count(), fixtures.length, 'the Results filter shows only the deterministic class fixtures');
         for (let index = 0; index < fixtures.length; index++) {
@@ -246,6 +263,7 @@ export function resultsSuite(T) {
         await T.evidence?.captureFailure(page);
         throw error;
       } finally {
+        request.abort();
         await T.evidence?.cleanup(async () => {
           T.db(`DELETE FROM results WHERE id IN (${ids})`);
           await search.fill('').catch(() => {});

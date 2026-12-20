@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -174,7 +177,7 @@ func saveAlertResult(t *testing.T, ctx context.Context, agent *agentapi.Postgres
 func assertAlertActive(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ruleID string) {
 	t.Helper()
 	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1 AND resolved_at IS NULL`, ruleID) != 1 {
-		t.Fatalf("rate-limited result changed active alert state for rule %s", ruleID)
+		t.Fatalf("expected one unresolved alert for rule %s", ruleID)
 	}
 }
 
@@ -698,7 +701,145 @@ func TestIPSignalDeduplicationAndRestartDrainIntegration(t *testing.T) {
 	}
 }
 
-func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
+func TestAC1InformationalIPChangeIsResolvedAndVisibleInActivityIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	started := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, testNodeID, "info-ip-edge", started.Add(-time.Hour), 30)
+	// Isolate the rule under test from the baseline IP rule seeded by migration 29.
+	if _, err := pool.Exec(ctx, `UPDATE alert_rules SET enabled=false WHERE metric='ip_changed'`); err != nil {
+		t.Fatal("disable default IP rule:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels,thresholds)
+		VALUES ('network.ip_changed',true,'info',ARRAY['email','slack','telegram'],'{}')`); err != nil {
+		t.Fatal("configure informational IP-change severity override:", err)
+	}
+	// Successful results emit their own Telegram outbox work. Keep this queue focused on the IP event.
+	enabled := false
+	if _, err := (&notify.EventStore{DB: pool}).UpdateEvent(ctx, "test.success", notify.EventPatch{Enabled: &enabled}); err != nil {
+		t.Fatal("disable unrelated successful-result notifications:", err)
+	}
+	calls := make(map[string]int)
+	sender := integrationNotificationSender(func(_ context.Context, channel, _, _, _ string) error {
+		calls[channel]++
+		return nil
+	})
+	store, worker := integrationAlertStores(t, pool, []string{"email", "slack"}, sender)
+	onset := started.Add(30 * time.Minute)
+	worker.Now = func() time.Time { return onset }
+	ruleID := addRule(t, ctx, store, "info-ip-rule", alerts.RuleInput{
+		Name: "IP changed", Metric: "ip_changed", Op: "=", Value: 1, ForTests: 1, AllNodes: true,
+		Severity: "crit", Channels: []string{"email"}, Enabled: true,
+	})
+	watcher := &ipwatch.Watcher{Offline: fixedGeo{}}
+	agent := &agentapi.Postgres{Pool: pool, Hook: agentapi.ResultHookChain{watcher, store}}
+	var signalResultID string
+	for index, address := range []string{"203.0.113.10", "203.0.113.11"} {
+		ip := address
+		signalResultID = fmt.Sprintf("32000000-0000-4000-8000-%012x", index+1)
+		result := testResult(signalResultID, started.Add(time.Duration(index)*30*time.Minute), "ok", &ip, 90)
+		if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || duplicate {
+			t.Fatalf("save IP result: duplicate=%t err=%v", duplicate, err)
+		}
+	}
+
+	event := assertInformationalActivity(t, ctx, store, ruleID, onset)
+	dispatchInformationalEvent(t, ctx, worker)
+	replayIPSignal(t, ctx, pool, store, signalResultID)
+	if got := assertInformationalActivity(t, ctx, store, ruleID, onset); got.ID != event.ID {
+		t.Fatal("signal replay replaced the original event")
+	}
+	assertInformationalDelivery(t, ctx, pool, worker, ruleID, calls)
+}
+
+func dispatchInformationalEvent(t *testing.T, ctx context.Context, worker *notify.Store) {
+	t.Helper()
+	if consumed, err := worker.Consume(ctx); err != nil || !consumed {
+		t.Fatalf("consume informational event = %t, %v", consumed, err)
+	}
+	for attempt := range 2 {
+		if sent, err := worker.Dispatch(ctx); err != nil || !sent {
+			t.Fatalf("dispatch informational delivery %d of 2 = %t, %v", attempt+1, sent, err)
+		}
+	}
+}
+
+func replayIPSignal(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, resultID string) {
+	t.Helper()
+	// A duplicate SaveResult bypasses the alert hook. Replay the durable signal itself.
+	tag, err := pool.Exec(ctx, `UPDATE ip_change_signals SET consumed_at=NULL WHERE result_id=$1 AND consumed_at IS NOT NULL`, resultID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("requeue consumed IP signal = %d rows, %v", tag.RowsAffected(), err)
+	}
+	for _, want := range []int{1, 0} {
+		if got, err := store.DrainSignals(ctx); err != nil || got != want {
+			t.Fatalf("drained IP signals = %d, %v, want %d", got, err, want)
+		}
+	}
+}
+
+func assertInformationalDelivery(t *testing.T, ctx context.Context, pool *pgxpool.Pool, worker *notify.Store, ruleID string, calls map[string]int) {
+	t.Helper()
+	if consumed, err := worker.Consume(ctx); err != nil || consumed {
+		t.Fatalf("unexpected handoff after replay = %t, %v", consumed, err)
+	}
+	if sent, err := worker.Dispatch(ctx); err != nil || sent {
+		t.Fatalf("unexpected dispatch after replay = %t, %v", sent, err)
+	}
+	assertDeliveryCount(t, ctx, pool, ruleID, "email", 1)
+	assertDeliveryCount(t, ctx, pool, ruleID, "slack", 1)
+	assertDeliveryCount(t, ctx, pool, ruleID, "telegram", 0)
+	if len(calls) != 2 || calls["email"] != 1 || calls["slack"] != 1 {
+		t.Fatalf("sender calls = %v, want exactly one email and one Slack", calls)
+	}
+	if sent := scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id
+		WHERE e.rule_id=$1 AND d.status='sent' AND d.attempts=1`, ruleID); sent != 2 {
+		t.Fatalf("single-attempt sent deliveries = %d, want 2", sent)
+	}
+}
+
+func assertInformationalActivity(t *testing.T, ctx context.Context, store *alerts.Store, ruleID string, onset time.Time) alerts.Event {
+	t.Helper()
+	e := singleRuleActivity(t, ctx, store, ruleID)
+	if e.Severity != "info" || !e.Acked || e.ResolvedAt == nil || *e.ResolvedAt != e.TS || e.TS != onset.Format(time.RFC3339Nano) {
+		t.Fatalf("expected acknowledged info resolved at onset, got %+v", e)
+	}
+	assertEventOpen(t, ctx, store, e.ID, false)
+	return e
+}
+
+func listFixtureEvents(t *testing.T, ctx context.Context, store *alerts.Store, state string) []alerts.Event {
+	t.Helper()
+	events, total, err := store.ListEvents(ctx, alerts.EventFilter{State: state}, 1, 25)
+	if err != nil || total != len(events) {
+		t.Fatalf("read complete %s list: total=%d rows=%d err=%v", state, total, len(events), err)
+	}
+	return events
+}
+
+func singleRuleActivity(t *testing.T, ctx context.Context, store *alerts.Store, ruleID string) alerts.Event {
+	t.Helper()
+	var matches []alerts.Event
+	for _, e := range listFixtureEvents(t, ctx, store, "all") {
+		if e.RuleID != nil && *e.RuleID == ruleID {
+			matches = append(matches, e)
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("rule activity rows = %d, want 1", len(matches))
+	}
+	return matches[0]
+}
+
+func assertEventOpen(t *testing.T, ctx context.Context, store *alerts.Store, id string, want bool) {
+	t.Helper()
+	events := listFixtureEvents(t, ctx, store, "open")
+	found := slices.ContainsFunc(events, func(e alerts.Event) bool { return e.ID == id })
+	if found != want {
+		t.Fatalf("event in Open = %t, want %t", found, want)
+	}
+}
+
+func TestAC2OfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	old := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
 	addNode(t, ctx, pool, testNodeID, "offline-edge", old, 5)
@@ -725,9 +866,7 @@ func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 	if err := store.EvaluateOffline(ctx); err != nil {
 		t.Fatal("repeated offline check:", err)
 	}
-	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, ruleID) != 1 || scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox WHERE event_id IN (SELECT id FROM alert_events WHERE rule_id=$1)`, ruleID) != 1 {
-		t.Fatal("three missed intervals did not open one offline alert and handoff")
-	}
+	eventID := checkOfflineAcknowledgment(t, ctx, pool, store, ruleID)
 	assertAlertRuleEventISP(t, store, ctx, ruleID, ispID)
 	if _, err := pool.Exec(ctx, `DELETE FROM results WHERE id=$1`, resultID); err != nil {
 		t.Fatal("delete retained trigger context result:", err)
@@ -740,9 +879,77 @@ func TestOfflineRuleUsesThreeScheduleIntervalsIntegration(t *testing.T) {
 	if err := store.EvaluateOffline(ctx); err != nil {
 		t.Fatal("online recovery check:", err)
 	}
-	var resolved time.Time
-	if err := pool.QueryRow(ctx, `SELECT resolved_at FROM alert_events WHERE rule_id=$1`, ruleID).Scan(&resolved); err != nil || resolved.IsZero() {
-		t.Fatalf("offline event did not resolve after heartbeat recovery: %v", err)
+	assertOfflineRecovery(t, ctx, store, eventID, now)
+}
+
+func checkOfflineAcknowledgment(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, ruleID string) string {
+	t.Helper()
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, ruleID) != 1 ||
+		scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox WHERE event_id IN (SELECT id FROM alert_events WHERE rule_id=$1)`, ruleID) != 1 {
+		t.Fatal("three missed intervals did not open one offline alert and handoff")
+	}
+	id := singleRuleActivity(t, ctx, store, ruleID).ID
+	e, etag, err := store.GetEvent(ctx, id)
+	if err != nil || e.Severity != "crit" || e.ResolvedAt != nil || e.Acked {
+		t.Fatalf("expected ongoing unacknowledged critical event: %+v, %v", e, err)
+	}
+	assertEventOpen(t, ctx, store, id, true)
+	for _, ack := range []bool{true, false} {
+		_, etag, err = store.Acknowledge(ctx, id, ack, etag)
+		if err != nil {
+			t.Fatalf("set acknowledgment to %t: %v", ack, err)
+		}
+		assertAlertActive(t, ctx, pool, ruleID)
+		assertEventOpen(t, ctx, store, id, !ack)
+	}
+	return id
+}
+
+func assertOfflineRecovery(t *testing.T, ctx context.Context, store *alerts.Store, id string, now time.Time) {
+	t.Helper()
+	e, etag, err := store.GetEvent(ctx, id)
+	if err != nil || e.Acked || e.ResolvedAt == nil || *e.ResolvedAt != now.Format(time.RFC3339Nano) {
+		t.Fatalf("expected recovery without acknowledgment: %+v, %v", e, err)
+	}
+	assertEventOpen(t, ctx, store, id, true)
+	if _, _, err := store.Acknowledge(ctx, id, true, etag); err != nil {
+		t.Fatal("acknowledge recovered event:", err)
+	}
+	assertEventOpen(t, ctx, store, id, false)
+}
+
+func TestAC3AcknowledgeAllClearsOpenInformationalAlertsAndKeepsActivityIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	const eventID = "90000000-0000-4000-8000-000000000001"
+	openedAt := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, testNodeID, "historic-info-edge", openedAt.Add(-time.Hour), 30)
+	if _, err := pool.Exec(ctx, `INSERT INTO alert_events(id,node_id,severity,ts,title,detail,acked,event_key)
+		VALUES ($1,$2,'info',$3,'Historic IP change','Recorded before the informational resolution rule.',false,'network.ip_changed')`, eventID, testNodeID, openedAt); err != nil {
+		t.Fatal("seed historic open informational alert:", err)
+	}
+	store := integrationAlertStore(t, pool)
+	store.Now = func() time.Time { return openedAt.Add(time.Minute) }
+	if open := listFixtureEvents(t, ctx, store, "open"); len(open) != 1 || open[0].ID != eventID {
+		t.Fatalf("expected the historic event in Open: %+v", open)
+	}
+	jobID, err := store.AcknowledgeAll(ctx)
+	if err != nil || jobID == "" {
+		t.Fatalf("acknowledge all: job=%q err=%v", jobID, err)
+	}
+	if open := listFixtureEvents(t, ctx, store, "open"); len(open) != 0 {
+		t.Fatalf("unexpected events in Open after acknowledge-all: %+v", open)
+	}
+	assertHistoricActivity(t, ctx, pool, store, eventID)
+}
+
+func assertHistoricActivity(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, eventID string) {
+	t.Helper()
+	activity := listFixtureEvents(t, ctx, store, "all")
+	if len(activity) != 1 || activity[0].ID != eventID || !activity[0].Acked || activity[0].ResolvedAt != nil {
+		t.Fatalf("historic alert activity after acknowledge-all: %+v", activity)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE id=$1`, eventID) != 1 {
+		t.Fatal("acknowledge-all must keep the historic alert row")
 	}
 }
 
@@ -1074,4 +1281,437 @@ func fixtureRuleID(ruleIDs map[string]string, id string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func TestNestedOnlyServerMismatchIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	addNode(t, ctx, pool, testNodeID, "nested-edge", time.Now().UTC().Add(-time.Hour), 30)
+	if _, err := pool.Exec(ctx, `UPDATE nodes SET server_id=2 WHERE id=$1`, testNodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels,thresholds) VALUES ('network.server_differs',true,'warn',ARRAY['email'],'{}')`); err != nil {
+		t.Fatal(err)
+	}
+	agent := &agentapi.Postgres{Pool: pool, Hook: integrationAlertStore(t, pool)}
+	start, ip, pinned := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC), "203.0.113.31", 2
+	cases := []struct {
+		name           string
+		serverID       *int
+		nested, events int
+	}{
+		{"nested-only mismatch", nil, 1, 1},
+		{"nested-only matches pin", nil, 2, 0},
+		{"scalar takes precedence", &pinned, 1, 0},
+	}
+	for i, c := range cases {
+		result := testResult(fmt.Sprintf("31000000-0000-4000-8000-%012d", i+1), start.Add(time.Duration(i)*time.Hour), "ok", &ip, 100)
+		nested := c.nested
+		result.ServerID, result.Server.ID = c.serverID, &nested
+		saveAlertResult(t, ctx, agent, result)
+		if n := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE node_id=$1 AND event_key='network.server_differs' AND trigger_result_id=$2 AND payload->>'expected'='2'`, testNodeID, result.ID); n != c.events {
+			t.Fatalf("%s: server_differs events = %d, want %d", c.name, n, c.events)
+		}
+		if n := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NOT DISTINCT FROM $2::integer AND (server->>'id')::integer=$3`, result.ID, c.serverID, c.nested); n != 1 {
+			t.Fatalf("%s: stored server identity changed", c.name)
+		}
+	}
+	if n := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE node_id=$1 AND event_key='network.server_differs'`, testNodeID); n != 1 {
+		t.Fatalf("server_differs events = %d, want 1", n)
+	}
+}
+
+// configureLibreSpeed schedules LibreSpeed for the test node, making it a configured secondary engine.
+const configureLibreSpeed = `INSERT INTO engine_schedules(node_id,engine) VALUES($1,'librespeed')`
+
+type serverMismatchCase struct {
+	name, engine string
+	known        bool
+	pinned       *int64
+	nested       int
+	expected     string // empty means no event
+	scalar       bool   // report the observed server as scalar serverId instead of nested only
+}
+
+// checkServerMismatchCases saves each case twice, once directly and once with a prepared batch context,
+// and counts network.server_differs events for that exact result.
+func checkServerMismatchCases(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, agent *agentapi.Postgres, prefix string, cases []serverMismatchCase) {
+	t.Helper()
+	ip, start := "203.0.113.32", time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	for i, c := range cases {
+		for j, batch := range []bool{false, true} {
+			n := i*2 + j + 1
+			result := testResult(fmt.Sprintf("%s000000-0000-4000-8000-%012d", prefix, n), start.Add(time.Duration(n)*time.Minute), "ok", &ip, 100)
+			nested := c.nested
+			result.Engine, result.ServerID, result.Server.ID = c.engine, nil, &nested
+			if c.scalar {
+				result.ServerID = &nested
+			}
+			result.ServerSelectionKnown, result.PinnedServerID = c.known, c.pinned
+			saveCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				saveCtx = prepared
+			}
+			saveAlertResult(t, saveCtx, agent, result)
+			want := 0
+			if c.expected != "" {
+				want = 1
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND ($2='' OR payload->>'expected'=$2)`, result.ID, c.expected); got != want {
+				t.Fatalf("%s (batch=%t): server_differs events = %d, want %d", c.name, batch, got, want)
+			}
+		}
+	}
+}
+
+func setupServerMismatchNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, statements ...string) (*alerts.Store, *agentapi.Postgres) {
+	t.Helper()
+	addNode(t, ctx, pool, testNodeID, "server-pin-edge", time.Now().UTC().Add(-time.Hour), 30)
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels,thresholds) VALUES ('network.server_differs',true,'warn',ARRAY['email'],'{}')`); err != nil {
+		t.Fatalf("enable network.server_differs: %v", err)
+	}
+	for _, statement := range statements {
+		if _, err := pool.Exec(ctx, statement, testNodeID); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	store := integrationAlertStore(t, pool)
+	return store, &agentapi.Postgres{Pool: pool, Hook: store}
+}
+
+func TestServerMismatchUsesEnginePinIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=2 WHERE id=$1`, configureLibreSpeed)
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, testNodeID); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	// No engine rows: the primary engine keeps the legacy node pin and other engines have no pin.
+	checkServerMismatchCases(t, ctx, pool, store, agent, "32", []serverMismatchCase{
+		{name: "absent primary row differs from the node pin", engine: "ookla", nested: 1, expected: "2"},
+		{name: "absent primary row matches the node pin", engine: "ookla", nested: 2},
+		{name: "absent secondary row has no pin", engine: "librespeed", nested: 8},
+	})
+	// A configured secondary engine uses its own row. The primary engine always uses nodes.server_id, which every
+	// owner write path keeps current; a diverged primary row is not an owner selection.
+	exec(`INSERT INTO node_engine_servers(node_id,engine,pinned_server_id) VALUES($1,'librespeed',7),($1,'ookla',5)`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "33", []serverMismatchCase{
+		{name: "secondary matches its own pin", engine: "librespeed", nested: 7},
+		{name: "secondary differs from its own pin", engine: "librespeed", nested: 8, expected: "7"},
+		{name: "primary keeps the node pin over a diverged row", engine: "ookla", nested: 2},
+		{name: "primary row pin is not the configured pin", engine: "ookla", nested: 5, expected: "2"},
+	})
+	// A NULL row pin is automatic selection for a configured secondary engine. For the primary engine it is what
+	// discovery creates, and it does not clear the owner's node pin.
+	exec(`UPDATE node_engine_servers SET pinned_server_id=NULL WHERE node_id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "34", []serverMismatchCase{
+		// Trust model: the reported engine is trusted like the reported server ID, so an active automatic secondary has no pin.
+		{name: "explicit automatic secondary", engine: "librespeed", nested: 9},
+		{name: "null primary row keeps the node pin", engine: "ookla", nested: 9, expected: "2"},
+	})
+	// An inactive schedule (schedule or node disabled, as agent config reports it) falls back to the node pin.
+	exec(`UPDATE engine_schedules SET enabled=false WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3d", []serverMismatchCase{
+		{name: "disabled secondary without a pin uses the node pin", engine: "librespeed", nested: 9, scalar: true, expected: "2"},
+	})
+	exec(`UPDATE node_engine_servers SET pinned_server_id=7 WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3e", []serverMismatchCase{
+		{name: "disabled secondary with a pin uses the node pin", engine: "librespeed", nested: 7, scalar: true, expected: "2"},
+	})
+	exec(`UPDATE engine_schedules SET enabled=true WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3f", []serverMismatchCase{
+		{name: "enabled secondary matches its own pin", engine: "librespeed", nested: 7, scalar: true},
+		{name: "enabled secondary differs from its own pin", engine: "librespeed", nested: 9, scalar: true, expected: "7"},
+	})
+	exec(`UPDATE nodes SET enabled=false WHERE id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "4b", []serverMismatchCase{
+		{name: "secondary of a disabled node uses the node pin", engine: "librespeed", nested: 7, scalar: true, expected: "2"},
+	})
+	exec(`UPDATE nodes SET enabled=true WHERE id=$1`)
+	// An engine the node is not configured to run keeps the node-wide pin, as before engine pins existed.
+	exec(`DELETE FROM engine_schedules WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "39", []serverMismatchCase{
+		{name: "unconfigured secondary nested-only uses the node pin", engine: "librespeed", nested: 9, expected: "2"},
+		{name: "unconfigured secondary scalar uses the node pin", engine: "librespeed", nested: 9, scalar: true, expected: "2"},
+		{name: "unconfigured secondary matching the node pin", engine: "librespeed", nested: 2, scalar: true},
+	})
+}
+
+func TestScalarServerMismatchIgnoresReportedSnapshotIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool, configureLibreSpeed,
+		`UPDATE nodes SET server_id=2 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,pinned_server_id) VALUES($1,'ookla',2),($1,'librespeed',3)`)
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, testNodeID); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	captured, claimed := int64(7), int64(9)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "36", []serverMismatchCase{
+		{name: "scalar known automatic snapshot still alerts", engine: "ookla", known: true, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar snapshot pin equal to the observation still alerts", engine: "ookla", known: true, pinned: &claimed, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar matching Center pin does not alert despite a differing snapshot", engine: "ookla", known: true, pinned: &captured, nested: 2, scalar: true},
+		{name: "scalar secondary uses its own row, not the node pin", engine: "librespeed", known: true, pinned: &claimed, nested: 9, scalar: true, expected: "3"},
+		{name: "scalar secondary matching its own row does not alert", engine: "librespeed", known: true, pinned: &captured, nested: 3, scalar: true},
+	})
+	// NULL rows: automatic selection for the configured secondary engine, not an owner choice for the primary.
+	exec(`UPDATE node_engine_servers SET pinned_server_id=NULL WHERE node_id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "37", []serverMismatchCase{
+		{name: "scalar null primary row keeps the node pin", engine: "ookla", known: true, pinned: &claimed, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar explicit automatic secondary does not alert", engine: "librespeed", known: true, nested: 9, scalar: true},
+	})
+	// Without rows only the primary engine falls back to the node pin; the secondary has none.
+	exec(`DELETE FROM node_engine_servers WHERE node_id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "38", []serverMismatchCase{
+		{name: "scalar primary without a row uses the node pin", engine: "ookla", known: true, nested: 9, scalar: true, expected: "2"},
+		{name: "scalar secondary without a row has no pin", engine: "librespeed", known: true, pinned: &captured, nested: 9, scalar: true},
+	})
+}
+
+// TestServerMismatchIgnoresMeasurementSnapshotIntegration corrects the earlier snapshot-authority expectations:
+// the captured selection stays in result history but never decides network.server_differs.
+func TestServerMismatchIgnoresMeasurementSnapshotIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool, configureLibreSpeed, `UPDATE nodes SET server_id=2 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,pinned_server_id) VALUES($1,'ookla',2),($1,'librespeed',3)`)
+	captured := int64(7)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "35", []serverMismatchCase{
+		{name: "captured pin equal to the observation does not suppress", engine: "ookla", known: true, pinned: &captured, nested: 7, expected: "2"},
+		{name: "captured pin differs: Center pin is expected", engine: "ookla", known: true, pinned: &captured, nested: 9, expected: "2"},
+		{name: "captured automatic selection does not suppress", engine: "ookla", known: true, nested: 9, expected: "2"},
+		{name: "captured pin cannot fabricate when Center matches", engine: "ookla", known: true, pinned: &captured, nested: 2},
+		{name: "captured secondary pin does not suppress", engine: "librespeed", known: true, pinned: &captured, nested: 7, expected: "3"},
+		{name: "captured secondary automatic does not suppress", engine: "librespeed", known: true, nested: 8, expected: "3"},
+		{name: "captured secondary pin cannot fabricate when Center matches", engine: "librespeed", known: true, pinned: &captured, nested: 3},
+	})
+	if n := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id::text LIKE '35000000-%' AND server_selection_known AND pinned_server_id_at_test=7`); n != 10 {
+		t.Fatalf("captured snapshot history rows = %d, want 10", n)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE node_engine_servers SET pinned_server_id=NULL WHERE node_id=$1 AND engine='librespeed'`, testNodeID); err != nil {
+		t.Fatal(err)
+	}
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3a", []serverMismatchCase{
+		{name: "captured pin cannot fabricate under Center automatic selection", engine: "librespeed", known: true, pinned: &captured, nested: 8},
+	})
+}
+
+func TestServerMismatchReadsPinInsideResultTransactionIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool)
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, append([]any{testNodeID}, args...)...); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	ip, start := "203.0.113.33", time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
+	for i, c := range []struct {
+		name           string
+		scalar         bool
+		observed, want int
+	}{
+		{"nested-only matches the edited pin", false, 9, 0},
+		{"nested-only differs from the edited pin", false, 2, 1},
+		{"scalar matches the edited pin", true, 9, 0},
+		{"scalar differs from the edited pin", true, 2, 1},
+	} {
+		exec(`UPDATE nodes SET server_id=2 WHERE id=$1`)
+		result := testResult(fmt.Sprintf("3b000000-0000-4000-8000-%012d", i+1), start.Add(time.Duration(i)*time.Minute), "ok", &ip, 100)
+		observed := c.observed
+		result.ServerID, result.Server.ID = nil, &observed
+		if c.scalar {
+			result.ServerID = &observed
+		}
+		prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The owner changes the primary pin after batch preparation and before the locked result transaction.
+		exec(`UPDATE nodes SET server_id=$2 WHERE id=$1`, 9)
+		saveAlertResult(t, prepared, agent, result)
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1`, result.ID); got != c.want {
+			t.Fatalf("%s: server_differs events = %d, want %d", c.name, got, c.want)
+		}
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='9'`, result.ID); got != c.want {
+			t.Fatalf("%s: events against the edited pin = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestOversizedNestedServerUsesCatalogMatchIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	_, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"},{"id":53,"name":"B","host":"fixture.example","endpoint":"https://fixture.example/b"},{"id":2147483648,"name":"Legacy","host":"oversized.example"}]'::jsonb,now())`)
+	ip, start := "203.0.113.35", time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
+	for i, c := range []struct {
+		name, endpoint string
+		events         int
+	}{
+		{"unique endpoint match differs from the pin", "https://fixture.example/a", 1},
+		{"ambiguous host match is not compared", "", 0},
+	} {
+		result := testResult(fmt.Sprintf("4a000000-0000-4000-8000-%012d", i+1), start.Add(time.Duration(i)*time.Minute), "ok", &ip, 100)
+		oversized := 2147483648
+		result.ServerID, result.Server.ID, result.Server.Endpoint = nil, &oversized, c.endpoint
+		saveAlertResult(t, ctx, agent, result)
+		if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || !duplicate {
+			t.Fatalf("%s: identical retry duplicate=%t err=%v", c.name, duplicate, err)
+		}
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51'`, result.ID); got != c.events {
+			t.Fatalf("%s: server_differs events after retry = %d, want %d", c.name, got, c.events)
+		}
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND (server->>'id')::bigint=2147483648`, result.ID); got != 1 {
+			t.Fatalf("%s: stored server identity changed", c.name)
+		}
+	}
+	// A legacy or manual catalog entry outside the signed int32 range never becomes a stored or compared server ID.
+	legacy := testResult("4a000000-0000-4000-8000-000000000009", start.Add(5*time.Minute), "ok", &ip, 100)
+	legacy.ServerID, legacy.Server.ID, legacy.Server.Host, legacy.Server.Endpoint = nil, nil, "oversized.example", ""
+	saveAlertResult(t, ctx, agent, legacy)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, legacy); err != nil || !duplicate {
+		t.Fatalf("out-of-range catalog ID: identical retry duplicate=%t err=%v", duplicate, err)
+	}
+	if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND server->'id' IS NULL`, legacy.ID); got != 1 {
+		t.Fatal("an out-of-range catalog ID was stored")
+	}
+	if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1`, legacy.ID); got != 0 {
+		t.Fatalf("an out-of-range catalog ID was compared: %d events", got)
+	}
+}
+
+func TestWhitespaceHostNestedOnlyIsComparedIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"},{"id":53,"name":"Space","host":" "},{"id":54,"name":"Tab","host":"\t"}]'::jsonb,now())`)
+	ip, start := "203.0.113.37", time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
+	for i, c := range []struct {
+		name, host, endpoint string
+		nested, events       int
+	}{
+		{"whitespace host with endpoint, in-range ID", " \t", "https://fixture.example/a", 52, 1},
+		{"whitespace host with endpoint, oversized ID uses the endpoint match", " \t", "https://fixture.example/a", 2147483648, 1},
+		{"space host without endpoint, in-range ID", " ", "", 52, 1},
+		{"space host without endpoint, oversized ID uses the host match", " ", "", 2147483648, 1},
+		{"tab host without endpoint, in-range ID", "\t", "", 52, 1},
+		{"tab host without endpoint, oversized ID uses the host match", "\t", "", 2147483648, 1},
+		{"empty host stays uncompared", "", "", 52, 0},
+	} {
+		for j, batch := range []bool{false, true} {
+			result := testResult(fmt.Sprintf("4c000000-0000-4000-8000-%012d", i*2+j+1), start.Add(time.Duration(i*2+j)*time.Minute), "ok", &ip, 100)
+			nested := c.nested
+			result.ServerID, result.Server.ID, result.Server.Host, result.Server.Endpoint = nil, &nested, c.host, c.endpoint
+			saveCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				saveCtx = prepared
+			}
+			saveAlertResult(t, saveCtx, agent, result)
+			if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || !duplicate {
+				t.Fatalf("%s (batch=%t): identical retry duplicate=%t err=%v", c.name, batch, duplicate, err)
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51' AND payload->>'server'='Fixture'`, result.ID); got != c.events {
+				t.Fatalf("%s (batch=%t): server_differs events = %d, want %d", c.name, batch, got, c.events)
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND (server->>'id')::bigint=$2 AND COALESCE(server->>'host','')=$3`, result.ID, int64(nested), c.host); got != 1 {
+				t.Fatalf("%s (batch=%t): stored server identity changed", c.name, batch)
+			}
+		}
+	}
+	if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id::text LIKE '4c000000-%'`); got != 12 {
+		t.Fatalf("server_differs events for whitespace hosts = %d, want 12 (6 compared cases, direct and batch)", got)
+	}
+}
+
+// rollbackPreflightSQL must match the rollback-preflight block in docs/api.md exactly.
+const rollbackPreflightSQL = `-- rollback-preflight: hosted nested-only results whose serverId only this version projects
+SELECT count(*) FROM results
+WHERE server_id IS NULL
+  AND jsonb_typeof(server) = 'object'
+  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' <> ''
+  AND CASE WHEN jsonb_typeof(server->'id') = 'number'
+      THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
+           AND (server->'id')::numeric = trunc((server->'id')::numeric)
+      ELSE false END;`
+
+func TestRollbackPreflightDocumentedQueryIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	addNode(t, ctx, pool, testNodeID, "preflight-edge", time.Now().UTC().Add(-time.Hour), 30)
+	path, err := filepath.Abs("../../../docs/api.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "```sql\n"+rollbackPreflightSQL+"\n```") {
+		t.Fatal("docs/api.md does not contain the exact rollback-preflight SQL")
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO results (id,node_id,ts,status,error,server_id,server,threads,raw)
+		SELECT gen_random_uuid(), $1, now(), 'failed', 'fixture', v.scalar, v.server::jsonb, 1, '{}'
+		FROM (VALUES (NULL::integer,'{"id":5,"host":"h"}'),(NULL,'{"id":5.0,"host":"h"}'),(NULL,'{"id":2147483647,"host":"h"}'),
+			(NULL,'{"id":2147483648,"host":"h"}'),(NULL,'{"id":1.5,"host":"h"}'),(NULL,'{"id":"5","host":"h"}'),(NULL,'{"id":0,"host":"h"}'),
+			(NULL,'{"id":5,"host":" "}'),(NULL,'{"id":5}'),(NULL,'{"id":5,"host":" ","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":"\u000b"}'),(NULL,'{"id":5,"host":"","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":" h "}'),(NULL,'{"id":5,"host":"\u00a0"}'),(NULL,'{"id":5,"host":"\t"}'),(NULL,NULL),(5,'{"id":5,"host":"h"}')) v(scalar,server)`, testNodeID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, rollbackPreflightSQL).Scan(&count); err != nil || count != 9 {
+		t.Fatalf("documented preflight count = %d err=%v, want 9 (5, 5.0, 2147483647, space, space with endpoint, vertical tab, padded, NBSP, tab)", count, err)
+	}
+}
+
+func TestServerMismatchTreatsSubmittedAndEnrichedIDsAlikeIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	// Discovery created the primary catalog row with a NULL pin; the owner's node pin stays 51.
+	store, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"Fixture","host":"fixture.example"}]'::jsonb,now())`)
+	ip, start := "203.0.113.34", time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
+	for i, c := range []struct {
+		name         string
+		scalar       bool
+		nested       bool
+		storedScalar any
+	}{
+		{"enriched from the unique catalog match", false, false, 52},
+		{"submitted scalar", true, true, 52},
+		{"submitted nested only", false, true, nil},
+	} {
+		for j, batch := range []bool{false, true} {
+			n := i*2 + j + 1
+			result := testResult(fmt.Sprintf("3c000000-0000-4000-8000-%012d", n), start.Add(time.Duration(n)*time.Minute), "ok", &ip, 100)
+			id := 52
+			result.ServerID, result.Server.ID, result.ServerSelectionKnown = nil, nil, true // reported automatic selection
+			if c.nested {
+				result.Server.ID = &id
+			}
+			if c.scalar {
+				result.ServerID = &id
+			}
+			saveCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				saveCtx = prepared
+			}
+			saveAlertResult(t, saveCtx, agent, result)
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51'`, result.ID); got != 1 {
+				t.Fatalf("%s (batch=%t): server_differs events = %d, want 1", c.name, batch, got)
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NOT DISTINCT FROM $2::integer AND (server->>'id')::integer=52`, result.ID, c.storedScalar); got != 1 {
+				t.Fatalf("%s (batch=%t): stored identity changed", c.name, batch)
+			}
+		}
+	}
 }

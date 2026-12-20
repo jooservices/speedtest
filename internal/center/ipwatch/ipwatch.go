@@ -240,10 +240,15 @@ func (w *Watcher) resolveAndLink(ctx context.Context, tx pgx.Tx, node, resultID,
 		}
 		return isp.LinkResult(ctx, tx, resultID, node, ip)
 	}
-	if _, err = isp.LinkAddress(ctx, tx, ip, location.ASN, location.Organisation); err != nil {
+	if _, err = isp.LinkAddressWithCredit(ctx, tx, ip, location.ASN, location.Organisation, dbipCredited(location)); err != nil {
 		return err
 	}
 	return isp.LinkResult(ctx, tx, resultID, node, ip)
+}
+
+// dbipCredited reports whether DB-IP supplied the ASN or organisation used for the ISP.
+func dbipCredited(l geo.Location) bool {
+	return l.FieldSources.ASN == "db-ip" || l.FieldSources.Organisation == "db-ip"
 }
 
 func (w *Watcher) logger() *slog.Logger {

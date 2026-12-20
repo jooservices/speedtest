@@ -315,7 +315,7 @@
             streak++;
             if (streak === rule.forTests) {
               open = {
-                id: rule.id + ':' + node.id + ':' + r.ts, ruleId: rule.id, nodeId: node.id, ispId: ST.resultISP(r), severity: rule.severity, ts: r.ts, resolvedAt: null,
+                id: rule.id + ':' + node.id + ':' + r.ts, ruleId: rule.id, nodeId: node.id, ispId: ST.resultISP(r), severity: rule.severity, ts: r.ts, resolvedAt: rule.severity === 'info' ? r.ts : null,
                 title: rule.name,
                 detail: rule.metric === 'ip_changed' ? ipChangeText(before, r.ip) : ST.ruleText(rule),
                 triggerResultId: r.id,
@@ -324,7 +324,7 @@
               events.push(open);
             }
           } else {
-            if (open && rule.metric !== 'ip_changed') { open.resolvedAt = r.ts; }
+            if (open && rule.metric !== 'ip_changed' && open.resolvedAt == null) { open.resolvedAt = r.ts; }
             if (rule.metric === 'ip_changed') { /* one-shot */ }
             streak = 0; open = null;
           }
@@ -333,12 +333,15 @@
       });
     });
     events.sort(function (a, b) { return b.ts - a.ts; });
-    events.forEach(function (e) { e.acked = !!state.acked[e.id]; });
+    events.forEach(function (e) {
+      var hasAckOverride = Object.prototype.hasOwnProperty.call(state.acked, e.id);
+      e.acked = hasAckOverride ? !!state.acked[e.id] : e.severity === 'info';
+    });
     state.events = events;
   };
   ST.events = function () { return state.events; };
   ST.openEventCount = function () { return state.events.filter(function (e) { return !e.acked && e.severity !== 'info' && (!e.resolvedAt || Date.now() - e.resolvedAt < 3 * DAY); }).length; };
-  ST.ack = function (id, on) { if (on === false) delete state.acked[id]; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
+  ST.ack = function (id, on) { if (on === false) state.acked[id] = false; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
   ST.ackAll = function () { state.events.forEach(function (e) { state.acked[e.id] = 1; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
 
   /* ---------- Formatting ---------- */
@@ -572,9 +575,11 @@
       delete input.geoKeyConfigured; delete input.enrollKeyConfigured;
       delete input.enrollToken;
       if (!input.geoKey) delete input.geoKey;
+      input.notify = Object.assign({}, response.data.notify);
       Object.keys(input.notify).forEach(function (key) {
-        input.notify[key] = Object.assign({}, input.notify[key]);
+        input.notify[key] = Object.assign({}, input.notify[key], patch.notify && patch.notify[key]);
         delete input.notify[key].configured;
+        if (input.notify[key].secret === '') delete input.notify[key].secret;
       });
       return input;
     }
