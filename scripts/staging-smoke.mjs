@@ -7,6 +7,16 @@ import { pathToFileURL } from 'node:url';
 const API = '/api/v1';
 const POLL_MS = 3000;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// A result's ts is an RFC 3339 UTC Timestamp (openapi Timestamp, pattern Z$), with up to nanosecond fractions.
+const TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
+
+// Epoch milliseconds truncated to whole milliseconds, so the value is >= started exactly when ts is; NaN when invalid.
+function resultTime(ts) {
+  const match = typeof ts === 'string' ? TIMESTAMP.exec(ts) : null;
+  if (!match) return NaN;
+  const ms = Date.parse(`${match[1]}.${(match[2] ?? '').padEnd(3, '0').slice(0, 3)}Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(match[1]) ? ms : NaN;
+}
 
 export class SmokeError extends Error {}
 
@@ -40,7 +50,7 @@ async function pollMeasurement({ call, nodeId, commandId, started, timeoutMs, no
     }
 
     if (command.status === 'succeeded' || command.status === 'failed') {
-      return terminalMeasurement(call, command, failure);
+      return terminalMeasurement(call, command, failure, started);
     }
     if (command.status === 'running') {
       delivered = true;
@@ -57,7 +67,7 @@ async function pollMeasurement({ call, nodeId, commandId, started, timeoutMs, no
   throw failure('measurement did not complete before the deadline');
 }
 
-async function terminalMeasurement(call, command, failure) {
+async function terminalMeasurement(call, command, failure, started) {
   if (command.status === 'failed') {
     // A terminal ack carries the normalized engine error, or the agent's backoff phase.
     if (command.phase === 'rate limited' || command.error === 'speedtest: rate_limited') {
@@ -77,6 +87,10 @@ async function terminalMeasurement(call, command, failure) {
   if (result?.id !== command.resultId || result.nodeId !== command.nodeId || result.manual !== true) {
     throw failure('result did not match the accepted manual command');
   }
+  // The linked ID alone does not prove freshness: an earlier manual result could carry it, so it must not predate the run.
+  const measuredAt = resultTime(result.ts);
+  if (Number.isNaN(measuredAt)) throw failure('result has no valid timestamp');
+  if (measuredAt < started) throw failure('result predates the accepted command');
   if (result.status !== 'ok') throw failure('result did not complete successfully');
   return { node: command.nodeId, result: result.id };
 }

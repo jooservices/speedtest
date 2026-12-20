@@ -5,8 +5,10 @@ import { smoke, SmokeError } from '../../scripts/staging-smoke.mjs';
 const commandId = '00000000-0000-4000-8000-000000000001';
 const resultId = '00000000-0000-4000-8000-000000000002';
 const startTime = 1_000_000;
+const iso = (ms) => new Date(ms).toISOString();
+const freshResult = { id: resultId, ts: iso(startTime + 1), status: 'ok', manual: true };
 
-function server({ progress = () => ({ status: 'succeeded', resultId }), result = { id: resultId, status: 'ok', manual: true }, listStatus = 'ok', health = 204, csrf = 'c1', nodes = [{ id: 7, status: 'online' }], loginStatus = 200, runStatus = () => 202 } = {}) {
+function server({ progress = () => ({ status: 'succeeded', resultId }), result = freshResult, listStatus = 'ok', health = 204, csrf = 'c1', nodes = [{ id: 7, status: 'online' }], loginStatus = 200, runStatus = () => 202 } = {}) {
   let time = startTime;
   let commandPolls = 0;
   let nodeId;
@@ -107,7 +109,7 @@ test('AC1 provider rate limit exits on the first terminal poll with a matching f
       observedAt = s.now();
       return { status: 'failed', phase: 'done', resultId, error: 'speedtest: rate_limited' };
     },
-    result: { id: resultId, status: 'failed', failureClass: 'rate_limited', manual: true },
+    result: { id: resultId, ts: iso(startTime + 3000), status: 'failed', failureClass: 'rate_limited', manual: true },
   });
   await assert.rejects(smoke({ ...base, ...s }), /provider rate limited.*2 polls.*3000 ms/);
   assert.equal(s.polls(), 2);
@@ -145,12 +147,39 @@ test('AC2 undelivered, unstarted and started commands time out independently', a
 });
 
 test('AC3 a result must match the terminal command and be a successful manual measurement', async () => {
-  for (const changes of [{ id: 'old' }, { nodeId: 8 }, { status: 'failed' }, { manual: false }]) {
-    const s = server({ result: { id: resultId, status: 'ok', manual: true, ...changes } });
-    await assert.rejects(smoke({ ...base, ...s }), /result did not match|did not complete successfully/);
+  assert.deepEqual(await smoke({ ...base, ...server() }), { node: 7, result: resultId }, 'the unchanged fixture passes');
+  const results = [
+    [{ id: 'old' }, /result did not match the accepted manual command/],
+    [{ nodeId: 8 }, /result did not match the accepted manual command/],
+    [{ manual: false }, /result did not match the accepted manual command/],
+    [{ status: 'failed' }, /result did not complete successfully/],
+  ];
+  for (const [changes, message] of results) {
+    await assert.rejects(smoke({ ...base, ...server({ result: { ...freshResult, ...changes } }) }), message);
   }
-  for (const progress of [() => ({ status: 'succeeded' }), () => ({ status: 'succeeded', resultId: 'invalid' }), () => ({ id: 'unrelated', status: 'succeeded', resultId })]) {
-    await assert.rejects(smoke({ ...base, ...server({ progress }) }), /no result ID|invalid result ID|command did not match/);
+  const commands = [
+    [() => ({ status: 'succeeded' }), /completed command has no result ID/],
+    [() => ({ status: 'succeeded', resultId: 'invalid' }), /completed command has an invalid result ID/],
+    [() => ({ id: 'unrelated', status: 'succeeded', resultId }), /command did not match the accepted run/],
+  ];
+  for (const [progress, message] of commands) {
+    await assert.rejects(smoke({ ...base, ...server({ progress }) }), message);
+  }
+});
+
+test('AC3 a linked same-node manual ok result must not predate the accepted command', async () => {
+  // Every case keeps id, nodeId, manual and status valid, so only the timestamp decides.
+  const outcome = (ts) => smoke({ ...base, ...server({ result: { ...freshResult, ts } }) });
+  for (const ts of [iso(startTime - 1), '1970-01-01T00:16:39.999999999Z', iso(startTime - 60_000)]) {
+    await assert.rejects(outcome(ts), (error) =>
+      error.message.includes('result predates the accepted command') && !error.message.includes(ts));
+  }
+  for (const ts of [undefined, null, startTime, '', 'yesterday', '1970-13-01T00:00:00Z', '1970-02-30T00:00:00Z', '1970-01-01T00:16:40', '1970-01-01T00:16:40+00:00']) {
+    await assert.rejects(outcome(ts), (error) =>
+      error.message.includes('result has no valid timestamp') && !error.message.includes('yesterday'));
+  }
+  for (const ts of [iso(startTime), '1970-01-01T00:16:40Z', '1970-01-01T00:16:40.000000001Z', iso(startTime + 1), iso(startTime + 60_000)]) {
+    assert.deepEqual(await outcome(ts), { node: 7, result: resultId }, `ts ${ts} is not older than the run`);
   }
 });
 
