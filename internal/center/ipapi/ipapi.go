@@ -34,6 +34,14 @@ type Store struct {
 	DB               DB
 	Resolver         Resolver
 	ProviderSettings *geo.ProviderConfig
+	// Reader is the offline reader whose active editions are reported; nil is allowed.
+	Reader *geo.Reader
+}
+
+// OfflineDatabases returns the sanitized editions of the offline databases open right now, keyed "city" and "asn".
+// Keys are omitted when unavailable, so the result may be empty.
+func (s *Store) OfflineDatabases(context.Context) map[string]string {
+	return s.Reader.OfflineEditions()
 }
 
 // Providers returns provider state and durable daily usage without exposing credentials.
