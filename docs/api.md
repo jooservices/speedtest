@@ -250,15 +250,38 @@ snapshot in `pinnedServerId`, not the node's current pin.
 The snapshot is measurement history for result reads; the `network.server_differs` alert never uses it
 to suppress or raise a mismatch. The alert compares the reported server (the scalar `serverId`, whether
 the agent submitted it or Center enriched it from a unique catalog match, otherwise the projected nested
-ID of a hosted result) with Center's configured pin, read under the ingestion lock. The primary engine uses
-the node pin (`server` in node configuration). A secondary engine the node is configured to run uses its
-own selection, where no pin means automatic selection and no alert. An engine the node is not configured
-to run is compared with the node pin. A result measured under a pin the owner changed before ingestion can
+ID of a hosted result, or for a hosted nested ID above 2147483647 its unique catalog match) with Center's configured pin, read under the ingestion lock. The primary engine uses
+the node pin (`server` in node configuration). A secondary engine with an active schedule (both the schedule and the node are enabled) uses its
+own selection, where no pin means automatic selection and no alert. An engine without an active
+schedule is compared with the node pin. A result measured under a pin the owner changed before ingestion can
 therefore alert; its `pinnedServerId` shows the pin captured at measurement time.
 After each measurement, including engine failures, the agent calls `GET /api/agent/ip` over the
 same selected interface/source IP. The center-observed `data.ip` is the result's
 public IP; preserve the engine-reported address as `engineIp` and add a `warnings`
 entry when the two addresses differ.
+
+### Rollback and nested-only results
+
+Earlier Center versions read only the stored scalar server ID. This version keeps that scalar null for a hosted
+nested-only result and projects the nested ID when it reads. After a rollback, even one with every delivery
+drained, the earlier Owner API returns `serverId: null` for those rows. The nested `server.id` is still stored,
+and upgrading again restores the projection. Before rolling back, pause ingestion. Then run this read-only count
+in a `READ ONLY` transaction with a `statement_timeout`:
+
+```sql
+-- rollback-preflight: hosted nested-only results whose serverId only this version projects
+SELECT count(*) FROM results
+WHERE server_id IS NULL
+  AND jsonb_typeof(server) = 'object'
+  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' ~ '\S'
+  AND CASE WHEN jsonb_typeof(server->'id') = 'number'
+      THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
+           AND (server->'id')::numeric = trunc((server->'id')::numeric)
+      ELSE false END;
+```
+
+If the count is not zero and consumers need `serverId` for those results, stop the rollback or deploy a build
+that includes this projection.
 
 ## Server discovery and selection (JOOST-76)
 

@@ -132,13 +132,9 @@ func applyResolvedServerID(result *Result, value *int) {
 	result.Server = &serverCopy
 }
 
-func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
-	if result.ServerID != nil ||
-		result.Server == nil ||
-		result.Server.Host == "" ||
-		result.Server.ID != nil {
-		return nil
-	}
+// UniqueCatalogServerID returns the ID of the only catalog entry for the node engine that matches the reported
+// endpoint, or the host when no endpoint is reported. It only reads; nil means no unique match.
+func UniqueCatalogServerID(ctx context.Context, tx pgx.Tx, node, engine, endpoint, host string) (*int64, error) {
 	var id *int64
 	err := tx.QueryRow(ctx, `SELECT CASE WHEN count(*)=1 THEN min(server_id) END FROM (
 		SELECT (entry->>'id')::bigint AS server_id FROM node_engine_servers
@@ -147,7 +143,18 @@ func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result 
 			($3<>'' AND entry->>'endpoint'=$3) OR
 			($3='' AND lower(entry->>'host')=lower($4))
 		)
-	) matches`, node, resultEngine(result.Engine), result.Server.Endpoint, result.Server.Host).Scan(&id)
+	) matches`, node, resultEngine(engine), endpoint, host).Scan(&id)
+	return id, err
+}
+
+func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
+	if result.ServerID != nil ||
+		result.Server == nil ||
+		result.Server.Host == "" ||
+		result.Server.ID != nil {
+		return nil
+	}
+	id, err := UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)
 	if err != nil || id == nil {
 		return err
 	}

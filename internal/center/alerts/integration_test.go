@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -1198,6 +1200,25 @@ func TestServerMismatchUsesEnginePinIntegration(t *testing.T) {
 		{name: "explicit automatic secondary", engine: "librespeed", nested: 9},
 		{name: "null primary row keeps the node pin", engine: "ookla", nested: 9, expected: "2"},
 	})
+	// An inactive schedule (schedule or node disabled, as agent config reports it) falls back to the node pin.
+	exec(`UPDATE engine_schedules SET enabled=false WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3d", []serverMismatchCase{
+		{name: "disabled secondary without a pin uses the node pin", engine: "librespeed", nested: 9, scalar: true, expected: "2"},
+	})
+	exec(`UPDATE node_engine_servers SET pinned_server_id=7 WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3e", []serverMismatchCase{
+		{name: "disabled secondary with a pin uses the node pin", engine: "librespeed", nested: 7, scalar: true, expected: "2"},
+	})
+	exec(`UPDATE engine_schedules SET enabled=true WHERE node_id=$1 AND engine='librespeed'`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "3f", []serverMismatchCase{
+		{name: "enabled secondary matches its own pin", engine: "librespeed", nested: 7, scalar: true},
+		{name: "enabled secondary differs from its own pin", engine: "librespeed", nested: 9, scalar: true, expected: "7"},
+	})
+	exec(`UPDATE nodes SET enabled=false WHERE id=$1`)
+	checkServerMismatchCases(t, ctx, pool, store, agent, "4b", []serverMismatchCase{
+		{name: "secondary of a disabled node uses the node pin", engine: "librespeed", nested: 7, scalar: true, expected: "2"},
+	})
+	exec(`UPDATE nodes SET enabled=true WHERE id=$1`)
 	// An engine the node is not configured to run keeps the node-wide pin, as before engine pins existed.
 	exec(`DELETE FROM engine_schedules WHERE node_id=$1 AND engine='librespeed'`)
 	checkServerMismatchCases(t, ctx, pool, store, agent, "39", []serverMismatchCase{
@@ -1307,6 +1328,72 @@ func TestServerMismatchReadsPinInsideResultTransactionIntegration(t *testing.T) 
 		if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='9'`, result.ID); got != c.want {
 			t.Fatalf("%s: events against the edited pin = %d, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+func TestOversizedNestedServerUsesCatalogMatchIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	_, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"},{"id":53,"name":"B","host":"fixture.example","endpoint":"https://fixture.example/b"}]'::jsonb,now())`)
+	ip, start := "203.0.113.35", time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
+	for i, c := range []struct {
+		name, endpoint string
+		events         int
+	}{
+		{"unique endpoint match differs from the pin", "https://fixture.example/a", 1},
+		{"ambiguous host match is not compared", "", 0},
+	} {
+		result := testResult(fmt.Sprintf("4a000000-0000-4000-8000-%012d", i+1), start.Add(time.Duration(i)*time.Minute), "ok", &ip, 100)
+		oversized := 2147483648
+		result.ServerID, result.Server.ID, result.Server.Endpoint = nil, &oversized, c.endpoint
+		saveAlertResult(t, ctx, agent, result)
+		if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || !duplicate {
+			t.Fatalf("%s: identical retry duplicate=%t err=%v", c.name, duplicate, err)
+		}
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51'`, result.ID); got != c.events {
+			t.Fatalf("%s: server_differs events after retry = %d, want %d", c.name, got, c.events)
+		}
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND (server->>'id')::bigint=2147483648`, result.ID); got != 1 {
+			t.Fatalf("%s: stored server identity changed", c.name)
+		}
+	}
+}
+
+// rollbackPreflightSQL must match the rollback-preflight block in docs/api.md exactly.
+const rollbackPreflightSQL = `-- rollback-preflight: hosted nested-only results whose serverId only this version projects
+SELECT count(*) FROM results
+WHERE server_id IS NULL
+  AND jsonb_typeof(server) = 'object'
+  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' ~ '\S'
+  AND CASE WHEN jsonb_typeof(server->'id') = 'number'
+      THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
+           AND (server->'id')::numeric = trunc((server->'id')::numeric)
+      ELSE false END;`
+
+func TestRollbackPreflightDocumentedQueryIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	addNode(t, ctx, pool, testNodeID, "preflight-edge", time.Now().UTC().Add(-time.Hour), 30)
+	path, err := filepath.Abs("../../../docs/api.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "```sql\n"+rollbackPreflightSQL+"\n```") {
+		t.Fatal("docs/api.md does not contain the exact rollback-preflight SQL")
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO results (id,node_id,ts,status,error,server_id,server,threads,raw)
+		SELECT gen_random_uuid(), $1, now(), 'failed', 'fixture', v.scalar, v.server::jsonb, 1, '{}'
+		FROM (VALUES (NULL::integer,'{"id":5,"host":"h"}'),(NULL,'{"id":5.0,"host":"h"}'),(NULL,'{"id":2147483647,"host":"h"}'),
+			(NULL,'{"id":2147483648,"host":"h"}'),(NULL,'{"id":1.5,"host":"h"}'),(NULL,'{"id":"5","host":"h"}'),(NULL,'{"id":0,"host":"h"}'),
+			(NULL,'{"id":5,"host":" "}'),(NULL,'{"id":5}'),(NULL,NULL),(5,'{"id":5,"host":"h"}')) v(scalar,server)`, testNodeID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, rollbackPreflightSQL).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("documented preflight count = %d err=%v, want 3 (ids 5, 5.0, 2147483647)", count, err)
 	}
 }
 

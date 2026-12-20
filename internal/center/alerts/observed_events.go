@@ -129,9 +129,9 @@ func observedServerID(result agentapi.Result) *int {
 
 // observedServerPinQuery returns Center's configured pin for the result engine. nodes.server_id is the primary
 // engine's pin: every owner write path keeps it current, while discovery can create a catalog row with a NULL pin
-// that is not an owner choice. A secondary engine the node is configured to run (it has a schedule) uses its own
+// that is not an owner choice. A secondary engine with an active schedule (schedule and node enabled, as in agent config) uses its own
 // row, where a missing row or NULL pin is automatic selection. Any other engine keeps the node-wide pin.
-const observedServerPinQuery = `SELECT CASE WHEN n.primary_engine=$2 OR s.node_id IS NULL THEN n.server_id ELSE ns.pinned_server_id END
+const observedServerPinQuery = `SELECT CASE WHEN n.primary_engine=$2 OR s.node_id IS NULL OR NOT (s.enabled AND n.enabled) THEN n.server_id ELSE ns.pinned_server_id END
 	FROM nodes n LEFT JOIN node_engine_servers ns ON ns.node_id=n.id AND ns.engine=$2
 	LEFT JOIN engine_schedules s ON s.node_id=n.id AND s.engine=$2 WHERE n.id=$1`
 
@@ -146,10 +146,28 @@ func expectedServerPin(ctx context.Context, tx pgx.Tx, node string, result agent
 	return *pin, true, nil
 }
 
+// oversizedNestedCatalogID covers a hosted nested-only ID above the signed int32 range, which observedServerID
+// cannot project. As base enrichment did, the alert compares the unique catalog match; storage is unchanged.
+func oversizedNestedCatalogID(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
+	if result.ServerID != nil || result.Server == nil || result.Server.ID == nil || *result.Server.ID <= math.MaxInt32 ||
+		strings.TrimSpace(result.Server.Host) == "" {
+		return 0, false, nil
+	}
+	id, err := agentapi.UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)
+	if err != nil || id == nil || *id < 1 || *id > math.MaxInt32 {
+		return 0, false, err
+	}
+	return int(*id), true, nil
+}
+
 func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
 	serverID := observedServerID(result)
 	if serverID == nil {
-		return nil
+		id, ok, err := oversizedNestedCatalogID(ctx, tx, node, result)
+		if err != nil || !ok {
+			return err
+		}
+		serverID = &id
 	}
 	pinned, pinnedSet, err := expectedServerPin(ctx, tx, node, result)
 	if err != nil {
