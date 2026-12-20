@@ -197,6 +197,16 @@ ORDER BY status;
 
 Match the log's `request_id` to the Sentry event context `http_outcome.request_id`. Keep it out of tags, fingerprints
 and metric labels. The center generates a separate correlation ID for diagnostics when the caller supplies its own ID.
+
+To investigate the `X-Request-ID` reported for a failed response, narrow the search by time, release, method,
+route and status. Look for the reported value in `request_id` and its lowercase hexadecimal SHA-256 digest
+in `response_id_sha256`. Compute the digest with `printf '%s' "$REPORTED_ID" | sha256sum`.
+
+Server-generated IDs appear in `request_id`. When the caller supplies the ID, only its digest appears in the
+failure log. Use the corresponding `request_id` to find the Sentry event. Callers can reuse values, including
+values from unrelated requests. A digest match alone cannot establish identity or uniqueness. Report multiple
+candidates as ambiguous. If you find no match, check the response status, log delivery and retention.
+
 Use `stage` and `reason` to distinguish authentication, store and encoding failures. A legacy row without a matching
 event ID needs independent evidence before assigning a cause.
 

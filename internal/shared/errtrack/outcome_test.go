@@ -22,8 +22,8 @@ func (s *slowTransport) SendEvent(e *sentry.Event) {
 }
 
 func testOutcome(id string) Outcome {
-	return Outcome{Message: "GET /api/agent/config answered 500", Fingerprint: []string{"GET", "/api/agent/config", "500"},
-		Tags:    map[string]string{"route": "/api/agent/config", "method": "GET", "status": "500"},
+	return Outcome{Message: "GET /fixture/outcome answered 500", Fingerprint: []string{"GET", "/fixture/outcome", "500"},
+		Tags:    map[string]string{"route": "/fixture/outcome", "method": "GET", "status": "500"},
 		Context: map[string]any{"request_id": id, "stage": "store", "reason": "dependency", "raw_error": "password=hunter2"}}
 }
 
@@ -54,7 +54,7 @@ func TestOutcomeUsesContextNotTagsOrFingerprint(t *testing.T) {
 	if outcome["request_id"] != "abc123def456" || outcome["stage"] != "store" || outcome["raw_error"] != nil {
 		t.Fatalf("outcome context = %v", outcome)
 	}
-	if _, tagged := event.Tags["request_id"]; tagged || strings.Join(event.Fingerprint, " ") != "GET /api/agent/config 500" {
+	if _, tagged := event.Tags["request_id"]; tagged || strings.Join(event.Fingerprint, " ") != "GET /fixture/outcome 500" {
 		t.Fatalf("tags %v fingerprint %v", event.Tags, event.Fingerprint)
 	}
 }
@@ -82,7 +82,7 @@ func TestOutcomeQueueIsBoundedWhenTheCollectorIsSlow(t *testing.T) {
 
 func TestScrubKeepsOnlyOutcomeContextFields(t *testing.T) {
 	event := Scrub(&sentry.Event{Contexts: map[string]sentry.Context{
-		OutcomeContext: {"request_id": "abc", "route": "/api/agent/config", "stage": "password=hunter2", "duration_ms": int64(7), "path": "/api/nodes/x?token=1"},
+		OutcomeContext: {"request_id": "abc", "route": "/fixture/outcome", "stage": "password=hunter2", "duration_ms": int64(7), "path": "/fixture/private/x?token=1"},
 		"device":       {"name": "host"},
 	}})
 	outcome := event.Contexts[OutcomeContext]
@@ -207,7 +207,7 @@ func assertUnrelatedEvent(t *testing.T, e *sentry.Event) {
 
 func assertOutcomeOnly(t *testing.T, e *sentry.Event) {
 	t.Helper()
-	if _, hasOutcome := e.Contexts[OutcomeContext]; !hasOutcome || e.Tags["job"] != "" || strings.Join(e.Fingerprint, " ") != "GET /api/agent/config 500" {
+	if _, hasOutcome := e.Contexts[OutcomeContext]; !hasOutcome || e.Tags["job"] != "" || strings.Join(e.Fingerprint, " ") != "GET /fixture/outcome 500" {
 		t.Fatalf("unrelated data leaked into an outcome: %+v", e)
 	}
 }

@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -478,7 +480,7 @@ func servePanic(t *testing.T, logs *bytes.Buffer, clientID string) *httptest.Res
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	panicking := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })
 	handler := withRequestID(logRequests(recoverPanics(panicking, logger), logger, "1.2.3-test"))
-	req := httptest.NewRequest("BREW", "/api/nodes", nil)
+	req := httptest.NewRequest("BREW", "/fixture/panic", nil)
 	req.Header.Set(requestIDHeader, clientID)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
@@ -637,5 +639,101 @@ func assertServerErrorDelta(t *testing.T, tel *telemetry.Telemetry, before, want
 	t.Helper()
 	if got := serverErrorCount(t, tel) - before; got != want {
 		t.Fatalf("5xx counter rose by %v, want %v", got, want)
+	}
+}
+
+func TestOutcomeLinksCallerResponseIDByDigestOnly(t *testing.T) {
+	rec := trackErrors(t)
+	h := newOutcomeHarness(outcomeStore{config: failingConfig})
+	const callerID = "caller_reported_4711"
+	supplied := h.get(context.Background(), map[string]string{requestIDHeader: callerID})
+	generated := h.get(context.Background(), nil)
+	if supplied.Header().Get(requestIDHeader) != callerID {
+		t.Fatalf("response X-Request-ID = %q, want the caller's value", supplied.Header().Get(requestIDHeader))
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, h.logs.String())
+	if len(lines) != 2 {
+		t.Fatalf("outcome lines = %d, want 2", len(lines))
+	}
+	digest := sha256Hex(callerID)
+	assertDigestLine(t, lines[0], digest, callerID)
+	if _, linked := lines[1]["response_id_sha256"]; linked || lines[1]["request_id"] != generated.Header().Get(requestIDHeader) {
+		t.Fatalf("a server-generated response ID must be the request_id, without a digest: %v", lines[1])
+	}
+	assertDigestNotExported(t, h, outcomeEvents(rec), callerID, digest)
+}
+
+func TestPanicOutcomeLinksCallerResponseIDByDigest(t *testing.T) {
+	trackErrors(t)
+	const clientID = "client_chosen_panic_id"
+	var logs bytes.Buffer
+	if w := servePanic(t, &logs, clientID); w.Header().Get(requestIDHeader) != clientID {
+		t.Fatalf("response X-Request-ID = %q", w.Header().Get(requestIDHeader))
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, logs.String())
+	if len(lines) != 1 {
+		t.Fatalf("outcome lines = %d, want 1", len(lines))
+	}
+	assertDigestLine(t, lines[0], sha256Hex(clientID), clientID)
+	panicLine := panicLogLine(logs.String())
+	if _, linked := panicLine["response_id_sha256"]; panicLine == nil || linked || strings.Contains(logs.String(), clientID) {
+		t.Fatalf("only the outcome line may carry the digest: %v", panicLine)
+	}
+}
+
+func TestDuplicateRequestIDHeadersGetNoDigest(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	failing := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	req := httptest.NewRequest(http.MethodGet, "/fixture/failure", nil)
+	req.Header.Add(requestIDHeader, "duplicate_one_0001")
+	req.Header.Add(requestIDHeader, "duplicate_two_0002")
+	w := httptest.NewRecorder()
+	withRequestID(logRequests(failing, logger, "test-release")).ServeHTTP(w, req)
+	lines := outcomeLines(t, logs.String())
+	if len(lines) != 1 || lines[0]["request_id"] != w.Header().Get(requestIDHeader) {
+		t.Fatalf("duplicate-ID outcome = %v", lines)
+	}
+	if _, linked := lines[0]["response_id_sha256"]; linked || strings.Contains(logs.String(), "duplicate_") {
+		t.Fatalf("duplicate caller IDs leaked into the outcome: %v", lines[0])
+	}
+}
+
+func sha256Hex(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+// assertDigestLine expects the caller's response ID only as its digest, next to a different server request ID.
+func assertDigestLine(t *testing.T, line map[string]any, digest, callerID string) {
+	t.Helper()
+	if line["response_id_sha256"] != digest || line["request_id"] == callerID || line["request_id"] == "" {
+		t.Fatalf("caller response ID outcome = %v", line)
+	}
+}
+
+// assertDigestNotExported keeps the caller value and its digest out of Sentry, metric labels and raw logs, and
+// checks both outcomes still share one fingerprint group.
+func assertDigestNotExported(t *testing.T, h outcomeHarness, events []*sentry.Event, callerID, digest string) {
+	t.Helper()
+	serialized, err := json.Marshal(events)
+	if err != nil || len(events) != 2 || strings.Join(events[0].Fingerprint, " ") != strings.Join(events[1].Fingerprint, " ") {
+		t.Fatalf("events = %d err=%v", len(events), err)
+	}
+	series := metricSeries(t, h.tel)
+	for _, value := range []string{callerID, digest} {
+		if strings.Contains(string(serialized), value) {
+			t.Fatal("a Sentry event carries the caller response ID or its digest")
+		}
+		for key := range series {
+			if strings.Contains(key, value) {
+				t.Fatalf("metric series %s carries the caller response ID or its digest", key)
+			}
+		}
+	}
+	if strings.Contains(h.logs.String(), callerID) {
+		t.Fatal("the caller response ID reached the log in raw form")
 	}
 }

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -83,17 +85,21 @@ func fixedValue(values map[string]bool, value string) string {
 	return unclassified
 }
 
-// serverOutcome is everything recorded about one 5xx: no path, query, remote address, header or error text.
+// serverOutcome is everything recorded about one 5xx: no path, query, remote address, header or error text. A
+// caller-supplied response ID is kept only as its SHA-256, for the log line.
 type serverOutcome struct {
 	requestID, method, route, release, stage, reason string
+	responseIDDigest                                 string
 	status                                           int
 	durationMS                                       int64
 }
 
 func newServerOutcome(r *http.Request, status int, duration time.Duration, release string, failure *requestFailure) serverOutcome {
 	stage, reason := failure.values()
-	return serverOutcome{requestID: failure.id(r.Context()), method: safeMethod(r.Method), route: routeLabel(r.URL.Path),
-		release: release, stage: stage, reason: reason, status: status, durationMS: duration.Milliseconds()}
+	requestID := failure.id(r.Context())
+	return serverOutcome{requestID: requestID, method: safeMethod(r.Method), route: routeLabel(r.URL.Path),
+		release: release, stage: stage, reason: reason, status: status, durationMS: duration.Milliseconds(),
+		responseIDDigest: responseIDDigest(r.Context(), requestID)}
 }
 
 // reportServerError writes the outcome's log line and hands its event to error tracking without waiting. The
@@ -107,6 +113,9 @@ func reportServerError(ctx context.Context, logger *slog.Logger, o serverOutcome
 		Context: map[string]any{"request_id": o.requestID, "method": o.method, "route": o.route, "status": o.status,
 			"stage": o.stage, "reason": o.reason, "duration_ms": o.durationMS, "release": o.release},
 	})
+	if o.responseIDDigest != "" {
+		logger = logger.With(slog.String("response_id_sha256", o.responseIDDigest))
+	}
 	logger.ErrorContext(ctx, "http request",
 		slog.String("request_id", o.requestID),
 		slog.String("method", o.method),
@@ -132,10 +141,24 @@ func safeMethod(method string) string {
 }
 
 // outcomeRequestID returns the request ID when the server generated it, so the client's trace_id joins the
-// outcome. A client-supplied ID is never recorded with an outcome; a fresh opaque ID is used instead.
+// outcome. A client-supplied ID is never recorded raw; a fresh opaque ID is used instead, and the outcome log line
+// carries only the SHA-256 of the client value (responseIDDigest).
 func outcomeRequestID(ctx context.Context) string {
 	if generated, _ := ctx.Value(generatedRequestIDKey{}).(bool); generated {
 		return requestIDFromContext(ctx)
 	}
 	return newRequestID()
+}
+
+// responseIDDigest links the X-Request-ID a failed response returned to its outcome without recording the value: the
+// lowercase hexadecimal SHA-256 of the exact response ID, only when the caller supplied it (it then differs from the
+// outcome's own ID). Request IDs are opaque, non-secret values; the digest shows equality only and is neither
+// authentication nor proof that the ID is unique. It is written to the outcome log line and nowhere else.
+func responseIDDigest(ctx context.Context, outcomeID string) string {
+	responseID := requestIDFromContext(ctx)
+	if responseID == "" || responseID == outcomeID {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(responseID))
+	return hex.EncodeToString(sum[:])
 }
