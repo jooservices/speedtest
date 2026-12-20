@@ -136,3 +136,120 @@ func TestFromEnv(t *testing.T) {
 		t.Fatalf("fallback environment %q", o.Environment)
 	}
 }
+
+// gateTransport holds the event with the given message inside its capture call until release closes.
+type gateTransport struct {
+	recorder
+	hold    string
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gateTransport) SendEvent(e *sentry.Event) {
+	if e.Message == g.hold {
+		g.once.Do(func() { close(g.entered) })
+		<-g.release
+	}
+	g.recorder.SendEvent(e)
+}
+
+// eventName is the message, or for an error or panic the outermost exception value.
+func eventName(e *sentry.Event) string {
+	if len(e.Exception) > 0 {
+		return e.Exception[len(e.Exception)-1].Value
+	}
+	return e.Message
+}
+
+// A capture made while another capture is still being sent must not inherit that capture's scope. On the shared global
+// hub it pushed a copy of the first capture's scope and sent its tags and fingerprint.
+func TestCaptureDuringAnotherCaptureKeepsItsOwnScope(t *testing.T) {
+	gate := &gateTransport{hold: "first capture", entered: make(chan struct{}), release: make(chan struct{})}
+	if _, err := Init(Options{DSN: "https://public@sentry.example.test/1", Component: "center", SampleRate: 1, Transport: gate}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { enabled = false })
+	var release sync.Once
+	var tasks sync.WaitGroup
+	// Every path releases the held send and joins both goroutines, so a failing run neither hangs nor leaks them.
+	t.Cleanup(func() {
+		release.Do(func() { close(gate.release) })
+		tasks.Wait()
+	})
+	tasks.Go(func() {
+		CaptureMessage("first capture", []string{"first"}, map[string]string{"first_only": "yes"})
+	})
+	if !within(gate.entered) {
+		t.Fatal("the first capture never reached the transport")
+	}
+	overlapped := make(chan struct{})
+	repanicked := false
+	tasks.Go(func() {
+		defer close(overlapped)
+		CaptureMessage("second capture", []string{"second"}, map[string]string{"second_only": "yes"})
+		CaptureError(errors.New("third capture"), map[string]string{"third_only": "yes"})
+		func() {
+			defer func() { repanicked = recover() != nil }()
+			defer Recover(map[string]string{"fourth_only": "yes"})
+			panic("fourth capture")
+		}()
+	})
+	if !within(overlapped) {
+		t.Fatal("captures waited for another capture's pending send; they must not be serialized")
+	}
+	release.Do(func() { close(gate.release) })
+	tasks.Wait()
+	if !repanicked {
+		t.Fatal("Recover must panic again after reporting")
+	}
+	// Once the overlapping captures are done, the shared hub must be back to its configured scope.
+	CaptureMessage("after overlap", nil, nil)
+	want := map[string][2]string{
+		"first capture": {"first_only", "first"}, "second capture": {"second_only", "second"},
+		"third capture": {"third_only", ""}, "panic: fourth capture": {"fourth_only", ""}, "after overlap": {"", ""},
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	assertOwnScopes(t, gate.events, want)
+}
+
+// assertOwnScopes requires exactly one event per wanted name, each with only its own *_only tag and its own fingerprint.
+func assertOwnScopes(t *testing.T, events []*sentry.Event, want map[string][2]string) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, e := range events {
+		name := eventName(e)
+		own, known := want[name]
+		if !known || seen[name] {
+			t.Errorf("unexpected or duplicate event %q", name)
+		}
+		seen[name] = true
+		for _, tag := range []string{"first_only", "second_only", "third_only", "fourth_only"} {
+			if (e.Tags[tag] != "") != (tag == own[0]) {
+				t.Errorf("%q tag %s: tags %v", eventName(e), tag, e.Tags)
+			}
+		}
+		if strings.Join(e.Fingerprint, " ") != own[1] || e.Tags["component"] != "center" {
+			t.Errorf("%q carries another capture's scope: tags %v fingerprint %v", name, e.Tags, e.Fingerprint)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("missing event %q", name)
+		}
+	}
+}
+
+// within reports whether done closes within a generous bound. The bound only stops a broken run; a passing run never
+// waits for it.
+func within(done <-chan struct{}) bool {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
