@@ -324,7 +324,7 @@ func TestPanicRecoveryReturnsProblemEnvelope(t *testing.T) {
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic("private panic details")
 	})
-	handler := withRequestID(logRequests(recoverPanics(next, logger), logger))
+	handler := withRequestID(logRequests(recoverPanics(next, logger), logger, "test-release"))
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/panic", nil)
 	request.Header.Set(requestIDHeader, "panic_req-123")
@@ -353,7 +353,7 @@ func TestPanicRecoveryReturnsProblemEnvelope(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), "private panic details") || strings.Contains(logs.String(), "private panic details") {
 		t.Fatal("panic details must not be exposed in the response or logs")
 	}
-	assertRequestLog(t, logs.String(), requestID, http.StatusInternalServerError, http.MethodGet, "/panic", request.RemoteAddr)
+	assertOutcomeLog(t, logs.String(), "panic_req-123", http.StatusInternalServerError, stagePanic, reasonPanic)
 }
 
 func TestRequestIDsAreUnique(t *testing.T) {
@@ -395,7 +395,7 @@ func TestStatusWriterTracksFirstStatusAndWrites(t *testing.T) {
 func TestRequestLogDefaultsToStatusOK(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	handler := withRequestID(logRequests(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), logger))
+	handler := withRequestID(logRequests(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), logger, "test-release"))
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/empty", nil))
 

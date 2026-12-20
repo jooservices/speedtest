@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -309,7 +310,8 @@ func TestCreateOwnerIntegration(t *testing.T) {
 	}
 }
 
-func TestResetOwnerPasswordIntegration(t *testing.T) {
+func resetCommandPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	values, err := godotenv.Read("../../.env")
 	if err != nil {
 		t.Fatal("worktree configuration required")
@@ -330,105 +332,121 @@ func TestResetOwnerPasswordIntegration(t *testing.T) {
 	dbtest.Reset(t, pool)
 	t.Cleanup(func() { dbtest.Reset(t, pool) })
 	dbtest.MigrateUp(t, pool)
-	t.Setenv("SPEEDTEST_OWNER_EMAIL", "")
-	if err := runResetOwnerPassword(t.Context(), nil, strings.NewReader("a long unique passphrase 42\n"), io.Discard); err == nil {
-		t.Fatal("reset worked with no account")
-	}
+	return pool
+}
+
+// Both recovery commands start with three owner sessions, an expiring and a permanent
+// token, and another account whose credentials must survive the reset.
+func seedResetAccounts(t *testing.T, pool *pgxpool.Pool) (string, string) {
+	t.Helper()
 	t.Setenv("SPEEDTEST_OWNER_EMAIL", "owner@example.com")
-	if err := runCreateOwner(t.Context(), nil, strings.NewReader("first long passphrase 41\n"), io.Discard); err != nil {
+	if err := runCreateOwner(t.Context(), nil, strings.NewReader(rand.Text()+"\n"), io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	var ownerID string
+	var ownerID, otherID string
 	if err := pool.QueryRow(t.Context(), `SELECT id::text FROM users`).Scan(&ownerID); err != nil {
 		t.Fatal(err)
 	}
-	const tokenID = "30000000-0000-4000-8000-000000000192"
-	if _, err := pool.Exec(t.Context(), `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash)
-		VALUES ($1,$2,'reset-test','full',decode(repeat('01',32),'hex'))`, tokenID, ownerID); err != nil {
-		t.Fatal(err)
-	}
-	var otherID string
 	if err := pool.QueryRow(t.Context(), `INSERT INTO users(id,email,password_hash,role)
-		VALUES (gen_random_uuid(),'viewer@example.com','fixture-hash','viewer') RETURNING id::text`).Scan(&otherID); err != nil {
+        VALUES (gen_random_uuid(),'viewer@example.com','fixture-hash','viewer') RETURNING id::text`).Scan(&otherID); err != nil {
 		t.Fatal(err)
 	}
-	const otherTokenID = "30000000-0000-4000-8000-000000000194"
-	if _, err := pool.Exec(t.Context(), `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash)
-		VALUES ($1,$2,'other-account-test','full',decode(repeat('03',32),'hex'))`, otherTokenID, otherID); err != nil {
+	if _, err := pool.Exec(t.Context(), `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash,expires_at) VALUES
+        (gen_random_uuid(),$1,'permanent','full',decode(repeat('01',32),'hex'),NULL),
+        (gen_random_uuid(),$1,'expiring','full',decode(repeat('02',32),'hex'),now()+interval '1 day'),
+        (gen_random_uuid(),$2,'other-account','full',decode(repeat('03',32),'hex'),NULL)`, ownerID, otherID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(t.Context(), `INSERT INTO sessions(token_hash,user_id,csrf_token_hash,expires_at)
-		VALUES ('h',$1,'c',now()+interval '1 hour'),('other-h',$2,'other-c',now()+interval '1 hour')`, ownerID, otherID); err != nil {
+	if _, err := pool.Exec(t.Context(), `INSERT INTO sessions(token_hash,user_id,csrf_token_hash,expires_at) VALUES
+        ('h',$1,'c',now()+interval '1 hour'),('h2',$1,'c2',now()+interval '1 hour'),
+        ('h3',$1,'c3',now()+interval '1 hour'),('other-h',$2,'other-c',now()+interval '1 hour')`, ownerID, otherID); err != nil {
 		t.Fatal(err)
 	}
+	return ownerID, otherID
+}
+
+func assertCommandReset(t *testing.T, pool *pgxpool.Pool, ownerID, otherID string) {
+	t.Helper()
+	t.Run("AC2 no session and no unrevoked token is left for that user", func(t *testing.T) {
+		var sessions, tokens, revoked, otherSessions, otherLive int
+		err := pool.QueryRow(t.Context(), `SELECT
+            (SELECT count(*) FROM sessions WHERE user_id=$1),
+            count(*), count(revoked_at),
+            (SELECT count(*) FROM sessions WHERE user_id=$2 AND token_hash='other-h'),
+            (SELECT count(*) FROM api_access_tokens WHERE user_id=$2 AND revoked_at IS NULL)
+            FROM api_access_tokens WHERE user_id=$1`, ownerID, otherID).
+			Scan(&sessions, &tokens, &revoked, &otherSessions, &otherLive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sessions != 0 || tokens != 2 || revoked != 2 {
+			t.Fatalf("owner sessions=%d revoked=%d/%d, want no sessions and both tokens preserved and revoked", sessions, revoked, tokens)
+		}
+		if otherSessions != 1 || otherLive != 1 {
+			t.Fatalf("other account sessions=%d active tokens=%d, want one of each", otherSessions, otherLive)
+		}
+	})
+	t.Run("AC4 one audit entry with the counts and no secret", func(t *testing.T) {
+		// Exact equality rejects extra digits, duplicate counters and any added secret or digest.
+		// Never print the stored audit text, even when the assertion fails.
+		const summary = "Credential reset ended sessions=3 and revoked API access tokens=2"
+		var entries, matching int
+		err := pool.QueryRow(t.Context(), `SELECT count(*), count(*) FILTER (
+            WHERE target_type='user' AND target_id=$1 AND actor='operator' AND remote=''
+            AND credential_id IS NULL AND auth_method='session' AND summary=$2)
+            FROM audit_log WHERE action='auth.credentials_reset'`, ownerID, summary).Scan(&entries, &matching)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entries != 1 || matching != 1 {
+			t.Fatalf("credential reset audit entries=%d matching=%d, want one safe entry for three sessions and two tokens", entries, matching)
+		}
+	})
+}
+
+func TestResetOwnerPasswordIntegration(t *testing.T) {
+	pool := resetCommandPool(t)
+	reset := func(input string) error {
+		return runResetOwnerPassword(t.Context(), nil, strings.NewReader(input), io.Discard)
+	}
+	replacement := rand.Text() + "\n"
+	t.Setenv("SPEEDTEST_OWNER_EMAIL", "")
+	if err := reset(replacement); err == nil {
+		t.Fatal("reset worked with no account")
+	}
+	ownerID, otherID := seedResetAccounts(t, pool)
 	var before string
-	_ = pool.QueryRow(t.Context(), `SELECT password_hash FROM users WHERE id=$1`, ownerID).Scan(&before)
+	if err := pool.QueryRow(t.Context(), `SELECT password_hash FROM users WHERE id=$1`, ownerID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
 	for _, bad := range []string{"", "password\n", "short\n"} {
-		if err := runResetOwnerPassword(t.Context(), nil, strings.NewReader(bad), io.Discard); err == nil {
-			t.Fatalf("password %q accepted", bad)
+		if err := reset(bad); err == nil {
+			t.Fatal("invalid password accepted")
 		}
 	}
 	t.Setenv("SPEEDTEST_OWNER_EMAIL", "nobody@example.com")
-	if err := runResetOwnerPassword(t.Context(), nil, strings.NewReader("a long unique passphrase 42\n"), io.Discard); err == nil {
+	if err := reset(replacement); err == nil {
 		t.Fatal("unknown account accepted")
 	}
 	t.Setenv("SPEEDTEST_OWNER_EMAIL", "owner@example.com")
-	if err := runResetOwnerPassword(t.Context(), nil, strings.NewReader("a long unique passphrase 42\n"), io.Discard); err != nil {
+	if err := reset(replacement); err != nil {
 		t.Fatal(err)
 	}
 	var after string
-	var ownerSessions, otherSessions int
-	_ = pool.QueryRow(t.Context(), `SELECT password_hash FROM users WHERE id=$1`, ownerID).Scan(&after)
-	_ = pool.QueryRow(t.Context(), `SELECT count(*) FROM sessions WHERE user_id=$1`, ownerID).Scan(&ownerSessions)
-	_ = pool.QueryRow(t.Context(), `SELECT count(*) FROM sessions WHERE user_id=$1`, otherID).Scan(&otherSessions)
-	if after == before || ownerSessions != 0 || otherSessions != 1 {
-		t.Fatalf("password changed=%v owner sessions=%d other account sessions=%d", after != before, ownerSessions, otherSessions)
-	}
-	var revokedAt *time.Time
-	if err := pool.QueryRow(t.Context(), `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, tokenID).Scan(&revokedAt); err != nil || revokedAt == nil {
-		t.Fatalf("reset-owner-password did not preserve and revoke the API token: revokedAt=%v err=%v", revokedAt, err)
-	}
-	var otherRevokedAt *time.Time
-	if err := pool.QueryRow(t.Context(), `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, otherTokenID).Scan(&otherRevokedAt); err != nil || otherRevokedAt != nil {
-		t.Fatalf("reset-owner-password changed another account's API token: revokedAt=%v err=%v", otherRevokedAt, err)
-	}
-	var auditCount int
-	var auditSummary string
-	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, ownerID).Scan(&auditCount); err != nil {
+	if err := pool.QueryRow(t.Context(), `SELECT password_hash FROM users WHERE id=$1`, ownerID).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(t.Context(), `SELECT summary FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, ownerID).Scan(&auditSummary); err != nil {
-		t.Fatalf("credential reset audit entry: %v", err)
+	if after == before {
+		t.Fatal("owner password was not changed")
 	}
-	if auditCount != 1 || !strings.Contains(auditSummary, "sessions=1") || !strings.Contains(auditSummary, "tokens=1") {
-		t.Fatalf("credential reset audit count=%d summary=%q", auditCount, auditSummary)
-	}
-	if err := runResetOwnerPassword(t.Context(), []string{"x"}, strings.NewReader("a long unique passphrase 42\n"), io.Discard); err == nil {
+	assertCommandReset(t, pool, ownerID, otherID)
+	if err := runResetOwnerPassword(t.Context(), []string{"x"}, strings.NewReader(replacement), io.Discard); err == nil {
 		t.Fatal("arguments accepted")
 	}
 }
 
 func TestDisableTwoFactorIntegration(t *testing.T) {
-	values, err := godotenv.Read("../../.env")
-	if err != nil {
-		t.Fatal("worktree configuration required")
-	}
-	testenv.Apply(t, values)
-	cfg, err := config.LoadCenter()
-	if err != nil {
-		t.Fatal("invalid worktree test configuration")
-	}
-	if err := db.CheckDestructiveAllowed(cfg.AppEnv); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := db.Open(t.Context(), cfg.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	dbtest.Reset(t, pool)
-	t.Cleanup(func() { dbtest.Reset(t, pool) })
-	dbtest.MigrateUp(t, pool)
+	pool := resetCommandPool(t)
 	if err := runDisableTwoFactor(t.Context(), []string{"x"}, io.Discard); err == nil {
 		t.Fatal("arguments accepted")
 	}
@@ -436,35 +454,9 @@ func TestDisableTwoFactorIntegration(t *testing.T) {
 	if err := runDisableTwoFactor(t.Context(), nil, io.Discard); err == nil {
 		t.Fatal("worked with no account")
 	}
-	t.Setenv("SPEEDTEST_OWNER_EMAIL", "owner@example.com")
-	if err := runCreateOwner(t.Context(), nil, strings.NewReader("first long passphrase 41\n"), io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	var ownerID string
-	if err := pool.QueryRow(t.Context(), `SELECT id::text FROM users`).Scan(&ownerID); err != nil {
-		t.Fatal(err)
-	}
-	const tokenID = "30000000-0000-4000-8000-000000000193"
-	if _, err := pool.Exec(t.Context(), `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash)
-		VALUES ($1,$2,'disable-2fa-test','full',decode(repeat('02',32),'hex'))`, tokenID, ownerID); err != nil {
-		t.Fatal(err)
-	}
-	var otherID string
-	if err := pool.QueryRow(t.Context(), `INSERT INTO users(id,email,password_hash,role)
-		VALUES (gen_random_uuid(),'viewer@example.com','fixture-hash','viewer') RETURNING id::text`).Scan(&otherID); err != nil {
-		t.Fatal(err)
-	}
-	const otherTokenID = "30000000-0000-4000-8000-000000000195"
-	if _, err := pool.Exec(t.Context(), `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash)
-		VALUES ($1,$2,'other-account-test','full',decode(repeat('04',32),'hex'))`, otherTokenID, otherID); err != nil {
-		t.Fatal(err)
-	}
+	ownerID, otherID := seedResetAccounts(t, pool)
 	if _, err := pool.Exec(t.Context(), `INSERT INTO user_two_factor(user_id, secret_enc, enabled)
-		SELECT id, 'x', true FROM users WHERE id=$1`, ownerID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(t.Context(), `INSERT INTO sessions(token_hash,user_id,csrf_token_hash,expires_at)
-		VALUES ('h',$1,'c',now()+interval '1 hour'),('other-h',$2,'other-c',now()+interval '1 hour')`, ownerID, otherID); err != nil {
+        VALUES ($1, 'x', true)`, ownerID); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SPEEDTEST_OWNER_EMAIL", "nobody@example.com")
@@ -474,34 +466,16 @@ func TestDisableTwoFactorIntegration(t *testing.T) {
 	var out strings.Builder
 	t.Setenv("SPEEDTEST_OWNER_EMAIL", "owner@example.com")
 	if err := runDisableTwoFactor(t.Context(), nil, &out); err != nil || !strings.Contains(out.String(), "removed") {
-		t.Fatalf("disable: %v %q", err, out.String())
+		t.Fatal("disable-2fa did not confirm removal")
 	}
-	var ownerFactors, ownerSessions, otherSessions int
-	_ = pool.QueryRow(t.Context(), `SELECT count(*) FROM user_two_factor WHERE user_id=$1`, ownerID).Scan(&ownerFactors)
-	_ = pool.QueryRow(t.Context(), `SELECT count(*) FROM sessions WHERE user_id=$1`, ownerID).Scan(&ownerSessions)
-	_ = pool.QueryRow(t.Context(), `SELECT count(*) FROM sessions WHERE user_id=$1`, otherID).Scan(&otherSessions)
-	if ownerFactors != 0 || ownerSessions != 0 || otherSessions != 1 {
-		t.Fatalf("owner factors=%d owner sessions=%d other account sessions=%d", ownerFactors, ownerSessions, otherSessions)
-	}
-	var revokedAt *time.Time
-	if err := pool.QueryRow(t.Context(), `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, tokenID).Scan(&revokedAt); err != nil || revokedAt == nil {
-		t.Fatalf("disable-2fa did not preserve and revoke the API token: revokedAt=%v err=%v", revokedAt, err)
-	}
-	var otherRevokedAt *time.Time
-	if err := pool.QueryRow(t.Context(), `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, otherTokenID).Scan(&otherRevokedAt); err != nil || otherRevokedAt != nil {
-		t.Fatalf("disable-2fa changed another account's API token: revokedAt=%v err=%v", otherRevokedAt, err)
-	}
-	var auditCount int
-	var auditSummary string
-	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, ownerID).Scan(&auditCount); err != nil {
+	var ownerFactors int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM user_two_factor WHERE user_id=$1`, ownerID).Scan(&ownerFactors); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(t.Context(), `SELECT summary FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, ownerID).Scan(&auditSummary); err != nil {
-		t.Fatalf("credential reset audit entry: %v", err)
+	if ownerFactors != 0 {
+		t.Fatalf("owner factors=%d, want none", ownerFactors)
 	}
-	if auditCount != 1 || !strings.Contains(auditSummary, "sessions=1") || !strings.Contains(auditSummary, "tokens=1") {
-		t.Fatalf("credential reset audit count=%d summary=%q", auditCount, auditSummary)
-	}
+	assertCommandReset(t, pool, ownerID, otherID)
 	if err := runDisableTwoFactor(t.Context(), nil, io.Discard); err != nil {
 		t.Fatalf("idempotent disable: %v", err)
 	}

@@ -1818,8 +1818,11 @@ paths:
         - Reports
       summary: Monthly ISP and plan report
       description: >-
-        Per ISP and node for one UTC month: delivered against advertised speed, p95, worst hours, failures, downtime
-        minutes and IP changes. `format=csv` and `format=pdf` return a download. Engines are never blended.
+        Per ISP and node for one UTC month: delivered against advertised speed, p95, worst hours, failures, measurement
+        gaps and IP changes. Gaps run from a failed test to the next test of the same node and engine
+        (any status or trigger) or the exclusive cutoff. Cap each interval before rounding the row total.
+        Speed tests and heartbeats cannot prove Internet availability. Empty slots and heartbeat alerts add no minutes.
+        CSV column 16 retains the deprecated numeric downtime_minutes alias. Read measurement_gap_minutes for nullable evidence. `format=csv` and `format=pdf` return a download. Engines are never blended.
         An unlinked result follows the latest IP-history event; a latest event without an ISP stays in `Unknown ISP`.
         When no IP-history event exists, the result can inherit an earlier ISP-linked result. IP changes belong to the
         destination ISP; an unresolved destination uses `Unknown ISP` and can create a row with zero tests. Omitting
@@ -1889,6 +1892,14 @@ paths:
         - $ref: "#/components/parameters/Range"
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
+        - name: include
+          in: query
+          required: false
+          description: Pass `attribution` to add the optional `dbipCredit` boolean to credited ISP items.
+          schema:
+            type: string
+            enum:
+              - attribution
       responses:
         "200":
           description: Success
@@ -4443,6 +4454,14 @@ paths:
         - IP
       summary: Read configured geolocation providers and daily usage
       description: Returns enabled state, whether a key is configured, and persisted UTC-day usage; secret values are never returned.
+      parameters:
+        - name: include
+          in: query
+          required: false
+          description: Opt-in extra metadata. Only offlineDatabases is recognised; without it meta is unchanged and omits meta.offlineDatabases.
+          schema:
+            type: string
+            enum: [offlineDatabases]
       security:
         - SessionCookie: []
       responses:
@@ -5456,6 +5475,17 @@ components:
       properties:
         pagination:
           $ref: "#/components/schemas/Pagination"
+        offlineDatabases:
+          type: object
+          description: Active offline database editions; only on GET /api/ip/providers when requested with ?include=offlineDatabases (omitted by default). A key is omitted when unavailable.
+          additionalProperties: false
+          properties:
+            city:
+              type: string
+              enum: [DBIP-City-Lite, GeoLite2-City, GeoIP2-City]
+            asn:
+              type: string
+              enum: [DBIP-ASN-Lite, GeoLite2-ASN]
       required: []
     Success:
       type: object
@@ -9315,6 +9345,9 @@ components:
           anyOf:
             - $ref: "#/components/schemas/Milliseconds"
             - type: "null"
+        dbipCredit:
+          type: boolean
+          description: Present only on GET /api/isps?include=attribution. True when the row's data requires the DB-IP credit.
       required:
         - id
         - asn
@@ -9362,7 +9395,7 @@ components:
         - advertisedUp
     MonthlyReportRow:
       type: object
-      required: [ispId, isp, asn, nodeId, node, plan, advertisedDownMbps, advertisedUpMbps, tests, failures, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, deliveredPercent, worstHoursUtc, downtimeMinutes, ipChanges]
+      required: [ispId, isp, asn, nodeId, node, plan, advertisedDownMbps, advertisedUpMbps, tests, failures, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, deliveredPercent, worstHoursUtc, downtimeMinutes, measurementGapMinutes, estimatedEmptySlots, heartbeatAlerts, ipChanges]
       properties:
         ispId: {type: [string, "null"], format: uuid, description: Null when no ISP can be attributed at the measurement time.}
         isp: {type: string, description: Unknown ISP when no attribution is available.}
@@ -9380,11 +9413,14 @@ components:
         p95UpMbps: {type: [number, "null"]}
         deliveredPercent: {type: [number, "null"], description: Average download as a percentage of the advertised plan speed.}
         worstHoursUtc: {type: array, items: {type: integer, minimum: 0, maximum: 23}, description: The three UTC hours with the lowest average download for this ISP and node.}
-        downtimeMinutes: {type: integer, description: Minutes from each failed test to the next test or report boundary, at most a day per failure.}
+        downtimeMinutes: {type: integer, deprecated: true, description: Legacy measurementGapMinutes alias returning 0 when there are no tests. Never confirmed downtime.}
+        measurementGapMinutes: {type: [integer, "null"], minimum: 0, description: Sum of capped failed-test intervals in minutes. Null without tests.}
+        estimatedEmptySlots: {type: [integer, "null"], minimum: 0, description: Empty slots between scheduled samples on a known enabled grid. Null without a comparable pair.}
+        heartbeatAlerts: {type: [integer, "null"], minimum: 1, description: Distinct recorded node.offline opening times across engines. Null without records.}
         ipChanges: {type: integer, description: Actual transitions only; attributed to the destination ISP.}
     MonthlyReport:
       type: object
-      required: [month, from, to, partial, engine, generatedAt, rows]
+      required: [month, from, to, partial, engine, generatedAt, evidence, rows]
       properties:
         month: {type: string}
         from: {type: string, format: date-time}
@@ -9392,6 +9428,20 @@ components:
         partial: {type: boolean, description: True while the month is not over.}
         engine: {type: string}
         generatedAt: {type: string, format: date-time}
+        evidence:
+          type: object
+          required: [through, source, scope, measurementIsp, heartbeatScope, heartbeatIsp, capMinutes, rounding, availability, confirmedOutageIntervals]
+          properties:
+            through: {type: string, format: date-time, description: Earlier of to and generatedAt. Excluded from the window.}
+            source: {type: string, enum: [speed_tests]}
+            scope: {type: string, enum: [node_engine]}
+            measurementIsp: {type: string, enum: [failure_time]}
+            heartbeatScope: {type: string, enum: [node_all_engines], description: Each engine report repeats node alerts. Never add them across engines.}
+            heartbeatIsp: {type: string, enum: [ip_history_then_event], description: Latest IP history at opening including unknown. Fall back to the stored ISP only without history.}
+            capMinutes: {type: integer, enum: [1440]}
+            rounding: {type: string, enum: [nearest_minute_per_isp_node]}
+            availability: {type: string, enum: [unknown]}
+            confirmedOutageIntervals: {type: integer, enum: [0], description: No independent reachability observations. Zero confirmed intervals does not imply full availability.}
         rows:
           type: array
           items:

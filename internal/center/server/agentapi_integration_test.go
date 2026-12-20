@@ -40,6 +40,17 @@ func ingestRequest(t *testing.T, h http.Handler, token, method, path, body strin
 	h.ServeHTTP(w, r)
 	return w
 }
+
+func ingestFailureReports(t *testing.T, h http.Handler, token string, body []byte) {
+	t.Helper()
+	post := func() *httptest.ResponseRecorder {
+		return ingestRequest(t, h, token, http.MethodPost, "/api/agent/results", string(body))
+	}
+	outcomes(t, post(), 201, 201, 201, 201, 201)
+	// A transport retry must return duplicate outcomes and preserve the same IDs.
+	outcomes(t, post(), 200, 200, 200, 200, 200)
+}
+
 func outcomes(t *testing.T, w *httptest.ResponseRecorder, want ...int) {
 	t.Helper()
 	var response struct {
@@ -95,6 +106,81 @@ func (h *recordingHook) AfterResultStored(ctx context.Context, tx pgx.Tx, node s
 	h.calls++
 	return nil
 }
+
+func TestAC4LegacyFailureReplayIntegration(t *testing.T) {
+	pool, ctx, key := openServerIntegrationPool(t)
+	dbtest.Reset(t, pool)
+	t.Cleanup(func() { dbtest.Reset(t, pool) })
+	dbtest.MigrateUp(t, pool)
+	service := nodes.NewService(pool, key)
+	node, token := enrollIngestionNode(t, ctx, service, "ingestion-edge")
+	hook := &recordingHook{}
+	store := &agentapi.Postgres{Pool: pool, Hook: hook}
+	handler := NewHandler(Options{NodeCredentials: service, AgentAPI: store, AgentRateLimit: 10000, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+
+	item := map[string]any{}
+	if err := json.Unmarshal([]byte(ingestionResult), &item); err != nil {
+		t.Fatal(err)
+	}
+	item["status"] = "failed"
+	for _, k := range []string{"down", "up", "ping", "serverId", "server"} {
+		item[k] = nil
+	}
+
+	cases := []struct{ text, want string }{
+		{"invalid specified server id", "other"},
+		{"specified server unavailable", "server_unreachable"},
+		{"licence refused: timeout", "timeout"},
+	}
+
+	const idFmt = "00000000-0000-4000-8000-%012d"
+
+	for i, c := range cases {
+		t.Run(c.text, func(t *testing.T) {
+			encode := func() []byte {
+				b, err := json.Marshal(item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			send := func(body []byte, want int) {
+				envelope := fmt.Sprintf(`{"results":[%s]}`, body)
+				outcomes(t, ingestRequest(t, handler, token, http.MethodPost, "/api/agent/results", envelope), want)
+			}
+
+			item["error"] = c.text
+
+			// explicit prior class, then legacy replay with it omitted
+			item["id"] = fmt.Sprintf(idFmt, 500+i)
+			item["failureClass"] = c.want
+			send(encode(), http.StatusCreated)
+			delete(item, "failureClass")
+			send(encode(), http.StatusOK)
+
+			// legacy first post with class omitted
+			item["id"] = fmt.Sprintf(idFmt, 600+i)
+			send(encode(), http.StatusCreated)
+
+			var stored string
+			if err := pool.QueryRow(ctx, "SELECT failure_class FROM results WHERE id=$1 AND node_id=$2", item["id"], node).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored != c.want {
+				t.Fatalf("failure_class = %q, want %q", stored, c.want)
+			}
+
+			send(encode(), http.StatusOK) // identical bytes
+			item["error"] = c.text + " changed"
+			send(encode(), http.StatusConflict) // changed error only
+		})
+	}
+
+	if hook.calls != 2*len(cases) {
+		t.Fatalf("hook.calls = %d, want %d", hook.calls, 2*len(cases))
+	}
+}
+
 func TestAgentIngestionProtocolIntegration(t *testing.T) {
 	pool, ctx, key := openServerIntegrationPool(t)
 	dbtest.Reset(t, pool)
@@ -279,7 +365,7 @@ func TestAgentIngestionProtocolIntegration(t *testing.T) {
 	}
 	failedFields["status"] = "failed"
 	failedFields["error"] = "engine timed out"
-	for _, key := range []string{"down", "up", "ping", "serverId"} {
+	for _, key := range []string{"down", "up", "ping", "serverId", "server"} {
 		failedFields[key] = nil
 	}
 	failedBytes, err := json.Marshal(failedFields)

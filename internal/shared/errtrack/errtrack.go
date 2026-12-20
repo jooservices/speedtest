@@ -56,6 +56,7 @@ var enabled bool
 // Init starts error tracking. With an empty DSN it does nothing and returns a no-op flush. The returned function
 // waits up to two seconds for pending events; call it on shutdown.
 func Init(o Options) (func(), error) {
+	FlushOutcomes(outcomeFlushTimeout)
 	enabled = false
 	if o.DSN == "" {
 		return func() {}, nil
@@ -73,8 +74,12 @@ func Init(o Options) (func(), error) {
 		return func() {}, fmt.Errorf("error tracking is off: %w", err)
 	}
 	sentry.ConfigureScope(func(scope *sentry.Scope) { scope.SetTag("component", o.Component) })
+	outcomeHub.Store(sentry.CurrentHub().Clone())
 	enabled = true
-	return func() { sentry.Flush(2 * time.Second) }, nil
+	return func() {
+		FlushOutcomes(outcomeFlushTimeout)
+		sentry.Flush(2 * time.Second)
+	}, nil
 }
 
 // Enabled reports whether events are being sent.
@@ -148,7 +153,8 @@ func redact(text string) string {
 }
 
 // Scrub removes request data, cookies, headers, user identity, breadcrumbs and anything in messages that looks like a
-// secret, an e-mail address or an IP address. It runs on every event just before it is sent.
+// secret, an e-mail address or an IP address. Only the outcome context survives, limited to its fixed keys. It runs
+// on every event just before it is sent.
 func Scrub(event *sentry.Event) *sentry.Event {
 	if event == nil {
 		return nil
@@ -156,7 +162,7 @@ func Scrub(event *sentry.Event) *sentry.Event {
 	event.Request = nil
 	event.User = sentry.User{}
 	event.Breadcrumbs = nil
-	event.Contexts = nil
+	event.Contexts = outcomeContexts(event.Contexts)
 	event.Message = redact(event.Message)
 	for i := range event.Exception {
 		event.Exception[i].Value = redact(event.Exception[i].Value)

@@ -7,9 +7,12 @@ and what happens when parts fail.
 ## Security posture
 
 - Every response carries a strict `Content-Security-Policy` (no inline script or
-  style elements, only style attributes for chart geometry; `connect-src 'self'`; map tiles only from `*.tile.openstreetmap.org`),
-  `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`,
-  `Permissions-Policy` and `Cross-Origin-Opener-Policy`.
+  style elements, only style attributes for chart geometry; `connect-src 'self'`, and an `img-src` that always permits
+  `https://tile.openstreetmap.org` and `https://*.tile.openstreetmap.org`),
+  `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy` and `Cross-Origin-Opener-Policy`. The policy does not turn tiles on. Only the application
+  performs the opt-in check through `SPEEDTEST_MAP_TILES=osm`, see [Map tiles](#map-tiles). This describes the updated
+  disk UI, so when serving the UI from disk (`SPEEDTEST_UI_DIR`) replace the old UI assets on upgrade.
 - `Strict-Transport-Security` is sent only when the request is HTTPS (direct TLS
   or `X-Forwarded-Proto: https` from a trusted proxy), so plain-HTTP LAN installs
   are not pinned.
@@ -102,10 +105,10 @@ database. A rollback is a code rollback; no database migration is involved.
 
 ## Capacity
 
-`make perf` (tests/perf/dashboard.mjs) runs a real center with 50 nodes and about
+`tests/perf/dashboard.mjs` runs a real center with 50 nodes and about
 70,000 results and drives 10 concurrent users through the dashboard's API calls
-for 30 s. Result on 2026-11-03: 1,470 requests, p50 16 ms, p95 262 ms, center CPU
-18% of one core, no errors; gate is p95 < 300 ms and CPU < 50%. The dashboard
+for 30 s. Measurement on staging, 2026-11-03: 1,470 requests, p50 16 ms, p95 262 ms, center CPU
+18% of one core, no errors. That is a measurement of that machine on that date. The dashboard
 snapshot is shared for 5 s between requests (`dashboard.Cached`), so extra tabs do
 not multiply the fleet aggregation. Agent ingestion at 1,000 results/min is
 covered by the Go load test; the 5% CPU gate measures the center process during
@@ -151,11 +154,51 @@ JOOST-48 browser suite without changing browser flows or the UI.
 
 ## Map tiles
 
-The IP & location page uses Leaflet (vendored in `ui/assets/vendor/leaflet`, BSD-2-Clause, no CDN) with
-OpenStreetMap tiles. The tile URL is the `map-tiles` meta tag in `ui/index.html`; set `content=""` to draw pins
-on a plain background with no outside request, or point it at your own tile server (then allow that host in
-`img-src` in `internal/center/server/headers.go`). Respect the OpenStreetMap tile usage policy; a single owner's
-traffic is well within it. The demo preview keeps the illustrative drawn map.
+The IP & location page uses Leaflet (vendored in `ui/assets/vendor/leaflet`, BSD-2-Clause, no CDN). This applies
+to both the embedded UI and a UI served from disk (`SPEEDTEST_UI_DIR`). The Center setting `SPEEDTEST_MAP_TILES`
+decides whether a basemap is drawn:
+
+| Value | Result |
+|---|---|
+| unset or empty (default) | Markers only, on a plain background. No external basemap and no outside request. This is the default after a fresh install or an upgrade. |
+| `osm` (exact value) | Standard HTTPS OpenStreetMap tiles for every viewer of the dashboard. |
+| anything else (including `off`) | Invalid: the Center refuses to start. Leave the variable unset or empty to stay on markers only. |
+
+The browser learns the choice from `GET /map-tiles.json`, which returns `tiles` empty or the standard tile template
+and is sent `no-store`. The setting is not tied to geolocation settings: enabling or disabling geolocation does not
+change it.
+
+**Approve before enabling `osm`.** Enabling it discloses viewer activity to a third party, the OpenStreetMap tile
+service. Get the operator's approval of that disclosure first. The provider can see the viewer's browser IP address,
+the Center's origin (the tile requests use `strict-origin`) and the tile coordinates being viewed. It does not see
+the private path or query string of the dashboard. The global `Referrer-Policy: no-referrer` stays in place. Tile
+images are requested with anonymous CORS, and the map shows the required OpenStreetMap attribution.
+
+Follow the [OSMF tile usage policy](https://operations.osmfoundation.org/policies/tiles/). Do not bulk download or
+prefetch tiles.
+
+To change the setting:
+
+1. Edit `SPEEDTEST_MAP_TILES` where the Center actually reads it (see `.env.example`):
+   - Native service: the private `.env` the service loads. Restart the service.
+   - Docker (as `deploy/prod/prod.sh` runs it, `docker run --env-file` on the host): edit the host env file, then
+     recreate the container with the same image, mounts and options. `docker restart` is not enough: the container
+     keeps the environment it was created with.
+   - Check which one you have: a value injected into the container environment is not read from a `.env` file.
+2. Reload (or close) the dashboard in every open browser tab. A tab that was already open keeps the answer it
+   fetched earlier.
+
+Verify: open the IP & location page and check that the basemap appears (`osm`) or that only markers show (unset).
+`GET /map-tiles.json` should return an empty `tiles` or the standard template, with `Cache-Control: no-store`. The
+browser's network panel should show tile requests only to the OpenStreetMap tile host, and none when unset.
+
+If tiles are blocked (for example a firewall, proxy or content blocker stops the OpenStreetMap host), the markers
+still draw on the plain background and the rest of the page works. Allow the host for those viewers or roll back.
+
+Rollback: unset `SPEEDTEST_MAP_TILES` (or set it empty), apply it as in the steps above (restart the native service, or
+recreate the Docker container), then reload or close every open tab. Already-open tabs keep drawing tiles until then.
+Do not call it rolled back until `GET /map-tiles.json` returns an empty `tiles` and the network panel shows no new
+tile requests after a reload. The demo preview keeps the illustrative drawn map.
 
 ## Rotate APP_KEY
 
@@ -282,7 +325,7 @@ database with the center's settings: is PostgreSQL up, is the password still val
 ### slow-requests
 p95 above 1 s. 1) Dashboard: is the database pool saturated, is CPU high? 2) The statistics and dashboard queries are the heaviest;
 check the data volume (`SELECT count(*) FROM results`) and the retention period (Settings > Data). 3) `EXPLAIN ANALYZE` the query named
-in the slow log line; `make perf` reproduces the load.
+in the slow log line. The staging measurement in the capacity section used this load (`tests/perf/dashboard.mjs`).
 
 ### no-results
 No node reported for two hours. 1) Nodes page: are all nodes offline (center or network problem) or one (see nodes-offline)? 2) Is the

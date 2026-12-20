@@ -228,7 +228,17 @@ per-item 409 conflict with a generic diagnostic that reveals no other-node data.
 never discard unacknowledged spool entries. Failed results require an error and
 allow null measurements and `ip: null` when the address is unavailable. They also
 carry `failureClass` (omitted values are classified from the error text). Never invent an IP or reuse a stale one. IP history hooks skip null-IP results; consumers display "unavailable".
-Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. Engines may omit
+Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. A supplied nested `server.id` is preserved even when `serverId` is null. For a hosted (non-empty `server.host`, whitespace included, as earlier versions treated it) nested-only result, storage keeps the scalar `serverId` null, but Owner API result reads report the nested ID as `serverId` when it is a positive signed 32-bit integer (1 to 2147483647). A nested-only ID outside this range does not populate the scalar field.
+When both IDs are missing, a unique catalog match by endpoint, or by host if no
+endpoint is present, can supply them when the matched catalog ID is 1 to 2147483647. A duplicate is checked against the stored
+identity even if the catalog changes. A matching nested ID can still identify a
+historically enriched result. A mismatched nested ID returns item 409.
+Across an upgrade or rollback, an unacknowledged retry of a hosted nested-only
+result can return item 409 when the two Center versions stored its server ID
+differently. Direct API clients that send nested-only results should pause new nested-only
+submissions, drain and confirm that every in-flight delivery is acknowledged,
+change the Center version, and only then resume submissions. Confirming an
+empty queue without pausing leaves a window for a new delivery to cross the change. Engines may omit
 loss/jitter/loaded latency even on success; preserve those as null. Optional
 loadedDown/loadedUp retain low/iqm/high; engine details retain ISP, result ID/URL,
 external IP and mismatch warnings, with remaining original fields in raw.
@@ -237,10 +247,43 @@ receive it include `serverSelectionKnown` and the pinned server ID captured when
 the test started. Older agents may omit both fields; those stored results remain
 unknown instead of inheriting a later pin. The result read model returns that
 snapshot in `pinnedServerId`, not the node's current pin.
+The snapshot is measurement history for result reads; the `network.server_differs` alert never uses it
+to suppress or raise a mismatch. The alert compares the reported server (the scalar `serverId`, whether
+the agent submitted it or Center enriched it from a unique catalog match, otherwise the projected nested
+ID of a hosted result, or for a hosted nested ID above 2147483647 its unique catalog match) with Center's configured pin, read under the ingestion lock. The primary engine uses
+the node pin (`server` in node configuration). A secondary engine with an active schedule (both the schedule and the node are enabled) uses its
+own selection, where no pin means automatic selection and no alert. An engine without an active
+schedule is compared with the node pin. A result measured under a pin the owner changed before ingestion can
+therefore alert; its `pinnedServerId` shows the pin captured at measurement time.
+Center cannot bind a result to a specific run, so it trusts the reported engine exactly as it trusts the
+reported server ID. A result attributed to an active secondary engine with automatic selection raises no alert.
 After each measurement, including engine failures, the agent calls `GET /api/agent/ip` over the
 same selected interface/source IP. The center-observed `data.ip` is the result's
 public IP; preserve the engine-reported address as `engineIp` and add a `warnings`
 entry when the two addresses differ.
+
+### Rollback and nested-only results
+
+Earlier Center versions read only the stored scalar server ID. This version keeps that scalar null for a hosted
+nested-only result and projects the nested ID when it reads. After a rollback, even one with every delivery
+drained, the earlier Owner API returns `serverId: null` for those rows. The nested `server.id` is still stored,
+and upgrading again restores the projection. Before rolling back, pause ingestion. Then run this read-only count
+in a `READ ONLY` transaction with a `statement_timeout`:
+
+```sql
+-- rollback-preflight: hosted nested-only results whose serverId only this version projects
+SELECT count(*) FROM results
+WHERE server_id IS NULL
+  AND jsonb_typeof(server) = 'object'
+  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' <> ''
+  AND CASE WHEN jsonb_typeof(server->'id') = 'number'
+      THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
+           AND (server->'id')::numeric = trunc((server->'id')::numeric)
+      ELSE false END;
+```
+
+If the count is not zero and consumers need `serverId` for those results, stop the rollback or deploy a build
+that includes this projection.
 
 ## Server discovery and selection (JOOST-76)
 
@@ -259,7 +302,7 @@ Each agent schedule includes its own `serverId`, so one engine's pin cannot affe
 The picker searches server name, city and ISP. Ookla distance is displayed when the server list
 provides it; LibreSpeed has no coordinates, so it is sorted by server name and shows no distance.
 When a pinned server cannot be reached, the agent retries with automatic selection and attaches a
-warning to the result. Result reads include the server actually used in `serverId` and the pin snapshot
+warning to the result. Result reads include the server actually used in `serverId` (for a hosted result stored with only a nested `server.id`, that nested ID when it is 1 to 2147483647; larger IDs read as null) and the pin snapshot
 for that measurement in `pinnedServerId`; the UI identifies a mismatch and shows any fallback warning.
 LibreSpeed automatic results omit the numeric server ID. The center resolves it from the stored catalog
 only when the reported host matches exactly one catalog entry; missing or ambiguous matches remain
@@ -291,7 +334,7 @@ The center coordinates offsets; there is no WAN, load-balancer or peer-node mode
 | Results, JOOST-24/32/38 | results list/detail/filtered CSV and full CSV/JSON exports; `Result` includes every measured field, `Server`, `Geo`, raw JSON and manual flag; search/sort/range/download/status filters |
 | Statistics, JOOST-26/39/81 | `/api/stats/{summary,trend,hour-of-day,heatmap,distribution,events}`; `SummaryComparison`, percentiles, engine and ISP filters, bounded event marks; combined total is display-only |
 | ISPs, JOOST-74 | `/api/isps`, `/api/isps/compare`, `/api/isps/{id}`, `/api/isps/{id}/trend`, `/api/isps/{id}/plans`; entities from uint32 ASN/organisation; engine-isolated aggregates; optional plans; `isps`/`isp` filters on results, statistics and alert events |
-| Monthly report, JOOST-79 | `GET /api/reports/monthly?month=YYYY-MM&format=json|csv|pdf&isp=&engine=`; per ISP and node; UTC month; explicit unknown-ISP rows; current downtime bounded by `generatedAt`; CSV protects formula cells; PDF preserves Unicode and wraps long names |
+| Monthly report, JOOST-79 | `GET /api/reports/monthly?month=YYYY-MM&format=json|csv|pdf&isp=&engine=`; per ISP and node; UTC month; explicit unknown-ISP rows; [measurement gaps](monthly-report.md) bounded by `evidence.through`, unknown availability and deprecated `downtimeMinutes` / `downtime_minutes` aliases; CSV protects formula cells; PDF preserves Unicode and wraps long names |
 | Results, JOOST-24/32/38/80 | results list/detail/filtered CSV and full CSV/JSON exports; `Result` includes every measured field, bytes down/up/total, `Server`, `Geo`, raw JSON and manual flag; search/sort/range/download/status filters |
 | Statistics, JOOST-26/39 | `/api/stats/{summary,trend,hour-of-day,heatmap,distribution}`; `SummaryComparison`, `MetricSummary`, `Series`, `HourSeries`, `Heatmap` counts, `Distribution` edges/count/percent; combined total is display-only |
 | ISPs, JOOST-74 | `/api/isps`, `/api/isps/compare`, `/api/isps/{id}`, `/api/isps/{id}/trend`, `/api/isps/{id}/plans`; entities from uint32 ASN/organisation; engine-isolated aggregates; optional plans; `isps`/`isp` filters on results, statistics, usage and alert events |

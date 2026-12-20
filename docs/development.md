@@ -144,7 +144,7 @@ make vet      # go vet ./...
 make build    # go build ./...
 make lint     # golangci-lint run
 make ci       # vet + test + build + lint, the same checks as CI
-make test-db  # integration tests (-tags integration -p 1) on the database in .env
+make test-integration && make test-perf-latency  # full tagged suite on the disposable database
 
 ```
 
@@ -186,7 +186,7 @@ settings after a valid ETag update.
 ## Integration, contract and mutation checks (JOOST-45)
 
 ```bash
-make integration-e2e   # functional and timed integration tests, browser E2E against a real center, mutation checks
+make e2e               # browser E2E against a real center
 make test-matrix       # every docs/openapi.yaml operation must have a test (part of make ci)
 make mutation-check    # five deliberate breakages the suite must catch
 ```
@@ -319,7 +319,7 @@ five durations are logged, and any query error fails immediately. The summary
 and events `EXPLAIN (ANALYZE, BUFFERS)` plans are diagnostic alongside the
 store-call budget.
 
-Run it with `go test -tags integration ./internal/center/stats -run
+Run it with `go test -count=1 -tags integration ./internal/center/stats -run
 TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset -count=1 -v` using only a
 configured disposable database with `APP_ENV=test`. This test-only change does
 not introduce a user flow or change the API.
