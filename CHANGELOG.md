@@ -9,6 +9,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
@@ -20,6 +21,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
 ### Fixed
+- JOOST-281: preserve a supplied server ID when replaying a result after a lost acknowledgement. The same submission no longer goes to quarantine when only `server.id` is present. A changed ID still returns 409. Server-mismatch alerts compare the reported server, submitted or catalog-enriched, with Center's configured pin read under the ingestion lock; the reported selection snapshot is kept for result reads only.
 - JOOST-205: use one failure vocabulary for agent fallback and stored results. A pinned-server deadline can trigger one automatic retry, and the final attempt determines the stored result class. Licence refusals stay in the existing `other` filter.
 - JOOST-279: check all six failure labels on Results after the filtered response and table render complete.
 - JOOST-277: Fix a flaky test for no retry after caller expiry, with no user behavior change.
