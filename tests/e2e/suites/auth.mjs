@@ -81,6 +81,15 @@ export function authSuite(T) {
     async twoFactor(password = OWNER.password) {
       await T.open('#/settings', 'Settings');
       await T.tab('Access');
+      // Cancelling the setup refreshes the status asynchronously; focus moves to the redrawn toggle, found by its stable id.
+      const toggle = page.locator('#two-factor-toggle');
+      const firstToggle = await toggle.elementHandle();
+      await toggle.focus();
+      await toggle.press('Enter');
+      await T.dialog('Turn on two-factor sign-in').getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+      await page.waitForFunction(el => !el.isConnected, firstToggle);
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
+      await firstToggle.dispose();
       await T.press('Turn on…');
       const setup = T.dialog('Turn on two-factor sign-in');
       await T.press('Continue', setup);
@@ -101,12 +110,23 @@ export function authSuite(T) {
       await T.see('not right', setup);
       T.expectRefusal(401);
       await T.fill('Code from the app', authenticatorCode(key), setup);
-      await T.press('Turn on', setup);
+      await setup.getByRole('button', { name: 'Turn on', exact: true }).press('Enter');
       await T.see('Save these recovery codes', setup);
+      // Focus moves to the static code block, never to the acknowledgment, so a second Enter cannot dismiss the codes.
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'two-factor-recovery-codes', 'enrollment success focuses the recovery-code block');
+      await page.keyboard.press('Enter');
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await T.see('Save these recovery codes', setup);
+      assert.equal(await setup.getByRole('button', { name: 'I saved them' }).isVisible(), true, 'a single Enter does not dismiss the codes');
       const codes = (await setup.locator('.recovery-codes').innerText()).trim().split(/\s+/);
       assert.equal(codes.length, 10, 'ten recovery codes are shown once');
-      await T.press('I saved them', setup);
+      // Tab reaches the deliberate acknowledgment (Copy codes, then I saved them) and Enter on it acknowledges.
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'I saved them', 'Tab reaches I saved them');
+      await page.keyboard.press('Enter');
       await T.see('Recovery codes left: 10.');
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
 
       // Sign-in now asks for the code.
       await T.signOut();
@@ -140,6 +160,10 @@ export function authSuite(T) {
       await T.open('#/settings', 'Settings');
       await T.tab('Access');
       await T.see('Recovery codes left: 8.');
+      // Cancelling the turn-off dialog returns focus to the toggle.
+      await T.press('Turn off…');
+      await T.press('Cancel', T.dialog('Turn off two-factor sign-in'));
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
       await T.press('Turn off…');
       const off = T.dialog('Turn off two-factor sign-in');
       await T.press('Turn off', off);
@@ -153,6 +177,7 @@ export function authSuite(T) {
       await T.press('Turn off', off);
       await T.toast('Two-factor sign-in is off').waitFor();
       await T.see('Off.');
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
     },
   };
 }

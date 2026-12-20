@@ -91,7 +91,7 @@
   /* ---------- Controls ---------- */
   U.btn = function (label, opts) {
     opts = opts || {};
-    var el = h('button', { type: 'button', id: opts.id, class: 'btn ' + (opts.variant || '') + (opts.size ? ' ' + opts.size : '') + (opts.icon && !label ? ' icon' : ''), onClick: opts.onClick, disabled: opts.disabled, title: opts.title, 'aria-label': opts.aria || (label ? null : opts.title) });
+    var el = h('button', { type: 'button', id: opts.id, 'data-focus-fallback': opts.focusFallback, class: 'btn ' + (opts.variant || '') + (opts.size ? ' ' + opts.size : '') + (opts.icon && !label ? ' icon' : ''), onClick: opts.onClick, disabled: opts.disabled, title: opts.title, 'aria-label': opts.aria || (label ? null : opts.title) });
     if (opts.icon) el.appendChild(U.icon(opts.icon, opts.size === 'sm' ? 15 : 16));
     if (label) el.appendChild(document.createTextNode(label));
     return el;
@@ -267,6 +267,9 @@
     });
     var observer = new MutationObserver(function () {
       if (layer !== topLayer() || document.activeElement !== document.body || !last || last.isConnected) return;
+      // A removed button (such as an action replaced by its result) never hands focus to another action:
+      // the dialog itself takes it, so a repeated Enter cannot trigger a control the user did not choose.
+      if (!last.matches(fields)) { box.focus(); return; }
       var next = box.querySelectorAll(fields)[index];
       if (tabbable(next) && next.tagName === last.tagName && next.type === last.type) next.focus();
       else focusModal(box);
@@ -277,7 +280,11 @@
   function returnFocus(opener) {
     // Saving may redraw the page before the dialog closes. Only a stable id
     // can identify the replacement if the row moved or its name changed.
-    if (opener?.id && !opener.isConnected) opener = document.getElementById(opener.id);
+    if (opener && !opener.isConnected) {
+      // A removed opener may name a stable fallback, such as the empty-state New rule yielding to the page-head one.
+      var fallback = opener.getAttribute?.('data-focus-fallback');
+      opener = (opener.id && document.getElementById(opener.id)) || (fallback && document.getElementById(fallback)) || opener;
+    }
     var parent = topLayer();
     if (tabbable(opener) && (!parent?.el || parent.el.contains(opener))) opener.focus();
     else if (parent?.el) focusModal(parent.el);
@@ -319,13 +326,24 @@
     });
   };
   U.drawer = function (o) {
+    var openedAt = document.URL;
+    var opener = /** @type {HTMLElement} */ (document.activeElement);
     var wrap = h('div', { class: 'drawer-wrap', onMousedown: function (e) { if (e.target === wrap) close(); } });
     var layer = { close: close };
-    wrap.appendChild(h('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
+    // A drawer is a layer like a modal: Tab stays inside it, Escape closes the topmost layer and closing returns focus.
+    layer.el = h('aside', { class: 'drawer', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': o.title },
       h('div', { class: 'drawer-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: translate('Close'), onClick: function () { close(); } })),
-      h('div', { class: 'drawer-body' }, o.body)));
+      h('div', { class: 'drawer-body' }, o.body));
+    wrap.appendChild(layer.el);
     document.body.appendChild(wrap); openLayers.push(layer);
-    function close() { if (!wrap.parentNode) return; wrap.remove(); openLayers = openLayers.filter(function (l) { return l !== layer; }); }
+    focusModal(layer.el);
+    function close() {
+      if (!wrap.parentNode) return;
+      var active = layer === topLayer();
+      wrap.remove();
+      openLayers = openLayers.filter(function (l) { return l !== layer; });
+      if (active && document.URL === openedAt) returnFocus(opener);
+    }
     return layer;
   };
   U.copy = function (text, msg) {

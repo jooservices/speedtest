@@ -107,24 +107,50 @@ export function modalFocusSteps(T) {
     },
     async renameAndCheckFocus() {
       await language('en');
-      const original = 'Focus before edit', renamed = 'Focus after edit';
-      await T.press('New rule');
-      const create = T.dialog('New alert rule');
-      await T.fill('Name', original, create, true);
-      await T.press('Create rule', create);
-      await T.toast('Rule created').waitFor();
-      await T.clearToasts();
-      const id = T.db("SELECT id FROM alert_rules WHERE name='Focus before edit'");
-      await open(original);
-      await name().fill(renamed);
-      await button(dialog(), 'Save rule').press('Enter');
-      await T.toast('Rule saved').waitFor();
-      await T.clearToasts();
-      await visibleFocus(edit(renamed), 'Save focuses Edit on the renamed row after the reload');
-      assert.equal(T.db("SELECT id FROM alert_rules WHERE name='Focus after edit'"), id);
-      await T.press('Delete ' + renamed);
-      await T.press('Delete rule', page.getByRole('dialog'));
-      await T.toast('Rule deleted').waitFor();
+      // A per-run marker makes the temporary rule unambiguously test-owned.
+      const marker = Date.now().toString(36);
+      const original = `Focus before edit ${marker}`, renamed = `Focus after edit ${marker}`;
+      const ownedId = async ruleName => {
+        const list = await T.api('/api/alerts/rules?size=100');
+        const ids = list.status === 200 ? list.body.data.filter(rule => rule.name === ruleName).map(rule => String(rule.id)) : [];
+        return ids.length === 1 ? ids[0] : '';
+      };
+      let id = '', passed = false;
+      try {
+        const newRule = page.locator('#new-rule');
+        await newRule.focus();
+        await newRule.press('Enter');
+        const create = T.dialog('New alert rule');
+        await T.fill('Name', original, create, true);
+        await button(create, 'Create rule').press('Enter');
+        await T.toast('Rule created').waitFor();
+        await T.clearToasts();
+        id = await ownedId(original);
+        assert.ok(id, 'the created rule is found by its test-owned name');
+        await visibleFocus(newRule, 'Create returns focus to the page-head New rule after the redraw');
+        await open(original);
+        await name().fill(renamed);
+        await button(dialog(), 'Save rule').press('Enter');
+        await T.toast('Rule saved').waitFor();
+        await T.clearToasts();
+        await visibleFocus(edit(renamed), 'Save focuses Edit on the renamed row after the reload');
+        assert.equal(await ownedId(renamed), id);
+        await T.press('Delete ' + renamed);
+        await T.press('Delete rule', page.getByRole('dialog'));
+        await T.toast('Rule deleted').waitFor();
+        passed = true;
+      } finally {
+        // After a failure, only this run's rule is removed, by an ID validated before it reaches SQL; the success
+        // path already deleted it through the UI. A cleanup error never hides the original failure.
+        if (!passed) {
+          try {
+            id ||= (await ownedId(renamed)) || (await ownedId(original));
+            if (/^[0-9a-f-]+$/i.test(id)) T.db(`DELETE FROM alert_rules WHERE id='${id}'`);
+          } catch (cleanupError) {
+            console.error('modal focus cleanup failed after an earlier failure:', cleanupError.message);
+          }
+        }
+      }
     },
     async finish() {
       page.off('request', recordWrite);

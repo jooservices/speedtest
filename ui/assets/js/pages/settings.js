@@ -423,13 +423,21 @@
     // Two-factor sign-in: an authenticator app makes a 6-digit code at sign-in; ten one-time recovery codes are the way back in.
     function twoFactorBox() {
       var box = h('div');
-      function reload() {
+      var latest = 0;
+      function reload(restore) {
+        var url = document.URL, call = ++latest;
         ST.twoFactorStatus().then(function (status) {
+          if (call !== latest) return; // a late, superseded status never redraws over a newer one
+          // Keep focus only if it is still in this section (or lost to body), the page did not change and no dialog is open.
+          var active = document.activeElement;
+          var keep = restore && document.URL === url && (active === document.body || box.contains(active)) && !document.querySelector('[role="dialog"]');
           U.clear(box);
           if (!status.available) { box.appendChild(h('div', { class: 'hint' }, tr('Not available: the center needs an APP_KEY to protect the secret.'))); return; }
           box.appendChild(h('div', { class: 'hint', style: 'margin-bottom:6px' }, status.enabled ? tr('On. Recovery codes left: {count}.', { count: status.recoveryRemaining }) : tr('Off.')));
-          box.appendChild(U.btn(status.enabled ? tr('Turn off…') : tr('Turn on…'), { size: 'sm', onClick: status.enabled ? turnOffDialog : turnOnDialog }));
-        }, function (error) { U.clear(box); box.appendChild(h('div', { class: 'hint' }, tr('Could not read the status: {message}', { message: error.message }))); });
+          var toggle = U.btn(status.enabled ? tr('Turn off…') : tr('Turn on…'), { id: 'two-factor-toggle', size: 'sm', onClick: status.enabled ? turnOffDialog : turnOnDialog });
+          box.appendChild(toggle);
+          if (keep) toggle.focus();
+        }, function (error) { if (call !== latest) return; U.clear(box); box.appendChild(h('div', { class: 'hint' }, tr('Could not read the status: {message}', { message: error.message }))); });
       }
       function explainTwoFactor(error, subject) {
         if (error.status === 429) return tr('Too many attempts. Wait a minute and try again.');
@@ -445,9 +453,12 @@
           var text = codes.join('\n');
           step(h('div', { class: 'stack' },
             U.callout(tr('Two-factor sign-in is on. Save these recovery codes now: each works once if you lose your phone, and they are not shown again.'), 'warn'),
-            h('pre', { class: 'recovery-codes', 'aria-label': tr('Recovery codes'), style: 'font-family:var(--mono,monospace);user-select:all;margin:0' }, text)),
+            h('pre', { id: 'two-factor-recovery-codes', class: 'recovery-codes', tabindex: '-1', role: 'group', 'aria-label': tr('Recovery codes'), style: 'font-family:var(--mono,monospace);user-select:all;margin:0' }, text)),
           [U.btn(tr('Copy codes'), { icon: 'copy', onClick: function () { if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { U.toast(tr('Codes copied')); }); } }),
-            U.btn(tr('I saved them'), { variant: 'primary', onClick: function () { layer.close(); reload(); } })]);
+            U.btn(tr('I saved them'), { variant: 'primary', onClick: function () { layer.close(); } })]);
+          // Turn on was just removed: focus the static code block now, so focus never lands on the acknowledgment by itself.
+          var codesBlock = document.getElementById('two-factor-recovery-codes');
+          if (codesBlock) codesBlock.focus();
         }
         function confirmCode(setup) {
           step(h('div', { class: 'stack' },
@@ -462,7 +473,7 @@
             ST.twoFactorEnable(code.trim()).then(recovery, function (error) { button.disabled = false; problem(explainTwoFactor(error, 'code')); });
           } })]);
         }
-        layer = U.modal({ title: tr('Turn on two-factor sign-in'), body: h('div'), onClose: reload, actions: function () { return []; } });
+        layer = U.modal({ title: tr('Turn on two-factor sign-in'), body: h('div'), onClose: function () { reload(true); }, actions: function () { return []; } });
         step(h('div', { class: 'stack' },
           h('p', { class: 'muted', style: 'margin:0' }, tr('Confirm it is you first.')),
           U.field(tr('Current password'), U.input('', function (v) { pw = v; }, { type: 'password', autocomplete: 'current-password' })), note),
@@ -483,7 +494,7 @@
             return [U.btn(tr('Cancel'), { onClick: l.close }), U.btn(tr('Turn off'), { variant: 'danger solid', onClick: function (e) {
               if (!pw || !code.trim()) return problem(tr('Enter your password and a code.'));
               var button = e.currentTarget; button.disabled = true; problem(null);
-              ST.twoFactorDisable(pw, code.trim()).then(function () { l.close(); U.toast(tr('Two-factor sign-in is off')); reload(); }, function (error) {
+              ST.twoFactorDisable(pw, code.trim()).then(function () { l.close(); U.toast(tr('Two-factor sign-in is off')); reload(true); }, function (error) {
                 button.disabled = false; problem(explainTwoFactor(error, error.status === 401 && /code/i.test(error.message) ? 'code' : 'password'));
               });
             } })];
