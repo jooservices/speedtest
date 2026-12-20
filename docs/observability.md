@@ -202,8 +202,12 @@ To investigate the `X-Request-ID` reported for a failed response, narrow the sea
 route and status. Look for the reported value in `request_id` and its lowercase hexadecimal SHA-256 digest
 in `response_id_sha256`. Compute the digest with `printf '%s' "$REPORTED_ID" | sha256sum`.
 
-Server-generated IDs appear in `request_id`. When the caller supplies the ID, only its digest appears in the
-failure log. Use the corresponding `request_id` to find the Sentry event. Callers can reuse values, including
+Server-generated IDs appear in `request_id`. When the caller supplies the ID, only its digest appears, on the
+failure log line and on any `request panic recovered` line. A panic after a streamed response has already started
+keeps the first status and leaves no failure line; its access line and panic line share one `request_id` and
+carry the digest instead of the raw ID and path. For a 5xx, use the corresponding `request_id` to find the Sentry
+outcome event (`http_outcome.request_id`). A panic exception event carries only route and method, so match it by
+time, release, route and method. Callers can reuse values, including
 values from unrelated requests. A digest match alone cannot establish identity or uniqueness. Report multiple
 candidates as ambiguous. If you find no match, check the response status, log delivery and retention.
 

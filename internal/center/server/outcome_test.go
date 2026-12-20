@@ -678,8 +678,8 @@ func TestPanicOutcomeLinksCallerResponseIDByDigest(t *testing.T) {
 	}
 	assertDigestLine(t, lines[0], sha256Hex(clientID), clientID)
 	panicLine := panicLogLine(logs.String())
-	if _, linked := panicLine["response_id_sha256"]; panicLine == nil || linked || strings.Contains(logs.String(), clientID) {
-		t.Fatalf("only the outcome line may carry the digest: %v", panicLine)
+	if panicLine == nil || panicLine["response_id_sha256"] != lines[0]["response_id_sha256"] || strings.Contains(logs.String(), clientID) {
+		t.Fatalf("the panic record must carry the same digest as the outcome: %v", panicLine)
 	}
 }
 
@@ -735,5 +735,93 @@ func assertDigestNotExported(t *testing.T, h outcomeHarness, events []*sentry.Ev
 	}
 	if strings.Contains(h.logs.String(), callerID) {
 		t.Fatal("the caller response ID reached the log in raw form")
+	}
+}
+
+// serveStreamPanic runs the production middleware order around a handler that optionally commits a 200 and part of
+// a body before it panics, like a progress stream.
+func serveStreamPanic(t *testing.T, logs *bytes.Buffer, tel *telemetry.Telemetry, callerID string, commit bool) *httptest.ResponseRecorder {
+	t.Helper()
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if commit {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("progress\n"))
+		}
+		panic("stream failed")
+	})
+	req := httptest.NewRequest(http.MethodGet, "/fixture/stream", nil)
+	if callerID != "" {
+		req.Header.Set(requestIDHeader, callerID)
+	}
+	w := httptest.NewRecorder()
+	tel.Middleware(withRequestID(logRequests(recoverPanics(handler, logger), logger, "test-release"))).ServeHTTP(w, req)
+	return w
+}
+
+// assertPanicLink checks the panic record: a caller-supplied response ID only as its digest, a generated one as the
+// request_id itself.
+func assertPanicLink(t *testing.T, logs, responseID string, supplied bool) {
+	t.Helper()
+	line := panicLogLine(logs)
+	encoded, err := json.Marshal(line)
+	if line == nil || err != nil {
+		t.Fatalf("no panic record: %v", err)
+	}
+	digest, linked := line["response_id_sha256"]
+	if supplied && (digest != sha256Hex(responseID) || strings.Contains(string(encoded), responseID)) {
+		t.Fatalf("caller-supplied panic record = %v", line)
+	}
+	if !supplied && (linked || line["request_id"] != responseID) {
+		t.Fatalf("server-generated panic record = %v", line)
+	}
+}
+
+func accessLogStatus(t *testing.T, logs string) any {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		var fields map[string]any
+		if json.Unmarshal([]byte(line), &fields) == nil && fields["msg"] == "http request" && fields["level"] == "INFO" {
+			return fields["status"]
+		}
+	}
+	return nil
+}
+
+func TestCommittedResponsePanicKeepsCallerLinkByDigest(t *testing.T) {
+	trackErrors(t)
+	for _, callerID := range []string{"caller_stream_4711", ""} {
+		var logs bytes.Buffer
+		tel := telemetry.New("test")
+		w := serveStreamPanic(t, &logs, tel, callerID, true)
+		errtrack.FlushOutcomes(2 * time.Second)
+		if w.Code != http.StatusOK || len(outcomeLines(t, logs.String())) != 0 || serverErrorCount(t, tel) != 0 {
+			t.Fatalf("committed 200 changed: status %d", w.Code)
+		}
+		if got := accessLogStatus(t, logs.String()); got != float64(http.StatusOK) {
+			t.Fatalf("access log status = %v, want 200", got)
+		}
+		if strings.Contains(logs.String(), "/fixture/stream") || (callerID != "" && strings.Contains(logs.String(), callerID)) {
+			t.Fatal("a panicked request logged its raw path or caller ID")
+		}
+		assertPanicLink(t, logs.String(), w.Header().Get(requestIDHeader), callerID != "")
+	}
+}
+
+func TestPreCommitPanicStillYieldsOneLinkedOutcome(t *testing.T) {
+	trackErrors(t)
+	const callerID = "caller_precommit_4711"
+	var logs bytes.Buffer
+	tel := telemetry.New("test")
+	w := serveStreamPanic(t, &logs, tel, callerID, false)
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, logs.String())
+	if w.Code != http.StatusInternalServerError || len(lines) != 1 || serverErrorCount(t, tel) != 1 {
+		t.Fatalf("pre-commit panic: status %d, outcomes %d", w.Code, len(lines))
+	}
+	assertDigestLine(t, lines[0], sha256Hex(callerID), callerID)
+	assertPanicLink(t, logs.String(), callerID, true)
+	if panicLogLine(logs.String())["request_id"] != lines[0]["request_id"] {
+		t.Fatal("the panic record and the outcome must share one diagnostic ID")
 	}
 }

@@ -400,8 +400,11 @@ func recoverPanics(next http.Handler, logger *slog.Logger) http.Handler {
 			requestID := requestIDFromContext(r.Context())
 			method := safeMethod(r.Method)
 			errtrack.CapturePanic(recovered, map[string]string{"route": routeLabel(r.URL.Path), "method": method})
-			logger.ErrorContext(r.Context(), "request panic recovered",
-				slog.String("request_id", failureRequestID(r.Context())),
+			diagnosticID := failureRequestID(r.Context())
+			// A panic after a non-5xx status was committed leaves no outcome line, so the panic record carries the same
+			// privacy-safe link to a caller-supplied response ID.
+			withResponseIDLink(r.Context(), logger, diagnosticID).ErrorContext(r.Context(), "request panic recovered",
+				slog.String("request_id", diagnosticID),
 				slog.String("method", method),
 			)
 			agentapi.NoteFailure(r.Context(), stagePanic, reasonPanic)
@@ -450,6 +453,12 @@ func logRequests(next http.Handler, logger *slog.Logger, release string) http.Ha
 		}
 		if status >= http.StatusInternalServerError {
 			reportServerError(r.Context(), logger, newServerOutcome(r, status, time.Since(started), release, failure))
+			return
+		}
+		if failure.panicked() {
+			// The handler panicked after committing a non-5xx status, so that status stands and there is no outcome.
+			// The access record still drops the raw path and caller ID, like every other failure record.
+			reportCommittedPanic(r.Context(), logger, newServerOutcome(r, status, time.Since(started), release, failure))
 			return
 		}
 		logger.InfoContext(r.Context(), "http request",

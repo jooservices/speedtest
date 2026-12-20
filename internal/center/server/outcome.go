@@ -40,6 +40,7 @@ type requestFailure struct {
 	stage     string
 	reason    string
 	requestID string
+	recovered bool
 }
 
 func withRequestFailure(ctx context.Context, failure *requestFailure) context.Context {
@@ -49,6 +50,7 @@ func withRequestFailure(ctx context.Context, failure *requestFailure) context.Co
 func (f *requestFailure) note(stage, reason string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recovered = f.recovered || stage == stagePanic
 	if f.stage == "" {
 		f.stage, f.reason = stage, reason
 	}
@@ -85,11 +87,10 @@ func fixedValue(values map[string]bool, value string) string {
 	return unclassified
 }
 
-// serverOutcome is everything recorded about one 5xx: no path, query, remote address, header or error text. A
-// caller-supplied response ID is kept only as its SHA-256, for the log line.
+// serverOutcome is everything recorded about one failed request: no path, query, remote address, header or error
+// text. A caller-supplied response ID is logged only as its SHA-256 (withResponseIDLink).
 type serverOutcome struct {
 	requestID, method, route, release, stage, reason string
-	responseIDDigest                                 string
 	status                                           int
 	durationMS                                       int64
 }
@@ -98,8 +99,7 @@ func newServerOutcome(r *http.Request, status int, duration time.Duration, relea
 	stage, reason := failure.values()
 	requestID := failure.id(r.Context())
 	return serverOutcome{requestID: requestID, method: safeMethod(r.Method), route: routeLabel(r.URL.Path),
-		release: release, stage: stage, reason: reason, status: status, durationMS: duration.Milliseconds(),
-		responseIDDigest: responseIDDigest(r.Context(), requestID)}
+		release: release, stage: stage, reason: reason, status: status, durationMS: duration.Milliseconds()}
 }
 
 // reportServerError writes the outcome's log line and hands its event to error tracking without waiting. The
@@ -113,10 +113,7 @@ func reportServerError(ctx context.Context, logger *slog.Logger, o serverOutcome
 		Context: map[string]any{"request_id": o.requestID, "method": o.method, "route": o.route, "status": o.status,
 			"stage": o.stage, "reason": o.reason, "duration_ms": o.durationMS, "release": o.release},
 	})
-	if o.responseIDDigest != "" {
-		logger = logger.With(slog.String("response_id_sha256", o.responseIDDigest))
-	}
-	logger.ErrorContext(ctx, "http request",
+	withResponseIDLink(ctx, logger, o.requestID).ErrorContext(ctx, "http request",
 		slog.String("request_id", o.requestID),
 		slog.String("method", o.method),
 		slog.String("route", o.route),
@@ -153,7 +150,7 @@ func outcomeRequestID(ctx context.Context) string {
 // responseIDDigest links the X-Request-ID a failed response returned to its outcome without recording the value: the
 // lowercase hexadecimal SHA-256 of the exact response ID, only when the caller supplied it (it then differs from the
 // outcome's own ID). Request IDs are opaque, non-secret values; the digest shows equality only and is neither
-// authentication nor proof that the ID is unique. It is written to the outcome log line and nowhere else.
+// authentication nor proof that the ID is unique. It is written only to failure log records (withResponseIDLink).
 func responseIDDigest(ctx context.Context, outcomeID string) string {
 	responseID := requestIDFromContext(ctx)
 	if responseID == "" || responseID == outcomeID {
@@ -161,4 +158,34 @@ func responseIDDigest(ctx context.Context, outcomeID string) string {
 	}
 	sum := sha256.Sum256([]byte(responseID))
 	return hex.EncodeToString(sum[:])
+}
+
+// panicked reports whether recoverPanics handled a panic in this request, whatever was noted before it.
+func (f *requestFailure) panicked() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.recovered
+}
+
+// withResponseIDLink adds the response ID digest to a failure record when the caller supplied the response ID.
+func withResponseIDLink(ctx context.Context, logger *slog.Logger, diagnosticID string) *slog.Logger {
+	if digest := responseIDDigest(ctx, diagnosticID); digest != "" {
+		return logger.With(slog.String("response_id_sha256", digest))
+	}
+	return logger
+}
+
+// reportCommittedPanic writes the access record of a request whose handler panicked after committing a non-5xx
+// status: the outcome's safe fields at INFO, with no Sentry outcome (the panic itself was already captured).
+func reportCommittedPanic(ctx context.Context, logger *slog.Logger, o serverOutcome) {
+	withResponseIDLink(ctx, logger, o.requestID).InfoContext(ctx, "http request",
+		slog.String("request_id", o.requestID),
+		slog.String("method", o.method),
+		slog.String("route", o.route),
+		slog.Int("status", o.status),
+		slog.Int64("duration_ms", o.durationMS),
+		slog.String("release", o.release),
+		slog.String("stage", o.stage),
+		slog.String("reason", o.reason),
+	)
 }
