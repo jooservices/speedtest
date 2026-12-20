@@ -101,18 +101,41 @@ func (c boundCache) Merge(ctx context.Context, _ string, location geo.Location, 
 
 type position struct{ id, ip string }
 
-// neighbor reads only one adjacent sample using the (node_id,ts,id) index.
-func neighbor(ctx context.Context, tx pgx.Tx, node string, ts time.Time, id string, newer bool) (*position, error) {
-	op, order := "<", "DESC"
-	if newer {
-		op, order = ">", "ASC"
+// placement is the stored sample and its adjacent IP-bearing samples in (ts,id) order.
+type placement struct {
+	ts            time.Time
+	ip            string
+	before, after *position
+}
+
+// placementQuery reads the stored row (PostgreSQL microsecond ts, canonical host(ip)) and both neighbours in one
+// statement. $1 is the result and $2 the node in every probe. Each LATERAL probe is a strict (ts,id) row comparison,
+// so equal timestamps are ordered by UUID, and it can use the partial (node_id,ts,id) timeline index; the planner
+// still chooses the actual plan.
+const placementQuery = `SELECT r.ts,host(r.ip),b.id::text,host(b.ip),a.id::text,host(a.ip) FROM results r
+ LEFT JOIN LATERAL (SELECT x.id,x.ip FROM results x WHERE x.node_id=$2 AND x.ip IS NOT NULL AND (x.ts,x.id)<(r.ts,r.id)
+	ORDER BY x.ts DESC,x.id DESC LIMIT 1) b ON true
+ LEFT JOIN LATERAL (SELECT x.id,x.ip FROM results x WHERE x.node_id=$2 AND x.ip IS NOT NULL AND (x.ts,x.id)>(r.ts,r.id)
+	ORDER BY x.ts ASC,x.id ASC LIMIT 1) a ON true
+ WHERE r.id=$1 AND r.node_id=$2 AND r.ip IS NOT NULL`
+
+// locate replaces three reads (stored row, older and newer neighbour) with one. It returns pgx.ErrNoRows when the
+// stored row has no address. The caller's node lock serializes ingestion, so one snapshot sees the same rows.
+func locate(ctx context.Context, tx pgx.Tx, node, id string) (placement, error) {
+	var p placement
+	var beforeID, beforeIP, afterID, afterIP *string
+	if err := tx.QueryRow(ctx, placementQuery, id, node).Scan(&p.ts, &p.ip, &beforeID, &beforeIP, &afterID, &afterIP); err != nil {
+		return placement{}, err
 	}
-	var p position
-	err := tx.QueryRow(ctx, `SELECT id::text,host(ip) FROM results WHERE node_id=$1 AND ip IS NOT NULL AND (ts,id) `+op+` ($2,$3::uuid) ORDER BY ts `+order+`,id `+order+` LIMIT 1`, node, ts, id).Scan(&p.id, &p.ip)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+	p.before, p.after = optionalPosition(beforeID, beforeIP), optionalPosition(afterID, afterIP)
+	return p, nil
+}
+
+func optionalPosition(id, ip *string) *position {
+	if id == nil || ip == nil {
+		return nil
 	}
-	return &p, err
+	return &position{id: *id, ip: *ip}
 }
 
 func setBoundary(ctx context.Context, tx pgx.Tx, node, id, ip string, previous *position) error {
@@ -139,47 +162,46 @@ func (w *Watcher) AfterResultStored(ctx context.Context, tx pgx.Tx, node string,
 	if r.IP == nil {
 		return nil
 	}
-	// Read the stored timestamp, which has PostgreSQL microsecond precision.
-	var ts time.Time
-	var ip string
-	if err := tx.QueryRow(ctx, `SELECT ts,host(ip) FROM results WHERE id=$1 AND node_id=$2 AND ip IS NOT NULL`, r.ID, node).Scan(&ts, &ip); err != nil {
-		return err
-	}
-	before, err := neighbor(ctx, tx, node, ts, r.ID, false)
+	// The stored timestamp (PostgreSQL microsecond precision), canonical address and both neighbours, in one read.
+	stored, err := locate(ctx, tx, node, r.ID)
 	if err != nil {
 		return err
 	}
-	after, err := neighbor(ctx, tx, node, ts, r.ID, true)
-	if err != nil {
+	if err = bumpAddressStats(ctx, tx, node, stored.ip, stored.ts, r); err != nil {
 		return err
 	}
-	if err = bumpAddressStats(ctx, tx, node, ip, ts, r); err != nil {
+	if err = w.resolveAndLink(ctx, tx, node, r.ID, stored.ip); err != nil {
 		return err
 	}
-	if err = w.resolveAndLink(ctx, tx, node, r.ID, ip); err != nil {
+	if err = repairBoundaries(ctx, tx, node, r.ID, stored); err != nil {
 		return err
 	}
-	if err = setBoundary(ctx, tx, node, r.ID, ip, before); err != nil {
+	return w.signalChange(ctx, tx, node, r.ID, stored)
+}
+
+// repairBoundaries rewrites the inserted sample's boundary and, for a late arrival, its successor's.
+func repairBoundaries(ctx context.Context, tx pgx.Tx, node, id string, stored placement) error {
+	if err := setBoundary(ctx, tx, node, id, stored.ip, stored.before); err != nil || stored.after == nil {
 		return err
 	}
-	if after != nil {
-		if err = setBoundary(ctx, tx, node, after.id, after.ip, &position{id: r.ID, ip: ip}); err != nil {
-			return err
-		}
-	}
-	if after != nil {
-		w.logger().InfoContext(ctx, "late IP observation reconciled without change signal", "node_id", node, "result_id", r.ID)
+	return setBoundary(ctx, tx, node, stored.after.id, stored.after.ip, &position{id: id, ip: stored.ip})
+}
+
+// signalChange records a change only for the newest sample whose address differs from its predecessor.
+func (w *Watcher) signalChange(ctx context.Context, tx pgx.Tx, node, id string, stored placement) error {
+	if stored.after != nil {
+		w.logger().InfoContext(ctx, "late IP observation reconciled without change signal", "node_id", node, "result_id", id)
 		return nil
 	}
-	if before == nil || before.ip == ip {
+	if stored.before == nil || stored.before.ip == stored.ip {
 		return nil
 	}
 	// The outbox survives restarts; a notification only wakes the consumer. Both
 	// become visible at commit, and neither survives a rolled-back result.
-	if _, err = tx.Exec(ctx, `INSERT INTO ip_change_signals(result_id,node_id,ts,from_ip,to_ip) VALUES ($1,$2,$3,$4,$5)`, r.ID, node, ts, before.ip, ip); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO ip_change_signals(result_id,node_id,ts,from_ip,to_ip) VALUES ($1,$2,$3,$4,$5)`, id, node, stored.ts, stored.before.ip, stored.ip); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `SELECT pg_notify('ip_changed',$1)`, r.ID)
+	_, err := tx.Exec(ctx, `SELECT pg_notify('ip_changed',$1)`, id)
 	return err
 }
 

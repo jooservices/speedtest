@@ -21,7 +21,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
 ### Fixed
-- JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits.
+- JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits. IP history now reads the stored result and both adjacent samples in one query, saving two database reads per result with an address.
 - JOOST-258: Tab and Shift+Tab stay inside the active dialog. Closing it returns keyboard focus to the control that opened it, including after editing an alert condition.
 - JOOST-215: new informational alerts are acknowledged and resolved at their event time. They stay visible in Activity and continue to use their configured notification channels.
 - JOOST-269: follow the exact staging smoke command to its successful measurement and report provider rate limits and command failures without waiting for the full deadline.
