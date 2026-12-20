@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -112,13 +111,14 @@ func resultBefore(leftTS time.Time, leftID string, rightTS time.Time, rightID st
 
 // observedServerID is the actual server of a stored result, using the Owner API read-model rule: the scalar
 // serverId (submitted by the agent or enriched from a unique catalog match before hooks run, exactly what base
-// compared), otherwise a hosted nested server.id in the positive signed int32 range. Non-hosted nested-only
+// compared), otherwise a nested server.id of a catalog-eligible server (agentapi.CatalogLookupEligible) in the positive signed int32 range. Non-hosted nested-only
 // results were never compared before and stay uncompared.
 func observedServerID(result agentapi.Result) *int {
 	if result.ServerID != nil {
 		return result.ServerID
 	}
-	if result.Server == nil || result.Server.ID == nil || strings.TrimSpace(result.Server.Host) == "" {
+	if result.Server == nil || result.Server.ID == nil ||
+		!agentapi.CatalogLookupEligible(result.Server.Host, result.Server.Endpoint) {
 		return nil
 	}
 	if id := *result.Server.ID; id < 1 || id > math.MaxInt32 {
@@ -150,7 +150,7 @@ func expectedServerPin(ctx context.Context, tx pgx.Tx, node string, result agent
 // cannot project. As base enrichment did, the alert compares the unique catalog match; storage is unchanged.
 func oversizedNestedCatalogID(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
 	if result.ServerID != nil || result.Server == nil || result.Server.ID == nil || *result.Server.ID <= math.MaxInt32 ||
-		strings.TrimSpace(result.Server.Host) == "" {
+		!agentapi.CatalogLookupEligible(result.Server.Host, result.Server.Endpoint) {
 		return 0, false, nil
 	}
 	id, err := agentapi.UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)

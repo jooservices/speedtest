@@ -1197,6 +1197,7 @@ func TestServerMismatchUsesEnginePinIntegration(t *testing.T) {
 	// discovery creates, and it does not clear the owner's node pin.
 	exec(`UPDATE node_engine_servers SET pinned_server_id=NULL WHERE node_id=$1`)
 	checkServerMismatchCases(t, ctx, pool, store, agent, "34", []serverMismatchCase{
+		// Trust model: the reported engine is trusted like the reported server ID, so an active automatic secondary has no pin.
 		{name: "explicit automatic secondary", engine: "librespeed", nested: 9},
 		{name: "null primary row keeps the node pin", engine: "ookla", nested: 9, expected: "2"},
 	})
@@ -1359,12 +1360,53 @@ func TestOversizedNestedServerUsesCatalogMatchIntegration(t *testing.T) {
 	}
 }
 
+func TestBlankHostWithEndpointIsComparedIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"}]'::jsonb,now())`)
+	ip, start := "203.0.113.37", time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
+	for i, c := range []struct {
+		name, endpoint string
+		nested, events int
+	}{
+		{"blank host with endpoint and nested ID", "https://fixture.example/a", 52, 1},
+		{"blank host with endpoint and oversized nested ID", "https://fixture.example/a", 2147483648, 1},
+		{"blank host without endpoint stays uncompared", "", 52, 0},
+	} {
+		for j, batch := range []bool{false, true} {
+			result := testResult(fmt.Sprintf("4c000000-0000-4000-8000-%012d", i*2+j+1), start.Add(time.Duration(i*2+j)*time.Minute), "ok", &ip, 100)
+			nested := c.nested
+			result.ServerID, result.Server.ID, result.Server.Host, result.Server.Endpoint = nil, &nested, " \t", c.endpoint
+			saveCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				saveCtx = prepared
+			}
+			saveAlertResult(t, saveCtx, agent, result)
+			if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || !duplicate {
+				t.Fatalf("%s (batch=%t): identical retry duplicate=%t err=%v", c.name, batch, duplicate, err)
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51'`, result.ID); got != c.events {
+				t.Fatalf("%s (batch=%t): server_differs events = %d, want %d", c.name, batch, got, c.events)
+			}
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND (server->>'id')::bigint=$2`, result.ID, int64(nested)); got != 1 {
+				t.Fatalf("%s (batch=%t): stored server identity changed", c.name, batch)
+			}
+		}
+	}
+}
+
 // rollbackPreflightSQL must match the rollback-preflight block in docs/api.md exactly.
 const rollbackPreflightSQL = `-- rollback-preflight: hosted nested-only results whose serverId only this version projects
 SELECT count(*) FROM results
 WHERE server_id IS NULL
   AND jsonb_typeof(server) = 'object'
-  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' ~ '\S'
+  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' <> ''
+  AND (btrim(server->>'host', E' \t\n\r\f' || chr(11)) <> ''
+       OR (jsonb_typeof(server->'endpoint') = 'string' AND server->>'endpoint' <> ''))
   AND CASE WHEN jsonb_typeof(server->'id') = 'number'
       THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
            AND (server->'id')::numeric = trunc((server->'id')::numeric)
@@ -1388,12 +1430,12 @@ func TestRollbackPreflightDocumentedQueryIntegration(t *testing.T) {
 		SELECT gen_random_uuid(), $1, now(), 'failed', 'fixture', v.scalar, v.server::jsonb, 1, '{}'
 		FROM (VALUES (NULL::integer,'{"id":5,"host":"h"}'),(NULL,'{"id":5.0,"host":"h"}'),(NULL,'{"id":2147483647,"host":"h"}'),
 			(NULL,'{"id":2147483648,"host":"h"}'),(NULL,'{"id":1.5,"host":"h"}'),(NULL,'{"id":"5","host":"h"}'),(NULL,'{"id":0,"host":"h"}'),
-			(NULL,'{"id":5,"host":" "}'),(NULL,'{"id":5}'),(NULL,NULL),(5,'{"id":5,"host":"h"}')) v(scalar,server)`, testNodeID); err != nil {
+			(NULL,'{"id":5,"host":" "}'),(NULL,'{"id":5}'),(NULL,'{"id":5,"host":" ","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":"\u000b"}'),(NULL,'{"id":5,"host":"","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":" h "}'),(NULL,'{"id":5,"host":"\u00a0"}'),(NULL,NULL),(5,'{"id":5,"host":"h"}')) v(scalar,server)`, testNodeID); err != nil {
 		t.Fatal(err)
 	}
 	var count int
-	if err := pool.QueryRow(ctx, rollbackPreflightSQL).Scan(&count); err != nil || count != 3 {
-		t.Fatalf("documented preflight count = %d err=%v, want 3 (ids 5, 5.0, 2147483647)", count, err)
+	if err := pool.QueryRow(ctx, rollbackPreflightSQL).Scan(&count); err != nil || count != 6 {
+		t.Fatalf("documented preflight count = %d err=%v, want 6 (5, 5.0, 2147483647, blank host with endpoint, padded host, NBSP host)", count, err)
 	}
 }
 

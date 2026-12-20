@@ -228,7 +228,7 @@ per-item 409 conflict with a generic diagnostic that reveals no other-node data.
 never discard unacknowledged spool entries. Failed results require an error and
 allow null measurements and `ip: null` when the address is unavailable. They also
 carry `failureClass` (omitted values are classified from the error text). Never invent an IP or reuse a stale one. IP history hooks skip null-IP results; consumers display "unavailable".
-Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. A supplied nested `server.id` is preserved even when `serverId` is null. For a hosted (nonblank `server.host`) nested-only result, storage keeps the scalar `serverId` null, but Owner API result reads report the nested ID as `serverId` when it is a positive signed 32-bit integer (1 to 2147483647). A nested-only ID outside this range does not populate the scalar field.
+Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. A supplied nested `server.id` is preserved even when `serverId` is null. For a hosted (`server.host` not empty and not blank, or blank with a non-empty `server.endpoint`; blank means only space, tab, newline, carriage return, form feed or vertical tab) nested-only result, storage keeps the scalar `serverId` null, but Owner API result reads report the nested ID as `serverId` when it is a positive signed 32-bit integer (1 to 2147483647). A nested-only ID outside this range does not populate the scalar field.
 When both IDs are missing, a unique catalog match by endpoint, or by host if no
 endpoint is present, can supply them. A duplicate is checked against the stored
 identity even if the catalog changes. A matching nested ID can still identify a
@@ -255,6 +255,8 @@ the node pin (`server` in node configuration). A secondary engine with an active
 own selection, where no pin means automatic selection and no alert. An engine without an active
 schedule is compared with the node pin. A result measured under a pin the owner changed before ingestion can
 therefore alert; its `pinnedServerId` shows the pin captured at measurement time.
+Center cannot bind a result to a specific run, so it trusts the reported engine exactly as it trusts the
+reported server ID. A result attributed to an active secondary engine with automatic selection raises no alert.
 After each measurement, including engine failures, the agent calls `GET /api/agent/ip` over the
 same selected interface/source IP. The center-observed `data.ip` is the result's
 public IP; preserve the engine-reported address as `engineIp` and add a `warnings`
@@ -273,7 +275,9 @@ in a `READ ONLY` transaction with a `statement_timeout`:
 SELECT count(*) FROM results
 WHERE server_id IS NULL
   AND jsonb_typeof(server) = 'object'
-  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' ~ '\S'
+  AND jsonb_typeof(server->'host') = 'string' AND server->>'host' <> ''
+  AND (btrim(server->>'host', E' \t\n\r\f' || chr(11)) <> ''
+       OR (jsonb_typeof(server->'endpoint') = 'string' AND server->>'endpoint' <> ''))
   AND CASE WHEN jsonb_typeof(server->'id') = 'number'
       THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
            AND (server->'id')::numeric = trunc((server->'id')::numeric)

@@ -333,3 +333,21 @@ type sequenceDB struct {
 }
 
 func (d sequenceDB) Begin(context.Context) (pgx.Tx, error) { return d.tx, nil }
+
+func TestCatalogLookupEligible(t *testing.T) {
+	for _, tc := range []struct {
+		host, endpoint string
+		want           bool
+	}{
+		{"h.example", "", true},
+		{" h ", "", true},
+		{"", "https://h.example/a", false},
+		{" \t\n\r\f\v", "", false},
+		{" \t\n\r\f\v", "https://h.example/a", true},
+		{"\u00a0", "", true},
+	} {
+		if got := CatalogLookupEligible(tc.host, tc.endpoint); got != tc.want {
+			t.Fatalf("CatalogLookupEligible(%q, %q) = %t, want %t", tc.host, tc.endpoint, got, tc.want)
+		}
+	}
+}

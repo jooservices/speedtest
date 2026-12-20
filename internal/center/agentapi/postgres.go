@@ -132,6 +132,17 @@ func applyResolvedServerID(result *Result, value *int) {
 	result.Server = &serverCopy
 }
 
+// catalogWhitespace is the set that makes a reported host blank: space, tab, newline, carriage return, form feed
+// and vertical tab. The rollback preflight SQL in docs/api.md trims the same set with btrim.
+const catalogWhitespace = " \t\n\r\f\v"
+
+// CatalogLookupEligible reports whether a server reported only by its nested ID may be projected, compared or
+// matched against the catalog. Base enrichment required a non-empty raw host; a blank host still qualifies when
+// a reported endpoint can match exactly. Ingestion enrichment keeps its raw-host check unchanged.
+func CatalogLookupEligible(host, endpoint string) bool {
+	return host != "" && (strings.Trim(host, catalogWhitespace) != "" || endpoint != "")
+}
+
 // UniqueCatalogServerID returns the ID of the only catalog entry for the node engine that matches the reported
 // endpoint, or the host when no endpoint is reported. It only reads; nil means no unique match.
 func UniqueCatalogServerID(ctx context.Context, tx pgx.Tx, node, engine, endpoint, host string) (*int64, error) {

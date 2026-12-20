@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jooservices/speedtest/internal/center/agentapi"
 	"github.com/jooservices/speedtest/internal/center/geo"
 )
 
@@ -73,14 +74,16 @@ func ScanResult(row pgx.Row, extra ...any) (ResultView, error) {
 	return view, nil
 }
 
-// hostedNestedServerID returns the nested server.id as the scalar serverId for a hosted result (nonblank
-// server.host) whose scalar column is NULL. Storage keeps the scalar NULL; only the read model changes.
+// hostedNestedServerID returns the nested server.id as the scalar serverId for a result whose server is
+// catalog-eligible (agentapi.CatalogLookupEligible) and whose scalar column is NULL. Storage keeps the scalar NULL; only the read model changes.
 func hostedNestedServerID(server any) any {
 	object, ok := server.(map[string]any)
 	if !ok {
 		return nil
 	}
-	if host, _ := object["host"].(string); strings.TrimSpace(host) == "" {
+	host, _ := object["host"].(string)
+	endpoint, _ := object["endpoint"].(string)
+	if !agentapi.CatalogLookupEligible(host, endpoint) {
 		return nil
 	}
 	id, ok := object["id"].(float64)
