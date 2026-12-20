@@ -224,7 +224,7 @@ export function authSuite(T) {
         const ST = window.ST;
         window.qaTwoFactor = { setup: ST.twoFactorSetup, enable: ST.twoFactorEnable };
         ST.twoFactorSetup = () => Promise.resolve({ qr: 'data:,', secret: 'A'.repeat(32), uri: 'otpauth://totp/qa' });
-        ST.twoFactorEnable = () => Promise.reject({ status: 502 });
+        ST.twoFactorEnable = () => Promise.reject(Object.assign(new Error('Bad Gateway'), { status: 502 }));
       });
       try {
         await T.press('Turn on…');
