@@ -441,6 +441,8 @@
           show([h('div', { class: 'hint', style: 'margin-bottom:6px' }, status.enabled ? tr('On. Recovery codes left: {count}.', { count: status.recoveryRemaining }) : tr('Off.')), toggle], toggle);
         }, function (error) { if (call === latest) message(tr('Could not read the status: {message}', { message: error.message })); });
       }
+      // The code was definitively refused and nothing was committed: only these statuses let the user try again.
+      var REFUSED = [400, 401, 403, 422, 429];
       function explainTwoFactor(error, subject) {
         if (error.status === 429) return tr('Too many attempts. Wait a minute and try again.');
         if (error.status === 401 || error.status === 403) return subject === 'code' ? tr('That code is not right, or it was already used.') : tr('The current password is not right.');
@@ -462,6 +464,32 @@
           var codesBlock = document.getElementById('two-factor-recovery-codes');
           if (codesBlock) codesBlock.focus();
         }
+        // Until the server answers, no ordinary dismissal can discard the one-time recovery codes, and a late reply is never
+        // dropped. After 30 s the user may deliberately leave. Only a definite refusal re-enables Turn on; any other outcome
+        // (5xx including gateways, 409, network, invalid reply) may have committed, so it is never retried and the status is reloaded.
+        function enable(button) {
+          layer.busy = true;
+          var slow = setTimeout(function () {
+            problem(tr('Still waiting for the command center. If you leave now and two-factor sign-in turns on, its recovery codes cannot be shown again.'));
+            note.appendChild(U.btn(tr('Leave without the codes'), { variant: 'danger', onClick: function () { layer.busy = false; layer.close(); } }));
+          }, 30000);
+          function settle() { clearTimeout(slow); layer.busy = false; return layer.el.isConnected; }
+          function uncertain(status) {
+            if (settle()) problem(status === 409 ? tr('Two-factor sign-in is already in that state. Close this window and look again.') : tr('No answer from the command center in time. Two-factor sign-in may already be on: close this window and check its status before trying again.'));
+            reload(true);
+          }
+          ST.twoFactorEnable(code.trim()).then(function (codes) {
+            var valid = Array.isArray(codes) && codes.length > 0 && codes.every(function (c) { return typeof c === 'string' && c !== ''; });
+            if (!valid) return uncertain(null);
+            if (settle()) return recovery(codes);
+            U.toast(tr('Two-factor sign-in is on, but its recovery codes were not shown. Turn it off and on again to get new codes.'), 'warn');
+            reload(true);
+          }, function (error) {
+            var status = error && error.status;
+            if (!REFUSED.includes(status)) return uncertain(status);
+            if (settle()) { button.disabled = false; problem(explainTwoFactor(error, 'code')); }
+          });
+        }
         function confirmCode(setup) {
           step(h('div', { class: 'stack' },
             h('p', { class: 'muted', style: 'margin:0' }, tr('Scan this code with an authenticator app (Google Authenticator, Authy, 1Password…), or enter the key by hand.')),
@@ -472,26 +500,7 @@
           [U.btn(tr('Cancel'), { onClick: layer.close }), U.btn(tr('Turn on'), { variant: 'primary', onClick: function (e) {
             if (!code.trim()) return problem(tr('Enter the 6-digit code from the app.'));
             var button = e.currentTarget; button.disabled = true; problem(null);
-            // Until the server answers, no ordinary dismissal can discard the one-time recovery codes, and a late reply is never
-            // dropped. After 30 s the user may deliberately leave. An unknown outcome is never retried; the status is reloaded.
-            layer.busy = true;
-            var slow = setTimeout(function () {
-              problem(tr('Still waiting for the command center. If you leave now and two-factor sign-in turns on, its recovery codes cannot be shown again.'));
-              note.appendChild(U.btn(tr('Leave without the codes'), { variant: 'danger', onClick: function () { layer.busy = false; layer.close(); } }));
-            }, 30000);
-            ST.twoFactorEnable(code.trim()).then(function (codes) {
-              clearTimeout(slow); layer.busy = false;
-              if (!layer.el.isConnected) { U.toast(tr('Two-factor sign-in is on, but its recovery codes were not shown. Turn it off and on again to get new codes.'), 'warn'); reload(); return; }
-              recovery(codes);
-            }, function (error) {
-              clearTimeout(slow); layer.busy = false;
-              if (!(error.status >= 400)) {
-                problem(tr('No answer from the command center in time. Two-factor sign-in may already be on: close this window and check its status before trying again.'));
-                reload();
-                return;
-              }
-              button.disabled = false; problem(explainTwoFactor(error, 'code'));
-            });
+            enable(button);
           } })]);
         }
         layer = U.modal({ title: tr('Turn on two-factor sign-in'), body: h('div'), onClose: function () { reload(true); }, actions: function () { return []; } });

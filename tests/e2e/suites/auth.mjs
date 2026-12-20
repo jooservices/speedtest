@@ -217,6 +217,35 @@ export function authSuite(T) {
       await T.toast('Two-factor sign-in is off').waitFor();
       await T.see('Off.');
       await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
+
+      // An indeterminate 502 from enable may have committed: Turn on is never offered again in that dialog, and closing it
+      // reloads the real status and returns focus. Setup and enable are stubbed at the UI boundary: no password or secret is sent.
+      await page.evaluate(() => {
+        const ST = window.ST;
+        window.qaTwoFactor = { setup: ST.twoFactorSetup, enable: ST.twoFactorEnable };
+        ST.twoFactorSetup = () => Promise.resolve({ qr: 'data:,', secret: 'A'.repeat(32), uri: 'otpauth://totp/qa' });
+        ST.twoFactorEnable = () => Promise.reject({ status: 502 });
+      });
+      try {
+        await T.press('Turn on…');
+        const retry = T.dialog('Turn on two-factor sign-in');
+        await T.fill('Current password', 'synthetic-not-sent', retry);
+        await T.press('Continue', retry);
+        await T.fill('Code from the app', '123456', retry);
+        const turnOn = retry.getByRole('button', { name: 'Turn on', exact: true });
+        await turnOn.press('Enter');
+        await T.see('Two-factor sign-in may already be on', retry);
+        assert.equal(await turnOn.isDisabled(), true, 'an indeterminate 502 never re-enables Turn on');
+        await page.keyboard.press('Escape');
+        await retry.waitFor({ state: 'detached' });
+        await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
+        await T.see('Off.');
+      } finally {
+        await page.evaluate(() => {
+          Object.assign(window.ST, { twoFactorSetup: window.qaTwoFactor.setup, twoFactorEnable: window.qaTwoFactor.enable });
+          delete window.qaTwoFactor;
+        });
+      }
     },
   };
 }
