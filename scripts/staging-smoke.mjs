@@ -13,9 +13,9 @@ const TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
 // Epoch milliseconds truncated to whole milliseconds, so the value is >= started exactly when ts is; NaN when invalid.
 function resultTime(ts) {
   const match = typeof ts === 'string' ? TIMESTAMP.exec(ts) : null;
-  if (!match) return NaN;
+  if (!match) return Number.NaN;
   const ms = Date.parse(`${match[1]}.${(match[2] ?? '').padEnd(3, '0').slice(0, 3)}Z`);
-  return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(match[1]) ? ms : NaN;
+  return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(match[1]) ? ms : Number.NaN;
 }
 
 export class SmokeError extends Error {}
