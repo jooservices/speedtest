@@ -22,7 +22,7 @@ function fakeT(shown, choose) {
 }
 const answer = status => (page, value) => setImmediate(() => page.emit('response', response(request(value), status)));
 
-test('a slow save resolves only on its own successful write and leaves no listener', async () => {
+test('AC1 AC3 a delayed save resolves only on its own successful write and removes its listeners', async () => {
   const page = new EventEmitter();
   const watch = watchRangeSave(page, { origin: ORIGIN, range: '6h' });
   let saved = false;
@@ -39,7 +39,7 @@ test('a slow save resolves only on its own successful write and leaves no listen
   assert.equal(listeners(page), 0);
 });
 
-test('a second consecutive 412 is reported as HTTP 412 and cleans up', async () => {
+test('AC3 a second consecutive 412 is rejected as HTTP 412 and removes the listeners', async () => {
   const page = new EventEmitter();
   const watch = watchRangeSave(page, { origin: ORIGIN, range: '6h' });
   page.emit('response', response(request('6h', { origin: 'http://127.0.0.2:18485' }), 412));
@@ -51,7 +51,7 @@ test('a second consecutive 412 is reported as HTTP 412 and cleans up', async () 
   assert.equal(listeners(page), 0);
 });
 
-test('a rejected or undelivered save is reported at once and cleans up', async () => {
+test('AC3 a rejected or undelivered save is reported at once and removes the listeners', async () => {
   for (const fail of [page => page.emit('response', response(request('6h'), 500)), page => page.emit('requestfailed', request('6h'))]) {
     const page = new EventEmitter();
     const watch = watchRangeSave(page, { origin: ORIGIN, range: '6h' });
@@ -61,7 +61,7 @@ test('a rejected or undelivered save is reported at once and cleans up', async (
   }
 });
 
-test('a missing save times out with its own message and dispose removes the listeners', async () => {
+test('AC3 a missing save times out with its own error and dispose removes the listeners', async () => {
   const page = new EventEmitter();
   await assert.rejects(watchRangeSave(page, { origin: ORIGIN, range: '6h', timeout: 5 }).saved, /no 6h range save within 5 ms/);
   assert.equal(listeners(page), 0);
@@ -69,25 +69,25 @@ test('a missing save times out with its own message and dispose removes the list
   assert.equal(listeners(page), 0);
 });
 
-test('the range already shown sends no write but still waits for the applied range', async () => {
+test('AC2 AC3 the range already shown sends no write but still waits for the applied range', async () => {
   const { T, page, calls } = fakeT('7d');
   await chooseSavedRange(T, '7d');
   assert.deepEqual([calls.choose, calls.waited, listeners(page)], [0, ['7d'], 0]);
 });
 
-test('a change waits for its save and then the applied range', async () => {
+test('AC2 AC3 a change waits for its successful save, then the applied range, and removes the listeners', async () => {
   const { T, page, calls } = fakeT('7d', answer(200));
   await chooseSavedRange(T, '6h');
   assert.deepEqual([calls.choose, calls.waited, listeners(page)], [1, ['6h'], 0]);
 });
 
-test('a rejected save fails the step without waiting for page state', async () => {
+test('AC3 a rejected save fails the step without waiting for page state and removes the listeners', async () => {
   const { T, page, calls } = fakeT('7d', answer(503));
   await assert.rejects(chooseSavedRange(T, '6h'), /saving the 6h range failed with HTTP 503/);
   assert.deepEqual([calls.waited, listeners(page)], [[], 0]);
 });
 
-test('a failing selection surfaces its own error and removes the listeners', async () => {
+test('AC3 a failing selection surfaces its own error and removes the listeners', async () => {
   const { T, page } = fakeT('7d', () => { throw new Error('select detached'); });
   await assert.rejects(chooseSavedRange(T, '6h'), /select detached/);
   assert.equal(listeners(page), 0);
