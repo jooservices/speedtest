@@ -156,6 +156,7 @@ func buildHandler(cfg config.CenterConfig, svc services, logger *slog.Logger, ui
 		Installer:            svc.Installer,
 		AgentAPI:             svc.Agent,
 		Logger:               logger,
+		Release:              version,
 		UI:                   ui,
 		MapTiles:             mapTiles,
 		Pinger:               svc.Pinger,

@@ -9,6 +9,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
