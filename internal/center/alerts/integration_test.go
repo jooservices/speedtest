@@ -1335,7 +1335,7 @@ func TestServerMismatchReadsPinInsideResultTransactionIntegration(t *testing.T) 
 func TestOversizedNestedServerUsesCatalogMatchIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	_, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
-		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"},{"id":53,"name":"B","host":"fixture.example","endpoint":"https://fixture.example/b"}]'::jsonb,now())`)
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"},{"id":53,"name":"B","host":"fixture.example","endpoint":"https://fixture.example/b"},{"id":2147483648,"name":"Legacy","host":"oversized.example"}]'::jsonb,now())`)
 	ip, start := "203.0.113.35", time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
 	for i, c := range []struct {
 		name, endpoint string
@@ -1358,25 +1358,42 @@ func TestOversizedNestedServerUsesCatalogMatchIntegration(t *testing.T) {
 			t.Fatalf("%s: stored server identity changed", c.name)
 		}
 	}
+	// A legacy or manual catalog entry outside the signed int32 range never becomes a stored or compared server ID.
+	legacy := testResult("4a000000-0000-4000-8000-000000000009", start.Add(5*time.Minute), "ok", &ip, 100)
+	legacy.ServerID, legacy.Server.ID, legacy.Server.Host, legacy.Server.Endpoint = nil, nil, "oversized.example", ""
+	saveAlertResult(t, ctx, agent, legacy)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, legacy); err != nil || !duplicate {
+		t.Fatalf("out-of-range catalog ID: identical retry duplicate=%t err=%v", duplicate, err)
+	}
+	if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND server->'id' IS NULL`, legacy.ID); got != 1 {
+		t.Fatal("an out-of-range catalog ID was stored")
+	}
+	if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1`, legacy.ID); got != 0 {
+		t.Fatalf("an out-of-range catalog ID was compared: %d events", got)
+	}
 }
 
-func TestBlankHostWithEndpointIsComparedIntegration(t *testing.T) {
+func TestWhitespaceHostNestedOnlyIsComparedIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	store, agent := setupServerMismatchNode(t, ctx, pool, `UPDATE nodes SET server_id=51 WHERE id=$1`,
-		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"}]'::jsonb,now())`)
+		`INSERT INTO node_engine_servers(node_id,engine,servers,refreshed_at) VALUES($1,'ookla','[{"id":52,"name":"A","host":"fixture.example","endpoint":"https://fixture.example/a"},{"id":53,"name":"Space","host":" "},{"id":54,"name":"Tab","host":"\t"}]'::jsonb,now())`)
 	ip, start := "203.0.113.37", time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
 	for i, c := range []struct {
-		name, endpoint string
-		nested, events int
+		name, host, endpoint string
+		nested, events       int
 	}{
-		{"blank host with endpoint and nested ID", "https://fixture.example/a", 52, 1},
-		{"blank host with endpoint and oversized nested ID", "https://fixture.example/a", 2147483648, 1},
-		{"blank host without endpoint stays uncompared", "", 52, 0},
+		{"whitespace host with endpoint, in-range ID", " \t", "https://fixture.example/a", 52, 1},
+		{"whitespace host with endpoint, oversized ID uses the endpoint match", " \t", "https://fixture.example/a", 2147483648, 1},
+		{"space host without endpoint, in-range ID", " ", "", 52, 1},
+		{"space host without endpoint, oversized ID uses the host match", " ", "", 2147483648, 1},
+		{"tab host without endpoint, in-range ID", "\t", "", 52, 1},
+		{"tab host without endpoint, oversized ID uses the host match", "\t", "", 2147483648, 1},
+		{"empty host stays uncompared", "", "", 52, 0},
 	} {
 		for j, batch := range []bool{false, true} {
 			result := testResult(fmt.Sprintf("4c000000-0000-4000-8000-%012d", i*2+j+1), start.Add(time.Duration(i*2+j)*time.Minute), "ok", &ip, 100)
 			nested := c.nested
-			result.ServerID, result.Server.ID, result.Server.Host, result.Server.Endpoint = nil, &nested, " \t", c.endpoint
+			result.ServerID, result.Server.ID, result.Server.Host, result.Server.Endpoint = nil, &nested, c.host, c.endpoint
 			saveCtx := ctx
 			if batch {
 				prepared, err := store.PrepareResultBatch(ctx, testNodeID, []agentapi.Result{result})
@@ -1389,13 +1406,16 @@ func TestBlankHostWithEndpointIsComparedIntegration(t *testing.T) {
 			if duplicate, err := agent.SaveResult(ctx, testNodeID, result); err != nil || !duplicate {
 				t.Fatalf("%s (batch=%t): identical retry duplicate=%t err=%v", c.name, batch, duplicate, err)
 			}
-			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51'`, result.ID); got != c.events {
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id=$1 AND payload->>'expected'='51' AND payload->>'server'='Fixture'`, result.ID); got != c.events {
 				t.Fatalf("%s (batch=%t): server_differs events = %d, want %d", c.name, batch, got, c.events)
 			}
-			if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND (server->>'id')::bigint=$2`, result.ID, int64(nested)); got != 1 {
+			if got := scalar(t, ctx, pool, `SELECT count(*) FROM results WHERE id=$1 AND server_id IS NULL AND (server->>'id')::bigint=$2 AND COALESCE(server->>'host','')=$3`, result.ID, int64(nested), c.host); got != 1 {
 				t.Fatalf("%s (batch=%t): stored server identity changed", c.name, batch)
 			}
 		}
+	}
+	if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='network.server_differs' AND trigger_result_id::text LIKE '4c000000-%'`); got != 12 {
+		t.Fatalf("server_differs events for whitespace hosts = %d, want 12 (6 compared cases, direct and batch)", got)
 	}
 }
 
@@ -1405,8 +1425,6 @@ SELECT count(*) FROM results
 WHERE server_id IS NULL
   AND jsonb_typeof(server) = 'object'
   AND jsonb_typeof(server->'host') = 'string' AND server->>'host' <> ''
-  AND (btrim(server->>'host', E' \t\n\r\f' || chr(11)) <> ''
-       OR (jsonb_typeof(server->'endpoint') = 'string' AND server->>'endpoint' <> ''))
   AND CASE WHEN jsonb_typeof(server->'id') = 'number'
       THEN (server->'id')::numeric BETWEEN 1 AND 2147483647
            AND (server->'id')::numeric = trunc((server->'id')::numeric)
@@ -1430,12 +1448,12 @@ func TestRollbackPreflightDocumentedQueryIntegration(t *testing.T) {
 		SELECT gen_random_uuid(), $1, now(), 'failed', 'fixture', v.scalar, v.server::jsonb, 1, '{}'
 		FROM (VALUES (NULL::integer,'{"id":5,"host":"h"}'),(NULL,'{"id":5.0,"host":"h"}'),(NULL,'{"id":2147483647,"host":"h"}'),
 			(NULL,'{"id":2147483648,"host":"h"}'),(NULL,'{"id":1.5,"host":"h"}'),(NULL,'{"id":"5","host":"h"}'),(NULL,'{"id":0,"host":"h"}'),
-			(NULL,'{"id":5,"host":" "}'),(NULL,'{"id":5}'),(NULL,'{"id":5,"host":" ","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":"\u000b"}'),(NULL,'{"id":5,"host":"","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":" h "}'),(NULL,'{"id":5,"host":"\u00a0"}'),(NULL,NULL),(5,'{"id":5,"host":"h"}')) v(scalar,server)`, testNodeID); err != nil {
+			(NULL,'{"id":5,"host":" "}'),(NULL,'{"id":5}'),(NULL,'{"id":5,"host":" ","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":"\u000b"}'),(NULL,'{"id":5,"host":"","endpoint":"https://e.example/x"}'),(NULL,'{"id":5,"host":" h "}'),(NULL,'{"id":5,"host":"\u00a0"}'),(NULL,'{"id":5,"host":"\t"}'),(NULL,NULL),(5,'{"id":5,"host":"h"}')) v(scalar,server)`, testNodeID); err != nil {
 		t.Fatal(err)
 	}
 	var count int
-	if err := pool.QueryRow(ctx, rollbackPreflightSQL).Scan(&count); err != nil || count != 6 {
-		t.Fatalf("documented preflight count = %d err=%v, want 6 (5, 5.0, 2147483647, blank host with endpoint, padded host, NBSP host)", count, err)
+	if err := pool.QueryRow(ctx, rollbackPreflightSQL).Scan(&count); err != nil || count != 9 {
+		t.Fatalf("documented preflight count = %d err=%v, want 9 (5, 5.0, 2147483647, space, space with endpoint, vertical tab, padded, NBSP, tab)", count, err)
 	}
 }
 
