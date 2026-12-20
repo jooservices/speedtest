@@ -272,7 +272,7 @@
       if (!last.matches(fields)) { box.focus(); return; }
       var next = box.querySelectorAll(fields)[index];
       if (tabbable(next) && next.tagName === last.tagName && next.type === last.type) next.focus();
-      else focusModal(box);
+      else box.focus(); // no equivalent field: the dialog itself, never a primary action such as an armed install
     });
     observer.observe(box, { childList: true, subtree: true });
     return observer;
@@ -292,7 +292,7 @@
   U.modal = function (o) {
     var openedAt = document.URL;
     var opener = /** @type {HTMLElement} */ (document.activeElement);
-    var layer = { close: close };
+    var layer = { close: close, busy: false };
     var overlay = h('div', { class: 'overlay', onMousedown: function (e) {
       if (e.target === overlay && !o.sticky) { e.preventDefault(); close(); }
     } });
@@ -304,8 +304,9 @@
     overlay.appendChild(box); document.body.appendChild(overlay); openLayers.push(layer);
     var observer = watchModalFocus(layer);
     focusModal(box);
+    // While busy (an irreversible request is pending), every dismissal waits: Escape, Close, Cancel and the backdrop.
     function close() {
-      if (!overlay.parentNode) return;
+      if (!overlay.parentNode || layer.busy) return;
       var active = layer === topLayer();
       observer.disconnect();
       overlay.remove();
@@ -328,7 +329,7 @@
   U.drawer = function (o) {
     var openedAt = document.URL;
     var opener = /** @type {HTMLElement} */ (document.activeElement);
-    var wrap = h('div', { class: 'drawer-wrap', onMousedown: function (e) { if (e.target === wrap) close(); } });
+    var wrap = h('div', { class: 'drawer-wrap', onMousedown: function (e) { if (e.target === wrap) { e.preventDefault(); close(); } } });
     var layer = { close: close };
     // A drawer is a layer like a modal: Tab stays inside it, Escape closes the topmost layer and closing returns focus.
     layer.el = h('aside', { class: 'drawer', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': o.title },

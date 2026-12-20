@@ -18,7 +18,7 @@ function probe() {
     closest() { return null; }
     matches(selector) { return selector === ':disabled' ? this.disabled : selector.split(',').includes(this.tagName.toLowerCase()); }
     getClientRects() { return this.isConnected ? [{}] : []; }
-    querySelectorAll() { return this.children.flatMap(c => [c, ...c.querySelectorAll()]).filter(c => c.matches('input,button')); }
+    querySelectorAll(selector = 'input,button') { return this.children.flatMap(c => [c, ...c.querySelectorAll(selector)]).filter(c => c.matches(selector)); }
     querySelector() { return this.querySelectorAll().find(c => c.matches('input')); }
     focus() {
       focus.push(this); document.activeElement = this;
@@ -187,6 +187,49 @@ test('AC1 a drawer traps Tab, Escape closes its nested modal first, and closing 
   assert.ok(drawer.el.isConnected, 'Escape closes only the nested modal');
   assert.equal(focus.at(-1), field);
   key('Escape');
+  assert.equal(drawer.el.isConnected, false);
+  assert.equal(focus.at(-1), trigger);
+});
+
+test('AC1 a removed field without an equivalent replacement focuses the dialog, never a primary action', () => {
+  const { ui, document, focus, mutate } = probe();
+  const dialog = ui.modal({ title: 'Check machine', body: ui.h('input') });
+  const [field] = dialog.body.querySelectorAll('input');
+  field.focus();
+  field.remove();
+  const install = ui.btn('Trust it and install', { variant: 'primary' });
+  dialog.body.appendChild(install);
+  document.activeElement = document.body;
+  mutate();
+  assert.equal(focus.at(-1), dialog.el);
+  assert.notEqual(document.activeElement, install);
+});
+
+test('AC3 a busy dialog ignores Escape, Close and the backdrop until it is idle again', () => {
+  const { open, key } = probe();
+  const dialog = open();
+  const overlay = dialog.el.parentNode;
+  let prevented = false;
+  dialog.busy = true;
+  key('Escape');
+  dialog.close();
+  overlay.listeners.mousedown.forEach(fn => fn({ target: overlay, preventDefault() { prevented = true; } }));
+  assert.ok(dialog.el.isConnected, 'user dismissal waits while busy');
+  assert.ok(prevented, 'a busy backdrop press still keeps focus');
+  dialog.busy = false;
+  key('Escape');
+  assert.equal(dialog.el.isConnected, false);
+});
+
+test('AC3 a drawer backdrop press closes without the default focus loss, and a press inside does not close it', () => {
+  const { ui, focus, trigger } = probe();
+  const drawer = ui.drawer({ title: 'Result', body: ui.h('input') });
+  const wrap = drawer.el.parentNode;
+  let inside = false, backdrop = false;
+  wrap.listeners.mousedown.forEach(fn => fn({ target: drawer.el, preventDefault() { inside = true; } }));
+  assert.ok(drawer.el.isConnected && !inside, 'a press inside the drawer is left alone');
+  wrap.listeners.mousedown.forEach(fn => fn({ target: wrap, preventDefault() { backdrop = true; } }));
+  assert.ok(backdrop, 'the backdrop press cannot move focus to body');
   assert.equal(drawer.el.isConnected, false);
   assert.equal(focus.at(-1), trigger);
 });

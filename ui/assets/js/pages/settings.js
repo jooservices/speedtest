@@ -470,7 +470,19 @@
           [U.btn(tr('Cancel'), { onClick: layer.close }), U.btn(tr('Turn on'), { variant: 'primary', onClick: function (e) {
             if (!code.trim()) return problem(tr('Enter the 6-digit code from the app.'));
             var button = e.currentTarget; button.disabled = true; problem(null);
-            ST.twoFactorEnable(code.trim()).then(recovery, function (error) { button.disabled = false; problem(explainTwoFactor(error, 'code')); });
+            // Until the server answers, no dismissal can discard the one-time recovery codes. The wait is bounded, so a stalled
+            // request never traps the dialog. An unknown outcome is never retried (no duplicate enable); the status is reloaded instead.
+            var signal = AbortSignal.timeout(30000);
+            layer.busy = true;
+            ST.twoFactorEnable(code.trim(), { signal: signal }).then(function (codes) { layer.busy = false; recovery(codes); }, function (error) {
+              layer.busy = false;
+              if (signal.aborted || !(error.status >= 400)) {
+                problem(tr('No answer from the command center in time. Two-factor sign-in may already be on: close this window and check its status before trying again.'));
+                reload();
+                return;
+              }
+              button.disabled = false; problem(explainTwoFactor(error, 'code'));
+            });
           } })]);
         }
         layer = U.modal({ title: tr('Turn on two-factor sign-in'), body: h('div'), onClose: function () { reload(true); }, actions: function () { return []; } });

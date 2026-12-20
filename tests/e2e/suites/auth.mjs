@@ -110,7 +110,29 @@ export function authSuite(T) {
       await T.see('not right', setup);
       T.expectRefusal(401);
       await T.fill('Code from the app', authenticatorCode(key), setup);
-      await setup.getByRole('button', { name: 'Turn on', exact: true }).press('Enter');
+      // SC-AUTH-04: while the real enable request is pending, no dismissal can discard the one-time recovery codes.
+      // The POST is held before it reaches the server and forwarded only after the checks (always, in finally), so nothing hangs.
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const enableURL = url => url.pathname === '/api/auth/2fa/enable';
+      const holdEnable = async route => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        await gate;
+        return route.continue();
+      };
+      await page.route(enableURL, holdEnable);
+      try {
+        const sent = page.waitForRequest(request => request.method() === 'POST' && enableURL(new URL(request.url())), { timeout: 10000 });
+        sent.catch(() => {}); // awaited below; this only prevents an unhandled rejection if the key press fails first
+        await setup.getByRole('button', { name: 'Turn on', exact: true }).press('Enter');
+        await sent;
+        await page.keyboard.press('Escape');
+        assert.equal(await setup.isVisible(), true, 'Escape cannot dismiss the dialog while the enable request is pending');
+        assert.equal(await setup.getByRole('button', { name: 'Turn on', exact: true }).isDisabled(), true, 'Turn on stays disabled while pending');
+      } finally {
+        release();
+        await page.unroute(enableURL, holdEnable);
+      }
       await T.see('Save these recovery codes', setup);
       // Focus moves to the static code block, never to the acknowledgment, so a second Enter cannot dismiss the codes.
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'two-factor-recovery-codes', 'enrollment success focuses the recovery-code block');

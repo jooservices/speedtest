@@ -572,6 +572,7 @@
     'No active nodes to test': 'Không có node đang hoạt động để kiểm tra',
     'No address changes': 'Không có lần đổi địa chỉ',
     'No alerts': 'Không có cảnh báo',
+    'No answer from the command center in time. Two-factor sign-in may already be on: close this window and check its status before trying again.': 'Trung tâm điều khiển không trả lời kịp. Đăng nhập hai bước có thể đã được bật: hãy đóng cửa sổ này và kiểm tra trạng thái trước khi thử lại.',
     'No budgets configured': 'Chưa cấu hình ngân sách dữ liệu',
     'No change': 'Không đổi',
     'No changes recorded yet': 'Chưa ghi nhận thay đổi nào',

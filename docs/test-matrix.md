@@ -12,7 +12,7 @@ Operations: 106. Without a test: 0.
 | changePassword | POST | `/api/auth/password` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
 | getTwoFactorStatus | GET | `/api/auth/2fa` | `internal/center/server/auth_twofactor_test.go` |
 | startTwoFactorSetup | POST | `/api/auth/2fa/setup` | `internal/center/server/auth_twofactor_test.go` |
-| enableTwoFactor | POST | `/api/auth/2fa/enable` | `internal/center/server/auth_twofactor_test.go` |
+| enableTwoFactor | POST | `/api/auth/2fa/enable` | `internal/center/server/auth_twofactor_test.go`<br>`tests/e2e/suites/auth.mjs` |
 | disableTwoFactor | POST | `/api/auth/2fa/disable` | `internal/center/server/auth_twofactor_test.go` |
 | listAccessTokens | GET | `/api/access-tokens` | `internal/center/apicontract/contract_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>+6 more |
 | createAccessToken | POST | `/api/access-tokens` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+5 more |
@@ -21,7 +21,7 @@ Operations: 106. Without a test: 0.
 | createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>`internal/center/server/viewers_test.go`<br>+1 more |
 | removeViewer | DELETE | `/api/viewers/{id}` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewers_test.go`<br>`tests/ui/session.test.mjs` |
 | listNodes | GET | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+25 more |
-| createNode | POST | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+17 more |
+| createNode | POST | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+18 more |
 | createEnrollmentToken | POST | `/api/agent/tokens` | `internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go` |
 | enroll | POST | `/api/agent/enroll` | `cmd/center/main_integration_test.go`<br>`internal/agent/enroll/enroll_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+4 more |
 | getNode | GET | `/api/nodes/{id}` | `internal/center/apicontract/contract_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+15 more |
