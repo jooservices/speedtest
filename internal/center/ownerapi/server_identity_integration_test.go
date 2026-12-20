@@ -70,6 +70,39 @@ func delayedLibreSpeedResult(ts time.Time, used, pinned int) agentapi.Result {
 
 func int64Pointer(value int64) *int64 { return &value }
 
+func TestHostedNestedOnlyResultKeepsScalarNullInStorageButOwnerAPIProjectsItIntegration(t *testing.T) {
+	ctx, pool, fx := seedFixture(t)
+	seedSharedHostCatalog(t, ctx, pool, fx.alpha)
+	result := delayedLibreSpeedResult(fx.now.Add(-30*time.Minute), 52, 51)
+	result.ServerID = nil // hosted, nested-only: Server.ID stays 52 and the catalog has a unique endpoint match
+	if duplicate, err := (&agentapi.Postgres{Pool: pool}).SaveResult(ctx, fx.alpha, result); err != nil || duplicate {
+		t.Fatalf("save nested-only result duplicate=%t err=%v", duplicate, err)
+	}
+	var storedScalar *int32
+	var storedNested *int64
+	if err := pool.QueryRow(ctx, `SELECT server_id,(server->>'id')::bigint FROM results WHERE id=$1`, result.ID).Scan(&storedScalar, &storedNested); err != nil {
+		t.Fatal(err)
+	}
+	if storedScalar != nil || storedNested == nil || *storedNested != 52 {
+		t.Fatalf("storage changed: server_id=%v nested=%v", storedScalar, storedNested)
+	}
+	detail, err := fx.store.GetResult(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail["serverId"] != int64(52) {
+		t.Fatalf("detail serverId = %#v, want 52", detail["serverId"])
+	}
+	filter := ResultFilter{Engine: "librespeed", From: fx.now.Add(-time.Hour), To: fx.now.Add(time.Hour), NodesSet: true, Nodes: []string{fx.alpha}, Status: "all"}
+	items, _, err := fx.store.ListResults(ctx, filter, 1, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := findResult(t, items, result.ID)["serverId"]; got != int64(52) {
+		t.Fatalf("list serverId = %#v, want 52", got)
+	}
+}
+
 func findResult(t *testing.T, results []map[string]any, id string) map[string]any {
 	t.Helper()
 	for _, result := range results {
