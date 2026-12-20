@@ -205,33 +205,40 @@ func TestAC2CaptureDuringAnotherCaptureKeepsItsOwnScope(t *testing.T) {
 // assertOwnScopes requires exactly one event per wanted name, each with only its own *_only tag and its own fingerprint.
 func assertOwnScopes(t *testing.T, events []*sentry.Event, want map[string][2]string) {
 	t.Helper()
-	seen := map[string]bool{}
-	var tags []string
-	for _, own := range want {
-		if own[0] != "" {
-			tags = append(tags, own[0])
-		}
-	}
+	got := map[string]*sentry.Event{}
 	for _, e := range events {
 		name := eventName(e)
-		own, known := want[name]
-		if !known || seen[name] {
-			t.Errorf("unexpected or duplicate event %q", name)
+		if _, duplicate := got[name]; duplicate {
+			t.Errorf("duplicate event %q", name)
 		}
-		seen[name] = true
-		for _, tag := range tags {
-			if (e.Tags[tag] != "") != (tag == own[0]) {
-				t.Errorf("%q tag %s: tags %v", eventName(e), tag, e.Tags)
-			}
-		}
-		if strings.Join(e.Fingerprint, " ") != own[1] || e.Tags["component"] != "center" {
-			t.Errorf("%q carries another capture's scope: tags %v fingerprint %v", name, e.Tags, e.Fingerprint)
+		got[name] = e
+	}
+	if len(got) != len(want) {
+		t.Errorf("distinct events = %d, want %d", len(got), len(want))
+	}
+	for name, own := range want {
+		assertOwnScope(t, name, got[name], own)
+	}
+}
+
+// assertOwnScope checks one wanted event: it exists, carries its own *_only tag and no other, its own fingerprint and
+// component=center.
+func assertOwnScope(t *testing.T, name string, e *sentry.Event, own [2]string) {
+	t.Helper()
+	if e == nil {
+		t.Errorf("missing event %q", name)
+		return
+	}
+	for tag := range e.Tags {
+		if strings.HasSuffix(tag, "_only") && tag != own[0] {
+			t.Errorf("%q carries another capture's tag %s: tags %v", name, tag, e.Tags)
 		}
 	}
-	for name := range want {
-		if !seen[name] {
-			t.Errorf("missing event %q", name)
-		}
+	if own[0] != "" && e.Tags[own[0]] == "" {
+		t.Errorf("%q lost its own tag %s: tags %v", name, own[0], e.Tags)
+	}
+	if strings.Join(e.Fingerprint, " ") != own[1] || e.Tags["component"] != "center" {
+		t.Errorf("%q carries another capture's scope: tags %v fingerprint %v", name, e.Tags, e.Fingerprint)
 	}
 }
 
