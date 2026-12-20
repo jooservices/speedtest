@@ -3,7 +3,9 @@ package alerts
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,9 +15,10 @@ import (
 
 type observedBatchContextKey struct{}
 
+// observedBatchState caches stable per-request reads. Server pins are deliberately absent: they are read in the
+// locked result transaction so an owner edit committed after batch preparation is never compared stale.
 type observedBatchState struct {
 	lastISP        map[string]observedISP
-	serverPins     map[string]*int
 	medianSettings map[string]effectiveEventSettings
 }
 
@@ -26,17 +29,12 @@ type observedISP struct {
 }
 
 func (s *Store) prepareObservedBatch(ctx context.Context, node string, results []agentapi.Result) (context.Context, error) {
-	state := &observedBatchState{lastISP: make(map[string]observedISP), serverPins: make(map[string]*int), medianSettings: make(map[string]effectiveEventSettings)}
-	pinEngines := make(map[string]bool)
+	state := &observedBatchState{lastISP: make(map[string]observedISP), medianSettings: make(map[string]effectiveEventSettings)}
 	medianEngines := make(map[string]bool)
 	needsCache := false
 	for _, result := range results {
 		if result.EngineISP != nil && *result.EngineISP != "" {
 			needsCache = true
-		}
-		// Scalar reports always use Center's pin; only nested-only reports may use the snapshot.
-		if observedServerID(result) != nil && (result.ServerID != nil || !result.ServerSelectionKnown) {
-			pinEngines[measurementEngine(result.Engine)], needsCache = true, true
 		}
 		if result.Status == "ok" && result.Down != nil && result.Up != nil {
 			engine := measurementEngine(result.Engine)
@@ -45,13 +43,6 @@ func (s *Store) prepareObservedBatch(ctx context.Context, node string, results [
 	}
 	if !needsCache {
 		return ctx, nil
-	}
-	for engine := range pinEngines {
-		pin, err := loadEngineServerPin(ctx, s.DB, node, engine)
-		if err != nil {
-			return ctx, err
-		}
-		state.serverPins[engine] = pin
 	}
 	for engine := range medianEngines {
 		config, err := resolveEventSettings(ctx, s.DB, "quality.drop_vs_median", node, "warn", []string{"telegram"})
@@ -119,58 +110,37 @@ func resultBefore(leftTS time.Time, leftID string, rightTS time.Time, rightID st
 	return leftTS.Before(rightTS) || (leftTS.Equal(rightTS) && leftID < rightID)
 }
 
-// observedServerID is the server a result reports. Nested-only results keep a
-// null serverId in storage, so the nested ID is used when no scalar ID exists.
+// observedServerID is the actual server of a stored result, using the Owner API read-model rule: the scalar
+// serverId (submitted by the agent or enriched from a unique catalog match before hooks run, exactly what base
+// compared), otherwise a hosted nested server.id in the positive signed int32 range. Non-hosted nested-only
+// results were never compared before and stay uncompared.
 func observedServerID(result agentapi.Result) *int {
 	if result.ServerID != nil {
 		return result.ServerID
 	}
-	if result.Server != nil {
-		return result.Server.ID
+	if result.Server == nil || result.Server.ID == nil || strings.TrimSpace(result.Server.Host) == "" {
+		return nil
 	}
-	return nil
+	if id := *result.Server.ID; id < 1 || id > math.MaxInt32 {
+		return nil
+	}
+	return result.Server.ID
 }
 
-// serverPinQuerier is the read-only part of the store and transaction used for pin lookups.
-type serverPinQuerier interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
+// observedServerPinQuery returns Center's configured pin for the result engine. nodes.server_id is the primary
+// engine's pin: every owner write path keeps it current, while discovery can create a catalog row with a NULL pin
+// that is not an owner choice. A secondary engine the node is configured to run (it has a schedule) uses its own
+// row, where a missing row or NULL pin is automatic selection. Any other engine keeps the node-wide pin.
+const observedServerPinQuery = `SELECT CASE WHEN n.primary_engine=$2 OR s.node_id IS NULL THEN n.server_id ELSE ns.pinned_server_id END
+	FROM nodes n LEFT JOIN node_engine_servers ns ON ns.node_id=n.id AND ns.engine=$2
+	LEFT JOIN engine_schedules s ON s.node_id=n.id AND s.engine=$2 WHERE n.id=$1`
 
-// observedServerPinQuery returns the expected pin, for alerts only, for scalar reports and for nested-only
-// results without a measurement-time snapshot. The same engine's row is authoritative and a NULL pin there is explicit automatic selection.
-// Only when the engine has no row does the primary engine fall back to the legacy node pin.
-const observedServerPinQuery = `SELECT CASE WHEN ns.node_id IS NOT NULL THEN ns.pinned_server_id WHEN n.primary_engine=$2 THEN n.server_id END
-	FROM nodes n LEFT JOIN node_engine_servers ns ON ns.node_id=n.id AND ns.engine=$2 WHERE n.id=$1`
-
-func loadEngineServerPin(ctx context.Context, db serverPinQuerier, node, engine string) (*int, error) {
-	var pin *int
-	err := db.QueryRow(ctx, observedServerPinQuery, node, engine).Scan(&pin)
-	return pin, err
-}
-
-// expectedServerPin is the server the result was meant to use. A scalar serverId report never trusts the
-// node-reported snapshot: Center compares it with its own same-engine pin, so monitoring stays independent.
-// A nested-only report uses its measurement-time snapshot when selection is known (a nil snapshot pin means
-// automatic selection, so a later pin never applies) and falls back to Center's pin otherwise.
+// expectedServerPin reads Center's configured pin inside the result transaction, after ingestion locked the node
+// row that owner pin edits also update. The node-reported selection snapshot is result history only: it is not
+// bound to owner-issued configuration, so it never suppresses or raises a mismatch.
 func expectedServerPin(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
-	if result.ServerID == nil && result.ServerSelectionKnown {
-		if result.PinnedServerID == nil {
-			return 0, false, nil
-		}
-		return int(*result.PinnedServerID), true, nil
-	}
-	engine := measurementEngine(result.Engine)
 	var pin *int
-	var err error
-	state, _ := ctx.Value(observedBatchContextKey{}).(*observedBatchState)
-	cached := false
-	if state != nil {
-		pin, cached = state.serverPins[engine]
-	}
-	if !cached {
-		pin, err = loadEngineServerPin(ctx, tx, node, engine)
-	}
-	if err != nil || pin == nil {
+	if err := tx.QueryRow(ctx, observedServerPinQuery, node, measurementEngine(result.Engine)).Scan(&pin); err != nil || pin == nil {
 		return 0, false, err
 	}
 	return *pin, true, nil

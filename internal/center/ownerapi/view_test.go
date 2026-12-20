@@ -282,6 +282,8 @@ func TestScanResultProjectsHostedNestedServerID(t *testing.T) {
 		{"fractional nested id", nil, `{"id":1.5,"host":"h.example.test"}`, nil},
 		{"string nested id", nil, `{"id":"52","host":"h.example.test"}`, nil},
 		{"id above int32", nil, `{"id":9999999999,"host":"h.example.test"}`, nil},
+		{"largest signed int32", nil, `{"id":2147483647,"host":"h.example.test"}`, int64(2147483647)},
+		{"smallest id above signed int32", nil, `{"id":2147483648,"host":"h.example.test"}`, nil},
 		{"null server", nil, `null`, nil},
 		{"non-object server", nil, `[1]`, nil},
 	} {

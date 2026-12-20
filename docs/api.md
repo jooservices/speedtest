@@ -228,15 +228,17 @@ per-item 409 conflict with a generic diagnostic that reveals no other-node data.
 never discard unacknowledged spool entries. Failed results require an error and
 allow null measurements and `ip: null` when the address is unavailable. They also
 carry `failureClass` (omitted values are classified from the error text). Never invent an IP or reuse a stale one. IP history hooks skip null-IP results; consumers display "unavailable".
-Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. A supplied nested `server.id` is preserved even when `serverId` is null. For a hosted (nonblank `server.host`) nested-only result, storage keeps the scalar `serverId` null, but Owner API result reads report the nested ID as `serverId`.
+Successful/degraded results require down/up/ping, a non-null IP, a server object with a nonblank name or host, and `error: null`. Numeric `serverId` is optional for every status and positive when present. LibreSpeed results include the sanitized server endpoint URL when available; its path distinguishes servers that share a hostname. Automatic results resolve their numeric ID against the agent's measurement-time server list when that endpoint is present there. A supplied nested `server.id` is preserved even when `serverId` is null. For a hosted (nonblank `server.host`) nested-only result, storage keeps the scalar `serverId` null, but Owner API result reads report the nested ID as `serverId` when it is a positive signed 32-bit integer (1 to 2147483647). A nested-only ID outside this range does not populate the scalar field.
 When both IDs are missing, a unique catalog match by endpoint, or by host if no
 endpoint is present, can supply them. A duplicate is checked against the stored
 identity even if the catalog changes. A matching nested ID can still identify a
 historically enriched result. A mismatched nested ID returns item 409.
 Across an upgrade or rollback, an unacknowledged retry of a hosted nested-only
 result can return item 409 when the two Center versions stored its server ID
-differently. Direct API clients that send nested-only results should confirm their
-pending deliveries are acknowledged before Center changes version. Engines may omit
+differently. Direct API clients that send nested-only results should pause new nested-only
+submissions, drain and confirm that every in-flight delivery is acknowledged,
+change the Center version, and only then resume submissions. Confirming an
+empty queue without pausing leaves a window for a new delivery to cross the change. Engines may omit
 loss/jitter/loaded latency even on success; preserve those as null. Optional
 loadedDown/loadedUp retain low/iqm/high; engine details retain ISP, result ID/URL,
 external IP and mismatch warnings, with remaining original fields in raw.
@@ -245,9 +247,14 @@ receive it include `serverSelectionKnown` and the pinned server ID captured when
 the test started. Older agents may omit both fields; those stored results remain
 unknown instead of inheriting a later pin. The result read model returns that
 snapshot in `pinnedServerId`, not the node's current pin.
-The `network.server_differs` alert trusts that snapshot only for results that report the server solely in the nested
-`server` object. A result with a scalar `serverId` is always compared with Center's own pin for the same engine
-(an engine row with no pin means automatic selection, and the legacy node pin applies only to the primary engine).
+The snapshot is measurement history for result reads; the `network.server_differs` alert never uses it
+to suppress or raise a mismatch. The alert compares the reported server (the scalar `serverId`, whether
+the agent submitted it or Center enriched it from a unique catalog match, otherwise the projected nested
+ID of a hosted result) with Center's configured pin, read under the ingestion lock. The primary engine uses
+the node pin (`server` in node configuration). A secondary engine the node is configured to run uses its
+own selection, where no pin means automatic selection and no alert. An engine the node is not configured
+to run is compared with the node pin. A result measured under a pin the owner changed before ingestion can
+therefore alert; its `pinnedServerId` shows the pin captured at measurement time.
 After each measurement, including engine failures, the agent calls `GET /api/agent/ip` over the
 same selected interface/source IP. The center-observed `data.ip` is the result's
 public IP; preserve the engine-reported address as `engineIp` and add a `warnings`
@@ -270,7 +277,7 @@ Each agent schedule includes its own `serverId`, so one engine's pin cannot affe
 The picker searches server name, city and ISP. Ookla distance is displayed when the server list
 provides it; LibreSpeed has no coordinates, so it is sorted by server name and shows no distance.
 When a pinned server cannot be reached, the agent retries with automatic selection and attaches a
-warning to the result. Result reads include the server actually used in `serverId` (for a hosted result stored with only a nested `server.id`, that nested ID) and the pin snapshot
+warning to the result. Result reads include the server actually used in `serverId` (for a hosted result stored with only a nested `server.id`, that nested ID when it is 1 to 2147483647; larger IDs read as null) and the pin snapshot
 for that measurement in `pinnedServerId`; the UI identifies a mismatch and shows any fallback warning.
 LibreSpeed automatic results omit the numeric server ID. The center resolves it from the stored catalog
 only when the reported host matches exactly one catalog entry; missing or ambiguous matches remain
