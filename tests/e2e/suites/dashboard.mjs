@@ -363,7 +363,7 @@ export function dashboardSuite(T, ctx) {
       const ids = ['73000000-0000-4000-8000-000000000001', '73000000-0000-4000-8000-000000000002', '73000000-0000-4000-8000-000000000003'];
       const originalViewport = page.viewportSize();
       const originalTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
-      let originalRange = '7d';
+      let originalRange = null; // only a range the scenario actually read is ever restored
       T.db(`CREATE TABLE ${saved} AS SELECT id,ts FROM results WHERE ts >= now()-interval '6 hours';
         UPDATE results SET ts=now()-interval '7 hours' WHERE ts >= now()-interval '6 hours';
         INSERT INTO results(id,node_id,ts,status,threads,error,engine,failure_class,bytes_down,bytes_up,duration_seconds)
@@ -476,10 +476,15 @@ export function dashboardSuite(T, ctx) {
           T.db(`DELETE FROM results WHERE id IN (${ids.map(id => `'${id}'`).join(',')});
             UPDATE results r SET ts=s.ts FROM ${saved} s WHERE r.id=s.id;
             DROP TABLE IF EXISTS ${saved}`);
-          await chooseSavedRange(T, originalRange); // a failure is recorded by evidence cleanup
-          await page.setViewportSize(originalViewport);
+        });
+        // Each restore is its own cleanup, so one failure (recorded by evidence) never skips the others.
+        await T.evidence?.cleanup(async () => { await page.setViewportSize(originalViewport); });
+        await T.evidence?.cleanup(async () => {
           await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
         });
+        if (originalRange !== null) {
+          await T.evidence?.cleanup(async () => { await chooseSavedRange(T, originalRange); });
+        }
       }
     },
   };
