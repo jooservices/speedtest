@@ -179,6 +179,50 @@ in messages is scrubbed of passwords and tokens (`password=...`, `Bearer ...`, n
 if you want agent errors too, into each agent's environment (`SPEEDTEST_SENTRY_DSN`). In Sentry add an alert rule "new issue" to your
 channel. The center logs `error tracking is on` (never the DSN) at startup, or `error tracking is off` with the reason.
 
+### Reconcile failed agent configuration requests
+
+Choose the same release and time window for logs, Sentry and metrics. In OpenObserve, count completed requests by
+numeric status. This includes older access logs that recorded a failure at INFO. If the stream has only one of the two
+fields, use that field in place of both occurrences of `coalesce(route, path)`.
+
+```sql
+SELECT coalesce(route, path) AS endpoint, status, count(*) AS n
+FROM speedtest_logs
+WHERE method = 'GET'
+  AND coalesce(route, path) = '/api/agent/config'
+  AND status >= 500
+GROUP BY coalesce(route, path), status
+ORDER BY status;
+```
+
+Match the log's `request_id` to the Sentry event context `http_outcome.request_id`. Keep it out of tags, fingerprints
+and metric labels. The center generates a separate correlation ID for diagnostics when the caller supplies its own ID.
+
+To investigate the `X-Request-ID` reported for a failed response, narrow the search by time, release, method,
+route and status. Look for the reported value in `request_id` and its lowercase hexadecimal SHA-256 digest
+in `response_id_sha256`. Compute the digest with `printf '%s' "$REPORTED_ID" | sha256sum`.
+
+Server-generated IDs appear in `request_id`. When the caller supplies the ID, only its digest appears, on the
+failure log line and on any `request panic recovered` line. A panic after a streamed response has already started
+keeps the first status and leaves no failure line; its access line and panic line share one `request_id` and
+carry the digest instead of the raw ID and path. For a 5xx, use the corresponding `request_id` to find the Sentry
+outcome event (`http_outcome.request_id`). A panic exception event carries only route and method, so match it by
+time, release, route and method. Callers can reuse values, including
+values from unrelated requests. A digest match alone cannot establish identity or uniqueness. Report multiple
+candidates as ambiguous. If you find no match, check the response status, log delivery and retention.
+
+Use `stage` and `reason` to distinguish authentication, store and encoding failures. A legacy row without a matching
+event ID needs independent evidence before assigning a cause.
+
+Count `error_tracking` values separately. Disabled tracking produces `disabled`, and a full queue produces `dropped`.
+For `queued`, wait for delivery and count missing matches separately. Check sampling and collector health. Count
+each completed HTTP request once even if a panic also generated an exception event.
+
+For a controlled check, run `go test ./internal/center/server -run 'TestAC1(ServerErrorOutcomesCorrelateAcrossLogEventsAndMetrics|HealthyConditionalConfigRecordsNoOutcome)Integration$' -count=1`.
+The store, encoding and authentication failures produce three correlated outcomes. The 304 control adds none.
+For a local replay with no other traffic and no counter resets, the change in
+`http_requests_total{method="GET",route="/api/agent/config",status_class="5xx"}` should equal three.
+
 ## Logs and metrics in OpenObserve
 
 `deploy/observability` ships both to OpenObserve with Vector and creates the dashboard and alert rules.
