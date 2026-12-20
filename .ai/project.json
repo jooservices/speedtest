@@ -356,6 +356,7 @@
     "internal/**/*_test.go",
     "cmd/**/*_test.go",
     "tests/ui/**/*.test.mjs",
+    "tests/deploy/**/*.test.mjs",
     "tests/e2e/**/*.mjs",
     "tests/lib/test_*.py",
     "tests/observability/test_*.py",
