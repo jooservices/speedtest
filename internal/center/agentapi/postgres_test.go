@@ -345,8 +345,9 @@ func TestResolveMissingServerIDOnlyAssignsStorableCatalogIDs(t *testing.T) {
 			t.Fatal(err)
 		}
 		assigned := result.ServerID != nil && result.Server.ID != nil && int64(*result.ServerID) == tc.catalog
-		if assigned != tc.want || (!tc.want && (result.ServerID != nil || result.Server.ID != nil)) {
-			t.Fatalf("catalog ID %d: serverId=%v nested=%v", tc.catalog, result.ServerID, result.Server.ID)
+		nestedMatches := assigned && *result.Server.ID == *result.ServerID
+		if nestedMatches != tc.want || (!tc.want && (result.ServerID != nil || result.Server.ID != nil)) {
+			t.Fatalf("catalog ID %d (want assigned=%t): serverId=%v nested=%v", tc.catalog, tc.want, result.ServerID, result.Server.ID)
 		}
 	}
 }
