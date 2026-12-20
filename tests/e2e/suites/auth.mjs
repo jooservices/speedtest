@@ -90,6 +90,23 @@ export function authSuite(T) {
       await page.waitForFunction(el => !el.isConnected, firstToggle);
       await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
       await firstToggle.dispose();
+      // A failed status refresh replaces the toggle with its message, and focus moves to that message, never to body.
+      const statusURL = url => url.pathname === '/api/auth/2fa';
+      const failStatus = route => (route.request().method() === 'GET'
+        ? route.fulfill({ status: 500, contentType: 'application/problem+json', body: JSON.stringify({ type: '/problems/internal', title: 'Internal Server Error', status: 500, detail: 'Temporary two-factor status failure.' }) })
+        : route.fallback());
+      await toggle.press('Enter');
+      await page.route(statusURL, failStatus);
+      try {
+        await T.dialog('Turn on two-factor sign-in').getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+        await page.waitForFunction(() => document.activeElement?.textContent?.startsWith('Could not read the status'));
+      } finally {
+        await page.unroute(statusURL, failStatus);
+      }
+      T.expectRefusal(500);
+      await T.open('#/', 'Dashboard');
+      await T.open('#/settings', 'Settings');
+      await T.tab('Access');
       await T.press('Turn on…');
       const setup = T.dialog('Turn on two-factor sign-in');
       await T.press('Continue', setup);

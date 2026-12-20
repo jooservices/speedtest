@@ -10,7 +10,7 @@ Operations: 106. Without a test: 0.
 | login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>+6 more |
 | logout | POST | `/api/auth/logout` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go` |
 | changePassword | POST | `/api/auth/password` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
-| getTwoFactorStatus | GET | `/api/auth/2fa` | `internal/center/server/auth_twofactor_test.go` |
+| getTwoFactorStatus | GET | `/api/auth/2fa` | `internal/center/server/auth_twofactor_test.go`<br>`tests/e2e/suites/auth.mjs` |
 | startTwoFactorSetup | POST | `/api/auth/2fa/setup` | `internal/center/server/auth_twofactor_test.go` |
 | enableTwoFactor | POST | `/api/auth/2fa/enable` | `internal/center/server/auth_twofactor_test.go`<br>`tests/e2e/suites/auth.mjs` |
 | disableTwoFactor | POST | `/api/auth/2fa/disable` | `internal/center/server/auth_twofactor_test.go` |

@@ -426,18 +426,20 @@
       var latest = 0;
       function reload(restore) {
         var url = document.URL, call = ++latest;
-        ST.twoFactorStatus().then(function (status) {
-          if (call !== latest) return; // a late, superseded status never redraws over a newer one
-          // Keep focus only if it is still in this section (or lost to body), the page did not change and no dialog is open.
-          var active = document.activeElement;
-          var keep = restore && document.URL === url && (active === document.body || box.contains(active)) && !document.querySelector('[role="dialog"]');
+        // Redraw the section. Its main element takes focus only if focus was in the section (clearing it leaves focus on body),
+        // the page did not change and no dialog is open. A late, superseded response never redraws or moves focus.
+        function show(nodes, main) {
           U.clear(box);
-          if (!status.available) { box.appendChild(h('div', { class: 'hint' }, tr('Not available: the center needs an APP_KEY to protect the secret.'))); return; }
-          box.appendChild(h('div', { class: 'hint', style: 'margin-bottom:6px' }, status.enabled ? tr('On. Recovery codes left: {count}.', { count: status.recoveryRemaining }) : tr('Off.')));
+          nodes.forEach(function (node) { box.appendChild(node); });
+          if (restore && document.URL === url && document.activeElement === document.body && !document.querySelector('[role="dialog"]')) main.focus();
+        }
+        function message(text) { var hint = h('div', { class: 'hint', tabindex: '-1' }, text); show([hint], hint); }
+        ST.twoFactorStatus().then(function (status) {
+          if (call !== latest) return;
+          if (!status.available) return message(tr('Not available: the center needs an APP_KEY to protect the secret.'));
           var toggle = U.btn(status.enabled ? tr('Turn off…') : tr('Turn on…'), { id: 'two-factor-toggle', size: 'sm', onClick: status.enabled ? turnOffDialog : turnOnDialog });
-          box.appendChild(toggle);
-          if (keep) toggle.focus();
-        }, function (error) { if (call !== latest) return; U.clear(box); box.appendChild(h('div', { class: 'hint' }, tr('Could not read the status: {message}', { message: error.message }))); });
+          show([h('div', { class: 'hint', style: 'margin-bottom:6px' }, status.enabled ? tr('On. Recovery codes left: {count}.', { count: status.recoveryRemaining }) : tr('Off.')), toggle], toggle);
+        }, function (error) { if (call === latest) message(tr('Could not read the status: {message}', { message: error.message })); });
       }
       function explainTwoFactor(error, subject) {
         if (error.status === 429) return tr('Too many attempts. Wait a minute and try again.');
@@ -470,13 +472,20 @@
           [U.btn(tr('Cancel'), { onClick: layer.close }), U.btn(tr('Turn on'), { variant: 'primary', onClick: function (e) {
             if (!code.trim()) return problem(tr('Enter the 6-digit code from the app.'));
             var button = e.currentTarget; button.disabled = true; problem(null);
-            // Until the server answers, no dismissal can discard the one-time recovery codes. The wait is bounded, so a stalled
-            // request never traps the dialog. An unknown outcome is never retried (no duplicate enable); the status is reloaded instead.
-            var signal = AbortSignal.timeout(30000);
+            // Until the server answers, no ordinary dismissal can discard the one-time recovery codes, and a late reply is never
+            // dropped. After 30 s the user may deliberately leave. An unknown outcome is never retried; the status is reloaded.
             layer.busy = true;
-            ST.twoFactorEnable(code.trim(), { signal: signal }).then(function (codes) { layer.busy = false; recovery(codes); }, function (error) {
-              layer.busy = false;
-              if (signal.aborted || !(error.status >= 400)) {
+            var slow = setTimeout(function () {
+              problem(tr('Still waiting for the command center. If you leave now and two-factor sign-in turns on, its recovery codes cannot be shown again.'));
+              note.appendChild(U.btn(tr('Leave without the codes'), { variant: 'danger', onClick: function () { layer.busy = false; layer.close(); } }));
+            }, 30000);
+            ST.twoFactorEnable(code.trim()).then(function (codes) {
+              clearTimeout(slow); layer.busy = false;
+              if (!layer.el.isConnected) { U.toast(tr('Two-factor sign-in is on, but its recovery codes were not shown. Turn it off and on again to get new codes.'), 'warn'); reload(); return; }
+              recovery(codes);
+            }, function (error) {
+              clearTimeout(slow); layer.busy = false;
+              if (!(error.status >= 400)) {
                 problem(tr('No answer from the command center in time. Two-factor sign-in may already be on: close this window and check its status before trying again.'));
                 reload();
                 return;
