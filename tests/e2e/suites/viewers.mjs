@@ -1,4 +1,5 @@
 import { OWNER } from '../steps/core.mjs';
+import { checkDbipCredit } from '../steps/dbip.mjs';
 
 const EMAIL = 'viewer-joost-120@example.test';
 const PASSWORD = 'viewer passphrase 120';
@@ -130,6 +131,9 @@ export function viewersSuite(T) {
         await readOnlyChrome();
         await T.open('#/network', 'IP & location');
         await T.see('203.0.113');
+        await readOnlyChrome();
+        await checkDbipCredit(T); // AC2: a real viewer sees the same conditional credit
+        await T.open('#/network', 'IP & location');
         await readOnlyChrome();
         await T.open('#/isps', 'ISPs');
         await T.see('Viettel');

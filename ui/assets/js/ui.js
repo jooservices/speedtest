@@ -91,7 +91,7 @@
   /* ---------- Controls ---------- */
   U.btn = function (label, opts) {
     opts = opts || {};
-    var el = h('button', { type: 'button', class: 'btn ' + (opts.variant || '') + (opts.size ? ' ' + opts.size : '') + (opts.icon && !label ? ' icon' : ''), onClick: opts.onClick, disabled: opts.disabled, title: opts.title, 'aria-label': opts.aria || (label ? null : opts.title) });
+    var el = h('button', { type: 'button', id: opts.id, 'data-focus-fallback': opts.focusFallback, class: 'btn ' + (opts.variant || '') + (opts.size ? ' ' + opts.size : '') + (opts.icon && !label ? ' icon' : ''), onClick: opts.onClick, disabled: opts.disabled, title: opts.title, 'aria-label': opts.aria || (label ? null : opts.title) });
     if (opts.icon) el.appendChild(U.icon(opts.icon, opts.size === 'sm' ? 15 : 16));
     if (label) el.appendChild(document.createTextNode(label));
     return el;
@@ -227,21 +227,93 @@
     setTimeout(function () { t.style.opacity = 0; t.style.transition = 'opacity .25s'; setTimeout(function () { t.remove(); }, 260); }, 3200);
   };
   var openLayers = [];
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && openLayers.length) openLayers[openLayers.length - 1].close(); });
+  function topLayer() {
+    while (openLayers.at(-1)?.el && !openLayers.at(-1).el.isConnected) openLayers.pop();
+    return openLayers.at(-1);
+  }
+  function tabbable(el) {
+    return el && el.isConnected && el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') &&
+      el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+  }
+  function modalControls(box) {
+    return Array.from(box.querySelectorAll('input,select,textarea,button,a[href],[tabindex]')).filter(tabbable);
+  }
+  function focusModal(box) {
+    var controls = modalControls(box);
+    var first = controls.find(function (el) { return el.matches('input,select,textarea,button.primary'); });
+    (first || controls[0] || box).focus();
+  }
+  function wrapTab(e, box) {
+    var controls = modalControls(box), first = controls[0], last = controls[controls.length - 1];
+    if (box.contains(document.activeElement) && document.activeElement !== box && document.activeElement !== (e.shiftKey ? first : last)) return;
+    e.preventDefault();
+    ((e.shiftKey ? last : first) || box).focus();
+  }
+  document.addEventListener('keydown', function (e) {
+    var layer = topLayer();
+    if (!layer) return;
+    if (e.key === 'Escape') layer.close();
+    else if (e.key === 'Tab' && layer.el && !e.defaultPrevented) wrapTab(e, layer.el);
+  });
+
+  // Some forms replace their controls on change. Recover the same field before
+  // the next keystroke, without taking focus from a newer layer or a user action.
+  function watchModalFocus(layer) {
+    var box = layer.el, last, index;
+    var fields = 'input,select,textarea';
+    box.addEventListener('focusin', function (e) {
+      last = e.target;
+      index = Array.from(box.querySelectorAll(fields)).indexOf(last);
+    });
+    var observer = new MutationObserver(function () {
+      if (layer !== topLayer() || document.activeElement !== document.body || !last || last.isConnected) return;
+      // A removed button (such as an action replaced by its result) never hands focus to another action:
+      // the dialog itself takes it, so a repeated Enter cannot trigger a control the user did not choose.
+      if (!last.matches(fields)) { box.focus(); return; }
+      var next = box.querySelectorAll(fields)[index];
+      if (tabbable(next) && next.tagName === last.tagName && next.type === last.type) next.focus();
+      else box.focus(); // no equivalent field: the dialog itself, never a primary action such as an armed install
+    });
+    observer.observe(box, { childList: true, subtree: true });
+    return observer;
+  }
+  function returnFocus(opener) {
+    // Saving may redraw the page before the dialog closes. Only a stable id
+    // can identify the replacement if the row moved or its name changed.
+    if (opener && !opener.isConnected) {
+      // A removed opener may name a stable fallback, such as the empty-state New rule yielding to the page-head one.
+      var fallback = opener.getAttribute?.('data-focus-fallback');
+      opener = (opener.id && document.getElementById(opener.id)) || (fallback && document.getElementById(fallback)) || opener;
+    }
+    var parent = topLayer();
+    if (tabbable(opener) && (!parent?.el || parent.el.contains(opener))) opener.focus();
+    else if (parent?.el) focusModal(parent.el);
+  }
   U.modal = function (o) {
-    var layer = { close: close };
-    var overlay = h('div', { class: 'overlay', onMousedown: function (e) { if (e.target === overlay && !o.sticky) close(); } });
+    var openedAt = document.URL;
+    var opener = /** @type {HTMLElement} */ (document.activeElement);
+    var layer = { close: close, busy: false };
+    var overlay = h('div', { class: 'overlay', onMousedown: function (e) {
+      if (e.target === overlay && !o.sticky) { e.preventDefault(); close(); }
+    } });
     var foot = o.actions ? h('div', { class: 'modal-foot' }, o.actions(layer)) : null;
     var body = h('div', { class: 'modal-body' }, typeof o.body === 'function' ? o.body(layer) : o.body);
-    var box = h('div', { class: 'modal ' + (o.wide ? 'wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
+    var box = h('div', { class: 'modal ' + (o.wide ? 'wide' : ''), role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': o.title },
       h('div', { class: 'modal-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: translate('Close'), onClick: function () { close(); } })), body, foot);
-    overlay.appendChild(box); document.body.appendChild(overlay); openLayers.push(layer);
-    var first = box.querySelector('input,select,textarea,button.primary'); if (first) setTimeout(function () { first.focus(); }, 30);
-    function close() {
-      if (!overlay.parentNode) return;
-      overlay.remove(); openLayers = openLayers.filter(function (l) { return l !== layer; }); if (o.onClose) o.onClose();
-    }
     layer.el = box; layer.body = body; layer.foot = foot; layer.setFoot = function (nodes) { U.clear(foot); append(foot, nodes); };
+    overlay.appendChild(box); document.body.appendChild(overlay); openLayers.push(layer);
+    var observer = watchModalFocus(layer);
+    focusModal(box);
+    // While busy (an irreversible request is pending), every dismissal waits: Escape, Close, Cancel and the backdrop.
+    function close() {
+      if (!overlay.parentNode || layer.busy) return;
+      var active = layer === topLayer();
+      observer.disconnect();
+      overlay.remove();
+      openLayers = openLayers.filter(function (l) { return l !== layer; });
+      if (active && document.URL === openedAt) returnFocus(opener);
+      if (o.onClose) o.onClose();
+    }
     return layer;
   };
   U.confirm = function (o) {
@@ -255,13 +327,24 @@
     });
   };
   U.drawer = function (o) {
-    var wrap = h('div', { class: 'drawer-wrap', onMousedown: function (e) { if (e.target === wrap) close(); } });
+    var openedAt = document.URL;
+    var opener = /** @type {HTMLElement} */ (document.activeElement);
+    var wrap = h('div', { class: 'drawer-wrap', onMousedown: function (e) { if (e.target === wrap) { e.preventDefault(); close(); } } });
     var layer = { close: close };
-    wrap.appendChild(h('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': o.title },
+    // A drawer is a layer like a modal: Tab stays inside it, Escape closes the topmost layer and closing returns focus.
+    layer.el = h('aside', { class: 'drawer', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': o.title },
       h('div', { class: 'drawer-head' }, h('h2', null, o.title), U.btn('', { icon: 'x', variant: 'ghost', size: 'sm', title: translate('Close'), onClick: function () { close(); } })),
-      h('div', { class: 'drawer-body' }, o.body)));
+      h('div', { class: 'drawer-body' }, o.body));
+    wrap.appendChild(layer.el);
     document.body.appendChild(wrap); openLayers.push(layer);
-    function close() { if (!wrap.parentNode) return; wrap.remove(); openLayers = openLayers.filter(function (l) { return l !== layer; }); }
+    focusModal(layer.el);
+    function close() {
+      if (!wrap.parentNode) return;
+      var active = layer === topLayer();
+      wrap.remove();
+      openLayers = openLayers.filter(function (l) { return l !== layer; });
+      if (active && document.URL === openedAt) returnFocus(opener);
+    }
     return layer;
   };
   U.copy = function (text, msg) {
@@ -280,6 +363,29 @@
     var dl = h('dl', { class: 'kv' });
     pairs.forEach(function (p) { if (!p) return; dl.appendChild(h('dt', null, p[0])); dl.appendChild(h('dd', null, p[1])); });
     return dl;
+  };
+
+  /* DB-IP attribution. Shared by every view that shows geolocation. Returns a link, or null unless a field this view
+     displays (API names: city, region, country, countryCode, lat, lon, timezone, radiusKm, asn, isp, asnOrg) is attributed
+     to "db-ip" in geo.fieldSources. The URL is a constant, never read from data, and nothing is requested before the click. */
+  var DBIP_URL = 'https://db-ip.com/';
+  var DBIP_SOURCE_KEY = { city: 'city', region: 'region', country: 'country', countryCode: 'country', lat: 'coordinates', lon: 'coordinates',
+    timezone: 'time_zone', radiusKm: 'accuracy_radius', asn: 'asn', isp: 'organisation', asnOrg: 'organisation' };
+  // The only place the credit anchor is built: fixed URL, label and rel, never data-driven.
+  U.dbipLink = function () {
+    return h('a', { class: 'dbip-credit', href: DBIP_URL, target: '_blank', rel: 'noopener noreferrer',
+      'aria-label': translate('IP Geolocation by DB-IP (opens in a new tab)') }, translate('IP Geolocation by DB-IP'));
+  };
+  U.dbipCredit = function (geo, fields) {
+    var sources = geo && typeof geo === 'object' ? geo.fieldSources : null;
+    if (!sources || typeof sources !== 'object' || Array.isArray(sources) || !Array.isArray(fields)) return null;
+    var used = fields.some(function (field) {
+      if (!Object.prototype.hasOwnProperty.call(DBIP_SOURCE_KEY, field) || geo[field] == null || geo[field] === '') return false;
+      var key = DBIP_SOURCE_KEY[field];
+      return Object.prototype.hasOwnProperty.call(sources, key) && sources[key] === 'db-ip';
+    });
+    if (!used) return null;
+    return U.dbipLink();
   };
 
   /* ---------- Domain components ---------- */

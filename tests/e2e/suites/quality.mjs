@@ -1,3 +1,6 @@
+import { modalFocusSteps } from '../steps/modal-focus.mjs';
+import { checkSidebarStatus } from '../steps/sidebar.mjs';
+
 const ROUTES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'], ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'], ['#/settings', 'Settings']];
 
 export function qualitySuite(T) {
@@ -52,6 +55,11 @@ export function qualitySuite(T) {
           await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
         });
       }
+    },
+
+    async sidebarStatus() {
+      await checkSidebarStatus(T, 'en');
+      await T.inVietnamese(() => checkSidebarStatus(T, 'vi'));
     },
 
     // On a phone the top bar stays one row and the menu carries status, theme and account actions.
@@ -141,6 +149,30 @@ export function qualitySuite(T) {
         assert.ok(focused.tag && focused.tag !== 'BODY', `${title}: Tab does not move focus into the page`);
         assert.ok(focused.visible && focused.outline !== 'none', `${title}: keyboard focus is not visible`);
       }
+    },
+
+    async modalKeyboardFocus() {
+      const focus = modalFocusSteps(T);
+      async function matrix(lang) {
+        await focus.language(lang);
+        for (const theme of ['dark', 'light']) {
+          for (const width of [390, 768, 1440]) {
+            await focus.setView(theme, width);
+            // Older editors offer IP changes and thresholds but lack an offline option.
+            const offline = await focus.checkEditor('Public IP changed');
+            await focus.checkEditor(offline ? 'Node offline' : 'Download below expected');
+          }
+        }
+      }
+      await focus.start();
+      try {
+        await matrix('en');
+        await focus.redrawAndConfirm();
+        await T.inVietnamese(() => matrix('vi'));
+      } finally {
+        await focus.finish();
+      }
+      await focus.renameAndCheckFocus();
     },
 
     async sharedUiActionsAreOperable() {

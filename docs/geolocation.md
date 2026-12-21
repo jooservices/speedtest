@@ -184,9 +184,31 @@ disagree, a warning lists the competing countries (never the IP). Location sourc
 from the free DB-IP Lite files (same format, CC BY 4.0). It checks every 24 hours and replaces a file only when it is
 missing or older than 25 days, tries the previous month when the current month is not published yet, verifies the
 database before the atomic swap, and keeps the old file and reader when anything fails.
-It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPEEDTEST_GEO_DBIP_AUTO_UPDATE=true|false` overrides; with a MaxMind key the GeoLite2 updater runs instead. Wherever the
-data is shown, the attribution **IP Geolocation by DB-IP** (https://db-ip.com) applies; this page and the application
-documentation carry it. Provider settings remain environment-controlled; the owner Settings page reports each provider's
+It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPEEDTEST_GEO_DBIP_AUTO_UPDATE=true|false` overrides; with a MaxMind key the GeoLite2 updater runs instead.
+
+The City and ASN readers are independent, so one lookup can mix sources. Each
+offline field records `db-ip` or `geolite2` according to the loaded database edition.
+Only the offline City and ASN readers can attribute a field to DB-IP. IPinfo Lite (online) is an independent provider:
+its values are never labelled `db-ip` and never trigger the DB-IP credit.
+Settings shows the editions in the Location tab. Clients read them from the opt-in
+`meta.offlineDatabases` object (`city`, `asn`) by calling `GET /api/ip/providers?include=offlineDatabases`; without
+`?include=offlineDatabases` the object is not returned. A key is missing when that reader is not available.
+Wherever a displayed field comes from DB-IP, the UI shows a fixed link to https://db-ip.com/ as attribution. Each
+screen counts only the fields it actually renders: for example the lookup card shows no credit when only the region or
+the time zone is from DB-IP, because it displays neither.
+The ISP list with `?include=attribution` returns `dbipCredit: true` for an entry when the credit applies. No legacy
+migration backfills this: rows stored before the labels existed get no `dbipCredit` until a new lookup updates them.
+The credit is the `isps.dbip_credited_at` timestamp and counts only while it equals `updated_at`. Rolling back to an
+image from before migration 00040 (keeping the migration applied) is safe: that image rewrites an ISP's
+organisation and `updated_at` without knowing the column, which silently voids the credit, so a changed ISP shows no
+`dbipCredit` until a new lookup credits it again. A void credit is never revived by a later uncredited update.
+
+Labels already stored in the cache are not rewritten automatically when the database changes, so older values can keep
+their previous label. To verify labels, run a fresh lookup for an unused, uncached address (one never looked up before
+and not in the durable cache; a cached address returns the stored labels) and check the source on the new result, or use
+a controlled re-ingestion. Do not delete databases for this purpose. A refresh does not rewrite old values.
+
+Provider settings remain environment-controlled; the owner Settings page reports each provider's
 on/off state, whether a key is configured, and today's usage without returning key values.
 
 ## Quota-aware quality and backfill (JOOST-88)

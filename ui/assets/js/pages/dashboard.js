@@ -14,6 +14,14 @@
     return path === '/' && !ST.demo;
   }
 
+  function rateLimitedText(cur) {
+    var noEligible = cur.rateLimited > 0 && cur.count - cur.rateLimited === 0;
+    var limitedKey = cur.rateLimited === 1
+      ? (noEligible ? '{count} rate-limited test excluded from success rate · no eligible tests' : '{count} rate-limited test excluded from success rate')
+      : (noEligible ? '{count} rate-limited tests excluded from success rate · no eligible tests' : '{count} rate-limited tests excluded from success rate');
+    return tr(limitedKey, { count: F.num(cur.rateLimited || 0) });
+  }
+
   function displayComparison(key, data, error) {
     var display = activeComparisonDisplay;
     if (!dashboardIsActive() || !display || display.key !== key) return;
@@ -23,6 +31,7 @@
       if (!error) {
         var current = data.current[name], previous = data.previous[name];
         field.value.textContent = field.format(current);
+        if (name === 'success' && field.detail) field.detail.textContent = rateLimitedText(data.current);
         nextDelta = U.deltaTag(current, previous, field.goodHigh);
       }
       field.delta.replaceWith(nextDelta);
@@ -95,20 +104,16 @@
     function tile(label, icon, value, unit, delta, hint, field, format, goodHigh, detail) {
       var valueText = h('span', null, value), deltaContent = delta || h('span', { class: 'delta flat' }, ' ');
       var deltaValue = deltaContent.classList && deltaContent.classList.contains('delta') ? deltaContent : deltaContent.querySelector('.delta');
-      if (field && comparisonDisplay.key) comparisonDisplay.fields[field] = { value: valueText, delta: deltaValue, format: format, goodHigh: goodHigh };
+      var detailElement = detail ? h('div', { class: 'stat-hint' }, detail) : null;
+      if (field && comparisonDisplay.key) comparisonDisplay.fields[field] = { value: valueText, delta: deltaValue, format: format, goodHigh: goodHigh, detail: detailElement };
       return h('div', { class: 'card stat', title: hint }, h('div', { class: 'stat-label' }, U.icon(icon, 15), label),
         h('div', { class: 'stat-value tabnum' }, valueText, unit ? h('small', null, unit) : null), h('div', { style: 'margin-top:2px' }, deltaContent),
-        detail ? h('div', { class: 'stat-hint' }, detail) : null);
+        detailElement);
     }
     tiles.appendChild(tile(tr('Download vs. expected'), 'down', cur.down == null ? '—' : F.num(cur.down, 0), '%', delta(cur.down, prev.down, true), tr('Average of each node’s download compared with the speed you expect from it'), 'down', function (v) { return v == null ? '—' : F.num(v, 0); }, true));
     tiles.appendChild(tile(tr('Upload vs. expected'), 'up', cur.up == null ? '—' : F.num(cur.up, 0), '%', delta(cur.up, prev.up, true), tr('Average of each node’s upload compared with the speed you expect from it'), 'up', function (v) { return v == null ? '—' : F.num(v, 0); }, true));
     tiles.appendChild(tile(tr('Median latency'), 'activity', cur.ping == null ? '—' : F.num(cur.ping, 1), 'ms', delta(cur.ping, prev.ping, false), null, 'ping', function (v) { return v == null ? '—' : F.num(v, 1); }, false));
-    var noEligible = cur.rateLimited > 0 && cur.count - cur.rateLimited === 0;
-    var limitedKey = cur.rateLimited === 1
-      ? (noEligible ? '{count} rate-limited test excluded from success rate · no eligible tests' : '{count} rate-limited test excluded from success rate')
-      : (noEligible ? '{count} rate-limited tests excluded from success rate · no eligible tests' : '{count} rate-limited tests excluded from success rate');
-    var limitedText = tr(limitedKey, { count: F.num(cur.rateLimited || 0) });
-    tiles.appendChild(tile(tr('Tests succeeded'), 'check', cur.success == null ? '—' : F.num(cur.success, 1), '%', delta(cur.success, prev.success, true), tr('{count} tests in this range', { count: F.num(cur.count) }), 'success', function (v) { return v == null ? '—' : F.num(v, 1); }, true, limitedText));
+    tiles.appendChild(tile(tr('Tests succeeded'), 'check', cur.success == null ? '—' : F.num(cur.success, 1), '%', delta(cur.success, prev.success, true), tr('{count} tests in this range', { count: F.num(cur.count) }), 'success', function (v) { return v == null ? '—' : F.num(v, 1); }, true, rateLimitedText(cur)));
     tiles.appendChild(tile(tr('IP changes'), 'swap', F.count(cur.ips), cur.ips === 1 ? tr('change') : tr('changes'),
       h('span', { class: 'row wrap', style: 'gap:8px' }, delta(cur.ips, prev.ips, false), h('a', { href: '#/network', class: 'hint' }, tr('See history'))), null, 'ips', F.count, false));
     root.appendChild(tiles);
@@ -143,6 +148,9 @@
     if (ST.can.write()) cards.appendChild(h('a', { class: 'card node-card', href: '#/nodes', style: 'place-items:center;align-content:center;text-align:center;color:var(--text-2);text-decoration:none;min-height:220px;border-style:dashed' },
       h('div', { class: 'ev-ico info', style: 'width:38px;height:38px;margin:0 auto 8px' }, U.icon('plus', 20)), h('b', null, tr('Add a node')), h('span', { class: 'muted' }, tr('Measure another connection'))));
     root.appendChild(cards);
+    // One credit for the node-card city; the speed-test server's city is unrelated to it.
+    var cityCredit = nodes.map(function (n) { var l = ST.latest(n.id); return l ? U.dbipCredit(ST.geo(l.ip), ['city']) : null; }).filter(Boolean)[0];
+    if (cityCredit) root.appendChild(h('p', { class: 'hint' }, cityCredit));
 
     ST.bandwidth.panel(root);
 
@@ -228,6 +236,11 @@
 
   function C_spark(values, color) { return h('div', { 'aria-hidden': 'true' }, ST.charts.spark(values, color)); }
 
+  function locationCredit(geo) {
+    var link = U.dbipCredit(geo, ['city', 'country', 'isp', 'asn']);
+    return link ? h('div', { class: 'hint' }, link) : null;
+  }
+
   /* Result detail drawer, shared with the Results page. */
   ST.openResult = function (r) {
     var n = ST.node(r.nodeId), srv = r.server || ST.server(r.serverId), geo = ST.geo(r.ip);
@@ -248,7 +261,7 @@
         [tr('Latency under load'), r.status === 'failed' ? '—' : tr('Down {down} · Up {up}', { down: F.ms(r.dLat), up: F.ms(r.uLat) })],
         [tr('Data used'), tr('{down} down · {up} up · {total} total', { down: F.bytes(r.bytesDown), up: F.bytes(r.bytesUp), total: F.bytes(F.bytesTotal(r.bytesDown, r.bytesUp)) })], [tr('Duration'), F.num(r.duration, 0) + ' s'], [tr('Connections'), r.threads],
         [tr('Test server'), srv.name + ', ' + srv.city + ' (#' + srv.id + ')'], [tr('Public IP'), h('span', { class: 'mono' }, r.ip)],
-        [tr('Location'), geo ? geo.city + ', ' + geo.country + ' · ' + geo.isp + ' (AS' + geo.asn + ')' : tr('Unknown')], [tr('Started by'), r.manual ? tr('You (manual test)') : tr('Schedule')]]),
+        [tr('Location'), geo ? h('div', null, geo.city + ', ' + geo.country + ' · ' + geo.isp + ' (AS' + geo.asn + ')', locationCredit(geo)) : tr('Unknown')], [tr('Started by'), r.manual ? tr('You (manual test)') : tr('Schedule')]]),
       h('div', null, h('div', { class: 'label', style: 'margin-bottom:6px' }, tr('Raw result')), U.code(json)));
     U.drawer({ title: tr('Result details'), body: body });
   };

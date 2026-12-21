@@ -24,6 +24,8 @@ export function scenarios({ T, S }) {
     { id: 'SC-QA-06', area: 'quality', title: 'dashboard and Statistics explain sparse trends and expected lines stay visible', covers: 'zero, one, two and three measurements; engine/node filtering; hidden series; empty and populated expected-speed lines', run: S.nodes.sparseTrendsExplainThreshold },
     { id: 'SC-QA-07', area: 'quality', title: 'Statistics counts plotted buckets for sparse trends in demo and API modes', covers: 'three samples in one bucket and five samples in two buckets in both modes', run: S.nodes.sparseWarningsCountBuckets },
     { id: 'SC-QA-08', area: 'quality', title: 'shared UI helpers apply attributes and keep copy and overlay actions operable', covers: 'dataset, node tag, clipboard fallback, modal close and drawer close', run: S.quality.sharedUiActionsAreOperable },
+    { id: 'SC-QA-09', area: 'quality', title: 'keyboard focus stays in the active alert editor and returns to Edit', covers: 'Tab and Shift+Tab, draft cancellation without writes, keyboard redraw, focus after rename and save, nested confirmation, Close and backdrop, English and Vietnamese at 390/768/1440 px in both themes', run: S.quality.modalKeyboardFocus },
+    { id: 'SC-QA-10', area: 'quality', title: 'the translated active node status fits its sidebar label', covers: 'text and icon bounds, keyboard access to theme and sign out, mobile menu navigation at 390 and 768 px and desktop at 1440 px in both languages and themes', run: S.quality.sidebarStatus },
 
     { id: 'SC-NODE-01', area: 'nodes', title: 'the node list opens by keyboard and Enter on Run does not open its row', covers: 'nodes list, detail, row keyboard navigation, nested Run action', run: S.nodes.listSortsAndOpens },
     { id: 'SC-NODE-11', area: 'nodes', title: 'the node list shows download and upload against the expected speed', covers: 'nodes list upload column', run: S.nodes.listShowsUpload },
@@ -51,7 +53,7 @@ export function scenarios({ T, S }) {
     { id: 'SC-ISP-01', area: 'isps', title: 'the ISP page lists providers and supports compare and filters', covers: 'ISP list, trend, compare, results isps filter', run: S.isps.listAndCompare },
     { id: 'SC-ISP-02', area: 'isps', title: 'ISP filters stay local to Results, Statistics and Alerts', covers: 'multi-ISP predicates, clear filters, dashboard snapshot, map and full exports', run: S.isps.filtersStayPageScopedAndClear },
     { id: 'SC-ISP-03', area: 'isps', title: 'ISP plan defaults update while explicit speeds stay fixed', covers: 'plan assignment, equal and different speed overrides, later plan edits', run: S.isps.planDefaultsPreserveOverrides },
-    { id: 'SC-ISP-04', area: 'isps', title: 'the monthly ISP report previews known metrics and downloads Unicode CSV and PDF', covers: 'JOOST-79 known monthly data, preview metrics, validation, month picker, out-of-order month responses, CSV and PDF downloads', run: S.isps.monthlyReport },
+    { id: 'SC-ISP-04', area: 'isps', title: 'the monthly ISP report previews known metrics and downloads Unicode CSV and PDF', covers: 'JOOST-79 known monthly data, preview metrics, validation, month picker, out-of-order month responses, CSV and PDF downloads, JOOST-251 partial cutoff, unknown ISP, capped gap, late result and repeated English/Vietnamese evidence', run: S.isps.monthlyReport },
     { id: 'SC-ISP-05', area: 'isps', title: 'late ISP responses cannot replace the current page', covers: 'JOOST-130 stale ISP success and failure after navigation', run: S.isps.lateListResponseCannotReplaceNewPage },
     { id: 'SC-ISP-06', area: 'isps', title: 'late ISP responses cannot replace a refreshed ISP page', covers: 'JOOST-130 stale ISP success and failure after refresh of the same route', run: S.isps.lateListResponseCannotReplaceRefreshedPage },
 
@@ -61,8 +63,8 @@ export function scenarios({ T, S }) {
     { id: 'SC-SCH-01', area: 'schedules', title: 'schedules are saved on the center', covers: 'interval, stagger, quiet hours', run: S.schedules.intervalStaggerQuietHours },
     { id: 'SC-SCH-02', area: 'schedules', title: 'per-node schedule controls and global rules work', covers: 'offset, active switch, run now, overlap rule, concurrency', run: S.schedules.perNodeControls },
 
-    { id: 'SC-ALR-01', area: 'alerts', title: 'alert rules can be created, edited, switched and deleted', covers: 'alert rule lifecycle', run: S.alerts.ruleLifecycle },
-    { id: 'SC-ALR-02', area: 'alerts', title: 'alert rules are validated and every rule type is offered', covers: 'rule validation, rule types', run: S.alerts.ruleValidationAndTypes },
+    { id: 'SC-ALR-01', area: 'alerts', title: 'alert rules can be created, edited, switched and deleted', covers: 'alert rule lifecycle, empty threshold, zero and streak limits', run: S.alerts.ruleLifecycle },
+    { id: 'SC-ALR-02', area: 'alerts', title: 'alert rules are validated and every rule type is offered', covers: 'all eight migration rules, IP-change creation, bilingual offline and IP-change editing, 390px rule layout, persisted switches and reversed completion after rejection', run: S.alerts.ruleValidationAndTypes },
     { id: 'SC-ALR-03', area: 'alerts', title: 'alerts can be acknowledged, reopened and filtered', covers: 'ack, reopen, ack all, filters', run: S.alerts.activityAcknowledge },
 
     { id: 'SC-SET-01', area: 'settings', title: 'preferences are saved and survive a reload', covers: 'decimals, units, time zone, 12-hour, range, theme', run: S.settings.preferences },
