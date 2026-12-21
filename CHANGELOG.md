@@ -21,6 +21,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
 ### Fixed
+- JOOST-259: agent credential tests now verify the intended file permissions even when a restrictive umask makes new files private.
 - JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits. IP history now reads the stored result and both adjacent samples in one query, saving two database reads per result with an address.
 - JOOST-285: report each error, message and recovered panic on its own Sentry scope, so concurrent requests and jobs no longer send events with another capture's tags or without their own fingerprint.
 - JOOST-258: Tab and Shift+Tab stay inside the active dialog. Closing it returns keyboard focus to the control that opened it, including after editing an alert condition.
