@@ -3,16 +3,19 @@
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt, S = ST.stats;
   var tr = ST.i18n.t;
-  var detailTab = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {};
+  var detailTab = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {}, engineScheduleEdited = {};
   // An engine draft keeps the persisted schedules it started from. A save is rejected when they changed since then.
+  // A draft without user edits is rebuilt when the persisted schedules change, so redraws never show a stale copy.
+  function engineScheduleSnapshot(n) { return ST.engineScheduleSnapshot ? ST.engineScheduleSnapshot(n) : undefined; }
   function engineScheduleDraft(n) {
+    if (engineScheduleDrafts[n.id] && !engineScheduleEdited[n.id] && engineScheduleBases[n.id] !== engineScheduleSnapshot(n)) discardEngineDraft(n.id);
     if (!engineScheduleDrafts[n.id]) {
       engineScheduleDrafts[n.id] = ST.engineSchedules(n).map(function (e) { return Object.assign({}, e); });
-      engineScheduleBases[n.id] = ST.engineScheduleSnapshot ? ST.engineScheduleSnapshot(n) : undefined;
+      engineScheduleBases[n.id] = engineScheduleSnapshot(n);
     }
     return engineScheduleDrafts[n.id];
   }
-  function discardEngineDraft(id) { delete engineScheduleDrafts[id]; delete engineScheduleBases[id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(id); }
+  function discardEngineDraft(id) { delete engineScheduleDrafts[id]; delete engineScheduleBases[id]; delete engineScheduleEdited[id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(id); }
   // Keeps a variable bold inside one translated sentence.
   function boldHost(text, host) {
     var at = host ? text.indexOf(host) : -1;
@@ -482,7 +485,7 @@
           Promise.resolve(ST.updateNode(n.id, patch)).then(function () { delete nodeSettingDrafts[n.id]; U.toast(tr('Settings saved')); ST.refresh(); }, function (error) {
             U.toast(error.status === 409 ? tr('Another node already has this name.') : error.status === 412 ? tr('This node was changed elsewhere. Reload and try again.') : error.message, 'error');
           });
-        } }), U.btn(tr('Discard'), { onClick: function () { delete nodeSettingDrafts[n.id]; delete engineScheduleDrafts[n.id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(n.id); ST.refresh(); } })));
+        } }), U.btn(tr('Discard'), { onClick: function () { delete nodeSettingDrafts[n.id]; discardEngineDraft(n.id); ST.refresh(); } })));
       root.appendChild(U.card(tr('Node settings'), null, form));
       var available = n.engines || ST.fleetEngines.map(function (e) { return e.value; }), engineRows = engineScheduleDraft(n);
       var engineForm = h('div', { class: 'stack', style: 'max-width:640px' });
@@ -498,8 +501,8 @@
         var label = choice.label;
         engineForm.appendChild(h('div', { class: 'setting engine-setting' },
           h('div', null, h('strong', null, label), h('p', { class: 'hint' }, installed ? tr('Installed on this node') : tr('Not installed. Repair the agent installation, then wait for its heartbeat.'))),
-            installed ? h('div', { class: 'row wrap' }, U.field(tr('{engine} interval', { engine: label }), U.input(draft.interval, function (v) { draft.interval = +v; if (ST.bandwidth) ST.bandwidth.setDraftInterval(n.id, name, +v); }, { type: 'number', min: 5, max: 1440, 'aria-label': tr('{engine} interval', { engine: label }), onBlur: function () { if (ST.bandwidth) { ST.bandwidth.setDraftInterval(n.id, name, draft.interval); refreshAdvice(); } } }), tr('minutes')),
-            U.toggle(draft.enabled, function (v) { draft.enabled = v; }, tr('{engine} enabled', { engine: label }))) : null,
+            installed ? h('div', { class: 'row wrap' }, U.field(tr('{engine} interval', { engine: label }), U.input(draft.interval, function (v) { draft.interval = +v; engineScheduleEdited[n.id] = true; if (ST.bandwidth) ST.bandwidth.setDraftInterval(n.id, name, +v); }, { type: 'number', min: 5, max: 1440, 'aria-label': tr('{engine} interval', { engine: label }), onBlur: function () { if (ST.bandwidth) { ST.bandwidth.setDraftInterval(n.id, name, draft.interval); refreshAdvice(); } } }), tr('minutes')),
+            U.toggle(draft.enabled, function (v) { draft.enabled = v; engineScheduleEdited[n.id] = true; }, tr('{engine} enabled', { engine: label }))) : null,
           installed && !ST.demo ? serverPicker(n.id, name, label) : null));
       });
       var selected = engineRows.filter(function (e) { return available.indexOf(e.engine) !== -1; });
@@ -509,7 +512,7 @@
         if (selected.some(function (e) { return !Number.isInteger(+e.interval) || +e.interval < 5 || +e.interval > 1440; })) { U.toast(tr('Intervals must be whole minutes between 5 and 1440.'), 'error'); return; }
         if (replaceMissing && !await U.confirm({ title: tr('Replace unavailable engine schedules?'), text: tr('Only installed engines will keep schedules. History and saved server selections will be preserved.'), confirm: tr('Save engine schedules') })) return;
         saveEngines.disabled = true;
-        ST.saveEngineSchedules(n.id, selected, reviewed).then(function () { delete engineScheduleDrafts[n.id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(n.id); U.toast(tr('Engine schedules saved')); ST.refresh(); }, function (error) { if (error.status === 412) { discardEngineDraft(n.id); ST.refresh(); } U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }).finally(function () { saveEngines.disabled = false; });
+        ST.saveEngineSchedules(n.id, selected, reviewed).then(function () { discardEngineDraft(n.id); U.toast(tr('Engine schedules saved')); ST.refresh(); }, function (error) { if (error.status === 412) { discardEngineDraft(n.id); ST.refresh(); } U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }).finally(function () { saveEngines.disabled = false; });
       } });
       engineForm.appendChild(h('p', { class: 'hint' }, tr('Engines run one at a time. When nodes share a public IP, use a longer Ookla interval to avoid its rate limit.')));
       saveEngines.disabled = !selected.length;
