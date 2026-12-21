@@ -1,23 +1,34 @@
 import { vi } from '../../lib/vi.mjs';
 
 // A fixed-height flex item can spill text above and below without any scroll overflow.
+// statusGeometry runs in the page and returns the measured rectangles as plain objects.
 function statusGeometry(status) {
-  const box = status.getBoundingClientRect();
-  const icon = status.querySelector('svg').getBoundingClientRect();
+  const rect = r => ({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height });
   const range = document.createRange();
   range.selectNodeContents(status.lastChild);
-  const lines = [...range.getClientRects()];
-  const actions = [...status.parentElement.children].map(el => el.getBoundingClientRect());
+  return {
+    box: rect(status.getBoundingClientRect()),
+    icon: rect(status.querySelector('svg').getBoundingClientRect()),
+    lines: [...range.getClientRects()].map(rect),
+    textHeight: range.getBoundingClientRect().height,
+    actions: [...status.parentElement.children].map(el => rect(el.getBoundingClientRect())),
+    viewport: { width: innerWidth, height: innerHeight },
+  };
+}
+
+// statusBounds judges measured status geometry: every text line and the icon stay inside the status box within 1 px,
+// text starts after the icon, and the actions stay inside the viewport stacked without overlapping each other.
+export function statusBounds({ box, icon, lines, textHeight, actions, viewport }) {
   const inside = rect => rect.left >= box.left - 1 && rect.right <= box.right + 1 &&
     rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
   return {
     height: box.height,
     lines: lines.length,
-    textHeight: range.getBoundingClientRect().height,
+    textHeight,
     textFits: lines.every(line => inside(line) && line.left >= icon.right),
     iconFits: inside(icon) && icon.width > 0 && icon.height > 0,
-    actionsFit: actions.every((rect, i) => rect.left >= 0 && rect.right <= innerWidth &&
-      rect.top >= (i ? actions[i - 1].bottom : 0) && rect.bottom <= innerHeight),
+    actionsFit: actions.every((rect, i) => rect.left >= 0 && rect.right <= viewport.width &&
+      rect.top >= (i ? actions[i - 1].bottom : 0) && rect.bottom <= viewport.height),
   };
 }
 
@@ -42,7 +53,7 @@ export async function checkSidebarStatus(T, language) {
 
   async function verifyLayout(context) {
     assert.equal(await status.textContent(), expected, context);
-    const geometry = await status.evaluate(statusGeometry);
+    const geometry = statusBounds(await status.evaluate(statusGeometry));
     assert.ok(geometry.lines > 0 && geometry.textFits && geometry.iconFits && geometry.actionsFit,
       context + ' ' + JSON.stringify(geometry));
     if (geometry.lines === 1) assert.equal(geometry.height, 22, context);
