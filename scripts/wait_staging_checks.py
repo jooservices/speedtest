@@ -136,6 +136,19 @@ def _is_complete_collection(runs, total):
     return isinstance(runs, list) and bool(runs) and type(total) is int and total == len(runs)
 
 
+def _required_state(rec, state):
+    """Downgrade a required check to failed unless it concluded success."""
+    if state == "ok" and rec["name"] in REQUIRED and rec["conclusion"] != "success":
+        return "failed"
+    return state
+
+
+def _has_unique_ids(runs):
+    """True only if every run has a unique positive int (not bool) id."""
+    ids = [rec.get("id") for rec in runs]
+    return all(type(i) is int and i > 0 for i in ids) and len(set(ids)) == len(ids)
+
+
 def evaluate(data, sha):
     """Return green, pending, failed or invalid for one complete response."""
     if not isinstance(data, dict):
@@ -150,8 +163,10 @@ def evaluate(data, sha):
         if state == "malformed":
             return "invalid"
         if state != "self":
-            states.add(state)
+            states.add(_required_state(rec, state))
             seen.add(rec["name"])
+    if not _has_unique_ids(runs):
+        return "invalid"  # missing, non-positive or duplicated check-run ids
     if "failed" in states:
         return "failed"
     if "pending" in states or not REQUIRED <= seen:

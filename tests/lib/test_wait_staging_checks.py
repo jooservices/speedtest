@@ -50,19 +50,25 @@ REQUIRED_NAMES = (
 
 # ---------- shared builders (no helper import) ----------
 
-def check_run(name, status='completed', conclusion='success', sha=SHA, slug='github-actions'):
-    return {'name': name, 'status': status, 'conclusion': conclusion,
+def check_run(name, status='completed', conclusion='success', sha=SHA, slug='github-actions', run_id=None):
+    return {'id': run_id, 'name': name, 'status': status, 'conclusion': conclusion,
             'head_sha': sha, 'app': {'slug': slug}}
 
 
 def green_runs():
-    runs = [check_run(n) for n in REQUIRED_NAMES]
-    return runs + [check_run(SELF, 'in_progress', None)]
+    runs = [check_run(n, run_id=i) for i, n in enumerate(REQUIRED_NAMES, 1)]
+    return runs + [check_run(SELF, 'in_progress', None, run_id=len(REQUIRED_NAMES) + 1)]
 
 
 def replace_run(runs, index, **changes):
     runs = [dict(r) for r in runs]
     runs[index].update(changes)
+    return runs
+
+
+def without_id(runs, index):
+    runs = [dict(r) for r in runs]
+    del runs[index]['id']
     return runs
 
 
@@ -424,6 +430,7 @@ class PureFunctionTest(HelperCase):
 
     def test_evaluate(self):
         runs = green_runs()
+        integration = REQUIRED_NAMES.index('Integration suite')
         cases = [
             ('green', page(runs), 'green'),
             ('not dict', [], 'invalid'),
@@ -439,10 +446,30 @@ class PureFunctionTest(HelperCase):
                                                       2, status='queued', conclusion=None)), 'failed'),
             ('pending', PENDING[1], 'pending'),
             ('missing required', page(runs[1:]), 'pending'),
-            ('self only', page([check_run(SELF)]), 'pending'),
+            ('self only', page([check_run(SELF, run_id=1)]), 'pending'),
             ('self failed ignored', page(replace_run(runs, -1, status='completed',
                                                      conclusion='failure')), 'green'),
-            ('extra optional ok', page(runs + [check_run('Extra')]), 'green'),
+            ('extra optional ok', page(runs + [check_run('Extra', run_id=100)]), 'green'),
+            ('optional skipped ok', page(runs + [check_run('Extra', conclusion='skipped', run_id=100)]), 'green'),
+            ('optional neutral ok', page(runs + [check_run('Extra', conclusion='neutral', run_id=100)]), 'green'),
+            ('required skipped', page(replace_run(runs, integration, conclusion='skipped')), 'failed'),
+            ('required neutral', page(replace_run(runs, integration, conclusion='neutral')), 'failed'),
+            ('duplicate name distinct ids', page(runs + [check_run('Integration suite', run_id=100)]), 'green'),
+            ('duplicate name aggregates skipped',
+             page(runs + [check_run('Integration suite', conclusion='skipped', run_id=100)]), 'failed'),
+            ('duplicate name aggregates failure',
+             page(runs + [check_run('Integration suite', conclusion='failure', run_id=100)]), 'failed'),
+            ('duplicate id', page(replace_run(runs, 1, id=runs[0]['id'])), 'invalid'),
+            ('duplicate id with self', page(replace_run(runs, -1, id=runs[0]['id'])), 'invalid'),
+            ('duplicate id beats failed', page(replace_run(runs, 1, id=runs[0]['id'], conclusion='failure')), 'invalid'),
+            ('missing id', page(without_id(runs, 0)), 'invalid'),
+            ('missing self id', page(without_id(runs, -1)), 'invalid'),
+            ('null id', page(replace_run(runs, 0, id=None)), 'invalid'),
+            ('bool id', page(replace_run(runs, 0, id=True)), 'invalid'),
+            ('zero id', page(replace_run(runs, 0, id=0)), 'invalid'),
+            ('negative id', page(replace_run(runs, 0, id=-3)), 'invalid'),
+            ('string id', page(replace_run(runs, 0, id='7')), 'invalid'),
+            ('float id', page(replace_run(runs, 0, id=7.0)), 'invalid'),
         ]
         for label, data, expected in cases:
             with self.subTest(label):
@@ -502,6 +529,21 @@ class GhReadTest(HelperCase):
         kind, data = self.h.gh_read(REPO, SHA, 1.0, run=fake_run(stdout=out))
         self.assertEqual(kind, 'ok')
         self.assertEqual(self.h.evaluate(data, SHA), 'invalid')
+
+    def test_ids_across_pages(self):
+        runs = green_runs()
+        total = len(runs)
+        cases = [
+            ('unique', [page(runs[:5], total), page(runs[5:], total)], 'green'),
+            ('duplicate', [page(runs[:5], total),
+                           page(replace_run(runs[5:], 0, id=runs[0]['id']), total)], 'invalid'),
+            ('missing', [page(runs[:5], total), page(without_id(runs[5:], 0), total)], 'invalid'),
+        ]
+        for label, pages, expected in cases:
+            with self.subTest(label):
+                out = json.dumps(pages).encode()
+                kind, data = self.h.gh_read(REPO, SHA, 1.0, run=fake_run(stdout=out))
+                self.assertEqual((kind, self.h.evaluate(data, SHA)), ('ok', expected))
 
 
 class RetryAndWaitTest(HelperCase):
@@ -595,6 +637,12 @@ class Ac2NoDeployTest(HelperCase):
             ('wrong provenance', [('ok', page(replace_run(runs, 0, app={'slug': 'x'})))]),
             ('failed', [('ok', page(replace_run(runs, 0, conclusion='failure')))]),
             ('stale data', [('ok', page(replace_run(runs, 0, conclusion='stale')))]),
+            ('required skipped', [('ok', page(replace_run(
+                runs, REQUIRED_NAMES.index('Integration suite'), conclusion='skipped')))]),
+            ('required neutral', [('ok', page(replace_run(
+                runs, REQUIRED_NAMES.index('Integration suite'), conclusion='neutral')))]),
+            ('duplicate id', [('ok', page(replace_run(runs, 1, id=runs[0]['id'])))]),
+            ('missing id', [('ok', page(without_id(runs, 0)))]),
             ('pending deadline', [PENDING]),
             ('never registered', [('ok', page(runs[1:]))]),
             ('fatal after transient', [('transient', None), ('fatal', None), GREEN]),
