@@ -65,9 +65,14 @@ each node's primary engine. `POST` without `engine` creates an unpinned rule.
 return 422, so the API cannot clear a pin. Channels and event history behave
 as for any replacement.
 
-Result evaluation, IP-signal draining and the offline check lock the rule rows
-they matched with `FOR SHARE` until their transaction commits. Replacing or
-deleting a rule first takes `FOR UPDATE` on that one rule. As a result:
+Result evaluation, IP-signal draining and the offline check first take a shared
+transaction-level advisory lock in a statement of its own, then lock the rule
+rows they matched with `FOR SHARE` until their transaction commits. Replacing
+or deleting a rule first takes that advisory lock exclusively and then
+`FOR UPDATE` on that one rule. The advisory lock also covers a rule that a
+replacement makes eligible (enabling it, changing its engine pin or widening
+its nodes), which the evaluation's snapshot did not match and so did not lock.
+As a result:
 
 - a replacement waits for evaluations that already read the rule, then resets
   the streak;
@@ -75,8 +80,10 @@ deleting a rule first takes `FOR UPDATE` on that one rule. As a result:
   committed configuration with a fresh streak, or skips the rule if it is now
   disabled, deleted or out of scope.
 
-Concurrent evaluations share these locks. Other rules and their streaks are
-not locked or changed.
+Concurrent evaluations share these locks, and a transaction that already holds
+the advisory lock takes it again without waiting. Other rules' rows and streaks
+are not locked or changed, although any evaluation that starts during a
+replacement waits for that replacement to commit or roll back.
 
 Rollback to the previous release: that API rejects `engine` in rule bodies and
 clears the pin whenever it replaces a rule. Before rolling back, count pinned

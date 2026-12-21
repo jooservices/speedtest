@@ -259,6 +259,233 @@ func TestAC2OfflineCheckWaitsForRuleReplacementIntegration(t *testing.T) {
 	}
 }
 
+const eligibleOtherNodeID = "75000000-0000-4000-8000-0000000000ff"
+
+// awaitSessionBlockedBy returns the PID of a session that waits on a lock held by holder. It fails if done reports
+// first or the limit passes.
+func awaitSessionBlockedBy(t *testing.T, ctx context.Context, pool *pgxpool.Pool, holder uint32, done <-chan error) uint32 {
+	t.Helper()
+	wait, cancel := context.WithTimeout(ctx, ruleLockWaitLimit)
+	defer cancel()
+	poll := time.NewTicker(ruleLockPoll)
+	defer poll.Stop()
+	for {
+		var pid int32
+		err := pool.QueryRow(wait, `SELECT pid FROM pg_stat_activity WHERE $1::integer=ANY(pg_blocking_pids(pid)) LIMIT 1`, int(holder)).Scan(&pid)
+		if err == nil {
+			return uint32(pid)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal("replacement never waited for the test lock:", err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("replacement finished before reaching the test lock: %v", err)
+		case <-wait.Done():
+			t.Fatal("replacement never waited for the test lock")
+		case <-poll.C:
+		}
+	}
+}
+
+// holdReplacementAfterRuleLock starts the real ReplaceRule of ruleID with in. A test transaction holds the rule's
+// alert_state row, which carries a stale streak of 2, so the replacement stops at its streak reset after it has
+// taken its locks on the rule and before it commits. It returns that transaction, the replacement's backend PID
+// and the replacement's result.
+func holdReplacementAfterRuleLock(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, ruleID string, in alerts.RuleInput) (pgx.Tx, uint32, <-chan error) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO alert_state(rule_id,node_id,consecutive_count,active) VALUES ($1,$2,2,false)`, ruleID, testNodeID); err != nil {
+		t.Fatal(err)
+	}
+	_, etag, err := store.GetRule(ctx, ruleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blocker.Rollback(context.Background()) })
+	if _, err := blocker.Exec(ctx, `SELECT 1 FROM alert_state WHERE rule_id=$1 FOR UPDATE`, ruleID); err != nil {
+		t.Fatal(err)
+	}
+	replaced := startHeldEvaluation(t, blocker, func() error {
+		_, _, err := store.ReplaceRule(ctx, ruleID, in, etag)
+		return err
+	})
+	pid := awaitSessionBlockedBy(t, ctx, pool, blocker.Conn().PgConn().PID(), replaced)
+	if !ruleRowLocked(t, ctx, pool, ruleID) {
+		t.Fatal("the replacement must hold the rule lock before the evaluation starts")
+	}
+	return blocker, pid, replaced
+}
+
+type eligibilityCase struct {
+	name    string
+	base    alerts.RuleInput
+	before  func(*alerts.RuleInput)
+	prepare func(*testing.T, context.Context, *pgxpool.Pool, *alerts.Store, time.Time) func() error
+	streak  int
+	events  int
+}
+
+func measurementEvaluation(_ *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, start time.Time) func() error {
+	agent := &agentapi.Postgres{Pool: pool, Hook: store}
+	return func() error {
+		_, err := agent.SaveResult(ctx, testNodeID, pingBreach("75000000-0000-4000-8000-000000000001", start.Add(time.Minute)))
+		return err
+	}
+}
+
+func offlineEvaluation(_ *testing.T, ctx context.Context, _ *pgxpool.Pool, store *alerts.Store, _ time.Time) func() error {
+	return func() error { return store.EvaluateOffline(ctx) }
+}
+
+// ipSignalEvaluation stores an address change before any rule exists, leaves only its signal pending and returns the drain.
+func ipSignalEvaluation(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, start time.Time) func() error {
+	agent := &agentapi.Postgres{Pool: pool, Hook: store}
+	oldIP, newIP := "203.0.113.91", "203.0.113.92"
+	var changed agentapi.Result
+	for i, ip := range []*string{&oldIP, &newIP} {
+		changed = testResult(fmt.Sprintf("75000000-0000-4000-8000-%012x", 0x11+i), start.Add(time.Duration(i+1)*time.Minute), "ok", ip, 100)
+		changed.Engine = "ookla"
+		saveAlertResult(t, ctx, agent, changed)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE ip_change_signals SET consumed_at=now() WHERE consumed_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO ip_change_signals(result_id,node_id,ts,from_ip,to_ip) VALUES ($1,$2,$3,$4::inet,$5::inet)
+		ON CONFLICT (result_id) DO UPDATE SET consumed_at=NULL`, changed.ID, testNodeID, start.Add(2*time.Minute), oldIP, newIP); err != nil {
+		t.Fatal(err)
+	}
+	return func() error {
+		_, err := store.DrainSignals(ctx)
+		return err
+	}
+}
+
+// AC2 regression (PR #96 review): ReplaceRule has locked a rule that the evaluation's snapshot does not match
+// (disabled, pinned to another engine or scoped to another node) and is making it eligible. The result evaluation,
+// IP-signal drain or offline check waits for it, then uses the committed rule with a fresh streak, while the
+// unrelated rule still advances and is never row-locked. Before the fix each finished without waiting and skipped
+// the rule (a dropped measurement, a consumed IP signal without its event, a missed offline pass).
+func TestAC2EvaluationWaitsForRuleBecomingEligibleIntegration(t *testing.T) {
+	ip := alerts.RuleInput{Name: "IP changed", Metric: "ip_changed", Op: "=", Value: 1, ForTests: 1, AllNodes: true,
+		Severity: "warn", Channels: []string{"email"}, Enabled: true}
+	disable := func(in *alerts.RuleInput) { in.Enabled = false }
+	for _, tc := range []eligibilityCase{
+		{"measurement-enabled", pingRuleInput("Becoming eligible"), disable, measurementEvaluation, 1, 0},
+		{"measurement-engine", pingRuleInput("Becoming eligible"), func(in *alerts.RuleInput) { in.Engine = "librespeed" }, measurementEvaluation, 1, 0},
+		{"measurement-scope", pingRuleInput("Becoming eligible"), func(in *alerts.RuleInput) { in.AllNodes, in.NodeIDs = false, []string{eligibleOtherNodeID} }, measurementEvaluation, 1, 0},
+		{"ip-enabled", ip, disable, ipSignalEvaluation, 0, 1},
+		{"offline-enabled", offlineRuleInput(), disable, offlineEvaluation, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) { runEligibilityCase(t, tc) })
+	}
+}
+
+func runEligibilityCase(t *testing.T, tc eligibilityCase) {
+	pool, ctx := integrationDB(t)
+	start := time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, testNodeID, "becoming-eligible", start, 5)
+	addNode(t, ctx, pool, eligibleOtherNodeID, "elsewhere", start.Add(15*time.Minute), 5)
+	store := integrationAlertStore(t, pool)
+	store.Now = func() time.Time { return start.Add(16 * time.Minute) }
+	evaluate := tc.prepare(t, ctx, pool, store, start)
+	kept := tc.base
+	kept.Name = "Unrelated rule"
+	keptID := addRule(t, ctx, store, "eligible-kept", kept)
+	ineligible := tc.base
+	tc.before(&ineligible)
+	target := addRule(t, ctx, store, "eligible-target", ineligible)
+	blocker, replacer, replaced := holdReplacementAfterRuleLock(t, ctx, pool, store, target, tc.base)
+	done := startHeldEvaluation(t, blocker, evaluate)
+	awaitBlockedBy(t, ctx, pool, replacer, done)
+	if ruleRowLocked(t, ctx, pool, keptID) {
+		t.Fatal("neither the replacement nor the waiting evaluation may lock the unrelated rule")
+	}
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-replaced; err != nil {
+		t.Fatal("replace rule:", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{target, keptID} {
+		assertRuleStreak(t, ctx, pool, id, tc.streak)
+		if got := scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, id); got != tc.events {
+			t.Fatalf("rule %s has %d events, want %d", id, got, tc.events)
+		}
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM ip_change_signals WHERE consumed_at IS NULL`) != 0 {
+		t.Fatal("an IP signal was left pending")
+	}
+}
+
+// evaluateOpen stores a ping breach and runs the alert hook in tx without committing, like one result of an
+// ingestion batch.
+func evaluateOpen(t *testing.T, ctx context.Context, tx pgx.Tx, store *alerts.Store, result agentapi.Result, ts time.Time) {
+	t.Helper()
+	if _, err := tx.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ($1::inet) ON CONFLICT DO NOTHING`, *result.IP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,server_id,ip,threads,server,engine)
+		VALUES($1,$2,$3,'ok',100,20,100,1,$4::inet,1,'{"id":1,"name":"Fixture"}'::jsonb,'ookla')`, result.ID, testNodeID, ts, *result.IP); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AfterResultStored(ctx, tx, testNodeID, result); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// AC2: an open evaluation row-locks only the rule it matched. A replacement of another rule waits for it without
+// holding that rule's row, and the same transaction takes its shared lock again for a second result while the
+// replacement waits, so there is no deadlock. After the commit the replacement resets the rule it changed.
+func TestAC2EvaluationReentersSharedLockWhileReplacementWaitsIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	start := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, testNodeID, "reentrant-evaluation", start, 30)
+	store := integrationAlertStore(t, pool)
+	matched := addRule(t, ctx, store, "reenter-matched", pingRuleInput("Matched ping"))
+	pinned := pingRuleInput("Pinned ping")
+	pinned.Engine = "librespeed"
+	ineligible := addRule(t, ctx, store, "reenter-pinned", pinned)
+	_, etag, err := store.GetRule(ctx, ineligible)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	first := start.Add(time.Minute)
+	evaluateOpen(t, ctx, tx, store, pingBreach("75000000-0000-4000-8000-000000000021", first), first)
+	if !ruleRowLocked(t, ctx, pool, matched) || ruleRowLocked(t, ctx, pool, ineligible) {
+		t.Fatal("an open evaluation must row-lock only the rule it matched")
+	}
+	replaced := startHeldEvaluation(t, tx, func() error {
+		_, _, err := store.ReplaceRule(ctx, ineligible, pingRuleInput("Pinned ping"), etag)
+		return err
+	})
+	awaitBlockedBy(t, ctx, pool, tx.Conn().PgConn().PID(), replaced)
+	if ruleRowLocked(t, ctx, pool, ineligible) {
+		t.Fatal("a replacement waiting for evaluations must not hold its rule row yet")
+	}
+	second := start.Add(2 * time.Minute)
+	evaluateOpen(t, ctx, tx, store, pingBreach("75000000-0000-4000-8000-000000000022", second), second)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-replaced; err != nil {
+		t.Fatal("replace rule:", err)
+	}
+	assertRuleStreak(t, ctx, pool, matched, 2)
+	assertRuleStreak(t, ctx, pool, ineligible, 0)
+}
+
 // AC3: replacing a pinned rule without an engine keeps the pin, an explicit engine changes it (and wins over
 // KeepEngine), and the replacement's channels are stored as sent.
 func TestAC3ReplaceRuleKeepsOmittedEnginePinIntegration(t *testing.T) {
