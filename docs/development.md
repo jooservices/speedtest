@@ -310,7 +310,9 @@ go test -race -count=1 -p 1 -tags integration ./... ./internal/agent/testdata/fa
 
 CLI entry-point tests execute the instrumented test binary in a child process,
 asserting its exit code and output while retaining coverage of `main`. Preserve
-the inherited environment when spawning that binary. Detailed command logic is
+the inherited environment when spawning that binary, except in tests that
+require strict isolation: those use an explicit environment allowlist and
+forward only `GOCOVERDIR` (when nonempty) to retain coverage. Detailed command logic is
 tested through the existing `run` functions. Keep genuinely unreachable defensive
 returns, and record their reasons and every remaining function below 100% in the
 ticket's verification comment.

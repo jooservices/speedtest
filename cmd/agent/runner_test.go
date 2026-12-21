@@ -151,6 +151,9 @@ func checkAgentSignals(t *testing.T) {
 				`SPEEDTEST_OOKLA_ARGS=["--scenario","timeout"]`,
 				"SPEEDTEST_FAKE_TIMEOUT_READY=" + ready,
 			}
+			if coverDir := os.Getenv("GOCOVERDIR"); coverDir != "" {
+				cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
+			}
 			var out safeLog
 			cmd.Stdout = &out
 			cmd.Stderr = &out
