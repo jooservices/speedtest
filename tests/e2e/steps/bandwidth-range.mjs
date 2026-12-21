@@ -42,14 +42,42 @@ export async function verifyBandwidthRanges(T) {
     assert.equal(await rows.count(), buckets.size, range + ' only renders the requested daily bandwidth buckets');
   }
 
-  if (initialGroup !== 'day') await T.choose(groupSelect, 'day');
-  // Starting with a different value ensures all four windows exercise a fresh request.
-  const windows = initial === WINDOWS[0][0] ? [...WINDOWS.slice(1), WINDOWS[0]] : WINDOWS;
-  for (const [range, duration] of windows) await selectRange(range, duration);
-  if (await rangeSelect.inputValue() !== initial) {
-    await selectRange(initial, WINDOWS.find(([range]) => range === initial)[1]);
+  await runWithRestores(
+    async () => {
+      if (initialGroup !== 'day') await T.choose(groupSelect, 'day');
+      // Starting with a different value ensures all four windows exercise a fresh request.
+      const windows = initial === WINDOWS[0][0] ? [...WINDOWS.slice(1), WINDOWS[0]] : WINDOWS;
+      for (const [range, duration] of windows) await selectRange(range, duration);
+    },
+    async () => {
+      if (await rangeSelect.inputValue() !== initial) {
+        await selectRange(initial, WINDOWS.find(([range]) => range === initial)[1]);
+      }
+    },
+    async () => {
+      if (await groupSelect.inputValue() !== initialGroup) await T.choose(groupSelect, initialGroup);
+    },
+  );
+}
+
+// Runs the exercise and then always attempts both restores, each independently.
+// Restore failures are collected and never thrown inside finally, so a failed exercise
+// propagates its identical thrown value. Restore failures surface only after a passing exercise.
+export async function runWithRestores(exercise, restoreRange, restoreGroup) {
+  const cleanupErrors = [];
+  try {
+    await exercise();
+  } finally {
+    for (const restore of [restoreRange, restoreGroup]) {
+      try {
+        await restore();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
   }
-  if (initialGroup !== 'day') await T.choose(groupSelect, initialGroup);
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'bandwidth range cleanup failed');
 }
 
 // One disposable fixture covers the Dashboard and Statistics bandwidth panels.

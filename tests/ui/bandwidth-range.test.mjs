@@ -1,3 +1,4 @@
+import { runWithRestores } from '../e2e/steps/bandwidth-range.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -170,4 +171,49 @@ test('remote uses the same bounds and discards stale replies after A → B → A
   assert.equal(app.refreshes(), refreshes + 3, 'only the latest reply refreshed in addition to the two filter events');
   assert.equal(cards['Selected range'], 0);
   assert.equal(cards['Projected month end'], 115);
+});
+
+
+function rangeAndGroup(calls, fail = {}) {
+  const state = { range: '7d', group: 'week' };
+  return {
+    state,
+    restoreRange: async () => { calls.push('range'); if (fail.range) throw fail.range; state.range = '7d'; },
+    restoreGroup: async () => { calls.push('group'); if (fail.group) throw fail.group; state.group = 'week'; },
+  };
+}
+
+test('runWithRestores restores the 7d range and week group after a passing exercise', async () => {
+  const calls = [];
+  const { state, restoreRange, restoreGroup } = rangeAndGroup(calls);
+  await runWithRestores(async () => { calls.push('exercise'); state.range = '30d'; state.group = 'day'; }, restoreRange, restoreGroup);
+  assert.deepEqual(calls, ['exercise', 'range', 'group']);
+  assert.deepEqual(state, { range: '7d', group: 'week' });
+});
+
+test('runWithRestores reports a single cleanup failure and still restores the group', async () => {
+  const calls = [];
+  const rangeError = new Error('range restore failed');
+  const { state, restoreRange, restoreGroup } = rangeAndGroup(calls, { range: rangeError });
+  await assert.rejects(runWithRestores(async () => { calls.push('exercise'); state.group = 'day'; }, restoreRange, restoreGroup), error => error === rangeError);
+  assert.deepEqual(calls, ['exercise', 'range', 'group']);
+  assert.equal(state.group, 'week');
+});
+
+test('runWithRestores aggregates both cleanup failures after a passing exercise', async () => {
+  const calls = [];
+  const rangeError = new Error('range restore failed');
+  const groupError = new Error('group restore failed');
+  const { restoreRange, restoreGroup } = rangeAndGroup(calls, { range: rangeError, group: groupError });
+  await assert.rejects(runWithRestores(async () => { calls.push('exercise'); }, restoreRange, restoreGroup),
+    error => error instanceof AggregateError && error.errors.length === 2 && error.errors[0] === rangeError && error.errors[1] === groupError);
+  assert.deepEqual(calls, ['exercise', 'range', 'group']);
+});
+
+test('runWithRestores rethrows the original exercise error when both restores fail', async () => {
+  const calls = [];
+  const original = new Error('7d week assertion failed');
+  const { restoreRange, restoreGroup } = rangeAndGroup(calls, { range: new Error('range'), group: new Error('group') });
+  await assert.rejects(runWithRestores(async () => { calls.push('exercise'); throw original; }, restoreRange, restoreGroup), error => error === original);
+  assert.deepEqual(calls, ['exercise', 'range', 'group']);
 });
