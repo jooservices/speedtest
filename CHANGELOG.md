@@ -21,6 +21,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 
 ### Fixed
+- JOOST-285: report each error, message and recovered panic on its own Sentry scope, so concurrent requests and jobs no longer send events with another capture's tags or without their own fingerprint.
 - JOOST-258: Tab and Shift+Tab stay inside the active dialog. Closing it returns keyboard focus to the control that opened it, including after editing an alert condition.
 - JOOST-215: new informational alerts are acknowledged and resolved at their event time. They stay visible in Activity and continue to use their configured notification channels.
 - JOOST-269: follow the exact staging smoke command to its successful measurement and report provider rate limits and command failures without waiting for the full deadline.
