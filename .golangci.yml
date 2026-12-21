@@ -21,6 +21,11 @@ linters:
       - linters:
           - gocyclo
         path: (^|[/_])integration_test\.go$
+      # RFC 6238 fixes HMAC-SHA1; retain the required algorithm for existing authenticator enrollments (G505).
+      - linters:
+          - gosec
+        path: internal/center/auth/totp\.go$
+        text: G505
 
 formatters:
   enable:

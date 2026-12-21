@@ -53,10 +53,11 @@ func TestServerErrorsAndPanicsReachErrorTracking(t *testing.T) {
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
-	}), logger), logger)
+	}), logger), logger, "test-release")
 	for _, path := range []string{"/api/nodes/" + id, "/api/boom", "/api/nodes", "/wp-login.php"} {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
 	}
+	errtrack.FlushOutcomes(2 * time.Second)
 	// A 500 and a panic (which also ends as a 500) are reported; successes and unknown pages are not.
 	if rec.count() != 3 {
 		t.Fatalf("events = %d, want the 500, the panic and the panic's 500", rec.count())
@@ -66,7 +67,7 @@ func TestServerErrorsAndPanicsReachErrorTracking(t *testing.T) {
 			t.Fatalf("request data leaked into an event: %+v", e)
 		}
 	}
-	first := rec.events[0]
+	first := eventForRoute(t, rec, "/api/nodes/{id}")
 	if first.Tags["route"] != "/api/nodes/{id}" || first.Tags["status"] != "500" || len(first.Fingerprint) != 3 {
 		t.Fatalf("500 event: tags %v fingerprint %v", first.Tags, first.Fingerprint)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -116,10 +117,25 @@ func (r Result) values(node string) []any {
 	return []any{r.ID, node, ts, r.Status, r.Down, r.Up, r.Ping, r.Jitter, r.DLat, r.ULat, r.Loss, r.ServerID, r.IP, r.Threads, r.BytesDown, r.BytesUp, r.Duration, r.Error, r.Manual, jsonValue(r.Raw), jsonValue(r.LoadedDown), jsonValue(r.LoadedUp), jsonValue(r.Server), r.EngineISP, r.EngineResultID, r.EngineResultURL, r.EngineIP, jsonValue(r.Warnings), resultEngine(r.Engine), r.PinnedServerID, r.ServerSelectionKnown, class}
 }
 
-func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
-	if result.ServerID != nil || result.Server == nil || result.Server.Host == "" {
-		return nil
+// The nested Server is replaced with a modified copy and never mutated in
+// place. Keep the original request intact for replays after catalog changes.
+func applyResolvedServerID(result *Result, value *int) {
+	if value == nil {
+		return
 	}
+	if result.Server.ID != nil && *result.Server.ID != *value {
+		return
+	}
+	id := *value
+	serverCopy := *result.Server
+	serverCopy.ID = &id
+	result.ServerID = &id
+	result.Server = &serverCopy
+}
+
+// UniqueCatalogServerID returns the ID of the only catalog entry for the node engine that matches the reported
+// endpoint, or the host when no endpoint is reported. It only reads; nil means no unique match.
+func UniqueCatalogServerID(ctx context.Context, tx pgx.Tx, node, engine, endpoint, host string) (*int64, error) {
 	var id *int64
 	err := tx.QueryRow(ctx, `SELECT CASE WHEN count(*)=1 THEN min(server_id) END FROM (
 		SELECT (entry->>'id')::bigint AS server_id FROM node_engine_servers
@@ -128,13 +144,24 @@ func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result 
 			($3<>'' AND entry->>'endpoint'=$3) OR
 			($3='' AND lower(entry->>'host')=lower($4))
 		)
-	) matches`, node, resultEngine(result.Engine), result.Server.Endpoint, result.Server.Host).Scan(&id)
-	if err != nil || id == nil {
+	) matches`, node, resultEngine(engine), endpoint, host).Scan(&id)
+	return id, err
+}
+
+func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
+	if result.ServerID != nil ||
+		result.Server == nil ||
+		result.Server.Host == "" ||
+		result.Server.ID != nil {
+		return nil
+	}
+	id, err := UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)
+	// results.server_id is a positive integer column: a legacy or manual catalog ID outside 1..MaxInt32 is ignored.
+	if err != nil || id == nil || *id < 1 || *id > math.MaxInt32 {
 		return err
 	}
 	serverID := int(*id)
-	result.ServerID = &serverID
-	result.Server.ID = &serverID
+	applyResolvedServerID(result, &serverID)
 	return nil
 }
 
@@ -154,7 +181,7 @@ func alignServerIdentityWithStoredResult(ctx context.Context, tx pgx.Tx, node st
 	}
 	if result.Server.Endpoint != "" && endpoint != nil && *endpoint == result.Server.Endpoint ||
 		result.Server.Endpoint == "" && host != nil && strings.EqualFold(*host, result.Server.Host) {
-		result.ServerID, result.Server.ID = serverID, serverID
+		applyResolvedServerID(result, serverID)
 	}
 	return nil
 }
@@ -183,6 +210,7 @@ func resultReplayMatches(ctx context.Context, tx pgx.Tx, node string, result *Re
 }
 
 func (s *Postgres) SaveResult(ctx context.Context, node string, r Result) (bool, error) {
+	original := r
 	serverIdentityMissing := r.ServerID == nil && r.Server != nil && r.Server.Host != ""
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -210,7 +238,7 @@ func (s *Postgres) SaveResult(ctx context.Context, node string, r Result) (bool,
 	if tag.RowsAffected() == 0 {
 		// A new READ COMMITTED statement sees a concurrent insert after ON CONFLICT
 		// waits for it. Compare every stored field, never return foreign row data.
-		identical, compareErr := resultReplayMatches(ctx, tx, node, &r, serverIdentityMissing)
+		identical, compareErr := resultReplayMatches(ctx, tx, node, &original, serverIdentityMissing)
 		if compareErr != nil {
 			return false, compareErr
 		}
@@ -247,16 +275,16 @@ func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, err
 		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, atStage(StageConfigQuery, err)
 	}
 	defaults := map[string]any{"engine": "ookla", "quietStart": "", "quietEnd": "", "timezone": "UTC", "agentRelease": nil}
 	if err = json.Unmarshal(settings, &defaults); err != nil {
-		return nil, err
+		return nil, atStage(StageConfigDecode, err)
 	}
 	if defaults["agentRelease"] == nil && s.Releases != nil {
 		var agent string
 		if err := s.Pool.QueryRow(ctx, `SELECT agent FROM nodes WHERE id=$1`, node).Scan(&agent); err != nil {
-			return nil, err
+			return nil, atStage(StageReleaseLookup, err)
 		}
 		if advertised := s.Releases.Advertisement(agent); advertised != nil {
 			defaults["agentRelease"] = advertised

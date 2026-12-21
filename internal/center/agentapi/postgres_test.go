@@ -333,3 +333,21 @@ type sequenceDB struct {
 }
 
 func (d sequenceDB) Begin(context.Context) (pgx.Tx, error) { return d.tx, nil }
+
+func TestResolveMissingServerIDOnlyAssignsStorableCatalogIDs(t *testing.T) {
+	for _, tc := range []struct {
+		catalog int64
+		want    bool
+	}{{0, false}, {-1, false}, {2147483648, false}, {1, true}, {2147483647, true}} {
+		value := tc.catalog
+		result := Result{Server: &Server{Name: "S", Host: "h.example"}}
+		if err := resolveMissingServerID(t.Context(), &testTx{row: testRow{values: []any{&value}}}, "node", &result); err != nil {
+			t.Fatal(err)
+		}
+		assigned := result.ServerID != nil && result.Server.ID != nil && int64(*result.ServerID) == tc.catalog
+		nestedMatches := assigned && *result.Server.ID == *result.ServerID
+		if nestedMatches != tc.want || (!tc.want && (result.ServerID != nil || result.Server.ID != nil)) {
+			t.Fatalf("catalog ID %d (want assigned=%t): serverId=%v nested=%v", tc.catalog, tc.want, result.ServerID, result.Server.ID)
+		}
+	}
+}

@@ -237,6 +237,67 @@ func TestStoreAuthenticateRejectsRevokedTokensAtLookup(t *testing.T) {
 	}
 }
 
+// A token missing from the authentication lookup must still appear with its
+// original ID and revocation time in the owner's metadata.
+func TestAC3RevokedTokenIsRefusedLikeAnUnknownOneAndStillListed(t *testing.T) {
+	id, revoked, _, err := issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, unknown, _, err := issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store := revokedTokenStore(t, id, when)
+	for _, raw := range []string{revoked, unknown} {
+		principal, err := store.Authenticate(t.Context(), raw)
+		if err != ErrInvalidToken || principal != (Principal{}) {
+			t.Fatal("both tokens must return ErrInvalidToken without an identity")
+		}
+	}
+	assertRevokedTokenListed(t, store, id, when)
+}
+
+func assertRevokedTokenListed(t *testing.T, store *Store, id string, when time.Time) {
+	t.Helper()
+	items, total, err := store.List(t.Context(), "owner", 1, 10)
+	if err != nil || total != 1 || len(items) != 1 {
+		t.Fatal("the owner's token list must include the revoked token")
+	}
+	if items[0].ID != id || items[0].RevokedAt == nil || !items[0].RevokedAt.Equal(when) {
+		t.Fatal("the revoked token must keep its original ID and revocation time")
+	}
+}
+
+func revokedTokenStore(t *testing.T, id string, when time.Time) *Store {
+	t.Helper()
+	return &Store{DB: &fakeDB{
+		row: func(query string, args ...any) pgx.Row {
+			if strings.Contains(query, "count(*)") {
+				if strings.Contains(query, "revoked_at IS NULL") {
+					t.Fatal("the listing count excludes revoked tokens")
+				}
+				return scanRow(func(dest ...any) error { *dest[0].(*int) = 1; return nil })
+			}
+			if args[0] == id && !strings.Contains(query, "t.revoked_at IS NULL") {
+				t.Fatal("authentication includes the revoked token")
+			}
+			return scanRow(func(...any) error { return pgx.ErrNoRows })
+		},
+		exec: func(string, ...any) (pgconn.CommandTag, error) {
+			t.Fatal("a refused token reached the last-used update")
+			return pgconn.CommandTag{}, nil
+		},
+		rows: func(query string, _ ...any) (pgx.Rows, error) {
+			if strings.Contains(query, "revoked_at IS NULL") || !strings.Contains(query, "revoked_at") {
+				t.Fatal("the listing must return revoked tokens and their revocation times")
+			}
+			return &fakeRows{rows: [][]any{{id, "automation", ReadOnly, when.Add(-time.Hour), nil, nil, &when}}}, nil
+		},
+	}}
+}
+
 func TestStoreCreateAndListDatabaseFailures(t *testing.T) {
 	store := &Store{DB: &fakeDB{row: func(string, ...any) pgx.Row {
 		return scanRow(func(...any) error { return errors.New("insert failed") })

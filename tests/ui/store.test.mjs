@@ -50,6 +50,15 @@ test('demo mode seeds and persists locally without making API calls', () => {
   ST.updateNode('n1', { name: 'Local demo' });
   assert.equal(ST.node('n1').name, 'Local demo'); assert.ok(storage.has('st.demo.v1'));
 });
+test('demo informational alerts resolve and acknowledge on record and can be reopened', () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const seededInfo = ST.events().find(event => event.severity === 'info');
+  assert.ok(seededInfo);
+  assert.equal(seededInfo.resolvedAt, seededInfo.ts); assert.equal(seededInfo.acked, true);
+  const reopenedID = seededInfo.id;
+  ST.ack(reopenedID, false); ST.recomputeEvents();
+  assert.equal(ST.events().find(event => event.id === reopenedID).acked, false, 'the Reopen action overrides the informational default');
+});
 test('demo bandwidth budgets survive reload and reset with the rest of demo state', () => {
   const first = runtime('http://localhost', { demo: true });
   const budget = { scopeKey: 'global', monthlyBytes: 4096, action: 'pause', widenMultiplier: 2 };

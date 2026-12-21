@@ -35,6 +35,66 @@ func observeIngest(ctx context.Context, status string) {
 	}
 }
 
+// Failure stages and reasons are fixed words; the HTTP layer reports them for a 5xx instead of any error text.
+const (
+	StageStore         = "store"
+	StageConfigQuery   = "config_query"
+	StageConfigDecode  = "config_decode"
+	StageReleaseLookup = "release_lookup"
+	StageEncode        = "encode"
+	ReasonCanceled     = "canceled"
+	ReasonDeadline     = "deadline"
+	ReasonDependency   = "dependency"
+	ReasonEncoding     = "encoding"
+)
+
+// StageError records which step of a store operation failed. errors.Is and errors.As still see the cause.
+type StageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *StageError) Error() string { return e.Stage + ": " + e.Err.Error() }
+func (e *StageError) Unwrap() error { return e.Err }
+
+func atStage(stage string, err error) error { return &StageError{Stage: stage, Err: err} }
+
+type failureObserverKey struct{}
+
+// WithFailureObserver lets the HTTP layer learn the stage and reason of a server failure in this request.
+func WithFailureObserver(ctx context.Context, observer func(stage, reason string)) context.Context {
+	return context.WithValue(ctx, failureObserverKey{}, observer)
+}
+
+// NoteFailure reports a fixed stage and reason to the request's observer, if one is attached.
+func NoteFailure(ctx context.Context, stage, reason string) {
+	if observer, ok := ctx.Value(failureObserverKey{}).(func(string, string)); ok {
+		observer(stage, reason)
+	}
+}
+
+// NoteError reports err's stage (from a StageError, else fallback) and a reason taken from its type, never its text.
+func NoteError(ctx context.Context, fallback string, err error) {
+	stage := fallback
+	var staged *StageError
+	if errors.As(err, &staged) {
+		stage = staged.Stage
+	}
+	NoteFailure(ctx, stage, FailureReason(ctx, err))
+}
+
+// FailureReason classifies a failure as a cancellation, an expired deadline or a generic dependency error.
+func FailureReason(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		return ReasonCanceled
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return ReasonDeadline
+	default:
+		return ReasonDependency
+	}
+}
+
 // Method reports the method for a recognized agent operation.
 func Method(path string) string {
 	switch path {
@@ -94,7 +154,7 @@ func success(w http.ResponseWriter, status int, data any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "code": status, "message": http.StatusText(status), "data": data, "meta": map[string]any{}, "errors": nil})
 }
-func storeError(w http.ResponseWriter, err error) {
+func storeError(w http.ResponseWriter, r *http.Request, err error) {
 	status := 500
 	switch {
 	case errors.Is(err, ErrInvalid):
@@ -103,6 +163,9 @@ func storeError(w http.ResponseWriter, err error) {
 		status = 404
 	case errors.Is(err, ErrConflict):
 		status = 409
+	}
+	if status == 500 {
+		NoteError(r.Context(), StageStore, err)
 	}
 	writeProblem(w, status)
 }
@@ -148,14 +211,14 @@ func (h Handler) ServeNode(w http.ResponseWriter, r *http.Request, node, observe
 		}
 		received, err := h.Store.Heartbeat(r.Context(), node, heartbeat)
 		if err != nil {
-			storeError(w, err)
+			storeError(w, r, err)
 			return
 		}
 		success(w, 200, map[string]any{"receivedAt": received.UTC()})
 	case "/api/agent/commands":
 		commands, err := h.Store.Commands(r.Context(), node)
 		if err != nil {
-			storeError(w, err)
+			storeError(w, r, err)
 			return
 		}
 		success(w, 200, commands)
@@ -178,7 +241,7 @@ func (h Handler) ServeNode(w http.ResponseWriter, r *http.Request, node, observe
 		}
 		command, err := h.Store.Ack(r.Context(), node, parts[4], ack)
 		if err != nil {
-			storeError(w, err)
+			storeError(w, r, err)
 			return
 		}
 		success(w, 200, command)
@@ -222,7 +285,7 @@ func (h Handler) results(w http.ResponseWriter, r *http.Request, node string) {
 			saved, err := h.saveResult(ctx, node, outcome, parsed.results[index])
 			if err != nil {
 				observeIngest(r.Context(), "rejected")
-				storeError(w, err)
+				storeError(w, r, err)
 				return
 			}
 			outcome = saved
@@ -295,12 +358,13 @@ func completeResultOutcome(w http.ResponseWriter, outcome Outcome) Outcome {
 func (h Handler) config(w http.ResponseWriter, r *http.Request, node string) {
 	config, err := h.Store.Config(r.Context(), node)
 	if err != nil {
-		storeError(w, err)
+		storeError(w, r, err)
 		return
 	}
 	data, err := json.Marshal(config)
 	if err != nil {
-		storeError(w, err)
+		NoteFailure(r.Context(), StageEncode, ReasonEncoding)
+		writeProblem(w, 500)
 		return
 	}
 	sum := sha256.Sum256(data)
