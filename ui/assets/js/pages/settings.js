@@ -5,6 +5,11 @@
   var tr = ST.i18n.t;
   var tab = 'general';
 
+  // An SMTP relay accepting a message does not prove it reached the inbox, so a sent email test claims only acceptance.
+  function sentTestMessage(channel, text) {
+    return channel === 'email' ? tr('Test email accepted by the mail server. Delivery to the inbox is not confirmed.') : text;
+  }
+
   function row(title, desc, ctl) {
     var control = h('div', { class: 's-ctl' }, ctl);
     Array.prototype.forEach.call(control.querySelectorAll('select'), function (select, index) {
@@ -52,6 +57,21 @@
   function fail(error) {
     U.toast(error.status === 412 ? tr('Settings were changed elsewhere. Reload the page and try again.') : error.status === 422 ? invalidMessage(error) : error.message, 'error');
   }
+  // Edition names come from the API: keep short printable text only (the DOM insert is textContent-safe anyway).
+  function editionName(value) {
+    if (typeof value !== 'string') return '';
+    return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim().slice(0, 80);
+  }
+  function offlineDatabasesView(meta) {
+    var databases = meta && typeof meta === 'object' && meta.offlineDatabases && typeof meta.offlineDatabases === 'object' && !Array.isArray(meta.offlineDatabases) ? meta.offlineDatabases : null;
+    if (!databases) return null;
+    var city = editionName(databases.city), asn = editionName(databases.asn);
+    if (!city && !asn) return null;
+    var dbip = /^db-?ip(?![a-z0-9])/i;
+    var pairs = [city ? [tr('City database'), city] : null, asn ? [tr('ASN database'), asn] : null];
+    var credit = dbip.test(city) || dbip.test(asn) ? U.dbipLink() : null;
+    return h('div', { class: 'stack' }, h('b', null, tr('Active offline databases')), U.kv(pairs), credit ? h('p', { class: 'hint' }, credit) : null);
+  }
   function geoProvidersView() {
     var panel = h('div', { class: 'stack', 'aria-live': 'polite' }, h('p', { role: 'status' }, tr('Loading provider status…')));
     if (!real) {
@@ -59,7 +79,7 @@
       panel.appendChild(U.kv([[tr('Providers'), tr('Demo data')], [tr('Daily usage'), tr('Available on a connected command center')] ]));
       return panel;
     }
-    ST.api.request('/api/ip/providers').then(function (result) {
+    ST.api.request('/api/ip/providers?include=offlineDatabases').then(function (result) {
       U.clear(panel);
       (result.data || []).forEach(function (provider) {
         var labels = { 'ip-api': tr('ip-api.com'), 'ipinfo-lite': tr('IPinfo Lite'), ipwho: tr('ipwho.is'), freeipapi: tr('freeipapi.com'), geojs: tr('GeoJS'), 'ipapi-co': tr('ipapi.co'), ipgeolocation: tr('ipgeolocation.io'), ripestat: tr('RIPEstat') };
@@ -77,6 +97,8 @@
           U.chip(provider.enabled ? tr('On') : tr('Off'), provider.enabled ? 'good' : 'warn')));
       });
       if (!(result.data || []).length) panel.appendChild(U.empty(tr('No providers configured'), tr('Check the command center environment configuration.')));
+      var offline = offlineDatabasesView(result.meta);
+      if (offline) panel.appendChild(offline);
     }, function () {
       U.clear(panel); panel.appendChild(U.callout(tr('Provider status is unavailable. Retry after the command center database is reachable.'), 'warn', 'info'));
     });
@@ -190,7 +212,7 @@
         testButton.disabled = true;
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
-          U.toast(delivery.status === 'sent' ? tr('Test message delivered') : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
+          U.toast(delivery.status === 'sent' ? sentTestMessage(requestedChannel, tr('Test message delivered')) : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
         }, fail).finally(function () { ST.deliveryHistory.refresh(); if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
@@ -353,14 +375,13 @@
       return box;
     }
     function withChannel(key, patch) {
-      var notify = JSON.parse(JSON.stringify(pending.notify || s.notify));
-      Object.keys(notify).forEach(function (k) { delete notify[k].configured; });
+      var notify = Object.assign({}, pending.notify);
       notify[key] = Object.assign({}, notify[key], patch);
       return notify;
     }
     function sendTest(c) {
       return flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
-        if (delivery.status === 'sent') U.toast(tr('Test message sent to {name}', { name: tr(c.name) }));
+        if (delivery.status === 'sent') U.toast(sentTestMessage(c.key, tr('Test message sent to {name}', { name: tr(c.name) })));
         else if (delivery.status === 'submitted') U.toast(tr('Test submitted to service. Check Delivery history for the final result.'), 'warn');
         else if (delivery.status === 'uncertain') U.toast(tr('Test outcome uncertain. Check Delivery history before retrying.'), 'warn');
         else if (delivery.status === 'pending') U.toast(tr('Test is still pending. Check Delivery history.'), 'warn');
@@ -407,14 +428,26 @@
     // Two-factor sign-in: an authenticator app makes a 6-digit code at sign-in; ten one-time recovery codes are the way back in.
     function twoFactorBox() {
       var box = h('div');
-      function reload() {
-        ST.twoFactorStatus().then(function (status) {
+      var latest = 0;
+      function reload(restore) {
+        var url = document.URL, call = ++latest;
+        // Redraw the section. Its main element takes focus only if focus was in the section (clearing it leaves focus on body),
+        // the page did not change and no dialog is open. A late, superseded response never redraws or moves focus.
+        function show(nodes, main) {
           U.clear(box);
-          if (!status.available) { box.appendChild(h('div', { class: 'hint' }, tr('Not available: the center needs an APP_KEY to protect the secret.'))); return; }
-          box.appendChild(h('div', { class: 'hint', style: 'margin-bottom:6px' }, status.enabled ? tr('On. Recovery codes left: {count}.', { count: status.recoveryRemaining }) : tr('Off.')));
-          box.appendChild(U.btn(status.enabled ? tr('Turn off…') : tr('Turn on…'), { size: 'sm', onClick: status.enabled ? turnOffDialog : turnOnDialog }));
-        }, function (error) { U.clear(box); box.appendChild(h('div', { class: 'hint' }, tr('Could not read the status: {message}', { message: error.message }))); });
+          nodes.forEach(function (node) { box.appendChild(node); });
+          if (restore && document.URL === url && document.activeElement === document.body && !document.querySelector('[role="dialog"]')) main.focus();
+        }
+        function message(text) { var hint = h('div', { class: 'hint', tabindex: '-1' }, text); show([hint], hint); }
+        ST.twoFactorStatus().then(function (status) {
+          if (call !== latest) return;
+          if (!status.available) return message(tr('Not available: the center needs an APP_KEY to protect the secret.'));
+          var toggle = U.btn(status.enabled ? tr('Turn off…') : tr('Turn on…'), { id: 'two-factor-toggle', size: 'sm', onClick: status.enabled ? turnOffDialog : turnOnDialog });
+          show([h('div', { class: 'hint', style: 'margin-bottom:6px' }, status.enabled ? tr('On. Recovery codes left: {count}.', { count: status.recoveryRemaining }) : tr('Off.')), toggle], toggle);
+        }, function (error) { if (call === latest) message(tr('Could not read the status: {message}', { message: error.message })); });
       }
+      // The code was definitively refused and nothing was committed: only these statuses let the user try again.
+      var REFUSED = [400, 401, 403, 422, 429];
       function explainTwoFactor(error, subject) {
         if (error.status === 429) return tr('Too many attempts. Wait a minute and try again.');
         if (error.status === 401 || error.status === 403) return subject === 'code' ? tr('That code is not right, or it was already used.') : tr('The current password is not right.');
@@ -429,9 +462,38 @@
           var text = codes.join('\n');
           step(h('div', { class: 'stack' },
             U.callout(tr('Two-factor sign-in is on. Save these recovery codes now: each works once if you lose your phone, and they are not shown again.'), 'warn'),
-            h('pre', { class: 'recovery-codes', 'aria-label': tr('Recovery codes'), style: 'font-family:var(--mono,monospace);user-select:all;margin:0' }, text)),
+            h('pre', { id: 'two-factor-recovery-codes', class: 'recovery-codes', tabindex: '-1', role: 'group', 'aria-label': tr('Recovery codes'), style: 'font-family:var(--mono,monospace);user-select:all;margin:0' }, text)),
           [U.btn(tr('Copy codes'), { icon: 'copy', onClick: function () { if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { U.toast(tr('Codes copied')); }); } }),
-            U.btn(tr('I saved them'), { variant: 'primary', onClick: function () { layer.close(); reload(); } })]);
+            U.btn(tr('I saved them'), { variant: 'primary', onClick: function () { layer.close(); } })]);
+          // Turn on was just removed: focus the static code block now, so focus never lands on the acknowledgment by itself.
+          var codesBlock = document.getElementById('two-factor-recovery-codes');
+          if (codesBlock) codesBlock.focus();
+        }
+        // Until the server answers, no ordinary dismissal can discard the one-time recovery codes, and a late reply is never
+        // dropped. After 30 s the user may deliberately leave. Only a definite refusal re-enables Turn on; any other outcome
+        // (5xx including gateways, 409, network, invalid reply) may have committed, so it is never retried and the status is reloaded.
+        function enable(button) {
+          layer.busy = true;
+          var slow = setTimeout(function () {
+            problem(tr('Still waiting for the command center. If you leave now and two-factor sign-in turns on, its recovery codes cannot be shown again.'));
+            note.appendChild(U.btn(tr('Leave without the codes'), { variant: 'danger', onClick: function () { layer.busy = false; layer.close(); } }));
+          }, 30000);
+          function settle() { clearTimeout(slow); layer.busy = false; return layer.el.isConnected; }
+          function uncertain(status) {
+            if (settle()) problem(status === 409 ? tr('Two-factor sign-in is already in that state. Close this window and look again.') : tr('No answer from the command center in time. Two-factor sign-in may already be on: close this window and check its status before trying again.'));
+            reload(true);
+          }
+          ST.twoFactorEnable(code.trim()).then(function (codes) {
+            var valid = Array.isArray(codes) && codes.length > 0 && codes.every(function (c) { return typeof c === 'string' && c !== ''; });
+            if (!valid) return uncertain(null);
+            if (settle()) return recovery(codes);
+            U.toast(tr('Two-factor sign-in is on, but its recovery codes were not shown. Turn it off and on again to get new codes.'), 'warn');
+            reload(true);
+          }, function (error) {
+            var status = error && error.status;
+            if (!REFUSED.includes(status)) return uncertain(status);
+            if (settle()) { button.disabled = false; problem(explainTwoFactor(error, 'code')); }
+          });
         }
         function confirmCode(setup) {
           step(h('div', { class: 'stack' },
@@ -443,10 +505,10 @@
           [U.btn(tr('Cancel'), { onClick: layer.close }), U.btn(tr('Turn on'), { variant: 'primary', onClick: function (e) {
             if (!code.trim()) return problem(tr('Enter the 6-digit code from the app.'));
             var button = e.currentTarget; button.disabled = true; problem(null);
-            ST.twoFactorEnable(code.trim()).then(recovery, function (error) { button.disabled = false; problem(explainTwoFactor(error, 'code')); });
+            enable(button);
           } })]);
         }
-        layer = U.modal({ title: tr('Turn on two-factor sign-in'), body: h('div'), onClose: reload, actions: function () { return []; } });
+        layer = U.modal({ title: tr('Turn on two-factor sign-in'), body: h('div'), onClose: function () { reload(true); }, actions: function () { return []; } });
         step(h('div', { class: 'stack' },
           h('p', { class: 'muted', style: 'margin:0' }, tr('Confirm it is you first.')),
           U.field(tr('Current password'), U.input('', function (v) { pw = v; }, { type: 'password', autocomplete: 'current-password' })), note),
@@ -467,7 +529,7 @@
             return [U.btn(tr('Cancel'), { onClick: l.close }), U.btn(tr('Turn off'), { variant: 'danger solid', onClick: function (e) {
               if (!pw || !code.trim()) return problem(tr('Enter your password and a code.'));
               var button = e.currentTarget; button.disabled = true; problem(null);
-              ST.twoFactorDisable(pw, code.trim()).then(function () { l.close(); U.toast(tr('Two-factor sign-in is off')); reload(); }, function (error) {
+              ST.twoFactorDisable(pw, code.trim()).then(function () { l.close(); U.toast(tr('Two-factor sign-in is off')); reload(true); }, function (error) {
                 button.disabled = false; problem(explainTwoFactor(error, error.status === 401 && /code/i.test(error.message) ? 'code' : 'password'));
               });
             } })];

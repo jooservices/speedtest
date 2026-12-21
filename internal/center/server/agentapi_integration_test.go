@@ -40,6 +40,17 @@ func ingestRequest(t *testing.T, h http.Handler, token, method, path, body strin
 	h.ServeHTTP(w, r)
 	return w
 }
+
+func ingestFailureReports(t *testing.T, h http.Handler, token string, body []byte) {
+	t.Helper()
+	post := func() *httptest.ResponseRecorder {
+		return ingestRequest(t, h, token, http.MethodPost, "/api/agent/results", string(body))
+	}
+	outcomes(t, post(), 201, 201, 201, 201, 201)
+	// A transport retry must return duplicate outcomes and preserve the same IDs.
+	outcomes(t, post(), 200, 200, 200, 200, 200)
+}
+
 func outcomes(t *testing.T, w *httptest.ResponseRecorder, want ...int) {
 	t.Helper()
 	var response struct {
@@ -95,6 +106,81 @@ func (h *recordingHook) AfterResultStored(ctx context.Context, tx pgx.Tx, node s
 	h.calls++
 	return nil
 }
+
+func TestAC4LegacyFailureReplayIntegration(t *testing.T) {
+	pool, ctx, key := openServerIntegrationPool(t)
+	dbtest.Reset(t, pool)
+	t.Cleanup(func() { dbtest.Reset(t, pool) })
+	dbtest.MigrateUp(t, pool)
+	service := nodes.NewService(pool, key)
+	node, token := enrollIngestionNode(t, ctx, service, "ingestion-edge")
+	hook := &recordingHook{}
+	store := &agentapi.Postgres{Pool: pool, Hook: hook}
+	handler := NewHandler(Options{NodeCredentials: service, AgentAPI: store, AgentRateLimit: 10000, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+
+	item := map[string]any{}
+	if err := json.Unmarshal([]byte(ingestionResult), &item); err != nil {
+		t.Fatal(err)
+	}
+	item["status"] = "failed"
+	for _, k := range []string{"down", "up", "ping", "serverId", "server"} {
+		item[k] = nil
+	}
+
+	cases := []struct{ text, want string }{
+		{"invalid specified server id", "other"},
+		{"specified server unavailable", "server_unreachable"},
+		{"licence refused: timeout", "timeout"},
+	}
+
+	const idFmt = "00000000-0000-4000-8000-%012d"
+
+	for i, c := range cases {
+		t.Run(c.text, func(t *testing.T) {
+			encode := func() []byte {
+				b, err := json.Marshal(item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			send := func(body []byte, want int) {
+				envelope := fmt.Sprintf(`{"results":[%s]}`, body)
+				outcomes(t, ingestRequest(t, handler, token, http.MethodPost, "/api/agent/results", envelope), want)
+			}
+
+			item["error"] = c.text
+
+			// explicit prior class, then legacy replay with it omitted
+			item["id"] = fmt.Sprintf(idFmt, 500+i)
+			item["failureClass"] = c.want
+			send(encode(), http.StatusCreated)
+			delete(item, "failureClass")
+			send(encode(), http.StatusOK)
+
+			// legacy first post with class omitted
+			item["id"] = fmt.Sprintf(idFmt, 600+i)
+			send(encode(), http.StatusCreated)
+
+			var stored string
+			if err := pool.QueryRow(ctx, "SELECT failure_class FROM results WHERE id=$1 AND node_id=$2", item["id"], node).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored != c.want {
+				t.Fatalf("failure_class = %q, want %q", stored, c.want)
+			}
+
+			send(encode(), http.StatusOK) // identical bytes
+			item["error"] = c.text + " changed"
+			send(encode(), http.StatusConflict) // changed error only
+		})
+	}
+
+	if hook.calls != 2*len(cases) {
+		t.Fatalf("hook.calls = %d, want %d", hook.calls, 2*len(cases))
+	}
+}
+
 func TestAgentIngestionProtocolIntegration(t *testing.T) {
 	pool, ctx, key := openServerIntegrationPool(t)
 	dbtest.Reset(t, pool)
@@ -279,7 +365,7 @@ func TestAgentIngestionProtocolIntegration(t *testing.T) {
 	}
 	failedFields["status"] = "failed"
 	failedFields["error"] = "engine timed out"
-	for _, key := range []string{"down", "up", "ping", "serverId"} {
+	for _, key := range []string{"down", "up", "ping", "serverId", "server"} {
 		failedFields[key] = nil
 	}
 	failedBytes, err := json.Marshal(failedFields)
@@ -535,7 +621,7 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	t.Cleanup(func() { dbtest.Reset(t, pool) })
 	dbtest.MigrateUp(t, pool)
 	service := nodes.NewService(pool, key)
-	_, token := enrollIngestionNode(t, ctx, service, "load-edge")
+	node, token := enrollIngestionNode(t, ctx, service, "load-edge")
 	// The executable now wires IP watching. Use a deterministic warm geo cache
 	// and disable public fallbacks so the load test never contacts real providers.
 	if _, err := pool.Exec(ctx, `WITH fixture_isp AS (
@@ -552,8 +638,47 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels) VALUES ('test.success',false,'info',ARRAY['telegram'])`); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SPEEDTEST_GEO_IPAPI_ENABLED", "false")
-	t.Setenv("SPEEDTEST_GEO_IPINFO_ENABLED", "false")
+	process, base := startIngestionCenter(t, ctx)
+	stopped := false
+	defer func() {
+		if !stopped {
+			_ = process.Process.Kill()
+			_ = process.Wait()
+		}
+	}()
+	client := &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	waitIngestionReady(t, client, base)
+	elapsed, cpu, cpuStarted := measureIngestion(t, ctx, client, base, token, process.Process.Pid)
+	if err := process.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	err := process.Wait()
+	stopped = true
+	if err != nil {
+		t.Fatal("center failed to stop cleanly", err)
+	}
+	percent := 100 * cpu / elapsed
+	var count int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM results WHERE node_id=$1`, node).Scan(&count); err != nil || count != 1000 {
+		t.Fatal(count, err)
+	}
+	t.Logf("1000 committed results / %.3fs; production center CPU %.4fs = %.3f%% of one core (target <=5%%); startup/shutdown, shared PostgreSQL and load-generator CPU excluded", elapsed, cpu, percent)
+	// One second allows scheduler/timer overhead, not an unbounded slow run.
+	if elapsed > 61 {
+		t.Fatalf("1000-result workload exceeded the one-minute pace: %.3fs", elapsed)
+	}
+	t.Logf("CPU before workload %.4fs; total process lifetime %.4fs (startup/shutdown excluded from gate)", cpuStarted, process.ProcessState.UserTime().Seconds()+process.ProcessState.SystemTime().Seconds())
+	if percent > 5 {
+		t.Fatalf("CPU %.3f%% exceeds 5%%", percent)
+	}
+}
+
+func startIngestionCenter(t *testing.T, ctx context.Context) (*exec.Cmd, string) {
+	t.Helper()
 	root, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +690,7 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = os.RemoveAll(temp) }()
+	t.Cleanup(func() { _ = os.RemoveAll(temp) })
 	binary := filepath.Join(temp, "center")
 	build := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/center")
 	build.Dir = root
@@ -581,6 +706,13 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	t.Setenv("SPEEDTEST_HTTP_ADDR", addr)
 	t.Setenv("APP_ENV", "test")
 	t.Setenv("SPEEDTEST_UI_DIR", "")
+	t.Setenv("SPEEDTEST_METRICS_TOKEN", "") // Only the direct loopback peer may scrape.
+	for _, provider := range []string{"IPAPI", "IPINFO", "IPWHO", "FREEIPAPI", "GEOJS", "IPAPICO", "RIPESTAT", "IPGEOLOCATION"} {
+		t.Setenv("SPEEDTEST_GEO_"+provider+"_ENABLED", "false")
+	}
+	t.Setenv("SPEEDTEST_GEOLITE2_LICENSE_KEY", "")
+	t.Setenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE", "false")
+	t.Setenv("SPEEDTEST_GEO_IPINFO_TOKEN", "")
 	t.Setenv("SPEEDTEST_GEO_DBIP_AUTO_UPDATE", "false")
 	process := exec.CommandContext(ctx, binary)
 	process.Dir = root
@@ -589,16 +721,11 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 	if err = process.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stopped := false
-	defer func() {
-		if !stopped {
-			_ = process.Process.Kill()
-			_ = process.Wait()
-		}
-	}()
-	client := &http.Client{Timeout: 10 * time.Second}
-	defer client.CloseIdleConnections()
-	base := "http://" + addr
+	return process, "http://" + addr
+}
+
+func waitIngestionReady(t *testing.T, client *http.Client, base string) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		response, err := client.Get(base + "/readyz")
@@ -613,62 +740,137 @@ func TestAgentIngestionLoad1000PerMinuteIntegration(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	cpuStarted := centerCPUSeconds(t, process.Process.Pid)
+}
+
+func measureIngestion(t *testing.T, ctx context.Context, client *http.Client, base, token string, pid int) (elapsed, cpu, cpuStarted float64) {
+	t.Helper()
+	// Scrape outside the CPU and wall-clock interval, including on a failed POST.
+	before, err := readIngestionMetrics(ctx, client, base)
+	defer logIngestionMetrics(t, ctx, client, base, before, err)
+	cpuStarted = centerCPUSeconds(t, pid)
 	started := time.Now()
+	defer func() {
+		if t.Failed() {
+			t.Logf("interrupted workload elapsed=%.3fs center_cpu=%.4fs", time.Since(started).Seconds(), centerCPUSeconds(t, pid)-cpuStarted)
+		}
+	}()
 	for batch := range 10 {
-		results := make([]string, 100)
-		for i := range 100 {
-			id := fmt.Sprintf("00000000-0000-4000-8000-%012d", batch*100+i+1000)
-			results[i] = strings.Replace(ingestionResult, "00000000-0000-4000-8000-000000000001", id, 1)
-		}
-		request, err := http.NewRequestWithContext(ctx, "POST", base+"/api/agent/results", strings.NewReader(`{"results":[`+strings.Join(results, ",")+`]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		request.Header.Set("Authorization", "Bearer "+token)
-		request.Header.Set("Content-Type", "application/json")
-		response, err := client.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(response.Body)
-		_ = response.Body.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := httptest.NewRecorder()
-		w.Code = response.StatusCode
-		_, _ = w.Body.Write(data)
-		statuses := make([]int, 100)
-		for i := range statuses {
-			statuses[i] = 201
-		}
-		outcomes(t, w, statuses...)
+		postIngestionBatch(t, ctx, client, base, token, batch)
 		time.Sleep(time.Until(started.Add(time.Duration(batch+1) * 6 * time.Second)))
 	}
-	elapsed := time.Since(started).Seconds()
-	cpu := centerCPUSeconds(t, process.Process.Pid) - cpuStarted
-	if err = process.Process.Signal(os.Interrupt); err != nil {
+	elapsed = time.Since(started).Seconds()
+	cpu = centerCPUSeconds(t, pid) - cpuStarted
+	return elapsed, cpu, cpuStarted
+}
+
+func postIngestionBatch(t *testing.T, ctx context.Context, client *http.Client, base, token string, batch int) {
+	t.Helper()
+	results := make([]string, 100)
+	for i := range 100 {
+		id := ingestionBatchID(batch, i)
+		results[i] = strings.Replace(ingestionResult, "00000000-0000-4000-8000-000000000001", id, 1)
+	}
+	request, err := http.NewRequestWithContext(ctx, "POST", base+"/api/agent/results", strings.NewReader(`{"results":[`+strings.Join(results, ",")+`]}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	err = process.Wait()
-	stopped = true
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	started := time.Now()
+	var status, received, accepted int
+	defer func() {
+		t.Logf("ingest batch=%d elapsed_ms=%d http_status=%d outcomes=%d accepted=%d", batch+1, time.Since(started).Milliseconds(), status, received, accepted)
+	}()
+	response, err := client.Do(request)
 	if err != nil {
-		t.Fatal("center failed to stop cleanly", err)
+		t.Fatalf("batch %d POST: %v", batch+1, err)
 	}
-	percent := 100 * cpu / elapsed
-	var count int
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM results`).Scan(&count); err != nil || count != 1000 {
-		t.Fatal(count, err)
+	defer func() { _ = response.Body.Close() }()
+	status = response.StatusCode
+	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		t.Fatalf("batch %d read: %v", batch+1, err)
 	}
-	t.Logf("1000 committed results / %.3fs; production center CPU %.4fs = %.3f%% of one core (target <=5%%); startup/shutdown, shared PostgreSQL and load-generator CPU excluded", elapsed, cpu, percent)
-	// One second allows scheduler/timer overhead, not an unbounded slow run.
-	if elapsed > 61 {
-		t.Fatalf("1000-result workload exceeded the one-minute pace: %.3fs", elapsed)
+	var problem string
+	received, accepted, problem = checkIngestionOutcomes(batch, status, data, len(results))
+	if problem != "" {
+		t.Fatalf("batch %d %s", batch+1, problem)
 	}
-	t.Logf("CPU before workload %.4fs; total process lifetime %.4fs (startup/shutdown excluded from gate)", cpuStarted, process.ProcessState.UserTime().Seconds()+process.ProcessState.SystemTime().Seconds())
-	if percent > 5 {
-		t.Fatalf("CPU %.3f%% exceeds 5%%", percent)
+}
+
+func ingestionBatchID(batch, index int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012d", batch*100+index+1000)
+}
+
+// checkIngestionOutcomes counts strict acceptances and returns "" only when all want items are
+// accepted in order. Any other state fails closed. The message holds only numbers, flags and
+// allowlisted words, so the body, IDs and problem text never reach the log.
+func checkIngestionOutcomes(batch, status int, data []byte, want int) (received, accepted int, problem string) {
+	if status != http.StatusMultiStatus {
+		return 0, 0, fmt.Sprintf("unexpected HTTP %d body_len=%d", status, len(data))
+	}
+	var reply struct {
+		Data []agentapi.Outcome `json:"data"`
+	}
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return 0, 0, fmt.Sprintf("invalid response JSON body_len=%d error=%T", len(data), err)
+	}
+	accepted, first := tallyIngestionOutcomes(batch, reply.Data)
+	received = len(reply.Data)
+	if received == want && accepted == want {
+		return received, accepted, ""
+	}
+	return received, accepted, fmt.Sprintf("accepted=%d received=%d want=%d%s", accepted, received, want, first)
+}
+
+// tallyIngestionOutcomes counts strict acceptances and describes the first invalid item using
+// only numbers, an ID match flag and an allowlisted outcome word.
+func tallyIngestionOutcomes(batch int, items []agentapi.Outcome) (accepted int, first string) {
+	for i, item := range items {
+		idMatch := item.ID != nil && *item.ID == ingestionBatchID(batch, i)
+		if item.Index == i && idMatch && item.Status == http.StatusCreated && item.Outcome == "accepted" {
+			accepted++
+		} else if first == "" {
+			first = fmt.Sprintf(" first_invalid_ordinal=%d index=%d status=%d id_match=%t outcome=%s", i, item.Index, item.Status, idMatch, safeIngestionOutcome(item.Outcome))
+		}
+	}
+	return accepted, first
+}
+
+func safeIngestionOutcome(outcome string) string {
+	switch outcome {
+	case "accepted", "duplicate", "rejected":
+		return outcome
+	}
+	return "other"
+}
+
+func TestIngestionOutcomeDiagnosticsRedactBody(t *testing.T) {
+	const secret = "SECRET-MARKER"
+	item := func(index int, id, outcome string, status int) string {
+		return fmt.Sprintf(`{"index":%d,"id":%q,"outcome":%q,"status":%d,"problem":{"title":%q,"status":%d,"detail":%q}}`, index, id, outcome, status, secret, status, secret)
+	}
+	reply := func(second string) string {
+		return `{"data":[` + item(0, ingestionBatchID(2, 0), "accepted", 201) + `,` + second + `]}`
+	}
+	for _, tc := range []struct {
+		name, body                 string
+		status, received, accepted int
+		want                       string
+	}{
+		{"valid", reply(item(1, ingestionBatchID(2, 1), "accepted", 201)), 207, 2, 2, ""},
+		{"wrong id", reply(item(1, secret, "accepted", 201)), 207, 2, 1, "accepted=1 received=2 want=2 first_invalid_ordinal=1 index=1 status=201 id_match=false outcome=accepted"},
+		{"wrong index", reply(item(0, ingestionBatchID(2, 1), "accepted", 201)), 207, 2, 1, "first_invalid_ordinal=1 index=0 status=201 id_match=true outcome=accepted"},
+		{"duplicate", reply(item(1, ingestionBatchID(2, 1), "duplicate", 200)), 207, 2, 1, "first_invalid_ordinal=1 index=1 status=200 id_match=true outcome=duplicate"},
+		{"unknown outcome", reply(item(1, ingestionBatchID(2, 1), secret, 201)), 207, 2, 1, "outcome=other"},
+		{"short", `{"data":[]}`, 207, 0, 0, "accepted=0 received=0 want=2"},
+		{"malformed", `{"data":[` + secret, 207, 0, 0, "invalid response JSON body_len=22 error=*json.SyntaxError"},
+		{"non-207", secret, 500, 0, 0, "unexpected HTTP 500 body_len=13"},
+	} {
+		received, accepted, problem := checkIngestionOutcomes(2, tc.status, []byte(tc.body), 2)
+		if received != tc.received || accepted != tc.accepted || !strings.Contains(problem, tc.want) || (tc.want == "") != (problem == "") || strings.Contains(problem, secret) {
+			t.Errorf("%s: received=%d accepted=%d problem=%q", tc.name, received, accepted, problem)
+		}
 	}
 }
 

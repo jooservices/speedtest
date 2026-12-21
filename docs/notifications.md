@@ -145,7 +145,12 @@ Speedtest clears its local message text once the service returns a receipt or th
 
 For rollback, stop the Speedtest worker, inspect and resolve shared-service `pending`, `submitted` and `uncertain` rows, then remove all three service variables and restart. Shared-service rows are held if service configuration disappears; restore configuration to resume them. Do not requeue these rows through the old Bot API because the service may already have accepted them. New rows use the direct Bot API path when the feature is disabled.
 
-SMTP sends plain UTF-8 text. Telegram uses `sendMessage`; Slack and JSON
+SMTP sends plain UTF-8 text. A final 250 response after DATA means the relay
+accepted the message. A later disconnect or rejected QUIT does not trigger
+another attempt. Inbox delivery remains unconfirmed. A rejection or a lost
+connection before that response leaves the delivery eligible for retry.
+
+Telegram uses `sendMessage`; Slack and JSON
 webhooks receive `{"text":"…"}`. Redirects are refused, non-2xx HTTP responses
 fail, and Telegram also requires `ok:true`. Each attempt has a ten-second
 deadline. Logs and API responses contain neither credentials nor raw provider

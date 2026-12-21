@@ -40,12 +40,31 @@ func Normalize(class string) string {
 	return Other
 }
 
-// FromText classifies a free-form engine or process message into the vocabulary.
+// LicenseReason requires operator action but maps to Other in the fixed result vocabulary.
+const LicenseReason = "license"
+
+// Match classifies error text that came from a provider call. Provider-only
+// rules, including licence precedence, apply.
+func Match(s string) string {
+	return match(s, true)
+}
+
+// FromText infers a class from persisted legacy records whose class was
+// omitted. Provider-only rules are skipped.
 func FromText(s string) string {
+	return match(s, false)
+}
+
+// match is the single matcher for provider consent and known phrases.
+// Re-ranking an omitted class on replay could make an identical
+// resubmission look like a conflict.
+func match(s string, provider bool) string {
 	lower := strings.ToLower(s)
 	switch {
 	case IsRateLimitedText(s):
 		return RateLimited
+	case provider && containsAny(lower, "license", "licence", "gdpr"):
+		return LicenseReason
 	case containsAny(lower, "speedtest: binary_missing", "binary_missing", "executable file not found", "not found in $path"):
 		return EngineMissing
 	case containsAny(lower, "speedtest: timeout", "timed out", "timeout", "deadline exceeded"):

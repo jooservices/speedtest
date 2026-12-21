@@ -83,6 +83,7 @@ func (h *ownerISP) list(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	q.IncludeAttribution = r.URL.Query().Get("include") == "attribution"
 	items, err := h.store.List(r.Context(), q)
 	if err != nil {
 		writeISPError(w, r, err)
