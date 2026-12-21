@@ -431,6 +431,10 @@ Hour-of-day always returns all 24 hours. Heatmap requires one node and returns
 
 ### Bandwidth usage and budgets (JOOST-80)
 
+Dashboard and Statistics send the selected 6h, 24h, 7d or 30d window as a
+half-open UTC interval. The selected range totals use that interval. Month-to-date,
+previous month and projected month end use their UTC calendar periods.
+
 `GET /api/usage` requires an authenticated session. Omit `from` and `to` for
 the trailing 30 days ending at the request snapshot; otherwise provide both as
 RFC 3339 timestamps, inclusive `from` and exclusive `to`, at most 366 days.

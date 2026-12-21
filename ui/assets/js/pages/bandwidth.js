@@ -37,17 +37,17 @@
     target.bytesUp += Number(up) || 0;
     target.totalBytes = target.bytesDown + target.bytesUp;
   }
-  function localUsage(group, now) {
-    var month = utcMonth(now, 0), previous = utcMonth(now, -1), from = now - 365 * 86400000;
+  function localUsage(from, now) {
+    var month = utcMonth(now, 0), previous = utcMonth(now, -1);
     var totals = emptyBytes(), mtd = emptyBytes(), prior = emptyBytes(), budgetMtd = emptyBytes(), by = {}, mtdByNode = {}, series = {}, results = [];
     ST.nodes().forEach(function (node) {
       (ST.selectedEngine ? [ST.selectedEngine] : engines).forEach(function (engine) {
-        results = results.concat(ST.results({ nodeIds: [node.id], engine: engine, from: from, to: now }));
+        results = results.concat(ST.results({ nodeIds: [node.id], engine: engine, from: Math.min(from, previous), to: now }));
       });
     });
     results.forEach(function (r) {
       var resultISP = ST.resultISP(r) || '';
-      if (r.bytesDown == null && r.bytesUp == null) return;
+      if (r.ts >= now || (r.bytesDown == null && r.bytesUp == null)) return;
       var down = r.bytesDown || 0, up = r.bytesUp || 0, engine = r.engine || 'ookla', key = r.nodeId + '|' + engine + '|' + resultISP;
       if (r.ts >= month) {
         addBytes(budgetMtd, down, up);
@@ -57,14 +57,15 @@
       if (usageISP && resultISP !== usageISP) return;
       by[key] = by[key] || { nodeId: r.nodeId, nodeName: (ST.node(r.nodeId) || {}).name || r.nodeId, engine: r.engine || 'ookla', bytesDown: 0, bytesUp: 0, totalBytes: 0,
         ispId: resultISP, ispName: ispName(resultISP), monthToDate: emptyBytes(), projectedMonthEnd: emptyBytes(), previousMonth: emptyBytes() };
-      addBytes(totals, down, up);
       if (r.ts >= month) {
         addBytes(mtd, down, up);
         addBytes(by[key].monthToDate, down, up);
       }
       else if (r.ts >= previous && r.ts < month) { addBytes(prior, down, up); addBytes(by[key].previousMonth, down, up); }
+      if (r.ts < from) return;
+      addBytes(totals, down, up);
       addBytes(by[key], down, up);
-      var start = bucketStart(r.ts, group), skey = key + '|' + start;
+      var start = bucketStart(r.ts, 'day'), skey = key + '|' + start;
       series[skey] = series[skey] || { nodeId: r.nodeId, engine: engine, ispId: resultISP, ispName: ispName(resultISP), start: new Date(start).toISOString(), bytesDown: 0, bytesUp: 0, totalBytes: 0 };
       addBytes(series[skey], down, up);
     });
@@ -83,17 +84,23 @@
       byNodeEngine: Object.keys(by).map(function (k) { return by[k]; }), series: Object.keys(series).map(function (k) { return series[k]; }), budgets: statuses };
   }
   function usage(group) {
-    var now = Date.now();
-    if (ST.demo) return { data: localUsage('day', now) };
-    var from = new Date(now - 365 * 86400000).toISOString(), to = new Date(now).toISOString();
-    var key = [ST.selectedEngine, usageISP, Math.floor(now / 60000)].join('|');
+    var now = Date.now(), range = ST.settings().range, from = now - ST.ranges[range];
+    if (ST.demo) return { data: localUsage(from, now), from: from, to: now };
+    // Keep one snapshot per selection until its existing minute-based expiry.
+    var key = [range, ST.selectedEngine, usageISP, group, Math.floor(now / 60000)].join('|');
     Object.keys(usageCache).forEach(function (cached) { if (cached !== key) delete usageCache[cached]; });
     if (usageCache[key]) return usageCache[key];
-    var result = usageCache[key] = /** @type {any} */ ({ loading: true });
-    var path = '/api/usage?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to) + '&group=day' + ST.engineQuery();
+    var result = usageCache[key] = /** @type {any} */ ({ loading: true, from: from, to: now });
+    var path = '/api/usage?from=' + encodeURIComponent(new Date(from).toISOString()) + '&to=' + encodeURIComponent(new Date(now).toISOString()) + '&group=day' + ST.engineQuery();
     if (usageISP) path += '&isp=' + encodeURIComponent(usageISP);
     ST.api.request(path)
-      .then(function (response) { result.loading = false; result.data = response.data; ST.refresh(); }, function (error) { result.loading = false; result.error = error; ST.refresh(); });
+      .then(function (response) {
+        if (usageCache[key] !== result) return;
+        result.loading = false; result.data = response.data; ST.refresh();
+      }, function (error) {
+        if (usageCache[key] !== result) return;
+        result.loading = false; result.error = error; ST.refresh();
+      });
     return result;
   }
   function moneylessComparison(value) { return value == null ? tr('No previous month data') : tr('{change}% vs. previous month', { change: (value > 0 ? '+' : '') + F.num(value, 1) }); }
@@ -110,7 +117,7 @@
     return Object.keys(buckets).map(function (key) { return buckets[key]; }).sort(function (a, b) { return b.start.localeCompare(a.start) || a.nodeId.localeCompare(b.nodeId) || a.engine.localeCompare(b.engine) || a.ispId.localeCompare(b.ispId); });
   }
 
-  function dailyChart(host, series) {
+  function dailyChart(host, series, from, to) {
     var grouped = {};
     (series || []).forEach(function (item) {
       var key = item.nodeId + '|' + item.engine + '|' + (item.ispId || ''), node = ST.node(item.nodeId);
@@ -118,8 +125,7 @@
       grouped[key].points.push([Date.parse(item.start), item.totalBytes]);
     });
     var lines = Object.keys(grouped).sort().map(function (key) { return grouped[key]; });
-    var now = Date.now();
-    ST.charts.line(host, { series: lines, x: { type: 'time', min: now - 365 * 86400000, max: now }, y: { min: 0, format: F.bytes, unit: tr('bytes per day') },
+    ST.charts.line(host, { series: lines, x: { type: 'time', min: bucketStart(from, 'day'), max: to }, y: { min: 0, format: F.bytes, unit: tr('bytes per day') },
       height: 300, label: tr('Daily bandwidth usage by node and engine'), tipValue: function (_, value) { return F.bytes(value); } });
   }
 
@@ -188,7 +194,7 @@
         return seen;
       }, {});
       host.appendChild(U.card(tr('Daily usage'), tr('Download and upload bytes summed per day for each node and engine. Hover or touch the chart for exact values.'), h('div', null, legend, chartHost)));
-      dailyChart(chartHost, data.series || []);
+      dailyChart(chartHost, data.series || [], state.from, state.to);
       var series = groupedSeries(data.series || [], group);
       host.appendChild(U.table({ columns: [
         { key: 'start', label: group === 'month' ? tr('Month (UTC)') : group === 'week' ? tr('Week starting (UTC)') : tr('Day (UTC)'), render: function (r) { return utcBucketLabel(Date.parse(r.start), group); } },
