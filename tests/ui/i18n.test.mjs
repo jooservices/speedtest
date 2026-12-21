@@ -821,7 +821,7 @@ test('AC1 the translation calls whose key is not one plain literal are exactly t
     // The capitalised channel name: telegram, email, slack and webhook become the literal channel names.
     ['pages/settings.js', 'name.charAt(0).toUpperCase() + name.slic'],
     // The next five are c.name from the same literal channel table.
-    ['pages/settings.js', 'c.name) }));'],
+    ['pages/settings.js', 'c.name) })));'],
     ['pages/settings.js', "c.name), error: delivery.error }) : tr('"],
     ['pages/settings.js', "c.name) }), 'error');"],
     ['pages/settings.js', "c.name) }) : error.message, 'error');"],

@@ -933,6 +933,7 @@
     'Test engines': 'Engine kiểm tra',
     'Test fails': 'Kiểm tra thất bại',
     'Test is still pending. Check Delivery history.': 'Bản kiểm tra vẫn đang chờ. Xem Lịch sử gửi.',
+    'Test email accepted by the mail server. Delivery to the inbox is not confirmed.': 'Máy chủ thư đã nhận email kiểm tra. Chưa xác nhận email đã đến hộp thư.',
     'Test message delivered': 'Đã gửi tin kiểm tra',
     'Test message failed': 'Tin kiểm tra thất bại',
     'Test message sent to {name}': 'Đã gửi tin kiểm tra tới {name}',
