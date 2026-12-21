@@ -221,7 +221,7 @@ class WorkflowWaitStepTest(unittest.TestCase):
             with self.subTest(label):
                 self.assertTrue(workflow_problems(text))
 
-    def test_ac1_transient_then_green_deploys_exactly_once(self):
+    def test_AC1_transient_then_green_deploys_exactly_once(self):
         self.assertEqual(workflow_problems(DEPLOY_WF.read_text(encoding='utf-8')), [])
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
@@ -581,7 +581,7 @@ class RetryAndWaitTest(HelperCase):
 
 
 class Ac2NoDeployTest(HelperCase):
-    def test_zero_would_deploy(self):
+    def test_AC2_zero_would_deploy(self):
         runs = green_runs()
         cases = [
             ('nonretryable', [('fatal', None)]),
@@ -608,7 +608,7 @@ class Ac2NoDeployTest(HelperCase):
 
 
 class Ac3SafetyTest(HelperCase):
-    def test_at_most_three_transient_reads(self):
+    def test_AC3_at_most_three_transient_reads(self):
         code, reader, clock = self.run_wait([('transient', None)])
         self.assertEqual((code, len(reader.timeouts)), (1, 3))
         self.assertEqual(clock.sleeps, [5.0, 15.0])
@@ -633,7 +633,7 @@ class Ac3SafetyTest(HelperCase):
         self.assertEqual((code, len(calls)), (1, 3))
         self.assertTrue(all(kw['timeout'] <= 60.0 for _, kw in calls))
 
-    def test_bounded_clock_when_pending_forever(self):
+    def test_AC3_bounded_clock_when_pending_forever(self):
         code, reader, clock = self.run_wait([PENDING])
         self.assertEqual(code, 1)
         self.assertLessEqual(clock.t, self.h.BUDGET_SECONDS)
@@ -652,7 +652,7 @@ class Ac3SafetyTest(HelperCase):
         code, reader, _ = self.run_wait([failed, GREEN])
         self.assertEqual((code, len(reader.timeouts)), (1, 1))
 
-    def test_no_secret_or_body_leak(self):
+    def test_AC3_no_secret_or_body_leak(self):
         secret_err = ('connection refused ' + TOKEN + ' SECRET-BODY').encode()
         bodies = [
             fake_run(1, b'', secret_err),
