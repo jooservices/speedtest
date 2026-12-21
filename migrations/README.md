@@ -89,6 +89,11 @@ their time-zone snapshot, expiring lease, retry time and completion marker. Its
 schedule watermark used to recover missed periods in bounded batches. The
 primary key on kind and local date keeps one completion when the owner time zone
 changes; its down migration drops both digest tables and the pending index.
+Migration 00043 adds the nullable `notification_deliveries.submitted_at` column
+and the `notification_delivery_transitions` table keyed by outcome, with
+`failed` and `uncertain` seeded at 0. Rows already submitted get the migration
+time as `submitted_at`, which is a lower bound. Its down migration drops the
+column and the table, so the counters restart from 0 after a rollback.
 SQL files are embedded by
 `migrations.Files`; the migration binary needs no source directory at runtime.
 Goose records applied versions in `goose_db_version`. Add a new numbered file
