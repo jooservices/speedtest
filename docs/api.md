@@ -730,7 +730,7 @@ make test-perf-latency
 To run only the ingestion measurement after fixture setup, use
 
 ```bash
-go test -p 1 -tags integration ./internal/center/server -run '^TestAgentIngestionLoad1000PerMinuteIntegration$' -count=1 -v
+go test -race -p 1 -tags integration ./internal/center/server -run '^TestAgentIngestionLoad1000PerMinuteIntegration$' -count=1 -v
 ```
 
 The load test posts ten batches of 100 distinct results six seconds apart to

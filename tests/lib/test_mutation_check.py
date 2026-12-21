@@ -145,6 +145,19 @@ class SkippedMeasurementTests(unittest.TestCase):
                 module.perf_test()
             self.assertIn("PERF_TEST", str(refused.exception))
 
+    def test_AC5_a_malformed_list_is_refused_with_a_specific_message(self):
+        module = load()
+        for declaration in ("PERF_TEST := TestOnlyOne", "PERF_TEST := TestA|TestB|TestC", "PERF_TEST := Test A|TestB"):
+            with tempfile.TemporaryDirectory() as tmp:
+                module.ROOT = pathlib.Path(tmp)
+                (module.ROOT / "Makefile").write_text(declaration + "\n")
+                with self.assertRaises(SystemExit) as refused:
+                    module.perf_test()
+                message = str(refused.exception)
+                self.assertIn("malformed", message)
+                self.assertIn("PERF_TEST := TestA|TestB", message)
+                self.assertIn(declaration.split(":= ")[1], message)
+
 
 class NoSideEffectTests(unittest.TestCase):
     def test_AC4_importing_the_script_runs_no_go_test_and_writes_nothing(self):

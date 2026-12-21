@@ -791,12 +791,10 @@ func postIngestionBatch(t *testing.T, ctx context.Context, client *http.Client, 
 	if err != nil {
 		t.Fatalf("batch %d read: %v", batch+1, err)
 	}
-	if status != http.StatusMultiStatus {
-		t.Fatalf("batch %d unexpected HTTP %d", batch+1, status)
-	}
-	received, accepted = countIngestionOutcomes(t, batch, data)
-	if received != len(results) || accepted != len(results) {
-		t.Fatalf("batch %d expected %d indexed acceptances", batch+1, len(results))
+	var problem string
+	received, accepted, problem = checkIngestionOutcomes(batch, status, data, len(results))
+	if problem != "" {
+		t.Fatalf("batch %d %s", batch+1, problem)
 	}
 }
 
@@ -804,20 +802,76 @@ func ingestionBatchID(batch, index int) string {
 	return fmt.Sprintf("00000000-0000-4000-8000-%012d", batch*100+index+1000)
 }
 
-func countIngestionOutcomes(t *testing.T, batch int, data []byte) (received, accepted int) {
-	t.Helper()
+// checkIngestionOutcomes counts strict acceptances and returns "" only when all want items are
+// accepted in order. Any other state fails closed. The message holds only numbers, flags and
+// allowlisted words, so the body, IDs and problem text never reach the log.
+func checkIngestionOutcomes(batch, status int, data []byte, want int) (received, accepted int, problem string) {
+	if status != http.StatusMultiStatus {
+		return 0, 0, fmt.Sprintf("unexpected HTTP %d body_len=%d", status, len(data))
+	}
 	var reply struct {
 		Data []agentapi.Outcome `json:"data"`
 	}
-	if json.Unmarshal(data, &reply) != nil {
-		t.Fatalf("batch %d invalid response JSON", batch+1)
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return 0, 0, fmt.Sprintf("invalid response JSON body_len=%d error=%T", len(data), err)
 	}
-	for i, item := range reply.Data {
-		if item.Index == i && item.ID != nil && *item.ID == ingestionBatchID(batch, i) && item.Status == http.StatusCreated && item.Outcome == "accepted" {
+	accepted, first := tallyIngestionOutcomes(batch, reply.Data)
+	received = len(reply.Data)
+	if received == want && accepted == want {
+		return received, accepted, ""
+	}
+	return received, accepted, fmt.Sprintf("accepted=%d received=%d want=%d%s", accepted, received, want, first)
+}
+
+// tallyIngestionOutcomes counts strict acceptances and describes the first invalid item using
+// only numbers, an ID match flag and an allowlisted outcome word.
+func tallyIngestionOutcomes(batch int, items []agentapi.Outcome) (accepted int, first string) {
+	for i, item := range items {
+		idMatch := item.ID != nil && *item.ID == ingestionBatchID(batch, i)
+		if item.Index == i && idMatch && item.Status == http.StatusCreated && item.Outcome == "accepted" {
 			accepted++
+		} else if first == "" {
+			first = fmt.Sprintf(" first_invalid_ordinal=%d index=%d status=%d id_match=%t outcome=%s", i, item.Index, item.Status, idMatch, safeIngestionOutcome(item.Outcome))
 		}
 	}
-	return len(reply.Data), accepted
+	return accepted, first
+}
+
+func safeIngestionOutcome(outcome string) string {
+	switch outcome {
+	case "accepted", "duplicate", "rejected":
+		return outcome
+	}
+	return "other"
+}
+
+func TestIngestionOutcomeDiagnosticsRedactBody(t *testing.T) {
+	const secret = "SECRET-MARKER"
+	item := func(index int, id, outcome string, status int) string {
+		return fmt.Sprintf(`{"index":%d,"id":%q,"outcome":%q,"status":%d,"problem":{"title":%q,"status":%d,"detail":%q}}`, index, id, outcome, status, secret, status, secret)
+	}
+	reply := func(second string) string {
+		return `{"data":[` + item(0, ingestionBatchID(2, 0), "accepted", 201) + `,` + second + `]}`
+	}
+	for _, tc := range []struct {
+		name, body                 string
+		status, received, accepted int
+		want                       string
+	}{
+		{"valid", reply(item(1, ingestionBatchID(2, 1), "accepted", 201)), 207, 2, 2, ""},
+		{"wrong id", reply(item(1, secret, "accepted", 201)), 207, 2, 1, "accepted=1 received=2 want=2 first_invalid_ordinal=1 index=1 status=201 id_match=false outcome=accepted"},
+		{"wrong index", reply(item(0, ingestionBatchID(2, 1), "accepted", 201)), 207, 2, 1, "first_invalid_ordinal=1 index=0 status=201 id_match=true outcome=accepted"},
+		{"duplicate", reply(item(1, ingestionBatchID(2, 1), "duplicate", 200)), 207, 2, 1, "first_invalid_ordinal=1 index=1 status=200 id_match=true outcome=duplicate"},
+		{"unknown outcome", reply(item(1, ingestionBatchID(2, 1), secret, 201)), 207, 2, 1, "outcome=other"},
+		{"short", `{"data":[]}`, 207, 0, 0, "accepted=0 received=0 want=2"},
+		{"malformed", `{"data":[` + secret, 207, 0, 0, "invalid response JSON body_len=22 error=*json.SyntaxError"},
+		{"non-207", secret, 500, 0, 0, "unexpected HTTP 500 body_len=13"},
+	} {
+		received, accepted, problem := checkIngestionOutcomes(2, tc.status, []byte(tc.body), 2)
+		if received != tc.received || accepted != tc.accepted || !strings.Contains(problem, tc.want) || (tc.want == "") != (problem == "") || strings.Contains(problem, secret) {
+			t.Errorf("%s: received=%d accepted=%d problem=%q", tc.name, received, accepted, problem)
+		}
+	}
 }
 
 // Every measurement an agent reports must be stored as sent; a dropped column would silently

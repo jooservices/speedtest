@@ -67,6 +67,7 @@ test-integration:
 .PHONY: test-perf-latency
 ## test-perf-latency measures statistics queries and ingestion, one package at a time.
 test-perf-latency:
+	python3 scripts/geo-test-fixtures.py
 	$(GO) test -race -p 1 -tags integration -count=1 -v -run '$(PERF_PATTERN)' ./internal/center/stats ./internal/center/server
 
 ## shellcheck lints the shell scripts shipped or used by the project.

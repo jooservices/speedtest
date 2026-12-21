@@ -17,6 +17,9 @@ def perf_test() -> str:
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     match = re.search(r"^PERF_TEST := (Test\w+\|Test\w+)$", makefile, re.MULTILINE)
     if not match:
+        declared = re.search(r"^PERF_TEST\s*:?=\s*(.*)$", makefile, re.MULTILINE)
+        if declared:
+            raise SystemExit(f"the Makefile PERF_TEST list is malformed: found {declared.group(1)!r}, expected exactly two test names written as 'PERF_TEST := TestA|TestB'")
         raise SystemExit("the Makefile declares no PERF_TEST: the measurement cannot be skipped by name")
     return match.group(1)
 

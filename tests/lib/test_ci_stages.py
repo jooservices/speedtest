@@ -76,6 +76,8 @@ class CiStageTests(unittest.TestCase):
         perf_recipe = makefile.split("test-perf-latency:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("-race -p 1 -tags integration -count=1 -v -run '$(PERF_PATTERN)' ./internal/center/stats ./internal/center/server", perf_recipe)
         self.assertIn("-tags integration", perf_recipe)
+        self.assertIn("python3 scripts/geo-test-fixtures.py", perf_recipe)
+        self.assertLess(perf_recipe.index("python3 scripts/geo-test-fixtures.py"), perf_recipe.index("$(GO) test"))
         # Skipping it locally must not remove it from CI: the integration workflow runs it as its own
         # step of the same job, so nothing else of that workflow runs beside the measurement.
         integration_workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
