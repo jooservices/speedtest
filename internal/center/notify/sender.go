@@ -111,6 +111,10 @@ func (s *Transport) email(ctx context.Context, to, password, message string) err
 		return ErrSend
 	}
 	defer func() { _ = conn.Close() }()
+	return s.sendSMTP(ctx, conn, host, to, password, message)
+}
+
+func (s *Transport) sendSMTP(ctx context.Context, conn net.Conn, host, to, password, message string) error {
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -135,21 +139,28 @@ func (s *Transport) email(ctx context.Context, to, password, message string) err
 			return ErrSend
 		}
 	}
-	if client.Mail(from.Address) != nil || client.Rcpt(dest.Address) != nil {
+	return sendSMTPMessage(client, s.SMTPFrom, to, message)
+}
+
+func sendSMTPMessage(client *smtp.Client, from, dest, message string) error {
+	if client.Mail(from) != nil || client.Rcpt(dest) != nil {
 		return ErrSend
 	}
 	writer, err := client.Data()
 	if err != nil {
 		return ErrSend
 	}
-	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: Speedtest notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", from.Address, dest.Address, strings.ReplaceAll(strings.ReplaceAll(message, "\r\n", "\n"), "\n", "\r\n"))
+	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: Speedtest notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", from, dest, strings.ReplaceAll(strings.ReplaceAll(message, "\r\n", "\n"), "\n", "\r\n"))
 	if err != nil {
 		_ = writer.Close()
 		return ErrSend
 	}
-	if writer.Close() != nil || client.Quit() != nil {
+	if writer.Close() != nil {
 		return ErrSend
 	}
+	// DATA already received a 250 response. Retrying after a QUIT error
+	// would resubmit a message the relay accepted.
+	_ = client.Quit()
 	return nil
 }
 

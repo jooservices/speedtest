@@ -26,9 +26,12 @@ function notificationSettings() {
   let beforeWrite;
   let change;
   let chooseTab;
+  let chooseChannel;
+  const buttons = [];
+  const toasts = [];
   const element = () => ({
     classList: { toggle() {} }, appendChild() {}, querySelectorAll: () => [],
-    addEventListener() {}, removeEventListener() {}, removeAttribute() {},
+    addEventListener() {}, removeEventListener() {}, removeAttribute() {}, setAttribute() {},
   });
   context.addEventListener = () => {};
   context.removeEventListener = () => {};
@@ -44,8 +47,13 @@ function notificationSettings() {
     tabs(items, active, select) { chooseTab = select; return element(); },
     input(value, update, attrs) { inputs.set(attrs['aria-label'], update); return element(); },
     toggle(value, update, label) { toggles.set(label, update); return element(); },
-    pageHead: element, select: element, seg: element, rangeSelect: element, icon: element,
-    btn: element, clear() {}, toast() {},
+    select(options, value, update) {
+      if (options.some(option => option.value === 'email')) chooseChannel = update;
+      return element();
+    },
+    btn(label, options) { buttons.push({ label, click: options?.onClick }); return element(); },
+    pageHead: element, seg: element, rangeSelect: element, icon: element, field: element, callout: element,
+    clear() {}, toast(message) { toasts.push(message); },
   };
   ST.settings = () => rendered;
   ST.notificationEvents = async () => [];
@@ -91,7 +99,9 @@ function notificationSettings() {
     toggle: (label, value) => { toggles.get(label)(value); return saves.at(-1); },
     commit: () => { change(); return saves.at(-1); },
     state: () => current,
-    writes, secrets, ST,
+    writes, secrets, ST, toasts,
+    clicks: label => buttons.filter(button => button.label === label).map(button => button.click),
+    chooseChannel: value => chooseChannel(value),
     holdReload() {
       const reached = Promise.withResolvers();
       const resume = Promise.withResolvers();
@@ -193,6 +203,35 @@ test('AC3 JOOST-267 rebases channel edits on a fresh ETag and preserves unrelate
   assert.equal(settings.state().notify.telegram.to, destination);
   assert.equal(settings.secrets.get('telegram'), 'local-test-token');
   assert.equal(Object.hasOwn(settings.writes.at(-1).input.notify.telegram, 'secret'), false);
+});
+
+test('JOOST-264 a sent email test reports acceptance by the mail server while other channels keep their sent wording', async () => {
+  const settings = notificationSettings();
+  const { ST, toasts } = settings;
+  const settle = () => new Promise(setImmediate);
+  const accepted = 'Test email accepted by the mail server. Delivery to the inbox is not confirmed.';
+  ST.deliveryHistory = { refresh() {} };
+  ST.testNotification = async () => ({ status: 'sent' });
+  ST.sendEventTemplateTest = async () => ({ status: 'sent' });
+  ST.notificationEvents = async () => [{ key: 'probe', title: 'Probe', enabled: true, severity: 'info', channels: ['email'], thresholds: {} }];
+  settings.draw();
+  await settle();
+  const sent = [];
+  for (const click of settings.clicks('Send a test')) {
+    click();
+    await settle();
+    sent.push(toasts.at(-1));
+  }
+  assert.deepEqual(sent, [accepted, 'Test message sent to Telegram', 'Test message sent to Slack', 'Test message sent to Webhook']);
+  const [templateTest] = settings.clicks('Send test');
+  templateTest();
+  await settle();
+  assert.equal(toasts.at(-1), 'Test message delivered');
+  settings.chooseChannel('email');
+  await settle();
+  templateTest();
+  await settle();
+  assert.equal(toasts.at(-1), accepted);
 });
 
 test('settings opts in to offlineDatabases metadata on the providers request', () => {
