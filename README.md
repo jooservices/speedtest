@@ -26,7 +26,7 @@ Opening `ui/index.html?demo=1` directly also works. Without `?demo=1`, the UI re
 | IP & location | Map of current locations, address-change timeline, every address seen with geolocation, lookup tool |
 | ISPs | Providers inferred from ASN data: node count, average/p95 speed, % of expected, success rate, latency, trend and comparison |
 | Schedules | Interval and start minute per node, keep tests from overlapping, upcoming runs, data-usage estimate |
-| Alerts | Activity with acknowledge, rule editor (download, upload, latency, jitter, loss, failed tests, IP change) |
+| Alerts | Activity with acknowledge, rule editor (download, upload, latency, jitter, loss, failed tests, IP change, missed heartbeats) |
 | Settings | Theme, units, time zone, test engine, location service, notifications, retention, export, enrolment key, API access tokens |
 
 Manual "Run test" shows live progress and adds a real entry to the data, so every chart updates.

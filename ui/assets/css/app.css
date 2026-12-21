@@ -364,6 +364,7 @@ pre.code { background: var(--surface-2); border: 1px solid var(--line); border-r
 .stats-event time { color: var(--text-2); font-size: 13px; }
 
 .callout { display: flex; gap: 10px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--info-soft); color: var(--text); font-size: 13px; }
+.alert-rules-info .callout > svg { flex-shrink: 0; }
 .callout.warn { background: var(--warn-soft); }
 .callout.crit { background: var(--crit-soft); }
 .setting { display: flex; justify-content: space-between; gap: 20px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); }
@@ -377,6 +378,8 @@ pre.code { background: var(--surface-2); border: 1px solid var(--line); border-r
 .list-row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
 .list-row:last-child { border-bottom: 0; }
 .list-row .grow { flex: 1; min-width: 0; }
+/* Unbroken rule names (up to 200 characters) wrap in the rule row, the delete confirmation and toasts at every width. */
+.alert-rules .grow, .modal-body > p, .toast { overflow-wrap: anywhere; }
 .ev-ico { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; flex: none; }
 .ev-ico.crit { background: var(--crit-soft); color: var(--crit); }
 .ev-ico.warn { background: var(--warn-soft); color: var(--warn); }
@@ -414,6 +417,9 @@ pre.code { background: var(--surface-2); border: 1px solid var(--line); border-r
   .setting .s-ctl { width: 100%; }
 }
 @media (max-width: 560px) {
+  .alert-rules .list-row { flex-wrap: wrap; gap: 8px; }
+  .alert-rules .switch + .grow { flex-basis: 100%; order: -1; overflow-wrap: anywhere; }
+  .alert-rules .switch { margin-inline-end: auto; }
   .topbar { flex-wrap: nowrap; gap: 6px; padding-left: 12px; padding-right: 12px; }
   .topbar .hide-phone { display: none; }
   .topbar .btn.primary { white-space: nowrap; gap: 0; }
