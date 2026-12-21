@@ -98,7 +98,8 @@ printf 'engine: ookla\ninterval: 15m\n' >"$cfg/config.yaml"
 printf 'SPEEDTEST_OOKLA_BINARY=/custom/ookla\nSPEEDTEST_LIBRESPEED_SERVER_JSON=http://127.0.0.1:9091/list\n' >>"$cfg/.env"
 printf 'existing-fixture' >"$cfg/credential"
 (cd "$cfg" && sha256sum .env config.yaml credential enroll-args >"$work/before")
-if run_install sh "$work/install.sh" --token replace --name other >"$work/reinstall.log" 2>&1; then
+reinstall_arg="reenroll-$$-$(date +%s)"
+if run_install sh "$work/install.sh" --token "$reinstall_arg" --name other >"$work/reinstall.log" 2>&1; then
  fail "installer accepted an existing enrollment"
 fi
 grep -q 'existing installation' "$work/reinstall.log" || fail "no reinstall remedy"

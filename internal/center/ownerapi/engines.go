@@ -24,10 +24,13 @@ var ErrEngineUnavailable = fmt.Errorf("%w: select an installed fleet engine", Er
 
 // Only an explicit replacement omitting the primary can change it. Preserve
 // per-engine pins, including older primary pins held only in nodes.server_id.
+// A catalog row without a pin receives the legacy pin. Existing pins, servers
+// and refreshed_at are never overwritten.
 func switchPrimary(ctx context.Context, tx pgx.Tx, id, primary string) error {
 	if _, err := tx.Exec(ctx, `INSERT INTO node_engine_servers(node_id,engine,pinned_server_id)
  SELECT id,primary_engine,server_id FROM nodes WHERE id=$1 AND server_id IS NOT NULL
- ON CONFLICT(node_id,engine) DO NOTHING`, id); err != nil {
+ ON CONFLICT(node_id,engine) DO UPDATE SET pinned_server_id=EXCLUDED.pinned_server_id
+ WHERE node_engine_servers.pinned_server_id IS NULL`, id); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE nodes SET primary_engine=$2,

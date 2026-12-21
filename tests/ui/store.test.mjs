@@ -353,6 +353,112 @@ test('remote schedules, rules, stagger, key rotation, agent update, manual tests
   assert.equal((await ST.testNotification('webhook')).status, 'failed');
 });
 
+test('a reviewed engine schedule save fails on 412 without refreshing the ETag or retrying', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const node = ST.node(data.node.id), path = '/api/schedules/' + data.node.id;
+  const row = ST.scheduleInfo().nodes.find(x => x.nodeId === data.node.id);
+  const reviewed = ST.engineScheduleSnapshot(node);
+  const request = ST.api.request, calls = [];
+  ST.api.request = async (p, options = {}) => {
+    if (p !== path) return request(p, options);
+    calls.push((options.method || 'GET') + ' ' + (options.ifMatch || ''));
+    if (!options.method) return { data: { ...row, engine: node.primaryEngine, engines: [row] }, etag: '"v1"' };
+    throw Object.assign(new Error('Precondition failed'), { status: 412 });
+  };
+  await assert.rejects(ST.saveEngineSchedules(data.node.id, [{ engine: 'ookla', interval: 60, offset: 0, enabled: true }], reviewed), error => error.status === 412);
+  assert.deepEqual(calls, ['GET ', 'PUT "v1"'], 'one read, one write, no retry with a refreshed ETag');
+});
+
+test('a reviewed engine schedule save is rejected before PUT when persisted schedules changed concurrently', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const node = ST.node(data.node.id), path = '/api/schedules/' + data.node.id;
+  const row = ST.scheduleInfo().nodes.find(x => x.nodeId === data.node.id);
+  const reviewed = ST.engineScheduleSnapshot(node);
+  const otherPrimary = node.primaryEngine === 'librespeed' ? 'ookla' : 'librespeed';
+  const cases = [
+    { primary: node.primaryEngine, engines: [{ ...row, config: { ...row.config, interval: row.config.interval + 15 } }] },
+    { primary: node.primaryEngine, engines: [row, { nodeId: data.node.id, engine: 'librespeed', config: { interval: 60, offset: 0, enabled: true } }] },
+    { primary: otherPrimary, engines: [row] }
+  ];
+  const request = ST.api.request, calls = [];
+  let persisted;
+  ST.api.request = async (p, options = {}) => {
+    if (p !== path) return request(p, options);
+    calls.push(options.method || 'GET');
+    if (!options.method) return { data: { ...persisted.engines[0], engine: persisted.primary, engines: persisted.engines }, etag: '"v2"' };
+    return { data: { ...row, engine: node.primaryEngine } };
+  };
+  for (const current of cases) {
+    persisted = current; calls.length = 0;
+    await assert.rejects(ST.saveEngineSchedules(data.node.id, [{ engine: 'ookla', interval: 60, offset: 0, enabled: true }], reviewed), error => error.status === 412);
+    assert.deepEqual(calls, ['GET'], 'the stale replacement is never sent');
+  }
+});
+
+test('a same-primary LibreSpeed schedule save updates cached node fields without reloading result history', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id, rules = ST.scheduleInfo().rules;
+  ST.node(id).primaryEngine = 'librespeed';
+  let live = [{ nodeId: id, engine: 'librespeed', config: { interval: 60, offset: 0, enabled: true } }];
+  const request = ST.api.request, calls = [];
+  ST.api.request = async (p, options = {}) => {
+    calls.push((options.method || 'GET') + ' ' + p);
+    if (p === '/api/schedules') return { data: { rules, nodes: live, clashes: [] }, etag: '"list"' };
+    if (p !== path) return request(p, options);
+    if (!options.method) return { data: { ...live[0], engines: live }, etag: '"v' + calls.length + '"' };
+    live = options.body.engines.map(e => ({ nodeId: id, engine: e.engine, config: { interval: e.interval, offset: e.offset, enabled: e.enabled } }));
+    return { data: live[0], etag: '"saved"' };
+  };
+  const rows = interval => [{ engine: 'librespeed', interval, offset: 0, enabled: true }];
+  await ST.saveEngineSchedules(id, rows(60));
+  assert.equal(ST.node(id).interval, 60);
+  await ST.saveEngineSchedules(id, rows(120), ST.engineScheduleSnapshot(ST.node(id)));
+  assert.equal(ST.node(id).interval, 120, 'the node no longer holds the interval cached before the save');
+  assert.equal(ST.node(id).offset, 0); assert.equal(ST.node(id).enabled, true);
+  assert.equal(ST.node(id).primaryEngine, 'librespeed');
+  assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120);
+  assert.equal(calls.some(c => c.includes('/api/results')), false, 'does not reload result history');
+});
+
+test('a same-primary engine save keeps the saved schedule when the schedule list refresh fails', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id;
+  ST.node(id).primaryEngine = 'librespeed';
+  const view = interval => ({ nodeId: id, engine: 'librespeed', config: { interval, offset: 0, enabled: true }, nextRun: null, upcoming: [], bytesPerDay: 0, bytesPerMonth: 0 });
+  let live = [view(60)];
+  const request = ST.api.request, calls = [];
+  ST.api.request = async (p, options = {}) => {
+    calls.push((options.method || 'GET') + ' ' + p);
+    if (p === '/api/schedules') throw Object.assign(new Error('list failed'), { status: 503 });
+    if (p !== path) return request(p, options);
+    if (options.method) live = options.body.engines ? options.body.engines.map(e => view(e.interval)) : [view(options.body.interval)];
+    return { data: { ...live[0], engines: live }, etag: '"v' + calls.length + '"' };
+  };
+  const rows = interval => [{ engine: 'librespeed', interval, offset: 0, enabled: true }];
+  await ST.saveEngineSchedules(id, rows(60));
+  assert.equal(ST.node(id).interval, 60);
+  const before = ST.engineScheduleSnapshot(ST.node(id));
+  await ST.saveEngineSchedules(id, rows(120), before);
+  assert.equal(ST.remote.status, 'error', 'the failed refresh is reported');
+  assert.equal(ST.node(id).interval, 120, 'the node takes the interval from the successful PUT');
+  assert.equal(ST.node(id).offset, 0); assert.equal(ST.node(id).enabled, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(ST.engineSchedules(ST.node(id)))), [{ engine: 'librespeed', interval: 120, offset: 0, enabled: true }], 'the engine list takes the rows from the successful PUT');
+  assert.equal(calls.some(c => c.includes('/api/results')), false, 'does not reload result history');
+  calls.length = 0;
+  await assert.rejects(ST.saveEngineSchedules(id, rows(60), before), error => error.status === 412);
+  assert.deepEqual(calls, ['GET ' + path], 'a draft reviewed before the save never overwrites it');
+  assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120);
+  ST.remote = null;
+  const saved = await ST.saveSchedule(id, { interval: 90, offset: 0, enabled: true });
+  assert.equal(saved.config.interval, 90, 'a basic save still resolves with the PUT response');
+  assert.equal(ST.remote.status, 'error');
+  assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120, 'a basic save keeps the cached list when the refresh fails');
+});
+
 test('remote server catalogs poll discovery, preserve errors, and pin with the catalog ETag', async t => {
   const { ST, context, data, control } = await setup(t);
   await ST.load();

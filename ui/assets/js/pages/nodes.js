@@ -3,7 +3,16 @@
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt, S = ST.stats;
   var tr = ST.i18n.t;
-  var detailTab = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {};
+  var detailTab = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {};
+  // An engine draft keeps the persisted schedules it started from. A save is rejected when they changed since then.
+  function engineScheduleDraft(n) {
+    if (!engineScheduleDrafts[n.id]) {
+      engineScheduleDrafts[n.id] = ST.engineSchedules(n).map(function (e) { return Object.assign({}, e); });
+      engineScheduleBases[n.id] = ST.engineScheduleSnapshot ? ST.engineScheduleSnapshot(n) : undefined;
+    }
+    return engineScheduleDrafts[n.id];
+  }
+  function discardEngineDraft(id) { delete engineScheduleDrafts[id]; delete engineScheduleBases[id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(id); }
   // Keeps a variable bold inside one translated sentence.
   function boldHost(text, host) {
     var at = host ? text.indexOf(host) : -1;
@@ -475,7 +484,7 @@
           });
         } }), U.btn(tr('Discard'), { onClick: function () { delete nodeSettingDrafts[n.id]; delete engineScheduleDrafts[n.id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(n.id); ST.refresh(); } })));
       root.appendChild(U.card(tr('Node settings'), null, form));
-      var available = n.engines || ST.fleetEngines.map(function (e) { return e.value; }), engineRows = engineScheduleDrafts[n.id] || (engineScheduleDrafts[n.id] = ST.engineSchedules(n).map(function (e) { return Object.assign({}, e); }));
+      var available = n.engines || ST.fleetEngines.map(function (e) { return e.value; }), engineRows = engineScheduleDraft(n);
       var engineForm = h('div', { class: 'stack', style: 'max-width:640px' });
       var adviceHost = h('div');
       var refreshAdvice = function () { U.clear(adviceHost); ST.bandwidth.advicePanel(adviceHost, n.id, engineRows); };
@@ -496,10 +505,11 @@
       var selected = engineRows.filter(function (e) { return available.indexOf(e.engine) !== -1; });
       var replaceMissing = selected.length !== engineRows.length;
       var saveEngines = U.btn(tr('Save engine schedules'), { variant: 'primary', onClick: async function () {
+        var reviewed = engineScheduleBases[n.id];
         if (selected.some(function (e) { return !Number.isInteger(+e.interval) || +e.interval < 5 || +e.interval > 1440; })) { U.toast(tr('Intervals must be whole minutes between 5 and 1440.'), 'error'); return; }
         if (replaceMissing && !await U.confirm({ title: tr('Replace unavailable engine schedules?'), text: tr('Only installed engines will keep schedules. History and saved server selections will be preserved.'), confirm: tr('Save engine schedules') })) return;
         saveEngines.disabled = true;
-        ST.saveEngineSchedules(n.id, selected).then(function () { delete engineScheduleDrafts[n.id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(n.id); U.toast(tr('Engine schedules saved')); ST.refresh(); }, function (error) { U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }).finally(function () { saveEngines.disabled = false; });
+        ST.saveEngineSchedules(n.id, selected, reviewed).then(function () { delete engineScheduleDrafts[n.id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(n.id); U.toast(tr('Engine schedules saved')); ST.refresh(); }, function (error) { if (error.status === 412) { discardEngineDraft(n.id); ST.refresh(); } U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }).finally(function () { saveEngines.disabled = false; });
       } });
       engineForm.appendChild(h('p', { class: 'hint' }, tr('Engines run one at a time. When nodes share a public IP, use a longer Ookla interval to avoid its rate limit.')));
       saveEngines.disabled = !selected.length;

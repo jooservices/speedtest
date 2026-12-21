@@ -561,7 +561,8 @@
     // Read the current ETag, write with it, and try once more with a fresh one when the center says the
     // resource changed in between (for example by the owner's own previous change still being applied).
     var writeChains = {};
-    function conditional(path, send) {
+    function conditional(path, send, retry) {
+      // retry === false: a 412 goes straight back to the caller. A reviewed replacement is never re-sent with a fresh ETag.
       function attempt(again) {
         return API.request(path).then(send).catch(function (error) {
           if (again && error && error.status === 412) return attempt(false);
@@ -570,7 +571,7 @@
       }
       // Writes to one resource go one after the other: two quick changes (a select changed twice) must not use the
       // same ETag, which would make the second one fail with 412.
-      var turn = (writeChains[path] || Promise.resolve()).catch(function () {}).then(function () { return attempt(true); });
+      var turn = (writeChains[path] || Promise.resolve()).catch(function () {}).then(function () { return attempt(retry !== false); });
       writeChains[path] = turn;
       return turn;
     }
@@ -678,8 +679,12 @@
     ST.engineSchedules = function (node) {
       return schedules.nodes.filter(function (x) { return x.nodeId === node.id; }).map(function (x) { return Object.assign({ engine: x.engine || 'ookla' }, x.config); });
     };
-    ST.saveEngineSchedules = function (id, engines) {
-      return ST.saveSchedule(id, { engines: engines }).then(function (saved) {
+    ST.engineScheduleSnapshot = function (node) {
+      return scheduleKey(node.primaryEngine, schedules.nodes.filter(function (x) { return x.nodeId === node.id; }));
+    };
+    // reviewed: the snapshot the editor started from. The save is rejected when the persisted schedules differ from it.
+    ST.saveEngineSchedules = function (id, engines, reviewed) {
+      return ST.saveSchedule(id, { engines: engines }, reviewed).then(function (saved) {
         if (saved.engine !== ST.node(id).primaryEngine) return ST.load();
         return saved;
       });
@@ -732,16 +737,54 @@
       },
       remove: function (id) { return API.request('/api/viewers/' + encodeURIComponent(id), { method: 'DELETE' }); }
     };
-    ST.saveSchedule = function (id, input) {
+    // Canonical form of what an editor reviews: the primary engine and every engine row, including engines the editor omits.
+    function scheduleKey(primary, rows) {
+      return JSON.stringify({ primary: primary || 'ookla', engines: rows.map(function (x) {
+        var c = x.config || {};
+        return [x.engine || 'ookla', +c.interval, +(c.offset || 0), !!c.enabled];
+      }).sort() });
+    }
+    function staleSchedule() {
+      var error = new Error(tr('Schedules changed elsewhere. Reload and try again.'));
+      error.status = 412;
+      return error;
+    }
+    // Node fields mirror the primary engine's schedule. An engine save sets them from the refreshed rows, so later
+    // edits never start from the interval that was cached before the save.
+    function savedNodeFields(id, input, saved) {
+      var fields = {}, primary = (saved || {}).engine || 'ookla';
+      if (input.engines) {
+        var row = schedules.nodes.filter(function (x) { return x.nodeId === id && (x.engine || 'ookla') === primary; })[0];
+        return row && row.config ? scheduleFields(row.config) : fields;
+      }
+      ['interval', 'offset', 'enabled'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(input, key)) fields[key] = input[key]; });
+      return fields;
+    }
+    function scheduleFields(config) {
+      return { interval: config.interval, offset: config.offset || 0, enabled: config.enabled };
+    }
+    // Without a refreshed list, an engine save keeps the engine rows and primary config returned by the successful PUT.
+    function keepSavedEngines(id, input, saved) {
+      if (!input.engines || !saved) return;
+      if (Array.isArray(saved.engines)) schedules.nodes = schedules.nodes.filter(function (x) { return x.nodeId !== id; }).concat(saved.engines);
+      var node = state.nodes.filter(function (item) { return item.id === id; })[0];
+      if (node && saved.config) Object.assign(node, scheduleFields(saved.config));
+    }
+    ST.saveSchedule = function (id, input, reviewed) {
       var path = '/api/schedules/' + encodeURIComponent(id);
-      return conditional(path, function (response) { return API.request(path, { method: 'PUT', body: input, ifMatch: response.etag }); }).then(function (saved) {
+      var checked = typeof reviewed === 'string';
+      return conditional(path, function (response) {
+        if (checked && scheduleKey(response.data.engine, response.data.engines || [response.data]) !== reviewed) throw staleSchedule();
+        return API.request(path, { method: 'PUT', body: input, ifMatch: response.etag });
+      }, !checked).then(function (saved) {
         return API.request('/api/schedules').then(function (response) {
           schedules = response.data;
           var node = state.nodes.filter(function (item) { return item.id === id; })[0];
-          if (node) ['interval', 'offset', 'enabled'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(input, key)) node[key] = input[key]; });
+          if (node) Object.assign(node, savedNodeFields(id, input, saved.data));
           ST.emit('data');
           return saved.data;
         }, function (error) {
+          keepSavedEngines(id, input, saved.data);
           ST.remote = { status: 'error', error: error };
           ST.emit('remote');
           return saved.data;

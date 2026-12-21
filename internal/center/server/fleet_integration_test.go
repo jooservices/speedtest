@@ -177,6 +177,30 @@ func (f fleetHTTP) rejectUnsupported(t *testing.T, tag string) {
 	}
 }
 
+const catalogServers = `[{"id":77,"name":"catalog"}]`
+
+// seedUnpinnedCatalog stores a refreshed catalog row for the current primary
+// with no pin. This matches a node whose pin is held only in legacy nodes.server_id.
+func (f fleetHTTP) seedUnpinnedCatalog(t *testing.T) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), `INSERT INTO node_engine_servers(node_id,engine,servers,pinned_server_id,refreshed_at)
+ SELECT id,primary_engine,$2::jsonb,NULL,'2026-11-01T00:00Z' FROM nodes WHERE id=$1
+ ON CONFLICT(node_id,engine) DO UPDATE SET servers=EXCLUDED.servers,pinned_server_id=NULL,refreshed_at=EXCLUDED.refreshed_at`, f.node, catalogServers); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// verifyCatalog checks that the switch filled only the missing Ookla pin and kept the catalog identity.
+func (f fleetHTTP) verifyCatalog(t *testing.T) {
+	t.Helper()
+	var preserved bool
+	err := f.pool.QueryRow(t.Context(), `SELECT servers=$2::jsonb AND refreshed_at='2026-11-01T00:00Z' AND pinned_server_id=77
+ FROM node_engine_servers WHERE node_id=$1 AND engine='ookla'`, f.node, catalogServers).Scan(&preserved)
+	if err != nil || !preserved {
+		t.Fatal("ookla catalog row changed", err)
+	}
+}
+
 func TestAC1AC3FleetIntegration(t *testing.T) {
 	for _, schema := range []string{"clean", "upgraded"} {
 		t.Run(schema, func(t *testing.T) {
@@ -184,6 +208,7 @@ func TestAC1AC3FleetIntegration(t *testing.T) {
 			if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET server_id=77 WHERE id=$1`, f.node); err != nil {
 				t.Fatal(err)
 			}
+			f.seedUnpinnedCatalog(t)
 			// Simulate a prior independent engine write one revision ahead of
 			// the legacy row. A replacement must invalidate the previous ETag.
 			if _, err := f.pool.Exec(t.Context(), `UPDATE engine_schedules SET revision=revision+1 WHERE node_id=$1`, f.node); err != nil {
@@ -200,6 +225,7 @@ func TestAC1AC3FleetIntegration(t *testing.T) {
 			next := f.save(t, tag, libre, 200)
 			f.save(t, tag, libre, 412)
 			f.verifyPrimary(t, "librespeed", 30, `"auto"`)
+			f.verifyCatalog(t)
 			f.result(t, "librespeed", 1, 201)
 			next = f.save(t, next, `{"interval":45,"offset":5,"enabled":true}`, 200)
 			f.reportEngines(t, `"ookla","librespeed"`, 200)
@@ -208,6 +234,7 @@ func TestAC1AC3FleetIntegration(t *testing.T) {
 			f.reportEngines(t, `"ookla"`, 200)
 			f.save(t, next, ookla, 200)
 			f.verifyPrimary(t, "ookla", 30, "77")
+			f.verifyCatalog(t)
 			f.result(t, "ookla", 2, 201)
 			f.history(t, "librespeed", 200)
 			f.history(t, "ookla", 200)

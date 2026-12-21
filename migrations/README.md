@@ -89,6 +89,16 @@ their time-zone snapshot, expiring lease, retry time and completion marker. Its
 schedule watermark used to recover missed periods in bounded batches. The
 primary key on kind and local date keeps one completion when the owner time zone
 changes; its down migration drops both digest tables and the pending index.
+`00041_engine_schedule_evidence.sql` adds nullable `engine_schedules.valid_since`.
+Existing rows keep NULL; no history is backfilled. New rows default to `now()`. A
+row trigger resets the value to `now()` when revision, interval, offset or enabled
+changes, so every writer is covered, including stagger. Timestamp-only and no-op
+updates leave it unchanged. A guard trigger runs on
+`UPDATE OF interval_minutes, offset_minutes, enabled` on `schedules`. For nodes
+whose primary engine is not Ookla, it rejects (SQLSTATE 23514) any mirror tuple
+that differs from the primary engine row or has no primary engine row. Revision-only
+updates and Ookla-primary nodes are not affected. Current writers update engine
+rows first and then mirror them. See Version 41 rollback.
 SQL files are embedded by
 `migrations.Files`; the migration binary needs no source directory at runtime.
 Goose records applied versions in `goose_db_version`. Add a new numbered file
@@ -140,7 +150,7 @@ that a subsequent up can reapply version 1.
 | `node_ip_history` | Measurement-ordered address boundaries per node (initial row has null from_ip) |
 | `node_ip_addresses` | Per-node/address counts, first/last measurement time and speed sums |
 | `ip_change_signals` | Durable newest-only IP-change handoff to the alert engine |
-| `schedules` | One interval/offset configuration per node |
+| `schedules` | One interval/offset configuration per node; mirrors the primary engine schedule (guarded for non-Ookla primaries) |
 | `alert_rules` | Threshold, selected nodes, channels and severity (`info`, `warn`, `crit`) |
 | `alert_events` | Alert history, resolution and acknowledgement |
 | `alert_state` | Per-rule/per-node evaluation state |
@@ -293,3 +303,23 @@ the new per-engine catalog table and the command `engine` column; it preserves l
 node settings and results. Reapplying the migration backfills a primary-engine pin
 from `nodes.server_id`. `TestServerCatalogMigrationUpDownIntegration` verifies the
 backfill, down schema and preservation of the legacy pin on the disposable worktree DB.
+
+## Version 41 rollback
+
+Version 41 down refuses (SQLSTATE 55000) while any node has a non-Ookla primary
+engine. Without the guard, an older center would update the schedule mirror and only
+the Ookla engine row, and report success even when no Ookla row exists. The refusal
+is transactional: data and the migration version stay unchanged.
+
+Safe preconditions:
+
+1. With the current center, switch every non-Ookla primary node to Ookla and set
+   its Ookla schedule. The owner API writes the engine rows and then the mirror.
+2. Optionally switch to the previous center binary. The guard still protects
+   writes until down runs.
+3. Verify the non-live target and run `make migrate-down`.
+
+Down drops both triggers, both functions and `valid_since`. Reapplying version 41
+leaves `valid_since` NULL for every existing row. Ookla-secondary empty-slot
+estimates therefore stay null until each schedule next changes. Ookla-primary
+reports are unaffected.

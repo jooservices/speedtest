@@ -37,6 +37,7 @@ type Scheduler interface {
 	SetSchedule(sched.Schedule)
 	Pause()
 	Resume()
+	ClearPause()
 	RunNow()
 	LastRun() time.Time
 }
@@ -51,6 +52,8 @@ type Controller struct {
 	ApplyConfig func(AgentConfig, sched.Schedule) error
 	// RunCommand returns current asynchronous run_now progress on redelivery.
 	RunCommand func(context.Context, Command) CommandAck
+	// CommandState reports the durable state of an accepted run_now without starting work.
+	CommandState func(string) (CommandAck, bool)
 	// UpdateResult supplies the latest self-update outcome for the heartbeat.
 	UpdateResult func() *UpdateResult
 	// HeartbeatOK is called after each successful heartbeat; a freshly updated agent uses it to confirm itself.
@@ -248,23 +251,7 @@ func (c *Controller) pollCommands(ctx context.Context) {
 // Redelivered commands whose id is already known are not re-executed, only
 // re-acknowledged.
 func (c *Controller) handleCommand(ctx context.Context, cmd Command) {
-	if rec, ok := c.commands.get(cmd.ID); ok {
-		if rec.acked {
-			return
-		}
-		if err := c.Client.Ack(ctx, cmd.ID, rec.ack); err != nil {
-			c.Logger.Warn("command ack failed", "id", cmd.ID, "error", err.Error())
-			return
-		}
-		c.commands.markAcked(cmd.ID)
-		return
-	}
-
-	if cmd.Type == "run_now" && c.RunCommand != nil && c.canMeasure() {
-		ack := c.RunCommand(ctx, cmd)
-		if err := c.Client.Ack(ctx, cmd.ID, ack); err != nil {
-			c.Logger.Warn("command ack failed", "id", cmd.ID)
-		}
+	if c.reack(ctx, cmd.ID) || c.runAsync(ctx, cmd) {
 		return
 	}
 	if !c.commands.makeRoom() {
@@ -283,14 +270,75 @@ func (c *Controller) handleCommand(ctx context.Context, cmd Command) {
 
 func (c *Controller) canMeasure() bool { return c.ApplyConfig == nil || c.haveConfig }
 
+// reack re-acknowledges a command this controller already executed.
+func (c *Controller) reack(ctx context.Context, id string) bool {
+	rec, ok := c.commands.get(id)
+	if !ok {
+		return false
+	}
+	if !rec.acked {
+		if err := c.Client.Ack(ctx, id, rec.ack); err != nil {
+			c.Logger.Warn("command ack failed", "id", id, "error", err.Error())
+			return true
+		}
+		c.commands.markAcked(id)
+	}
+	return true
+}
+
+// runAsync acknowledges run_now from the agent journal first, so a redelivery
+// after a restart or a lost CLI reports durable progress or the terminal
+// outcome without regression. New work starts only under a trusted configuration.
+func (c *Controller) runAsync(ctx context.Context, cmd Command) bool {
+	if cmd.Type != "run_now" || c.RunCommand == nil {
+		return false
+	}
+	ack, known := c.journaled(cmd.ID)
+	if !known {
+		if !c.canMeasure() {
+			return false
+		}
+		ack = c.RunCommand(ctx, cmd)
+	}
+	if err := c.Client.Ack(ctx, cmd.ID, ack); err != nil {
+		c.Logger.Warn("command ack failed", "id", cmd.ID)
+	}
+	return true
+}
+
+func (c *Controller) journaled(id string) (CommandAck, bool) {
+	if c.CommandState == nil {
+		return CommandAck{}, false
+	}
+	return c.CommandState(id)
+}
+
+// holdCommand refuses measurement commands without a trusted configuration.
+// A resume still clears the local pause latch so the center's persisted state
+// applies once the engine is repaired; the held schedule is empty, so nothing
+// runs until a valid configuration is accepted.
+func (c *Controller) holdCommand(cmd Command) (CommandAck, bool) {
+	if c.canMeasure() {
+		return CommandAck{}, false
+	}
+	switch cmd.Type {
+	case "resume":
+		c.Scheduler.ClearPause()
+	case "run_now":
+	default:
+		return CommandAck{}, false
+	}
+	return invalidScheduleAck(), true
+}
+
 func invalidScheduleAck() CommandAck {
 	return CommandAck{Status: "failed", Error: strPtr("No valid engine schedule. Check the installed CLI and save the node schedule.")}
 }
 
 // execute applies a command and returns its terminal acknowledgement.
 func (c *Controller) execute(ctx context.Context, cmd Command) CommandAck {
-	if !c.canMeasure() && (cmd.Type == "run_now" || cmd.Type == "resume") {
-		return invalidScheduleAck()
+	if ack, held := c.holdCommand(cmd); held {
+		return ack
 	}
 	switch cmd.Type {
 	case "run_now":
@@ -305,14 +353,7 @@ func (c *Controller) execute(ctx context.Context, cmd Command) CommandAck {
 	case "update_config":
 		return c.updateConfig(ctx)
 	case "update_agent":
-		if c.UpdateAgent == nil {
-			return CommandAck{Status: "failed", Error: strPtr("self-update is not available on this agent")}
-		}
-		cfg, _, _, err := c.Client.Config(ctx, "")
-		if err != nil {
-			return CommandAck{Status: "failed", Error: strPtr("could not read the advertised release")}
-		}
-		return c.UpdateAgent(cmd, cfg)
+		return c.selfUpdate(ctx, cmd)
 	case "list_servers":
 		return c.listServers(ctx, cmd.Engine)
 	default:
@@ -332,6 +373,17 @@ func (c *Controller) listServers(ctx context.Context, name string) CommandAck {
 }
 
 // updateConfig forces a fresh configuration fetch and applies it.
+func (c *Controller) selfUpdate(ctx context.Context, cmd Command) CommandAck {
+	if c.UpdateAgent == nil {
+		return CommandAck{Status: "failed", Error: strPtr("self-update is not available on this agent")}
+	}
+	cfg, _, _, err := c.Client.Config(ctx, "")
+	if err != nil {
+		return CommandAck{Status: "failed", Error: strPtr("could not read the advertised release")}
+	}
+	return c.UpdateAgent(cmd, cfg)
+}
+
 func (c *Controller) updateConfig(ctx context.Context) CommandAck {
 	cfg, etag, _, err := c.Client.Config(ctx, "")
 	if err != nil {
@@ -351,6 +403,11 @@ func (c *Controller) updateConfig(ctx context.Context) CommandAck {
 }
 
 func (c *Controller) acceptConfig(cfg AgentConfig, sch sched.Schedule, etag string) error {
+	// Snapshot before applying so a CLI change during apply differs on the next 304.
+	var installed []string
+	if c.Engines != nil {
+		installed = c.Engines()
+	}
 	if c.ApplyConfig != nil {
 		if err := c.ApplyConfig(cfg, sch); err != nil {
 			if errors.Is(err, ErrEngineUnavailable) {
@@ -364,9 +421,7 @@ func (c *Controller) acceptConfig(cfg AgentConfig, sch sched.Schedule, etag stri
 	} else {
 		c.Scheduler.SetSchedule(sch)
 	}
-	if c.Engines != nil {
-		c.installed = c.Engines()
-	}
+	c.installed = installed
 	c.lastConfig, c.haveConfig, c.etag, c.engineBlocked = cfg, true, etag, false
 	return nil
 }
