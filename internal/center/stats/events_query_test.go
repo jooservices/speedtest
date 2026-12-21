@@ -107,13 +107,18 @@ func (db *jitDirectDB) Query(context.Context, string, ...any) (pgx.Rows, error) 
 	return &jitFakeRows{source: db.rows, log: db.log}, nil
 }
 
+func assertTruncatedEventsWithUTCLead(t *testing.T, got EventsResponse, err error) {
+	t.Helper()
+	if err != nil || len(got.Items) != MaxEvents || !got.Truncated || got.Items[0].ID != "0" || got.Items[0].TS.Location() != time.UTC {
+		t.Fatalf("events = count:%d truncated:%t err:%v", len(got.Items), got.Truncated, err)
+	}
+}
+
 func TestStoreEventsDisablesJITInsideItsOwnRolledBackTransaction(t *testing.T) {
 	db := &jitFakeDB{tx: newJITFakeTx(MaxEvents + 1)}
 	q := Query{NodeIDs: []string{"node-a"}, NodesSet: true, Engine: "ookla", ISP: "Carrier A", From: time.Unix(10, 0), To: time.Unix(20, 0)}
 	got, err := (&Store{DB: db}).Events(t.Context(), q)
-	if err != nil || len(got.Items) != MaxEvents || !got.Truncated || got.Items[0].ID != "0" || got.Items[0].TS.Location() != time.UTC {
-		t.Fatalf("events = count:%d truncated:%t err:%v", len(got.Items), got.Truncated, err)
-	}
+	assertTruncatedEventsWithUTCLead(t, got, err)
 	if want := []string{eventsDisableJIT, "query", "close", "rollback"}; !reflect.DeepEqual(db.tx.log.calls, want) {
 		t.Fatalf("transaction calls = %v, want %v", db.tx.log.calls, want)
 	}

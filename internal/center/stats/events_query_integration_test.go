@@ -211,10 +211,29 @@ func TestEventsAC2DisableJITAndMatchDirectQueryAtCap(t *testing.T) {
 	}
 }
 
+func presetEventsSessionJIT(t *testing.T, presetOff bool, exec func(string) error) string {
+	t.Helper()
+	if !presetOff {
+		return "on"
+	}
+	if err := exec(`SET jit = off`); err != nil {
+		t.Fatalf("preset session jit: %v", err)
+	}
+	return "off"
+}
+
+func assertEventsJITRun(t *testing.T, err error, settings []string, wantErr, canceled bool) {
+	t.Helper()
+	if (err != nil) != wantErr || (canceled && !errors.Is(err, context.Canceled)) || !reflect.DeepEqual(settings, []string{"off"}) {
+		t.Fatalf("events err=%v jit=%v; want error %t and jit [off] inside the events transaction", err, settings, wantErr)
+	}
+}
+
 func TestEventsAC3RestoreSessionOnReusedConnection(t *testing.T) {
 	pool, ctx, _ := openStatsIntegrationStore(t)
 	query := seedEventsParityFixture(t, ctx, pool)
 	single, pid := openJITOnSession(t, ctx, pool)
+	exec := func(sql string) error { _, err := single.Exec(ctx, sql); return err }
 	for _, tc := range []struct {
 		name      string
 		fail      bool
@@ -230,13 +249,7 @@ func TestEventsAC3RestoreSessionOnReusedConnection(t *testing.T) {
 		{name: "AC3 pre-existing jit off", presetOff: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wantJIT := "on"
-			if tc.presetOff {
-				wantJIT = "off"
-				if _, err := single.Exec(ctx, `SET jit = off`); err != nil {
-					t.Fatalf("preset session jit: %v", err)
-				}
-			}
+			wantJIT := presetEventsSessionJIT(t, tc.presetOff, exec)
 			runCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			probe := &eventsJITProbe{Pool: single, fail: tc.fail}
@@ -244,9 +257,7 @@ func TestEventsAC3RestoreSessionOnReusedConnection(t *testing.T) {
 				probe.beforeQuery = cancel
 			}
 			_, err := (&Store{DB: probe}).Events(runCtx, query)
-			if (err != nil) != tc.wantErr || (tc.cancel && !errors.Is(err, context.Canceled)) || !reflect.DeepEqual(probe.settings, []string{"off"}) {
-				t.Fatalf("events err=%v jit=%v; want error %t and jit [off] inside the events transaction", err, probe.settings, tc.wantErr)
-			}
+			assertEventsJITRun(t, err, probe.settings, tc.wantErr, tc.cancel)
 			assertEventsSession(t, ctx, single, pid, wantJIT)
 			if tc.presetOff {
 				if _, err := single.Exec(ctx, `RESET jit`); err != nil {

@@ -163,19 +163,33 @@ func logStatisticsPlan(t *testing.T, pool *pgxpool.Pool, ctx context.Context, na
 		name, totalSamples, plans[0].ExecutionTime, plans[0].Plan.SharedHitBlocks, plans[0].Plan.SharedReadBlocks, scans)
 }
 
+func checkStatisticsLatency(t *testing.T, name string, totalSamples int, run func() error) {
+	t.Helper()
+	median, slowest, samples, err := statisticsLatency(run, time.Now)
+	if err != nil {
+		t.Fatalf("%s query failed: %v", name, err)
+	}
+	t.Logf("PERF %s: median %.2f ms, slowest %.2f ms of %d runs on %d results; samples=%v",
+		name, float64(median)/float64(time.Millisecond), float64(slowest)/float64(time.Millisecond), len(samples), totalSamples, samples)
+	if failure := latencyBudgetFailure(name, median, slowest); failure != "" {
+		t.Fatal(failure)
+	}
+}
+
+func measureEventsQuery(t *testing.T, measure func(string, func() error), eventsStore *Store, ctx context.Context, q Query) {
+	t.Helper()
+	var events EventsResponse
+	measure("events (600 linked alerts)", func() error { var err error; events, err = eventsStore.Events(ctx, q); return err })
+	if len(events.Items) != MaxEvents || !events.Truncated {
+		t.Fatalf("events returned %d items, truncated=%t; want %d and true", len(events.Items), events.Truncated, MaxEvents)
+	}
+}
+
 func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx context.Context, q Query, heatNode string, nodeCount, totalSamples int, end time.Time) {
 	t.Helper()
 	measure := func(name string, run func() error) {
 		t.Helper()
-		median, slowest, samples, err := statisticsLatency(run, time.Now)
-		if err != nil {
-			t.Fatalf("%s query failed: %v", name, err)
-		}
-		t.Logf("PERF %s: median %.2f ms, slowest %.2f ms of %d runs on %d results; samples=%v",
-			name, float64(median)/float64(time.Millisecond), float64(slowest)/float64(time.Millisecond), len(samples), totalSamples, samples)
-		if failure := latencyBudgetFailure(name, median, slowest); failure != "" {
-			t.Fatal(failure)
-		}
+		checkStatisticsLatency(t, name, totalSamples, run)
 	}
 	var summary []SummaryComparison
 	measure("summary", func() error { var err error; summary, err = store.Summary(ctx, q); return err })
@@ -206,11 +220,7 @@ func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx conte
 	if len(distributions) != nodeCount || len(distributions[0].Bins) != q.Bins {
 		t.Fatalf("distribution returned %d nodes / %d bins", len(distributions), len(distributions[0].Bins))
 	}
-	var events EventsResponse
-	measure("events (600 linked alerts)", func() error { var err error; events, err = eventsStore.Events(ctx, q); return err })
-	if len(events.Items) != MaxEvents || !events.Truncated {
-		t.Fatalf("events returned %d items, truncated=%t; want %d and true", len(events.Items), events.Truncated, MaxEvents)
-	}
+	measureEventsQuery(t, measure, eventsStore, ctx, q)
 }
 
 func TestStatisticsStoreReportsDatabaseFailures(t *testing.T) {
