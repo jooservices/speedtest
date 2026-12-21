@@ -59,7 +59,7 @@ class CiStageTests(unittest.TestCase):
         stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
         stage = next(stage for stage in stages if stage["name"] == "integration")
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        command = "$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_TEST)' ./..."
+        command = "$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_PATTERN)' ./..."
         self.assertEqual(stage["cmd"], "make test-integration")
         self.assertIn(stage["cmd"], workflow_commands(workflow_text()))
         recipe = makefile.split("test-integration:\n", 1)[1].split("\n\n", 1)[0]
@@ -71,15 +71,27 @@ class CiStageTests(unittest.TestCase):
         self.assertEqual(perf["cmd"], "make test-perf-latency")
         self.assertEqual(perf["parallel"], "", "a measurement in milliseconds may not share the machine")
         self.assertEqual(stage["parallel"], "heavy")
-        self.assertIn("PERF_TEST ?= TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset", makefile)
+        self.assertIn("PERF_TEST := TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset|TestAgentIngestionLoad1000PerMinuteIntegration\n", makefile)
+        self.assertIn("PERF_PATTERN := ^($(PERF_TEST))$$", makefile)
         perf_recipe = makefile.split("test-perf-latency:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("-run '$(PERF_TEST)'", perf_recipe)
+        self.assertIn("-race -p 1 -tags integration -count=1 -v -run '$(PERF_PATTERN)' ./internal/center/stats ./internal/center/server", perf_recipe)
         self.assertIn("-tags integration", perf_recipe)
+        self.assertIn("python3 scripts/geo-test-fixtures.py", perf_recipe)
+        self.assertLess(perf_recipe.index("python3 scripts/geo-test-fixtures.py"), perf_recipe.index("$(GO) test"))
         # Skipping it locally must not remove it from CI: the integration workflow runs it as its own
         # step of the same job, so nothing else of that workflow runs beside the measurement.
         integration_workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""
         self.assertIn("run: make test-perf-latency", integration_workflow)
         self.assertLess(integration_workflow.index("run: make test-integration"), integration_workflow.index("run: make test-perf-latency"))
+
+    def test_combined_suite_also_runs_timed_checks_before_browser_and_mutants(self):
+        stages = {s["name"]: s for s in json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]}
+        chain = [stages[name] for name in ("integration", "perf-latency", "e2e", "mutation")]
+        self.assertEqual([stage["cmd"] for stage in chain], [
+            "make test-integration", "make test-perf-latency", "make e2e", "python3 scripts/mutation-check.py",
+        ])
+        for previous, following in zip(chain, chain[1:]):
+            self.assertLess(previous["order"], following["order"])
 
     def test_AC3_integration_job_requires_postgres_and_names_a_missing_ownership_marker(self):
         workflow = INTEGRATION_WORKFLOW.read_text(encoding="utf-8") if INTEGRATION_WORKFLOW.exists() else ""

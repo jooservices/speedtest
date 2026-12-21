@@ -42,13 +42,18 @@ type transaction struct {
 	pgx.Tx
 	rows           []row
 	queries, execs []string
+	queryArgs      [][]any
 	execErrAt      int
+	failOn         string
+	failAt         int
+	failSeen       int
 }
 
 var errFailure = errors.New("test failure")
 
-func (tx *transaction) QueryRow(_ context.Context, q string, _ ...any) pgx.Row {
+func (tx *transaction) QueryRow(_ context.Context, q string, args ...any) pgx.Row {
 	tx.queries = append(tx.queries, q)
+	tx.queryArgs = append(tx.queryArgs, args)
 	if len(tx.rows) == 0 {
 		panic("unexpected query: " + q)
 	}
@@ -60,6 +65,13 @@ func (tx *transaction) Exec(_ context.Context, q string, _ ...any) (pgconn.Comma
 	tx.execs = append(tx.execs, q)
 	if tx.execErrAt == len(tx.execs) {
 		return pgconn.CommandTag{}, errFailure
+	}
+	// failOn/failAt fail the failAt-th write to a named table, independent of how many writes precede it.
+	if tx.failOn != "" && strings.Contains(q, tx.failOn) {
+		tx.failSeen++
+		if tx.failSeen == tx.failAt {
+			return pgconn.CommandTag{}, errFailure
+		}
 	}
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
@@ -77,15 +89,20 @@ func (l *lookup) Lookup(context.Context, string) (geo.Location, error) {
 	l.calls++
 	return geo.Location{City: "fixture"}, l.err
 }
-func testTransaction(before, after *position, cached bool) *transaction {
-	tx := &transaction{rows: []row{{values: []any{time.Unix(1, 0), "203.0.113.2"}}}}
-	for _, p := range []*position{before, after} {
-		if p == nil {
-			tx.rows = append(tx.rows, row{err: pgx.ErrNoRows})
-		} else {
-			tx.rows = append(tx.rows, row{values: []any{p.id, p.ip}})
+
+// placementRow is the single stored-row-and-neighbours read; absent neighbours scan as SQL NULL.
+func placementRow(before, after *position) row {
+	values := []any{time.Unix(1, 0), "203.0.113.2", nil, nil, nil, nil}
+	for i, p := range []*position{before, after} {
+		if p != nil {
+			values[2+2*i], values[3+2*i] = &p.id, &p.ip
 		}
 	}
+	return row{values: values}
+}
+
+func testTransaction(before, after *position, cached bool) *transaction {
+	tx := &transaction{rows: []row{placementRow(before, after)}}
 	lookedUpAt := time.Now().UTC()
 	raw, source := []byte(`{"city":"Fixture city","country":"ZZ","latitude":1,"longitude":1,"accuracy_radius":25,"asn":64512,"organisation":"Fixture Network"}`), "geolite2"
 	if !cached {
@@ -187,23 +204,30 @@ func TestTimelineBranches(t *testing.T) {
 			if strings.Contains(log.String(), "late IP observation") != (tc.after != nil) {
 				t.Fatal(log.String())
 			}
-			if !strings.Contains(tx.queries[1], "DESC") || !strings.Contains(tx.queries[2], "ASC") {
-				t.Fatal(tx.queries)
+			// One placement read plus the location-cache read; the stored row and both neighbours used to be three.
+			if len(tx.queries) != 2 || !reflect.DeepEqual(tx.queryArgs[0], []any{"result", "node"}) {
+				t.Fatal(tx.queries, tx.queryArgs)
 			}
 		})
 	}
 }
 func TestTransactionFailures(t *testing.T) {
 	different := &position{id: "previous", ip: "203.0.113.1"}
-	// Inject a failure at every database boundary in the newest-change path.
-	for i := range 4 {
+	// Inject a failure at every read in the newest-change path: the placement read and the location-cache read.
+	for i := range len(testTransaction(different, nil, true).rows) {
 		t.Run("query"+string(rune('0'+i)), func(t *testing.T) {
 			tx := testTransaction(different, nil, true)
 			tx.rows[i].err = errFailure
-			if err := (&Watcher{}).AfterResultStored(t.Context(), tx, "node", hookResult()); err == nil {
-				t.Fatal("query failure lost")
+			if err := (&Watcher{}).AfterResultStored(t.Context(), tx, "node", hookResult()); !errors.Is(err, errFailure) {
+				t.Fatal("query failure lost", err)
 			}
 		})
+	}
+	// A missing stored row or address still fails before any write, as the separate stored-row read did.
+	missing := testTransaction(different, nil, true)
+	missing.rows[0].err = pgx.ErrNoRows
+	if err := (&Watcher{}).AfterResultStored(t.Context(), missing, "node", hookResult()); !errors.Is(err, pgx.ErrNoRows) || len(missing.execs) != 0 {
+		t.Fatal("placement failure", err, missing.execs)
 	}
 	for i := 1; i <= 5; i++ {
 		t.Run("exec"+string(rune('0'+i)), func(t *testing.T) {
@@ -226,6 +250,24 @@ func TestTransactionFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestBoundaryWriteFailures fails the inserted sample's boundary write (1) and then its successor's (2) in a late
+// arrival. The failing write must be the last statement issued and its error must be returned unchanged.
+func TestBoundaryWriteFailures(t *testing.T) {
+	before := &position{id: "previous", ip: "203.0.113.1"}
+	after := &position{id: "next", ip: "203.0.113.2"}
+	for occurrence := 1; occurrence <= 2; occurrence++ {
+		tx := testTransaction(before, after, true)
+		tx.failOn, tx.failAt = "node_ip_history", occurrence
+		err := (&Watcher{}).AfterResultStored(t.Context(), tx, "node", hookResult())
+		joined := strings.Join(tx.execs, "\n")
+		if !errors.Is(err, errFailure) || tx.failSeen != occurrence || strings.Count(joined, "node_ip_history") != occurrence ||
+			!strings.Contains(tx.execs[len(tx.execs)-1], "node_ip_history") {
+			t.Fatal(occurrence, err, tx.execs)
+		}
+	}
+}
+
 func TestGeoLookupAndDegradation(t *testing.T) {
 	for _, err := range []error{nil, geo.ErrNotFound, geo.ErrBudgetExhausted, errFailure} {
 		tx := testTransaction(nil, nil, false)
