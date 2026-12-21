@@ -372,6 +372,7 @@ func handleAgentProtected(service NodeCredentialService, limiter *nodeRateLimite
 	}
 	nodeID, err := service.AuthenticateAgent(r.Context(), bearer)
 	if err != nil {
+		agentapi.NoteError(r.Context(), stageAuth, err)
 		writeServiceError(w, r, err)
 		return
 	}

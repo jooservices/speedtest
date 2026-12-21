@@ -407,6 +407,111 @@ func TestGeoQuotaMigrationRollbackPreservesAddressHistoryIntegration(t *testing.
 	}
 }
 
+type editionCase struct{ name, cityType, asnType, citySource, asnSource, stored string }
+
+type cachedRow struct {
+	values  Location
+	source  string
+	found   bool
+	sources FieldSources
+}
+
+func cacheValues(l Location) Location {
+	l.AgeDays, l.QualityScore, l.FieldSources = 0, 0, FieldSources{}
+	return l
+}
+
+func editionCases() []editionCase {
+	return []editionCase{
+		{"AC1 DBIP city and ASN", dbipCity, dbipASN, "db-ip", "db-ip", "db-ip"},
+		{"AC1 stock city and ASN", stockCity, stockASN, GeoLiteSource, GeoLiteSource, GeoLiteSource},
+		{"AC1 DBIP city, stock ASN", dbipCity, stockASN, "db-ip", GeoLiteSource, "merged:db-ip+geolite2"},
+		{"AC1 stock city, DBIP ASN", stockCity, dbipASN, GeoLiteSource, "db-ip", "merged:db-ip+geolite2"},
+	}
+}
+
+func requireCachedRow(t *testing.T, ctx context.Context, cache *PostgresCache, ip string, want cachedRow, msg string) {
+	t.Helper()
+	got, source, found, err := cache.Get(ctx, ip)
+	if err != nil {
+		t.Fatalf("%s: err=%v", msg, err)
+	}
+	have := cachedRow{cacheValues(got), source, found, got.FieldSources}
+	if have != want {
+		t.Fatalf("%s: %+v source=%q found=%v, want %+v", msg, got, source, found, want)
+	}
+}
+
+func runEditionRoundTrip(t *testing.T, ctx context.Context, cache *PostgresCache, ip string, c editionCase, want Location) {
+	location := lookupProbe(t, openDBs(t, cityDB(c.cityType, true), asnDB(c.asnType)))
+	_, source := MergeLocations(Location{}, "", location, GeoLiteSource)
+	if err := cache.Put(ctx, ip, location, source); err != nil {
+		t.Fatal(err)
+	}
+	wantRow := cachedRow{want, c.stored, true, fieldSourcesFor(c.citySource, c.asnSource)}
+	requireCachedRow(t, ctx, cache, ip, wantRow, "cache round trip for "+c.name)
+}
+
+func runMixedProvenanceMerge(t *testing.T, ctx context.Context, cache *PostgresCache, ip string, want Location) {
+	mixed := lookupProbe(t, openDBs(t, cityDB(dbipCity, false), asnDB(stockASN)))
+	if err := cache.Put(ctx, ip, mixed, "merged:db-ip+geolite2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.Merge(ctx, ip, Location{City: "Paris", Region: "Ile-de-France", Country: "FR", Latitude: 48.85,
+		Longitude: 2.35, ASN: 1, Organisation: "Other"}, "ipwho"); err != nil {
+		t.Fatal(err)
+	}
+	wantMerged := want
+	wantMerged.Region = "Ile-de-France"
+	wantSrc := FieldSources{City: "db-ip", Region: "ipwho", Country: "db-ip", TimeZone: "db-ip", Coordinates: "db-ip",
+		AccuracyRadius: "db-ip", ASN: GeoLiteSource, Organisation: GeoLiteSource}
+	requireCachedRow(t, ctx, cache, ip, cachedRow{wantMerged, "merged:db-ip+geolite2+ipwho", true, wantSrc},
+		"merge changed values or provenance")
+}
+
+func insertLegacyGeoLiteRow(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ip string) {
+	t.Helper()
+	legacy := `{"city":"London","country":"GB","latitude":51.5142,"longitude":-0.0931,"time_zone":"Europe/London",` +
+		`"accuracy_radius":100,"asn":15169,"organisation":"Google Inc."}`
+	if _, err := pool.Exec(ctx, `INSERT INTO ip_addresses(ip,geo,source,looked_up_at) VALUES($1::inet,$2::jsonb,'geolite2',now())`, ip, legacy); err != nil {
+		t.Fatal("could not insert legacy geolite2 fixture")
+	}
+}
+
+func runLegacyRowNotRelabelled(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cache *PostgresCache, ip string, want Location) {
+	insertLegacyGeoLiteRow(t, ctx, pool, ip)
+	wantLegacy := want
+	wantLegacy.Region = ""
+	requireCachedRow(t, ctx, cache, ip, cachedRow{wantLegacy, GeoLiteSource, true, FieldSources{}}, "reading a legacy row altered it")
+	fresh := lookupProbe(t, openDBs(t, cityDB(dbipCity, true), asnDB(dbipASN)))
+	if _, _, err := cache.Merge(ctx, ip, fresh, "db-ip"); err != nil {
+		t.Fatal(err)
+	}
+	wantSrc := FieldSources{City: GeoLiteSource, Region: "db-ip", Country: GeoLiteSource, TimeZone: GeoLiteSource,
+		Coordinates: GeoLiteSource, AccuracyRadius: GeoLiteSource, ASN: GeoLiteSource, Organisation: GeoLiteSource}
+	requireCachedRow(t, ctx, cache, ip, cachedRow{want, "merged:db-ip+geolite2", true, wantSrc}, "new reader relabelled legacy data")
+}
+
+func TestPostgresCacheEditionProvenanceSurvivesAC1AC3Integration(t *testing.T) {
+	pool, ctx := integrationPool(t)
+	cache := NewPostgresCache(pool)
+	base := uint64(time.Now().UnixNano())
+	want := Location{City: "London", Region: "England", Country: "GB", Latitude: 51.5142, Longitude: -0.0931,
+		TimeZone: "Europe/London", AccuracyRadius: 100, ASN: 15169, Organisation: "Google Inc."}
+
+	for i, c := range editionCases() {
+		t.Run(c.name, func(t *testing.T) {
+			runEditionRoundTrip(t, ctx, cache, integrationFixtureIP(base+uint64(i)), c, want)
+		})
+	}
+	t.Run("AC3 mixed provenance survives merge", func(t *testing.T) {
+		runMixedProvenanceMerge(t, ctx, cache, integrationFixtureIP(base+10), want)
+	})
+	t.Run("AC3 legacy geolite2 rows are not relabelled", func(t *testing.T) {
+		runLegacyRowNotRelabelled(t, ctx, pool, cache, integrationFixtureIP(base+20), want)
+	})
+}
+
 func integrationFixtureIP(seed uint64) string {
 	return fmt.Sprintf("2001:db8::%04x:%04x:%04x:%04x", uint16(seed>>48), uint16(seed>>32), uint16(seed>>16), uint16(seed))
 }

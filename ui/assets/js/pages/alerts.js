@@ -67,7 +67,7 @@
     var write = ST.can.write();
     var events = ST.events(), rules = ST.rules(), open = events.filter(function (e) { return !e.acked; });
     var head = null;
-    if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !open.length, onClick: function () { settle(ST.ackAll(), function () { U.toast(tr('All alerts acknowledged')); }); } })];
+    if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !open.length, onClick: function () { settle(ST.ackAll(), function () { U.toast(tr('All alerts acknowledged')); }); } })];
     root.appendChild(U.pageHead(tr('Alerts'), tr('Get told when a connection slows down, drops, or changes address.'), head));
     root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: open.length }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; ST.refresh(); }));
 
@@ -98,13 +98,13 @@
       root.appendChild(card);
     } else {
       var rc = h('div', { class: 'card card-pad' });
-      if (!rules.length) rc.appendChild(U.empty(tr('No rules'), tr('Create a rule to be alerted automatically.'), write ? U.btn(tr('New rule'), { icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : null));
+      if (!rules.length) rc.appendChild(U.empty(tr('No rules'), tr('Create a rule to be alerted automatically.'), write ? U.btn(tr('New rule'), { id: 'new-rule-empty', focusFallback: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : null));
       rules.forEach(function (r) {
         var si = ST.sevInfo(r.severity), scope = r.nodes === 'all' ? tr('All nodes') : r.nodes.map(function (id) { var n = ST.node(id); return n ? n.name : id; }).join(', ');
         rc.appendChild(h('div', { class: 'list-row' },
           write ? U.toggle(r.enabled, function (v) { r.enabled = v; settle(ST.saveRule(r), function () { U.toast(tr(v ? '{name} turned on' : '{name} turned off', { name: r.name })); }); }, tr('Enable {name}', { name: r.name })) : U.chip(r.enabled ? tr('On') : tr('Off'), r.enabled ? 'good' : ''),
           h('div', { class: 'grow' }, h('div', { class: 'row wrap', style: 'gap:8px' }, h('b', null, r.name), U.chip(si.label, si.cls)), h('div', { class: 'text-2' }, ST.ruleText(r)), h('div', { class: 'muted' }, scope + ' · ' + r.channels.join(', '))),
-          write ? U.btn(tr('Edit'), { size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
+          write ? U.btn(tr('Edit'), { id: 'edit-rule-' + r.id, size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
           write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r.id), function () { U.toast(tr('Rule deleted')); }); }); } }) : null));
       });
       root.appendChild(rc);
