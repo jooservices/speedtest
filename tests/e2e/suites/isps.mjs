@@ -1,4 +1,6 @@
 // ISP page, filters and plans (JOOST-74).
+import { vi } from '../../lib/vi.mjs';
+
 const VIETTEL_ISP = '22000000-0000-4000-8000-000000000001';
 const VNPT_ISP = '22000000-0000-4000-8000-000000000002';
 const E2E_PLAN = '23000000-0000-4000-8000-000000000001';
@@ -253,6 +255,7 @@ export function ispsSuite(T) {
       await T.choose(T.page.locator('select.report-month'), oldest);
       await T.see('No data for this month');
       await assertMonthRace(page, T, month, assert);
+      await assertMeasurementEvidence(T, month);
     },
   };
 }
@@ -281,10 +284,59 @@ async function assertMonthlyPreview(page, assert) {
   const row = page.locator('[data-report-preview] tbody tr').filter({ hasText: 'VM1' }).first();
   await row.waitFor();
   const cells = await row.locator('td').allTextContents();
-  assert.equal(cells.length, 10, 'the preview shows all monthly metric columns');
+  assert.equal(cells.length, 12, 'the preview shows all monthly metric columns');
   assert.ok(cells[0].includes('Viettel Việt Nam') && cells[1] === 'VM1' && cells[2].includes('PLAN-START'), 'the preview identifies the ISP, node and advertised plan');
   assert.ok(cells[3].includes('350') && cells[4].includes('395') && cells[5].includes('70'), 'the preview shows average, p95 and delivered speed');
-  assert.ok(cells[6].includes('3') && cells[6].includes('10') && cells[7] === '1' && cells[8] === '60' && cells[9] === '1', 'the preview shows worst hours, failure, downtime and IP change');
+  assert.ok(cells[6].includes('3') && cells[6].includes('10') && cells[7] === '1' && cells[8] === '60' && cells[9] === '1', 'the preview shows worst hours, failure, measurement gap and IP change');
+}
+
+async function assertMeasurementEvidence(T, month) {
+  const node = '10000000-0000-4000-8000-000000000251';
+  const path = '/api/reports/monthly?month=' + month;
+  const current = new Date().toISOString().slice(0, 7);
+  const partial = (await T.api('/api/reports/monthly?month=' + current)).body.data;
+  T.assert(partial.partial && partial.evidence.through === partial.generatedAt, 'the current month ends at generation time');
+  T.db(`INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES ('${node}','Gap fixture',500,100)`);
+  try {
+    T.db(`INSERT INTO results(id,node_id,ts,status,threads,engine,error)
+      VALUES (gen_random_uuid(),'${node}','${month}-01T00:00Z','failed',4,'ookla','timeout')`);
+    const reportRow = async () => (await T.api(path)).body.data.rows.find(row => row.nodeId === node);
+    const capped = await reportRow();
+    T.assert(capped.ispId === null && capped.measurementGapMinutes === 1440, 'the unknown ISP row stops at the 24-hour cap');
+    T.db(`INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,server_id,server,ip,threads,engine)
+      VALUES (gen_random_uuid(),'${node}','${month}-01T01:00Z','ok',100,50,10,9,'{"id":9,"name":"report fixture","city":"Hanoi"}'::jsonb,'203.0.113.12',4,'ookla')`);
+    const late = await reportRow();
+    T.assert(late.measurementGapMinutes === 60 && late.downtimeMinutes === 60 && late.failures === 1, 'a late result reduces both fields to 60 minutes');
+    await checkEvidenceDownloads(T, month, 'en');
+    await T.inVietnamese(() => checkEvidenceDownloads(T, month, 'vi'));
+    T.assert.deepEqual(await reportRow(), late, 'repeated reports preserve the same measurement evidence');
+  } finally {
+    T.db(`DELETE FROM nodes WHERE id='${node}'`);
+  }
+}
+
+async function checkEvidenceDownloads(T, month, language) {
+  const { page, assert } = T;
+  const word = text => language === 'vi' ? vi(text) : text;
+  await T.open('#/isps', word('ISPs'));
+  await T.choose(page.locator('select.report-month'), month);
+  const preview = page.locator('[data-report-preview]');
+  const row = preview.locator('tbody tr').filter({ hasText: 'Gap fixture' });
+  await row.waitFor();
+  assert.equal(await row.locator('td').nth(8).innerText(), '60');
+  assert.equal(await row.locator('td').first().innerText(), word('Unknown ISP'));
+  const text = await preview.innerText();
+  assert.ok(text.includes(word('Measurement gap (min)')) && !text.includes('Downtime'));
+  assert.ok(text.includes(language === 'vi' ? 'Chưa xác định khả năng kết nối' : 'Availability unknown'));
+  assert.ok(text.includes(language === 'vi' ? 'Không cộng giữa các bộ đo' : 'Do not sum across engines'));
+  const csv = await T.download(() => page.click('[data-report-download="csv"]'));
+  assert.ok(csv.includes('downtime_minutes,ip_changes,measurement_gap_minutes') && csv.includes('Deprecated downtime_minutes'));
+  assert.ok(csv.includes('Gap fixture,,,,2,1,100.00,100.00,50.00,50.00,,01,60,0,60,,,unknown,0,'));
+  const pdf = await T.downloadBytes(() => page.click('[data-report-download="pdf"]'));
+  for (const phrase of ['Availability unknown', 'Chưa xác định khả năng kết nối', 'Do not sum across engines', 'Gap fixture', '60']) {
+    assert.ok(pdfHasText(pdf, phrase), 'PDF evidence: ' + phrase);
+  }
+  assert.ok(!pdfHasText(pdf, 'Downtime'));
 }
 
 function assertDownloadedPDF(assert, pdf) {
@@ -331,9 +383,10 @@ async function assertMonthRace(page, T, month, assert) {
 function reportEnvelope(month, node) {
   return { success: true, code: 200, message: 'Success', meta: {}, errors: null, data: {
     month, from: `${month}-01T00:00:00Z`, to: `${month}-02T00:00:00Z`, partial: false, engine: '', generatedAt: new Date().toISOString(),
+    evidence: { through: month + '-02T00:00:00Z', source: 'speed_tests', scope: 'node_engine', measurementIsp: 'failure_time', heartbeatScope: 'node_all_engines', heartbeatIsp: 'ip_history_then_event', capMinutes: 1440, rounding: 'nearest_minute_per_isp_node', availability: 'unknown', confirmedOutageIntervals: 0 },
     rows: [{ ispId: VIETTEL_ISP, isp: 'Test ISP', asn: 7552, nodeId: '10000000-0000-4000-8000-000000000079', node, plan: null,
       advertisedDownMbps: null, advertisedUpMbps: null, tests: 1, failures: 0, avgDownMbps: 200, p95DownMbps: 200, avgUpMbps: 50,
-      p95UpMbps: 50, deliveredPercent: null, worstHoursUtc: [], downtimeMinutes: 0, ipChanges: 0 }]
+      p95UpMbps: 50, deliveredPercent: null, worstHoursUtc: [], downtimeMinutes: 0, measurementGapMinutes: 0, estimatedEmptySlots: null, heartbeatAlerts: null, ipChanges: 0 }]
   } };
 }
 

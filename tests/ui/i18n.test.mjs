@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import axe from 'axe-core';
 import { runtime } from './runtime.mjs';
-import { startServer } from '../ui-fixtures/server.mjs';
+import { envelope, startServer } from '../ui-fixtures/server.mjs';
 import { fileURLToPath } from 'node:url';
 import { scanSources, scanUiDirectory } from '../lib/dictionary-coverage.mjs';
 
@@ -644,6 +644,7 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await page.route('**/api/reports/monthly**', async route => {
     const response = await route.fetch();
     const payload = await response.json();
+    delete payload.data.evidence; // Legacy report responses had no evidence metadata.
     payload.data.rows = [{ isp: 'Fixture ISP', asn: 64500, node: 'Contract node', plan: 'Fiber', avgDownMbps: 10,
       p95DownMbps: 20, deliveredPercent: 90, worstHoursUtc: [], failures: 1234, downtimeMinutes: 5678, ipChanges: 9012 }];
     await route.fulfill({ response, body: JSON.stringify(payload) });
@@ -683,6 +684,8 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await report.getByRole('cell', { name: '1.234', exact: true }).waitFor();
   assert.equal(await report.getByRole('cell', { name: '5.678', exact: true }).innerText(), '5.678');
   assert.equal(await report.getByRole('cell', { name: '9.012', exact: true }).innerText(), '9.012');
+  assert.match(await report.innerText(), /Thiếu thông tin đo/);
+  assert.doesNotMatch(await report.innerText(), /1440|Số lần mất kết nối đã xác nhận/);
   assert.ok((await report.innerText()).includes('AS64500'));
   assert.ok(!(await report.innerText()).includes('AS64.500'));
 
@@ -702,6 +705,8 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   await englishMonthPicker.selectOption(enMonth);
   const enRequest = await enMonthRequest;
   assert.equal(new URL(enRequest.url()).searchParams.get('month'), enMonth);
+  await report.getByText('Measurement details unavailable. A gap alone cannot confirm an outage.').waitFor();
+  assert.doesNotMatch(await report.innerText(), /1440|Confirmed outage intervals/);
   await page.goto(`${server.origin}/#/network`);
   await page.getByRole('row').filter({ hasText: '203.0.113.9' }).click();
   const englishLocation = await page.getByRole('dialog').innerText();
@@ -882,8 +887,6 @@ test('AC1 the translation calls whose key is not one plain literal are exactly t
     ['app.js', "current.page.replace(/([A-Z])/g, ' $1')."],
     // Alert channel names Email, Telegram, Slack and Webhook are literals in a table in the same file.
     ['pages/alerts.js', "{ email: 'Email', telegram: 'Telegram',"],
-    // A ternary between two literal toast texts.
-    ['pages/alerts.js', "v ? '{name} turned on' : '{name} turned"],
     // limitedKey is one of four literal strings assigned just above the call.
     ['pages/dashboard.js', 'limitedKey, { count: F.num(cur.rateLimit'],
     // Two ternaries between literal strings.
@@ -908,7 +911,7 @@ test('AC1 the translation calls whose key is not one plain literal are exactly t
     // The capitalised channel name: telegram, email, slack and webhook become the literal channel names.
     ['pages/settings.js', 'name.charAt(0).toUpperCase() + name.slic'],
     // The next five are c.name from the same literal channel table.
-    ['pages/settings.js', 'c.name) }));'],
+    ['pages/settings.js', 'c.name) })));'],
     ['pages/settings.js', "c.name), error: delivery.error }) : tr('"],
     ['pages/settings.js', "c.name) }), 'error');"],
     ['pages/settings.js', "c.name) }) : error.message, 'error');"],
@@ -980,3 +983,33 @@ test('AC1 the scanner reports a new call whose key is not one plain literal as d
   assert.deepEqual(report.dynamic.map(call => [call.file, call.line]), [['fixture.js', 1], ['fixture.js', 2], ['fixture.js', 3]]);
   assert.deepEqual(report.missing, []);
 });
+
+for (const language of ['vi', 'en']) {
+  test('AC2 boundaries show localized UTC with fraction (' + language + ')', async (t) => {
+    const server = await startServer();
+    t.after(server.close);
+    server.data.settings.language = language;
+    const page = await openBrowserPage(t, { timezoneId: 'Asia/Ho_Chi_Minh' });
+    const from = '2026-10-01T00:00:00Z';
+    const through = '2026-10-21T23:59:59.123456789Z';
+    await page.route('**/api/reports/monthly**', (route) => route.fulfill({
+      json: envelope({ from, evidence: { through, capMinutes: 1440, confirmedOutageIntervals: 0 }, rows: [] })
+    }));
+    await page.goto(server.origin + '/#/isps');
+    const box = page.locator('[data-report-preview]').filter({ hasText: '123456789' }).first();
+    await box.waitFor({ timeout: 5000 });
+    const text = await box.innerText();
+    const [start, end] = await page.evaluate(([lang, a, b]) => {
+      const f = (iso) => new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-GB', {
+        year: 'numeric', month: 'short', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC'
+      }).format(new Date(iso));
+      const sep = lang === 'vi' ? ',' : '.';
+      return [f(a), f(b.replace(/\.\d+Z$/, 'Z')).replace('23:59:59', '23:59:59' + sep + '123456789')];
+    }, [language, from, through]);
+    assert.ok(text.includes(start), 'start: ' + text);
+    assert.ok(text.includes(end), 'through: ' + text);
+    assert.match(text, /UTC/);
+    assert.ok(!text.includes(from) && !text.includes(through), 'raw ISO leaked');
+  });
+}

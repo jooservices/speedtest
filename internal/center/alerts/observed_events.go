@@ -3,6 +3,7 @@ package alerts
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"time"
 
@@ -13,10 +14,10 @@ import (
 
 type observedBatchContextKey struct{}
 
+// observedBatchState caches stable per-request reads. Server pins are deliberately absent: they are read in the
+// locked result transaction so an owner edit committed after batch preparation is never compared stale.
 type observedBatchState struct {
 	lastISP        map[string]observedISP
-	pinnedLoaded   bool
-	pinnedServerID *int
 	medianSettings map[string]effectiveEventSettings
 }
 
@@ -28,15 +29,11 @@ type observedISP struct {
 
 func (s *Store) prepareObservedBatch(ctx context.Context, node string, results []agentapi.Result) (context.Context, error) {
 	state := &observedBatchState{lastISP: make(map[string]observedISP), medianSettings: make(map[string]effectiveEventSettings)}
-	needsPinnedServer := false
 	medianEngines := make(map[string]bool)
 	needsCache := false
 	for _, result := range results {
 		if result.EngineISP != nil && *result.EngineISP != "" {
 			needsCache = true
-		}
-		if result.ServerID != nil {
-			needsPinnedServer, needsCache = true, true
 		}
 		if result.Status == "ok" && result.Down != nil && result.Up != nil {
 			engine := measurementEngine(result.Engine)
@@ -45,12 +42,6 @@ func (s *Store) prepareObservedBatch(ctx context.Context, node string, results [
 	}
 	if !needsCache {
 		return ctx, nil
-	}
-	if needsPinnedServer {
-		if err := s.DB.QueryRow(ctx, `SELECT server_id FROM nodes WHERE id=$1`, node).Scan(&state.pinnedServerID); err != nil {
-			return ctx, err
-		}
-		state.pinnedLoaded = true
 	}
 	for engine := range medianEngines {
 		config, err := resolveEventSettings(ctx, s.DB, "quality.drop_vs_median", node, "warn", []string{"telegram"})
@@ -118,20 +109,71 @@ func resultBefore(leftTS time.Time, leftID string, rightTS time.Time, rightID st
 	return leftTS.Before(rightTS) || (leftTS.Equal(rightTS) && leftID < rightID)
 }
 
-func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
-	if result.ServerID == nil {
+// observedServerID is the actual server of a stored result, using the Owner API read-model rule: the scalar
+// serverId (submitted by the agent or enriched from a unique catalog match before hooks run, exactly what base
+// compared), otherwise the nested server.id of a hosted result (non-empty raw host, as base enrichment required) in
+// the positive signed int32 range. Non-hosted nested-only
+// results were never compared before and stay uncompared.
+func observedServerID(result agentapi.Result) *int {
+	if result.ServerID != nil {
+		return result.ServerID
+	}
+	if result.Server == nil || result.Server.ID == nil || result.Server.Host == "" {
 		return nil
 	}
-	state, _ := ctx.Value(observedBatchContextKey{}).(*observedBatchState)
-	var pinned *int
-	if state != nil && state.pinnedLoaded {
-		pinned = state.pinnedServerID
-	} else {
-		if err := tx.QueryRow(ctx, `SELECT server_id FROM nodes WHERE id=$1`, node).Scan(&pinned); err != nil {
+	if id := *result.Server.ID; id < 1 || id > math.MaxInt32 {
+		return nil
+	}
+	return result.Server.ID
+}
+
+// observedServerPinQuery returns Center's configured pin for the result engine. nodes.server_id is the primary
+// engine's pin: every owner write path keeps it current, while discovery can create a catalog row with a NULL pin
+// that is not an owner choice. A secondary engine with an active schedule (schedule and node enabled, as in agent config) uses its own
+// row, where a missing row or NULL pin is automatic selection. Any other engine keeps the node-wide pin.
+const observedServerPinQuery = `SELECT CASE WHEN n.primary_engine=$2 OR s.node_id IS NULL OR NOT (s.enabled AND n.enabled) THEN n.server_id ELSE ns.pinned_server_id END
+	FROM nodes n LEFT JOIN node_engine_servers ns ON ns.node_id=n.id AND ns.engine=$2
+	LEFT JOIN engine_schedules s ON s.node_id=n.id AND s.engine=$2 WHERE n.id=$1`
+
+// expectedServerPin reads Center's configured pin inside the result transaction, after ingestion locked the node
+// row that owner pin edits also update. The node-reported selection snapshot is result history only: it is not
+// bound to owner-issued configuration, so it never suppresses or raises a mismatch.
+func expectedServerPin(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
+	var pin *int
+	if err := tx.QueryRow(ctx, observedServerPinQuery, node, measurementEngine(result.Engine)).Scan(&pin); err != nil || pin == nil {
+		return 0, false, err
+	}
+	return *pin, true, nil
+}
+
+// oversizedNestedCatalogID covers a hosted nested-only ID above the signed int32 range, which observedServerID
+// cannot project. As base enrichment did, the alert compares the unique catalog match; storage is unchanged.
+func oversizedNestedCatalogID(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) (int, bool, error) {
+	if result.ServerID != nil || result.Server == nil || result.Server.ID == nil || *result.Server.ID <= math.MaxInt32 ||
+		result.Server.Host == "" {
+		return 0, false, nil
+	}
+	id, err := agentapi.UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)
+	if err != nil || id == nil || *id < 1 || *id > math.MaxInt32 {
+		return 0, false, err
+	}
+	return int(*id), true, nil
+}
+
+func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
+	serverID := observedServerID(result)
+	if serverID == nil {
+		id, ok, err := oversizedNestedCatalogID(ctx, tx, node, result)
+		if err != nil || !ok {
 			return err
 		}
+		serverID = &id
 	}
-	if pinned == nil || *pinned == *result.ServerID {
+	pinned, pinnedSet, err := expectedServerPin(ctx, tx, node, result)
+	if err != nil {
+		return err
+	}
+	if !pinnedSet || pinned == *serverID {
 		return nil
 	}
 	server := "unknown"
@@ -139,7 +181,7 @@ func (s *Store) emitServerMismatch(ctx context.Context, tx pgx.Tx, node string, 
 		server = result.Server.Name
 	}
 	return s.emitObservedCatalogEvent(ctx, tx, "network.server_differs", node, result, ts,
-		map[string]string{"server": server, "expected": strconv.Itoa(*pinned)})
+		map[string]string{"server": server, "expected": strconv.Itoa(pinned)})
 }
 
 func (s *Store) emitMedianDrop(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {

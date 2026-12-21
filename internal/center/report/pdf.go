@@ -20,8 +20,8 @@ const (
 	pdfCellInset = 1.0
 )
 
-var pdfWidths = []float64{43, 32, 50, 12, 12, 20, 20, 20, 30, 20, 16}
-var pdfHeaders = []string{"ISP", "Node", "Plan", "Tests", "Fail", "Avg down", "p95 down", "Delivered", "Worst UTC", "Downtime min", "IP changes"}
+var pdfWidths = []float64{38, 27, 41, 11, 10, 17, 17, 17, 23, 22, 16, 19, 17}
+var pdfHeaders = []string{"ISP", "Node", "Plan", "Tests", "Fail", "Avg down", "p95 down", "Delivered", "Worst UTC", "Gap (min)", "IP changes", "Est. empty slots", "Heartbeat alerts"}
 
 // PDF renders the report with an embedded Unicode font and wraps long table values.
 func PDF(r Report) ([]byte, error) {
@@ -60,6 +60,8 @@ func pdfPage(pdf *fpdf.Fpdf, r Report) {
 	pdf.SetFont("NotoSans", "", 9)
 	pdf.CellFormat(275, 7, pdfTitle(r), "", 1, "L", false, 0, "")
 	pdf.SetFont("NotoSans", "", pdfFontSize)
+	pdf.MultiCell(275, pdfLine, r.evidenceNote(), "", "L", false)
+	pdf.SetY(pdf.GetY() + 2)
 	lines, height := pdfMeasure(pdf, pdfHeaders)
 	pdfDrawCells(pdf, lines, height, true)
 }
@@ -78,7 +80,7 @@ func pdfTitle(r Report) string {
 
 func pdfRowValues(row Row) []string {
 	return []string{row.ISP, row.Node, planName(row.Plan), fmt.Sprint(row.Tests), fmt.Sprint(row.Failures), num(row.AvgDown), num(row.P95Down),
-		num(row.DeliveredPct), hours(row.WorstHours), fmt.Sprint(row.DowntimeMin), fmt.Sprint(row.IPChanges)}
+		num(row.DeliveredPct), hours(row.WorstHours), countText(row.MeasurementGapMin), fmt.Sprint(row.IPChanges), countText(row.EstimatedEmptySlots), countText(row.HeartbeatAlerts)}
 }
 
 func drawPDFRow(pdf *fpdf.Fpdf, report Report, values []string) error {

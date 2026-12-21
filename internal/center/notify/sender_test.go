@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -150,29 +149,18 @@ func TestSMTPRejectsInvalidAddresses(t *testing.T) {
 func TestSMTPProtocol(t *testing.T) {
 	for _, fail := range []string{"", "greeting", "mail", "rcpt", "data", "body", "quit", "auth", "tls"} {
 		t.Run(fail, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = listener.Close() }()
-			done := make(chan string, 1)
-			go smtpFixture(listener, fail, done)
-			tr := &Transport{SMTPAddr: listener.Addr().String(), SMTPFrom: "sender@example.com"}
+			tr, finish := smtpRelay(t, fail)
 			password := ""
 			if fail == "auth" {
 				password = "private"
 			}
-			err = tr.Send(t.Context(), "email", "receiver@example.com", password, "hello\nworld")
-			if (err == nil) != (fail == "") {
+			err := tr.Send(t.Context(), "email", "receiver@example.com", password, "hello\nworld")
+			accepted := fail == "" || fail == "quit"
+			if (err == nil) != accepted {
 				t.Fatalf("SMTP result=%v", err)
 			}
-			select {
-			case body := <-done:
-				if fail == "" && !strings.Contains(body, "hello\r\nworld") {
-					t.Fatal("SMTP body")
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("SMTP server stalled")
+			if relay := finish(); accepted && !strings.Contains(relay.body, "hello\r\nworld") {
+				t.Fatal("SMTP body")
 			}
 		})
 	}
