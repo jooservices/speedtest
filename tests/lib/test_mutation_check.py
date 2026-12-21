@@ -158,6 +158,19 @@ class SkippedMeasurementTests(unittest.TestCase):
                 self.assertIn("PERF_TEST := TestA|TestB", message)
                 self.assertIn(declaration.split(":= ")[1], message)
 
+    def test_AC5_an_empty_or_wrongly_assigned_list_is_refused_without_reading_later_lines(self):
+        module = load()
+        for makefile, found in (("PERF_TEST :=\nall:\n\techo nothing\n", "''"), ("PERF_TEST:=   \n\nTestA|TestB\n", "''"), ("PERF_TEST = TestA|TestB\n", "'TestA|TestB'")):
+            with tempfile.TemporaryDirectory() as tmp:
+                module.ROOT = pathlib.Path(tmp)
+                (module.ROOT / "Makefile").write_text(makefile)
+                with self.assertRaises(SystemExit) as refused:
+                    module.perf_test()
+                message = str(refused.exception)
+                self.assertIn("malformed", message)
+                self.assertIn("PERF_TEST := TestA|TestB", message)
+                self.assertIn(f"found {found},", message)
+
 
 class NoSideEffectTests(unittest.TestCase):
     def test_AC4_importing_the_script_runs_no_go_test_and_writes_nothing(self):
