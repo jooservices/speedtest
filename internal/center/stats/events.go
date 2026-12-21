@@ -111,12 +111,7 @@ func (s *Store) Events(ctx context.Context, q Query) (EventsResponse, error) {
 	if q.NodesSet && len(q.NodeIDs) == 0 {
 		return EventsResponse{Items: []Event{}}, nil
 	}
-	rows, err := s.DB.Query(ctx, eventsSQL, q.nodeIDs(), q.From, q.To, q.Engine, q.ISP)
-	if err != nil {
-		return EventsResponse{}, fmt.Errorf("query statistics events: %w", err)
-	}
-	defer rows.Close()
-	return collectEvents(rows)
+	return runEventsQuery(ctx, s.DB, eventsArgs(q))
 }
 
 func collectEvents(rows interface {
