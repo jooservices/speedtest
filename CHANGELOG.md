@@ -22,6 +22,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-221: the owner alert rule API accepts an optional `engine` on `POST` and `PUT`. A `PUT` without `engine` keeps the previous pin instead of clearing it. `null` and `""` return 422. Replacing or deleting a rule waits for active evaluations, which share a transaction advisory lock, including when a simultaneous replacement makes the rule newly eligible. See [docs/alerts.md](docs/alerts.md#engine-pins-evaluation-locking-and-rollback).
 
 ### Fixed
+- JOOST-218: record safe delivery failure stages, retry timing, receipt transitions and abandonment in the center logs without exposing recipients, credentials or provider responses.
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).
 - JOOST-220: use the selected time window for bandwidth totals on Dashboard and Statistics, preserve the separate UTC calendar figures, and ignore superseded usage replies.
 - JOOST-260: the sidebar keeps the full active node count inside its background when the translation wraps onto two lines.

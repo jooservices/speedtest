@@ -43,7 +43,7 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 	case "telegram":
 		base := strings.TrimRight(s.TelegramURL, "/")
 		if base == "" {
-			return ErrSend
+			return sendFailure("http_configuration")
 		}
 		endpoint = base + "/bot" + url.PathEscape(secret) + "/sendMessage"
 		payload = map[string]string{"chat_id": to, "text": message, "parse_mode": "HTML"}
@@ -58,15 +58,19 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 			payload = map[string]string{"text": message}
 		}
 	default:
-		return ErrSend
+		return sendFailure("http_configuration")
 	}
+	return s.sendHTTP(ctx, channel, endpoint, payload)
+}
+
+func (s *Transport) sendHTTP(ctx context.Context, channel, endpoint string, payload any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return ErrSend
+		return sendFailure("http_payload")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return ErrSend
+		return sendFailure("http_endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{Timeout: 10 * time.Second}
@@ -76,87 +80,110 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return ErrSend
+		return sendFailure("http_connection")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ErrSend
+		return sendFailure("http_rejected")
 	}
 	if channel == "telegram" {
 		var result struct {
 			OK bool `json:"ok"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil || !result.OK {
-			return ErrSend
+			return sendFailure("telegram_response")
 		}
 	}
 	return nil
 }
 
-func (s *Transport) email(ctx context.Context, to, password, message string) error {
+func (s *Transport) smtpHost(to string) (string, error) {
 	from, err := mail.ParseAddress(s.SMTPFrom)
 	if err != nil || from.Address != s.SMTPFrom {
-		return ErrSend
+		return "", sendFailure("smtp_sender")
 	}
 	dest, err := mail.ParseAddress(to)
 	if err != nil || dest.Address != to || strings.ContainsAny(to+s.SMTPFrom, "\r\n") {
-		return ErrSend
+		return "", sendFailure("smtp_recipient")
 	}
 	host, _, err := net.SplitHostPort(s.SMTPAddr)
 	if err != nil {
-		return ErrSend
+		return "", sendFailure("smtp_endpoint")
+	}
+	return host, nil
+}
+
+func (s *Transport) email(ctx context.Context, to, password, message string) error {
+	host, err := s.smtpHost(to)
+	if err != nil {
+		return err
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", s.SMTPAddr)
 	if err != nil {
-		return ErrSend
+		return sendFailure("smtp_connect")
 	}
 	defer func() { _ = conn.Close() }()
 	return s.sendSMTP(ctx, conn, host, to, password, message)
 }
 
 func (s *Transport) sendSMTP(ctx context.Context, conn net.Conn, host, to, password, message string) error {
+	client, stop, err := openSMTP(ctx, conn, host)
+	if err != nil {
+		return err
+	}
+	defer stop()
+	defer func() { _ = client.Close() }()
+	if err := s.authenticateSMTP(client, host, password); err != nil {
+		return err
+	}
+	return sendSMTPMessage(client, s.SMTPFrom, to, message)
+}
+
+func openSMTP(ctx context.Context, conn net.Conn, host string) (*smtp.Client, func() bool, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	if conn.SetDeadline(deadline) != nil {
-		return ErrSend
+		return nil, nil, sendFailure("smtp_connect")
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
-		return ErrSend
+		stop()
+		return nil, nil, sendFailure("smtp_greeting")
 	}
-	defer func() { _ = client.Close() }()
+	return client, stop, nil
+}
+
+func (s *Transport) authenticateSMTP(client *smtp.Client, host, password string) error {
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}) != nil {
-			return ErrSend
+			return sendFailure("smtp_tls")
 		}
 	}
 	if password != "" {
 		if client.Auth(smtp.PlainAuth("", s.SMTPUser, password, host)) != nil {
-			return ErrSend
+			return sendFailure("smtp_auth")
 		}
 	}
-	return sendSMTPMessage(client, s.SMTPFrom, to, message)
+	return nil
 }
 
 func sendSMTPMessage(client *smtp.Client, from, dest, message string) error {
-	if client.Mail(from) != nil || client.Rcpt(dest) != nil {
-		return ErrSend
+	if client.Mail(from) != nil {
+		return sendFailure("smtp_mail")
+	}
+	if client.Rcpt(dest) != nil {
+		return sendFailure("smtp_rcpt")
 	}
 	writer, err := client.Data()
 	if err != nil {
-		return ErrSend
+		return sendFailure("smtp_data")
 	}
 	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: Speedtest notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", from, dest, strings.ReplaceAll(strings.ReplaceAll(message, "\r\n", "\n"), "\n", "\r\n"))
-	if err != nil {
-		_ = writer.Close()
-		return ErrSend
-	}
-	if writer.Close() != nil {
-		return ErrSend
+	if closeErr := writer.Close(); err != nil || closeErr != nil {
+		return sendFailure("smtp_body")
 	}
 	// DATA already received a 250 response. Retrying after a QUIT error
 	// would resubmit a message the relay accepted.

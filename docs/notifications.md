@@ -203,6 +203,60 @@ minute. Test messages ignore quiet hours. “Critical alerts are still delivered
 is on by default. Both quiet-hour endpoints must be set or both left empty; a
 delivery expires after 24 hours, so the quiet window should be shorter.
 
+### Reading delivery diagnostics
+
+Use the center logs and owner delivery history together. Each failed attempt
+produces one warning. `notification delivery abandoned` records a terminal
+failure, including expiry without another send. `notification delivery uncertain`
+requires checking the receiver before any manual intervention. A service
+submission produces one informational entry. Waiting for a receipt does not
+repeat that entry. Quiet hours produce debug entries. A configuration hold
+warns once until its reason changes or work resumes.
+
+Use `channel`, `created_at`, `attempt`, and `last_attempt` to compare records.
+An attempt count includes service requests and receipt polls. A hold or expiry
+does not increment it. If `recorded=false`, persistence failed and the worker
+cannot confirm a new status or retry time. A `record_failed` warning means
+the worker could not persist a provider result. Verify the receiver before
+intervening, since the provider may already have accepted the message.
+A failed transport keeps its own phase code even if the write also fails.
+When present, `status` is the committed outcome. For a pending or submitted
+row, `next_attempt_at` is the next eligible check in UTC. The oldest pending
+age gauge includes scheduled waits.
+A large age alone does not prove that a retry was missed.
+
+Owner delivery history exposes the same schedule as `nextAttemptAt`. This is a
+UTC timestamp for a `pending` or `submitted` delivery, and `null` for every
+other status. `holdReason` is `quiet_hours` only when the worker recorded that a
+`pending` delivery is being held by quiet hours. In all other cases it is
+`null`. That includes configuration holds, non-pending statuses and rows
+recorded before the field existed, where the reason is unknown. Never infer a
+quiet-hours hold from the clock, the configured window or the `error` code.
+While a delivery is held, `nextAttemptAt` is the worker's next check, not the
+end of quiet hours.
+
+A hold does not change any of the following:
+
+- the status, which stays `pending`
+- the `error` code
+- the attempt count
+- retry timing
+- escalation
+- sending
+- the 24-hour expiry
+
+Current servers always include both keys. Clients must accept older payloads
+that omit them and treat a missing key as unknown.
+
+The `error` field is a fixed diagnostic code. For `channel_configuration`,
+check channel enablement, destination and credential availability. For SMTP,
+check sender and recipient syntax, the endpoint and listener (`smtp_connect`),
+then greeting, TLS and authentication. For `smtp_mail`, `smtp_rcpt`,
+`smtp_data` or `smtp_body`, compare the relay's sanitized transaction timeline
+before assuming non-delivery. For `submission_rejected` or `identity_changed`,
+check producer permissions and the original binding.
+Never paste addresses, keys, message bodies or provider responses into a ticket.
+
 ## Migrations and compatibility
 
 Notification schema changes are additive. The running 1.0.0 center can continue
@@ -210,6 +264,9 @@ writing results and alerts: new columns have defaults and new tables are not
 required by that binary. Existing migration numbers from develop through 20 are
 preserved; notification migrations begin at 21. The event-default migration
 adds only missing global alert rules and leaves existing owner rules intact.
+Migration 42 adds a nullable `hold_reason` column whose only allowed value is
+`quiet_hours`. Existing rows are not backfilled and keep `NULL`, meaning
+unknown.
 
 ## Verification
 

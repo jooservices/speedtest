@@ -8407,6 +8407,28 @@ components:
           type:
             - string
             - "null"
+        nextAttemptAt:
+          description: >-
+            Next eligible worker check in UTC while status is pending or
+            submitted; null for any other status. During a quiet-hours hold
+            this is the next check, not the end of quiet hours. Additive:
+            current servers always send the key, and payloads from older
+            servers may omit it.
+          anyOf:
+            - $ref: "#/components/schemas/Timestamp"
+            - type: "null"
+        holdReason:
+          description: >-
+            quiet_hours only when a pending delivery is known to be held by
+            quiet hours; otherwise null, including rows recorded before this
+            field existed. Never derived from time or error. Additive: current
+            servers always send the key, and payloads from older servers may
+            omit it.
+          anyOf:
+            - type: string
+              enum:
+                - quiet_hours
+            - type: "null"
       required:
         - id
         - eventId
