@@ -223,6 +223,26 @@ test('AC1 AC2 AC3 Settings tabs and theme remain selected through native activat
       await changeTheme(dark, () => dark.click(), 'dark');
       await checkSelection(theme, labels.theme, 0);
 
+      const rejectedLight = theme.getByRole('tab', { name: labels.theme[1], exact: true });
+      const rejectedButton = await rejectedLight.elementHandle();
+      await page.evaluate(() => {
+        const write = window.ST.setSettings;
+        window.ST.setSettings = patch => {
+          if (JSON.stringify(patch) !== '{"theme":"light"}') return write(patch);
+          window.ST.setSettings = write;
+          window.themeWriteRejected = true;
+          return Promise.reject(Object.assign(new Error('Settings write rejected'), { status: 500 }));
+        };
+      });
+      await rejectedLight.click();
+      await page.waitForFunction(() => window.themeWriteRejected === true);
+      await page.getByText('Settings write rejected', { exact: true }).waitFor();
+      await page.evaluate(() => { delete window.themeWriteRejected; });
+      assert.equal(await rejectedButton.evaluate(element => element.isConnected), true);
+      await checkSelection(theme, labels.theme, 0);
+      assert.equal(await page.evaluate(() => window.ST.settings().theme), 'dark');
+      assert.equal(server.data.settings.theme, 'dark');
+
       await page.reload();
       await ready();
       await checkSelection(tabs, labels.tabs, 0);

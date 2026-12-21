@@ -126,14 +126,20 @@
   };
   U.suffix = function (control, text) { return h('div', { class: 'input-suffix' }, control, h('span', null, text)); };
   U.seg = function (items, active, onChange) {
-    var wrap = h('div', { class: 'seg', role: 'tablist' });
+    var wrap = h('div', { class: 'seg', role: 'tablist' }), buttons = [], pick = 0;
+    function select(value) {
+      buttons.forEach(function (x) { var on = x.value === String(value); if (on) { x.b.classList.add('on'); } else { x.b.classList.remove('on'); } x.b.setAttribute('aria-selected', String(on)); });
+    }
     items.forEach(function (it) {
       it = typeof it === 'object' ? it : { value: it, label: it };
       var selected = String(it.value) === String(active);
       var b = h('button', { type: 'button', role: 'tab', class: selected ? 'on' : '', 'aria-selected': String(selected), onClick: function () {
-        Array.prototype.forEach.call(wrap.children, function (c) { c.classList.remove('on'); c.setAttribute('aria-selected', 'false'); });
-        b.classList.add('on'); b.setAttribute('aria-selected', 'true'); onChange(it.value);
+        var n = ++pick;
+        select(it.value);
+        // Restore only applies while this pick is the newest and the control is still mounted.
+        onChange(it.value, function (value) { if (n === pick && wrap.isConnected) select(value); });
       } }, it.label);
+      buttons.push({ b: b, value: String(it.value) });
       wrap.appendChild(b);
     });
     return wrap;
