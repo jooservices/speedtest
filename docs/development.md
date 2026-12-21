@@ -331,7 +331,12 @@ five times; the median of those five must remain strictly below 300 ms and the
 slowest below 600 ms (see operations.md for why the two budgets differ). All
 five durations are logged, and any query error fails immediately. The summary
 and events `EXPLAIN (ANALYZE, BUFFERS)` plans are diagnostic alongside the
-store-call budget.
+store-call budget. The 600 alerts are linked to measured Ookla/Carrier A
+results, and both groups (primary engine, all ISPs; Ookla, Carrier A) run as
+literal `AC1` subtests. Events are measured on an independent single-connection
+test session opened with `jit=on`. The store disables JIT with `SET LOCAL` inside its own
+transaction (a savepoint when the caller passes a `pgx.Tx`), so the caller's
+session and transaction state are unchanged afterwards.
 
 Run it with `go test -count=1 -tags integration ./internal/center/stats -run
 TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset -count=1 -v` using only a
