@@ -312,7 +312,11 @@ CLI entry-point tests execute the instrumented test binary in a child process,
 asserting its exit code and output while retaining coverage of `main`. Preserve
 the inherited environment when spawning that binary, except in tests that
 require strict isolation: those use an explicit environment allowlist and
-forward only `GOCOVERDIR` (when nonempty) to retain coverage. Detailed command logic is
+forward only `GOCOVERDIR` (when nonempty, resolved to an absolute path in the
+parent because the child may run in a different working directory) to retain
+coverage. Application settings such as `SPEEDTEST_SPOOL_MAX_BYTES` set in the
+parent are never forwarded; isolation tests set them only to prove the child
+ignores them. Detailed command logic is
 tested through the existing `run` functions. Keep genuinely unreachable defensive
 returns, and record their reasons and every remaining function below 100% in the
 ticket's verification comment.

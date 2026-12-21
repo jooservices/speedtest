@@ -115,7 +115,8 @@ func TestAgentSignalsJoinAndCloseSpool(t *testing.T) {
 		t.Setenv("SPEEDTEST_SPOOL_MAX_BYTES", "")
 		checkAgentSignals(t)
 	})
-	t.Run("AC3 repeat both signals under a one-byte parent spool limit", func(t *testing.T) {
+	t.Run("AC3 child ignores a hostile one-byte parent spool limit", func(t *testing.T) {
+		// Set only in the parent to prove the child's allowlisted environment isolates it; never forwarded.
 		t.Setenv("SPEEDTEST_SPOOL_MAX_BYTES", "1")
 		checkAgentSignals(t)
 	})
@@ -152,7 +153,11 @@ func checkAgentSignals(t *testing.T) {
 				"SPEEDTEST_FAKE_TIMEOUT_READY=" + ready,
 			}
 			if coverDir := os.Getenv("GOCOVERDIR"); coverDir != "" {
-				cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverDir)
+				absCoverDir, err := filepath.Abs(coverDir)
+				if err != nil {
+					t.Fatalf("resolve GOCOVERDIR %q: %v", coverDir, err)
+				}
+				cmd.Env = append(cmd.Env, "GOCOVERDIR="+absCoverDir)
 			}
 			var out safeLog
 			cmd.Stdout = &out
