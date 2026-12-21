@@ -40,15 +40,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          for _ in $(seq 1 60); do
-            runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --jq '[.check_runs[] | select(.name != "Deploy and smoke test")]')"
-            if [ "$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")" = 0 ]; then break; fi
-            sleep 30
-          done
-          failed="$(jq -r '[.[] | select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not)) | .name] | join(", ")' <<<"$runs")"
-          pending="$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")"
-          if [ -n "$failed" ] || [ "$pending" != 0 ]; then echo "CI is not green for ${SHA}: failed=[${failed}] pending=${pending}"; exit 1; fi
+        run: python3 scripts/wait_staging_checks.py
 
       - name: Deploy and smoke test
         run: deploy/docker/stg-deploy.sh
