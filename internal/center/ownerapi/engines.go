@@ -36,16 +36,32 @@ func switchPrimary(ctx context.Context, tx pgx.Tx, id, primary string) error {
 	return err
 }
 
+// upsertEngineSchedule writes one engine schedule. It selects from the nodes row
+// rather than the legacy schedules mirror, so a missing mirror cannot turn the
+// write into a silent no-op. A new or re-added engine starts past both the
+// legacy revision and the highest current engine revision. A missing node is
+// reported as ErrNotFound.
+func upsertEngineSchedule(ctx context.Context, tx pgx.Tx, id string, e EngineSchedule) error {
+	tag, err := tx.Exec(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
+ SELECT n.id,$2,$3,$4,$5,GREATEST(
+ COALESCE((SELECT s.revision FROM schedules s WHERE s.node_id=n.id),0),
+ COALESCE((SELECT max(es.revision) FROM engine_schedules es WHERE es.node_id=n.id),0))+1
+ FROM nodes n WHERE n.id=$1
+ ON CONFLICT(node_id,engine) DO UPDATE SET interval_minutes=$3,offset_minutes=$4,enabled=$5,revision=engine_schedules.revision+1`, id, e.Engine, e.Interval, e.Offset, e.Enabled)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func writeEngineSchedules(ctx context.Context, tx pgx.Tx, id, primary string, engines []EngineSchedule, replace bool) error {
 	names := make([]string, 0, len(engines))
 	for _, e := range engines {
 		names = append(names, e.Engine)
-		// An independent engine write can put its revision ahead of the
-		// legacy mirror. Advance past both when re-adding a removed engine.
-		if _, err := tx.Exec(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
- SELECT node_id,$2,$3,$4,$5,GREATEST(revision,
- (SELECT max(revision) FROM engine_schedules WHERE node_id=$1))+1 FROM schedules WHERE node_id=$1
- ON CONFLICT(node_id,engine) DO UPDATE SET interval_minutes=$3,offset_minutes=$4,enabled=$5,revision=engine_schedules.revision+1`, id, e.Engine, e.Interval, e.Offset, e.Enabled); err != nil {
+		if err := upsertEngineSchedule(ctx, tx, id, e); err != nil {
 			return err
 		}
 	}

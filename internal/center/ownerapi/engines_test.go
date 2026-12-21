@@ -90,6 +90,16 @@ func TestAC1PrimarySwitchErrors(t *testing.T) {
 	}
 }
 
+func TestAC1UpsertEngineScheduleMissingNode(t *testing.T) {
+	// A nil error with an empty command tag means zero rows were affected,
+	// which happens when the node row vanished before the write.
+	tx := &scheduleWriteFailure{failAt: 1}
+	err := upsertEngineSchedule(t.Context(), tx, "node", EngineSchedule{Engine: "librespeed", Enabled: true, Interval: 30})
+	if !errors.Is(err, ErrNotFound) || tx.calls != 1 {
+		t.Fatalf("vanished node: got %d writes and %v, want ErrNotFound", tx.calls, err)
+	}
+}
+
 func TestAC1EngineIdentityInScheduleTag(t *testing.T) {
 	first := nodeScheduleETag([]scheduleRow{{Engine: "ookla", Revision: 2}})
 	second := nodeScheduleETag([]scheduleRow{{Engine: "librespeed", Revision: 2}})
