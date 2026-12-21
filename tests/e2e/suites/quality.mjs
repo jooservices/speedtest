@@ -1,4 +1,5 @@
 import { modalFocusSteps } from '../steps/modal-focus.mjs';
+import { checkSidebarStatus } from '../steps/sidebar.mjs';
 
 const ROUTES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'], ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'], ['#/settings', 'Settings']];
 
@@ -54,6 +55,11 @@ export function qualitySuite(T) {
           await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), originalTheme);
         });
       }
+    },
+
+    async sidebarStatus() {
+      await checkSidebarStatus(T, 'en');
+      await T.inVietnamese(() => checkSidebarStatus(T, 'vi'));
     },
 
     // On a phone the top bar stays one row and the menu carries status, theme and account actions.
