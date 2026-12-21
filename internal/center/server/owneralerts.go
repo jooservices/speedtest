@@ -189,6 +189,9 @@ func (h *ownerAlerts) ruleResource(w http.ResponseWriter, r *http.Request, id st
 		if !ok {
 			return
 		}
+		// decodeAlertRule rejects an explicit null, empty or unknown engine, so an empty
+		// engine here means the field was omitted: keep the pin of the If-Match revision.
+		in.KeepEngine = in.Engine == ""
 		rule, etag, err := h.store.ReplaceRule(r.Context(), strings.ToLower(id), in, ifMatch)
 		if err != nil {
 			writeAlertError(w, r, err)
@@ -283,21 +286,29 @@ type alertRuleWire struct {
 	Severity *string         `json:"severity"`
 	Channels *[]string       `json:"channels"`
 	Enabled  *bool           `json:"enabled"`
-	Engine   string          `json:"engine"`
+	Engine   json.RawMessage `json:"engine"`
+}
+
+func (wire alertRuleWire) complete() bool {
+	return wire.Name != nil && wire.Metric != nil && wire.Op != nil && wire.Value != nil && wire.ForTests != nil &&
+		len(wire.Nodes) != 0 && wire.Severity != nil && wire.Channels != nil && wire.Enabled != nil
 }
 
 func decodeAlertRule(w http.ResponseWriter, r *http.Request) (alerts.RuleInput, bool) {
 	var wire alertRuleWire
-	if !decodeExactJSON(w, r, &wire, "name", "metric", "op", "value", "forTests", "nodes", "severity", "channels", "enabled") {
+	if !decodeExactJSON(w, r, &wire, "name", "metric", "op", "value", "forTests", "nodes", "severity", "channels", "enabled", "engine") {
 		return alerts.RuleInput{}, false
 	}
-	if wire.Name == nil || wire.Metric == nil || wire.Op == nil || wire.Value == nil || wire.ForTests == nil ||
-		len(wire.Nodes) == 0 || wire.Severity == nil || wire.Channels == nil || wire.Enabled == nil {
+	if !wire.complete() {
 		invalid(w, r, "All alert rule fields are required.")
 		return alerts.RuleInput{}, false
 	}
-	in := alerts.RuleInput{Engine: wire.Engine, Name: *wire.Name, Metric: *wire.Metric, Op: *wire.Op, Value: *wire.Value, ForTests: *wire.ForTests,
+	in := alerts.RuleInput{Name: *wire.Name, Metric: *wire.Metric, Op: *wire.Op, Value: *wire.Value, ForTests: *wire.ForTests,
 		Severity: *wire.Severity, Channels: *wire.Channels, Enabled: *wire.Enabled}
+	if wire.Engine != nil && (json.Unmarshal(wire.Engine, &in.Engine) != nil || in.Engine == "") {
+		invalid(w, r, "An explicit engine must be a non-empty string.")
+		return alerts.RuleInput{}, false
+	}
 	if bytes.Equal(bytes.TrimSpace(wire.Nodes), []byte(`"all"`)) {
 		in.AllNodes = true
 	} else if err := json.Unmarshal(wire.Nodes, &in.NodeIDs); err != nil || in.NodeIDs == nil {

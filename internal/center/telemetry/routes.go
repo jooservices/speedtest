@@ -144,6 +144,7 @@ var apiRoutes = map[string]bool{
 var uiRoutes = map[string]bool{
 	"/":                                                true,
 	"/index.html":                                      true,
+	"/map-tiles.json":                                  true,
 	"/assets/js/store.js":                              true,
 	"/assets/js/ui.js":                                 true,
 	"/assets/js/charts.js":                             true,

@@ -23,7 +23,7 @@ func sendReason(err error) string {
 	case "channel_configuration", "render_failed",
 		"http_configuration", "http_connection", "http_endpoint", "http_payload", "http_rejected", "telegram_response",
 		"smtp_sender", "smtp_recipient", "smtp_endpoint", "smtp_connect", "smtp_greeting", "smtp_tls", "smtp_auth",
-		"smtp_mail", "smtp_rcpt", "smtp_data", "smtp_body", "smtp_quit":
+		"smtp_mail", "smtp_rcpt", "smtp_data", "smtp_body":
 		return string(code)
 	}
 	return "transport_failed"

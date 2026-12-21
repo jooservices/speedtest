@@ -17,19 +17,18 @@ var channels = []Channel{
 	{"webhook", "webhook", true},
 }
 
-// Metric describes threshold restrictions and deliberate UI omissions.
+// Metric describes threshold restrictions shared by all rule editors.
 type Metric struct {
-	Name      string
-	Max       float64 // Zero means no upper bound.
-	Event     bool    // Events require operator =, value 1 and one test.
-	UIOmitted bool
+	Name  string
+	Max   float64 // Zero means no upper bound.
+	Event bool    // Events require operator =, value 1 and one test.
 }
 
 var metrics = []Metric{
-	{"down_pct", 0, false, false}, {"up_pct", 0, false, false},
-	{"ping", 0, false, false}, {"jitter", 0, false, false},
-	{"loss", 100, false, false}, {"failed", 0, false, false},
-	{"ip_changed", 0, true, false}, {"offline", 0, true, true},
+	{"down_pct", 0, false}, {"up_pct", 0, false},
+	{"ping", 0, false}, {"jitter", 0, false},
+	{"loss", 100, false}, {"failed", 0, false},
+	{"ip_changed", 0, true}, {"offline", 0, true},
 }
 
 // Operator includes the UI's deliberate subset of comparison operators.

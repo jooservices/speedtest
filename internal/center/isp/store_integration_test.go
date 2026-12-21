@@ -178,6 +178,120 @@ func TestISPMigrationAndQueriesIntegration(t *testing.T) {
 	}
 }
 
+func listCredits(t *testing.T, ctx context.Context, store *isp.Store, include bool) map[string]bool {
+	t.Helper()
+	rows, err := store.List(ctx, isp.Query{From: time.Now().Add(-time.Hour), To: time.Now().Add(time.Hour), IncludeAttribution: include})
+	if err != nil {
+		t.Fatal("list:", err)
+	}
+	credits := map[string]bool{}
+	for _, row := range rows {
+		value, present := row["dbipCredit"]
+		if present && value != true {
+			t.Fatalf("dbipCredit=%v, want only true", value)
+		}
+		credits[row["id"].(string)] = present
+	}
+	return credits
+}
+
+func seedCreditISPs(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (creditedID, stockID string) {
+	t.Helper()
+	credited, err := isp.LinkAddressWithCredit(ctx, pool, "203.0.113.90", 64530, "Credited Net", true)
+	if err != nil || credited == nil {
+		t.Fatal("credited ISP:", err)
+	}
+	stock, err := isp.Ensure(ctx, pool, 64531, "Stock Net")
+	if err != nil || stock == nil {
+		t.Fatal("stock ISP:", err)
+	}
+	return credited.ID, stock.ID
+}
+
+func assertDefaultListHidesCredits(t *testing.T, ctx context.Context, store *isp.Store) {
+	t.Helper()
+	for id, present := range listCredits(t, ctx, store, false) {
+		if present {
+			t.Fatalf("default list exposed credit for %s", id)
+		}
+	}
+}
+
+func assertOptedInCredits(t *testing.T, ctx context.Context, store *isp.Store, creditedID, stockID string) {
+	t.Helper()
+	if got := listCredits(t, ctx, store, true); !got[creditedID] || got[stockID] {
+		t.Fatalf("opted-in credits=%v, want only %s", got, creditedID)
+	}
+}
+
+func assertCreditAfterEnsure(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *isp.Store, creditedID string) {
+	t.Helper()
+	if _, err := isp.Ensure(ctx, pool, 64530, "Credited Net"); err != nil {
+		t.Fatal("plain ensure:", err)
+	}
+	if got := listCredits(t, ctx, store, true); !got[creditedID] {
+		t.Fatal("plain Ensure must keep credit")
+	}
+}
+
+func assertCreditClearedByReplace(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *isp.Store, creditedID string) {
+	t.Helper()
+	if _, err := isp.EnsureWithCredit(ctx, pool, 64530, "Credited Net", false); err != nil {
+		t.Fatal("replace sources:", err)
+	}
+	if got := listCredits(t, ctx, store, true); got[creditedID] {
+		t.Fatal("replaced sources must clear credit")
+	}
+}
+
+func TestISPDBIPCreditIntegration(t *testing.T) {
+	pool, ctx, store := openISPStore(t)
+	creditedID, stockID := seedCreditISPs(t, ctx, pool)
+	assertDefaultListHidesCredits(t, ctx, store)
+	assertOptedInCredits(t, ctx, store, creditedID, stockID)
+	assertCreditAfterEnsure(t, ctx, pool, store, creditedID)
+	assertCreditClearedByReplace(t, ctx, pool, store, creditedID)
+}
+
+// oldISPWriter is the verbatim upsert of the image before migration 00040: it bumps
+// updated_at but knows nothing about dbip_credited_at.
+const oldISPWriter = `INSERT INTO isps(id,asn,organisation,name) VALUES ($1::uuid,$2,$3,$4)
+	ON CONFLICT (asn) DO UPDATE SET organisation=EXCLUDED.organisation, name=EXCLUDED.name, updated_at=now()`
+
+func assertCreditState(t *testing.T, ctx context.Context, store *isp.Store, id string, want bool) {
+	t.Helper()
+	if got := listCredits(t, ctx, store, true)[id]; got != want {
+		t.Fatalf("opted-in credit=%v, want %v", got, want)
+	}
+}
+
+// An old image may run against the migrated schema after a rollback; its write must
+// leave no credit, and no later uncredited write may bring the stale one back.
+func TestOldImageWriteLeavesNoStaleDBIPCreditIntegration(t *testing.T) {
+	pool, ctx, store := openISPStore(t)
+	e, err := isp.EnsureWithCredit(ctx, pool, 64540, "Rollback Net", true)
+	if err != nil || e == nil {
+		t.Fatal("credited ISP:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, true)
+	if _, err = pool.Exec(ctx, oldISPWriter, e.ID, 64540, "Rollback Net Renamed", "Rollback Net Renamed"); err != nil {
+		t.Fatal("old writer:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, false)
+	if err = db.Migrate(ctx, pool, "up"); err != nil {
+		t.Fatal("re-apply:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, false)
+	if _, err = isp.Ensure(ctx, pool, 64540, "Rollback Net Renamed"); err != nil {
+		t.Fatal("uncredited update:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, false)
+	if _, err = isp.EnsureWithCredit(ctx, pool, 64540, "Rollback Net Renamed", true); err != nil {
+		t.Fatal("recredit:", err)
+	}
+	assertCreditState(t, ctx, store, e.ID, true)
+}
+
 func TestPlanUpdatesPreserveExplicitEqualAndDifferentSpeedsIntegration(t *testing.T) {
 	pool, ctx, store := openISPStore(t)
 	entity, err := isp.Ensure(ctx, pool, 64501, "Plan Provenance ISP")

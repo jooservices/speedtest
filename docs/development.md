@@ -60,10 +60,18 @@ request on `github.com/jooservices/speedtest`:
    `.env.tree` with a database, a user and a password of your own. Copy those five values into the worktree's `.env` as
    `SPEEDTEST_DB_HOST`, `_PORT`, `_NAME`, `_USER`, `_PASSWORD` (plus `SPEEDTEST_DB_SSLMODE=disable`) and mark the database with
    `COMMENT ON DATABASE <name> IS 'workspaces-project:speedtest'`. Never use a root account and never print the values.
-3. Check the work: `scripts/dev/check quick` (what you changed) until it passes, then `scripts/dev/check final` (every
-   stage) once, then `scripts/dev/handoff run`.
+3. Run `scripts/dev/check quick` during editing. Commit the changes, then run `scripts/verify-final.sh`
+   from the Speedtest worktree. It uses `$HOME/Workspaces/scripts/dev/check`. Set `WORKSPACES_ROOT` if the
+   Workspaces checkout lives elsewhere. After a successful full run use `scripts/dev/handoff run`.
 4. Push with `scripts/git push`, open the pull request with `scripts/git pr create`; CI runs, then the reviewer.
 5. After the merge, drop the database: `scripts/db/tree drop joost-<n>`.
+
+The delivery command takes one lock across linked Speedtest worktrees. It runs the quick round on the
+current commit and runs lint and the API matrix in full if the path filter skipped them. A failed check,
+uncommitted changes, a changed revision or a busy verification slot stops the run before expensive tests.
+The standard `scripts/dev/check final` still owns the full suite and creates the proof required to push.
+Calling it directly bypasses the early stop because the shared runner collects failures across all stages.
+For an isolated diagnostic use `scripts/verify-final.sh --preflight-only`. It cannot issue a push proof.
 
 Commits follow `type(scope): Subject (JOOST-<n>)`, are authored as `Viet Vu <jooservices@gmail.com>` and never
 mention an AI. The profile `.ai/project.json` declares the checks (stages).
@@ -89,10 +97,11 @@ Migrate or test only on a test or worktree database, never on `speedtest`. Check
 serially (`-p 1`, they share one database) and refuse to run unless `APP_ENV` is `local` or `test` (guard in `internal/center/db`, helpers in `internal/center/db/dbtest`). Migrations in `migrations/` are
 applied by the embedded runner (`make migrate`, `make migrate-down`; see `migrations/README.md`).
 
-Run `make test-integration` for the full tagged suite. The project profile and
-CI use this same target; it verifies the pinned geolocation fixtures before
-running the race-enabled suite. Point the worktree `.env` at its owned,
-disposable PostgreSQL database before running it.
+Point the worktree `.env` at its owned, disposable PostgreSQL database.
+Run `make test-integration` and then `make test-perf-latency` for the full tagged
+suite. The first target verifies the pinned geolocation fixtures and runs
+functional tests. The second runs both timed measurements sequentially.
+The local final check and CI run both targets with race detection.
 
 ## Running the center and the agent locally
 
@@ -143,7 +152,7 @@ make vet      # go vet ./...
 make build    # go build ./...
 make lint     # golangci-lint run
 make ci       # vet + test + build + lint, the same checks as CI
-make test-db  # integration tests (-tags integration -p 1) on the database in .env
+make test-integration && make test-perf-latency  # full tagged suite on the disposable database
 
 ```
 
@@ -185,7 +194,7 @@ settings after a valid ETag update.
 ## Integration, contract and mutation checks (JOOST-45)
 
 ```bash
-make integration-e2e   # integration tests (-race, serial), browser E2E against a real center, mutation checks
+make e2e               # browser E2E against a real center
 make test-matrix       # every docs/openapi.yaml operation must have a test (part of make ci)
 make mutation-check    # five deliberate breakages the suite must catch
 ```
@@ -301,7 +310,13 @@ go test -race -count=1 -p 1 -tags integration ./... ./internal/agent/testdata/fa
 
 CLI entry-point tests execute the instrumented test binary in a child process,
 asserting its exit code and output while retaining coverage of `main`. Preserve
-the inherited environment when spawning that binary. Detailed command logic is
+the inherited environment when spawning that binary, except in tests that
+require strict isolation: those use an explicit environment allowlist and
+forward only `GOCOVERDIR` (when nonempty, resolved to an absolute path in the
+parent because the child may run in a different working directory) to retain
+coverage. Application settings such as `SPEEDTEST_SPOOL_MAX_BYTES` set in the
+parent are never forwarded; isolation tests set them only to prove the child
+ignores them. Detailed command logic is
 tested through the existing `run` functions. Keep genuinely unreachable defensive
 returns, and record their reasons and every remaining function below 100% in the
 ticket's verification comment.
@@ -316,9 +331,20 @@ five times; the median of those five must remain strictly below 300 ms and the
 slowest below 600 ms (see operations.md for why the two budgets differ). All
 five durations are logged, and any query error fails immediately. The summary
 and events `EXPLAIN (ANALYZE, BUFFERS)` plans are diagnostic alongside the
-store-call budget.
+store-call budget. The 600 alerts are linked to measured Ookla/Carrier A
+results, and both groups (primary engine, all ISPs; Ookla, Carrier A) run as
+literal `AC1` subtests. Events are measured on an independent single-connection
+test session opened with `jit=on`. The store disables JIT with `SET LOCAL` inside its own
+transaction (a savepoint when the caller passes a `pgx.Tx`), so the caller's
+session and transaction state are unchanged afterwards. The store sends the events
+statement with a per-call `pgx.QueryExecModeDescribeExec` argument. Each call
+therefore uses PostgreSQL's unnamed statement and is planned with that call's
+filter values. Session settings and the connection's statement cache are not
+affected. `TestEventsAC2DisableJITAndMatchDirectQueryAtCap` runs the Ookla,
+Carrier A filter six more times on its single `jit=on` session. It then asserts
+that `pg_prepared_statements` has no entry whose statement is the events SQL.
 
-Run it with `go test -tags integration ./internal/center/stats -run
+Run it with `go test -count=1 -tags integration ./internal/center/stats -run
 TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset -count=1 -v` using only a
 configured disposable database with `APP_ENV=test`. This test-only change does
 not introduce a user flow or change the API.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -275,5 +276,42 @@ func TestAlertInvalidMethodsAndRequestBodies(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Fatalf("%s %s: %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestRuleEngineAndEventThresholdValidation(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	h := alertsHandlerFor(store)
+	replace := func(engine string, value int) int {
+		body := fmt.Sprintf(`{"name":"Address","metric":"ip_changed","op":"=","value":%d,"forTests":1,"nodes":"all","severity":"info","channels":["email"],"enabled":true,"engine":%s}`, value, engine)
+		return do(h, http.MethodPut, "/api/alerts/rules/"+nodeID, body, ownerWriteWith(map[string]string{"If-Match": `"old"`})).Code
+	}
+	if status := replace(`"librespeed"`, 1); status != http.StatusOK || store.input.Engine != "librespeed" {
+		t.Errorf("explicit engine status %d, stored engine %q", status, store.input.Engine)
+	}
+	for _, engine := range []string{`"other"`, `""`, "null"} {
+		if status := replace(engine, 1); status != http.StatusUnprocessableEntity {
+			t.Errorf("invalid engine %s returned %d", engine, status)
+		}
+	}
+	if status := replace(`"ookla"`, 50); status != http.StatusUnprocessableEntity {
+		t.Errorf("invalid event threshold returned %d", status)
+	}
+}
+
+// AC3: PUT without engine keeps the stored pin, an explicit engine changes it, and POST is unchanged.
+func TestAC3OwnerRuleReplaceWithoutEngineKeepsPin(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	h := alertsHandlerFor(store)
+	path := "/api/alerts/rules/" + nodeID
+	if rec := do(h, http.MethodPut, path, alertRuleJSON, ownerWriteWith(map[string]string{"If-Match": `"rule-1"`})); rec.Code != http.StatusOK || !store.input.KeepEngine || store.input.Engine != "" {
+		t.Fatalf("omitted engine = %d keep=%t engine=%q", rec.Code, store.input.KeepEngine, store.input.Engine)
+	}
+	pinned := strings.TrimSuffix(alertRuleJSON, "}") + `,"engine":"ookla"}`
+	if rec := do(h, http.MethodPut, path, pinned, ownerWriteWith(map[string]string{"If-Match": `"rule-1"`})); rec.Code != http.StatusOK || store.input.KeepEngine || store.input.Engine != "ookla" {
+		t.Fatalf("explicit engine = %d keep=%t engine=%q", rec.Code, store.input.KeepEngine, store.input.Engine)
+	}
+	if rec := do(h, http.MethodPost, "/api/alerts/rules", alertRuleJSON, ownerWriteWith(map[string]string{"Idempotency-Key": "alert-create-ac3"})); rec.Code != http.StatusCreated || store.input.KeepEngine {
+		t.Fatalf("create = %d keep=%t", rec.Code, store.input.KeepEngine)
 	}
 }

@@ -137,8 +137,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	switch cfg.scenario {
 	case "timeout":
-		<-ctx.Done()
-		return 1
+		return runTimeout(ctx)
 	case "crash":
 		_, _ = fmt.Fprintln(stderr, "speedtest: fatal: simulated engine crash")
 		return 2
@@ -152,6 +151,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+}
+
+func runTimeout(ctx context.Context) int {
+	// Publish readiness once the fake engine is running.
+	if ready := os.Getenv("SPEEDTEST_FAKE_TIMEOUT_READY"); ready != "" {
+		if err := os.Mkdir(ready, 0700); err != nil {
+			return 2
+		}
+	}
+	<-ctx.Done()
+	return 1
 }
 
 func runLibreSpeed(args []string, stdout, stderr io.Writer) int {

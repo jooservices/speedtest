@@ -51,6 +51,8 @@ type Delivery struct {
 	CreatedAt            time.Time  `json:"createdAt"`
 	LastAttempt          *time.Time `json:"lastAttempt"`
 	Error                *string    `json:"error"`
+	NextAttemptAt        *time.Time `json:"nextAttemptAt"`
+	HoldReason           *string    `json:"holdReason"`
 	serviceRoute         bool
 	serviceMayHavePosted bool
 	serviceText          *string
@@ -62,9 +64,10 @@ type Delivery struct {
 
 const (
 	columns             = `id::text,event_id::text,channel,status,attempts,created_at,last_attempt,error`
+	viewColumns         = columns + `,next_attempt_at,hold_reason`
 	deliveryFilterWhere = `($1='' OR event_id=NULLIF($1,'')::uuid) AND ($2='' OR status=$2) AND ($3='' OR channel=$3)`
 	deliveryCountSQL    = `SELECT count(*) FROM notification_deliveries WHERE ` + deliveryFilterWhere
-	deliveryPageSQL     = `SELECT ` + columns + ` FROM notification_deliveries WHERE ` + deliveryFilterWhere + ` ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5`
+	deliveryPageSQL     = `SELECT ` + viewColumns + ` FROM notification_deliveries WHERE ` + deliveryFilterWhere + ` ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5`
 	// outboxPendingSQL and duePendingSQL are the claim predicates. The probes and the
 	// locking selects share them, so the two cannot drift apart.
 	outboxPendingSQL = `consumed_at IS NULL`
@@ -145,11 +148,33 @@ func (s *Store) Test(ctx context.Context, channel string) (Delivery, error) {
 	}
 	return s.Delivery(ctx, id)
 }
-func scanDelivery(row pgx.Row) (Delivery, error) {
+
+// scanDeliveryView reads viewColumns for the public API. Dispatch and other callers keep columns.
+func scanDeliveryView(row pgx.Row) (Delivery, error) {
 	var d Delivery
-	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error)
+	var next *time.Time
+	var hold *string
+	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error, &next, &hold)
 	normalizeDeliveryTimes(&d)
+	d.NextAttemptAt, d.HoldReason = deliverySchedule(d.Status, next, hold)
 	return d, err
+}
+
+// deliverySchedule exposes the next check only for open deliveries and a hold reason only when
+// one was recorded for a pending delivery. Unknown or legacy values stay null; nothing is inferred.
+func deliverySchedule(status string, next *time.Time, hold *string) (*time.Time, *string) {
+	if status != "pending" && status != "submitted" {
+		return nil, nil
+	}
+	var at *time.Time
+	if next != nil {
+		t := next.UTC()
+		at = &t
+	}
+	if status != "pending" || hold == nil || *hold != holdQuietHours {
+		return at, nil
+	}
+	return at, new(holdQuietHours)
 }
 func scanDispatchDelivery(row pgx.Row) (Delivery, error) {
 	var d Delivery
@@ -166,7 +191,7 @@ func normalizeDeliveryTimes(d *Delivery) {
 	}
 }
 func (s *Store) Delivery(ctx context.Context, id string) (Delivery, error) {
-	d, err := scanDelivery(s.DB.QueryRow(ctx, `SELECT `+columns+` FROM notification_deliveries WHERE id=$1`, id))
+	d, err := scanDeliveryView(s.DB.QueryRow(ctx, `SELECT `+viewColumns+` FROM notification_deliveries WHERE id=$1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -188,7 +213,7 @@ func (s *Store) Deliveries(ctx context.Context, filter DeliveryFilter, page, siz
 	defer rows.Close()
 	items := []Delivery{}
 	for rows.Next() {
-		d, err := scanDelivery(rows)
+		d, err := scanDeliveryView(rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -302,7 +327,7 @@ func (s *Store) recordDelivery(ctx context.Context, tx pgx.Tx, d Delivery, o set
 			streak = 0
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8,hold_reason=$9 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak, o.holdReason()); err != nil {
 		return err
 	}
 	if d.EventID != nil && o.shouldEscalate(d.serviceRoute, streak) {
@@ -320,6 +345,17 @@ func (o settleOutcome) shouldEscalate(shared bool, streak int) bool {
 		return o.status == "failed" || o.status == "uncertain" || (o.attemptErr != nil && streak >= 3)
 	}
 	return o.attemptErr != nil && o.attempts >= 3
+}
+
+// holdQuietHours is the only persisted hold reason (migration 00042 constraint).
+const holdQuietHours = "quiet_hours"
+
+// holdReason is stored with every outcome: set for a pending quiet hold, cleared otherwise.
+func (o settleOutcome) holdReason() *string {
+	if o.status == "pending" && o.reason == holdQuietHours {
+		return new(holdQuietHours)
+	}
+	return nil
 }
 
 // settleOutcome is what settle records on a delivery row after deciding its fate.

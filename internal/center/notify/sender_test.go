@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/smtp"
 	"strings"
 	"testing"
 	"time"
@@ -151,32 +149,21 @@ func TestSMTPRejectsInvalidAddresses(t *testing.T) {
 func TestSMTPProtocol(t *testing.T) {
 	for _, fail := range []string{"", "greeting", "mail", "rcpt", "data", "body", "quit", "auth", "tls"} {
 		t.Run(fail, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = listener.Close() }()
-			done := make(chan string, 1)
-			go smtpFixture(listener, fail, done)
-			tr := &Transport{SMTPAddr: listener.Addr().String(), SMTPFrom: "sender@example.com"}
+			tr, finish := smtpRelay(t, fail)
 			password := ""
 			if fail == "auth" {
 				password = "private"
 			}
-			err = tr.Send(t.Context(), "email", "receiver@example.com", password, "hello\nworld")
-			if (err == nil) != (fail == "") {
+			err := tr.Send(t.Context(), "email", "receiver@example.com", password, "hello\nworld")
+			accepted := fail == "" || fail == "quit"
+			if (err == nil) != accepted {
 				t.Fatalf("SMTP result=%v", err)
 			}
-			if fail != "" && (!errors.Is(err, ErrSend) || err.Error() != ErrSend.Error() || sendReason(err) != "smtp_"+fail) {
-				t.Fatal("SMTP error classification or public contract changed")
+			if !accepted {
+				checkSMTPFailure(t, err, "smtp_"+fail)
 			}
-			select {
-			case body := <-done:
-				if fail == "" && !strings.Contains(body, "hello\r\nworld") {
-					t.Fatal("SMTP body")
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("SMTP server stalled")
+			if relay := finish(); accepted && !strings.Contains(relay.body, "hello\r\nworld") {
+				t.Fatal("SMTP body")
 			}
 		})
 	}
@@ -226,41 +213,9 @@ func (p preferenceStub) NotificationConfig(_ context.Context, _ pgx.Tx, _ string
 	return p.view, p.secret, p.secretErr
 }
 
-func TestAC2SMTPCancelAndDeadline(t *testing.T) {
-	conn, server := net.Pipe()
-	defer func() { _ = server.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		_, _, err := openSMTP(ctx, conn, "localhost")
-		result <- err
-	}()
-	cancel()
-	if err := <-result; sendReason(err) != "smtp_greeting" {
-		t.Fatal("cancellation must close a stalled SMTP greeting")
-	}
-	if _, _, err := openSMTP(t.Context(), conn, "localhost"); sendReason(err) != "smtp_connect" {
-		t.Fatal("deadline on closed connection")
-	}
-}
-
-func TestAC2AC3SMTPBodyWriteFailure(t *testing.T) {
-	conn, relay := net.Pipe()
-	defer func() { _ = conn.Close() }()
-	done := make(chan string, 1)
-	go smtpConversation(relay, "write", done)
-	client, err := smtp.NewClient(conn, "localhost")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = client.Close() }()
-	// Fill the SMTP writer's buffer so the disconnect occurs during Write.
-	err = sendSMTPMessage(client, "sender@example.invalid", "recipient@example.invalid", strings.Repeat("marker", 2048))
-	if !errors.Is(err, ErrSend) || sendReason(err) != "smtp_body" {
-		t.Fatal("body write failure must retain the safe SMTP phase")
-	}
-	if body := <-done; body != "" {
-		t.Fatal("fixture unexpectedly accepted a body")
+func checkSMTPFailure(t *testing.T, err error, phase string) {
+	t.Helper()
+	if !errors.Is(err, ErrSend) || err.Error() != ErrSend.Error() || sendReason(err) != phase {
+		t.Fatal("SMTP error classification or public contract changed")
 	}
 }

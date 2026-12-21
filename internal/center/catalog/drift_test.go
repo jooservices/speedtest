@@ -53,15 +53,12 @@ func sqlNames(t *testing.T, source, pattern string) []string {
 	return captures(match[1], `'([^']+)'`)
 }
 
-func contractNames() (channels, metrics, operators, uiMetrics, uiOperators []string) {
+func contractNames() (channels, metrics, operators, uiOperators []string) {
 	for _, c := range Channels() {
 		channels = append(channels, c.Name)
 	}
 	for _, m := range Metrics() {
 		metrics = append(metrics, m.Name)
-		if !m.UIOmitted {
-			uiMetrics = append(uiMetrics, m.Name)
-		}
 	}
 	for _, op := range Operators() {
 		operators = append(operators, op.Name)
@@ -73,7 +70,7 @@ func contractNames() (channels, metrics, operators, uiMetrics, uiOperators []str
 }
 
 func TestSQLAndOpenAPIContractDrift(t *testing.T) {
-	channels, metrics, operators, _, _ := contractNames()
+	channels, metrics, operators, _ := contractNames()
 	sql := readSource(t, "migrations/00001_initial.sql")
 	equalNames(t, "SQL alert metrics", sqlNames(t, sql, `CHECK \(metric IN \(([^)]+)\)`), metrics)
 	equalNames(t, "SQL alert operators", sqlNames(t, sql, `CHECK \(op IN \(([^)]+)\)`), operators)
@@ -109,7 +106,7 @@ func TestSQLAndOpenAPIContractDrift(t *testing.T) {
 }
 
 func TestUIDeclaredSubsetDrift(t *testing.T) {
-	channels, _, _, metrics, operators := contractNames()
+	channels, metrics, _, operators := contractNames()
 	source := readSource(t, "ui/assets/js/pages/alerts.js")
 	start := strings.Index(source, "var METRICS = [")
 	end := strings.Index(source, "var SEV =")
@@ -117,7 +114,7 @@ func TestUIDeclaredSubsetDrift(t *testing.T) {
 		t.Fatal("UI METRICS declaration missing")
 	}
 	source = source[start:end]
-	equalNames(t, "UI metrics (remaining catalog metrics must be explicitly omitted)", captures(source, `value: '([^']+)'`), metrics)
+	equalNames(t, "UI metrics", captures(source, `value: '([^']+)'`), metrics)
 	var ops []string
 	for _, list := range captures(source, `ops: \[([^]]*)\]`) {
 		ops = append(ops, captures(list, `'([^']+)'`)...)

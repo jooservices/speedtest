@@ -29,6 +29,23 @@
     if (!delivery || (delivery.status !== 'failed' && delivery.status !== 'uncertain')) return '—';
     return typeof delivery.error === 'string' && delivery.error.trim() ? delivery.error.trim().slice(0, 240) : tr('No safe failure detail available.');
   }
+  // Only an explicit holdReason marks a quiet hold; it is never inferred from time or error text.
+  // Only a non-blank error counts as a previous failure. The error text itself is never shown for pending rows.
+  function hadFailure(delivery) { return typeof delivery.error === 'string' && delivery.error.trim() !== ''; }
+  function pendingState(delivery) {
+    if (delivery.status === 'submitted') return 'Awaiting delivery receipt';
+    if (delivery.holdReason === 'quiet_hours') return hadFailure(delivery) ? 'Held for quiet hours after a failed attempt' : 'Held for quiet hours';
+    if (hadFailure(delivery)) return 'Retrying after a failed attempt';
+    return 'Waiting to send';
+  }
+  function nextCheck(value) {
+    var time = deliveryTime(value);
+    return time === '—' ? '' : ' · ' + tr('Next check') + ' ' + time;
+  }
+  function deliveryDetail(delivery) {
+    if (delivery.status === 'pending' || delivery.status === 'submitted') return tr(pendingState(delivery)) + nextCheck(delivery.nextAttemptAt);
+    return failureDetail(delivery);
+  }
   function rowView(delivery) {
     delivery = delivery || {};
     var known = Object.prototype.hasOwnProperty.call(STATUSES, delivery.status);
@@ -39,7 +56,7 @@
       statusLabel: known ? tr(status.label) : tr('Unknown'),
       statusKind: status.kind,
       attempts: attemptCount(delivery.attempts),
-      detail: failureDetail(delivery)
+      detail: deliveryDetail(delivery)
     };
   }
 

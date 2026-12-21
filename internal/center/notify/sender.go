@@ -123,6 +123,10 @@ func (s *Transport) email(ctx context.Context, to, password, message string) err
 		return sendFailure("smtp_connect")
 	}
 	defer func() { _ = conn.Close() }()
+	return s.sendSMTP(ctx, conn, host, to, password, message)
+}
+
+func (s *Transport) sendSMTP(ctx context.Context, conn net.Conn, host, to, password, message string) error {
 	client, stop, err := openSMTP(ctx, conn, host)
 	if err != nil {
 		return err
@@ -181,9 +185,9 @@ func sendSMTPMessage(client *smtp.Client, from, dest, message string) error {
 	if closeErr := writer.Close(); err != nil || closeErr != nil {
 		return sendFailure("smtp_body")
 	}
-	if client.Quit() != nil {
-		return sendFailure("smtp_quit")
-	}
+	// DATA already received a 250 response. Retrying after a QUIT error
+	// would resubmit a message the relay accepted.
+	_ = client.Quit()
 	return nil
 }
 

@@ -54,10 +54,60 @@ test('AC3 shared Telegram service states never claim accepted is sent', () => {
   const submitted = rowView({ channel: 'telegram', status: 'submitted', attempts: 1 });
   assert.equal(submitted.statusLabel, 'Submitted to service');
   assert.equal(submitted.statusKind, 'warn');
-  assert.equal(submitted.detail, '—');
+  assert.equal(submitted.detail, 'Awaiting delivery receipt');
   const uncertain = rowView({ channel: 'telegram', status: 'uncertain', error: 'shared notification delivery outcome uncertain' });
   assert.equal(uncertain.statusLabel, 'Outcome uncertain');
   assert.equal(uncertain.detail, 'shared notification delivery outcome uncertain');
+});
+
+test('AC4 pending and submitted rows distinguish quiet hold, waiting, retry and receipt with next check time', () => {
+  const rowView = deliveryView();
+  const next = '2026-12-22T22:00:00Z';
+  const held = rowView({ channel: 'telegram', status: 'pending', holdReason: 'quiet_hours', nextAttemptAt: next, attempts: 0 });
+  assert.equal(held.statusLabel, 'Pending');
+  assert.equal(held.statusKind, 'warn');
+  assert.match(held.detail, /^Held for quiet hours · Next check .*2026/);
+  assert.deepEqual(Object.keys(held).sort(), ['attempts', 'channel', 'detail', 'statusKind', 'statusLabel', 'when']);
+
+  const waiting = rowView({ status: 'pending', holdReason: null, nextAttemptAt: next });
+  assert.match(waiting.detail, /^Waiting to send · Next check .*2026/);
+
+  const retry = rowView({ status: 'pending', error: 'POST https://api.telegram.org/bot123:secret failed', nextAttemptAt: next, attempts: 2 });
+  assert.match(retry.detail, /^Retrying after a failed attempt · Next check .*2026/);
+  assert.ok(!/telegram|https|secret|POST/i.test(retry.detail));
+
+  const heldAfterFailure = rowView({ status: 'pending', holdReason: 'quiet_hours', error: 'provider timeout', nextAttemptAt: next });
+  assert.match(heldAfterFailure.detail, /^Held for quiet hours after a failed attempt · Next check .*2026/);
+  assert.ok(!/provider|timeout/i.test(heldAfterFailure.detail));
+  assert.equal(heldAfterFailure.statusLabel, 'Pending');
+  assert.equal(heldAfterFailure.statusKind, 'warn');
+  assert.notEqual(heldAfterFailure.detail, held.detail);
+  assert.equal(rowView({ status: 'pending', holdReason: 'quiet_hours', error: 'secret POST https://api.telegram.org failed' }).detail, 'Held for quiet hours after a failed attempt');
+
+  const submitted = rowView({ status: 'submitted', nextAttemptAt: next, holdReason: 'quiet_hours' });
+  assert.match(submitted.detail, /^Awaiting delivery receipt · Next check .*2026/);
+});
+
+test('AC4 quiet hold is never inferred and invalid timestamps or unknown reasons are safe', () => {
+  const rowView = deliveryView();
+  assert.equal(rowView({ status: 'pending', holdReason: 'maintenance', nextAttemptAt: '2026-12-22T23:30:00Z' }).detail.startsWith('Waiting to send · Next check '), true);
+  assert.equal(rowView({ status: 'pending', error: 'held for quiet hours' }).detail, 'Retrying after a failed attempt');
+  assert.equal(rowView({ status: 'pending', nextAttemptAt: '2026-12-22T23:30:00Z' }).detail.startsWith('Waiting to send'), true);
+  assert.equal(rowView({ status: 'pending', holdReason: 'quiet_hours', nextAttemptAt: 'invalid' }).detail, 'Held for quiet hours');
+  assert.equal(rowView({ status: 'pending', holdReason: 'quiet_hours', error: '   ' }).detail, 'Held for quiet hours');
+  assert.equal(rowView({ status: 'pending', holdReason: 'maintenance', error: 'quiet hours' }).detail, 'Retrying after a failed attempt');
+  assert.equal(rowView({ status: 'pending', nextAttemptAt: null }).detail, 'Waiting to send');
+  assert.equal(rowView({ status: 'pending', nextAttemptAt: 12345 }).detail, 'Waiting to send');
+  assert.equal(rowView({ status: 'submitted' }).detail, 'Awaiting delivery receipt');
+});
+
+test('AC4 sent, failed and uncertain rows ignore hold metadata', () => {
+  const rowView = deliveryView();
+  const extra = { holdReason: 'quiet_hours', nextAttemptAt: '2026-12-22T22:00:00Z' };
+  assert.equal(rowView({ status: 'sent', ...extra }).detail, '—');
+  assert.equal(rowView({ status: 'failed', error: 'notification attempt failed', ...extra }).detail, 'notification attempt failed');
+  assert.equal(rowView({ status: 'uncertain', ...extra }).detail, 'No safe failure detail available.');
+  assert.equal(rowView({ status: 'toString', ...extra }).detail, '—');
 });
 
 // Browser tests: the delivery list is answered by a router whose responses can be held and released in any order.

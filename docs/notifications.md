@@ -145,7 +145,12 @@ Speedtest clears its local message text once the service returns a receipt or th
 
 For rollback, stop the Speedtest worker, inspect and resolve shared-service `pending`, `submitted` and `uncertain` rows, then remove all three service variables and restart. Shared-service rows are held if service configuration disappears; restore configuration to resume them. Do not requeue these rows through the old Bot API because the service may already have accepted them. New rows use the direct Bot API path when the feature is disabled.
 
-SMTP sends plain UTF-8 text. Telegram uses `sendMessage`; Slack and JSON
+SMTP sends plain UTF-8 text. A final 250 response after DATA means the relay
+accepted the message. A later disconnect or rejected QUIT does not trigger
+another attempt. Inbox delivery remains unconfirmed. A rejection or a lost
+connection before that response leaves the delivery eligible for retry.
+
+Telegram uses `sendMessage`; Slack and JSON
 webhooks receive `{"text":"…"}`. Redirects are refused, non-2xx HTTP responses
 fail, and Telegram also requires `ok:true`. Each attempt has a ten-second
 deadline. Logs and API responses contain neither credentials nor raw provider
@@ -220,13 +225,36 @@ row, `next_attempt_at` is the next eligible check in UTC. The oldest pending
 age gauge includes scheduled waits.
 A large age alone does not prove that a retry was missed.
 
+Owner delivery history exposes the same schedule as `nextAttemptAt`. This is a
+UTC timestamp for a `pending` or `submitted` delivery, and `null` for every
+other status. `holdReason` is `quiet_hours` only when the worker recorded that a
+`pending` delivery is being held by quiet hours. In all other cases it is
+`null`. That includes configuration holds, non-pending statuses and rows
+recorded before the field existed, where the reason is unknown. Never infer a
+quiet-hours hold from the clock, the configured window or the `error` code.
+While a delivery is held, `nextAttemptAt` is the worker's next check, not the
+end of quiet hours.
+
+A hold does not change any of the following:
+
+- the status, which stays `pending`
+- the `error` code
+- the attempt count
+- retry timing
+- escalation
+- sending
+- the 24-hour expiry
+
+Current servers always include both keys. Clients must accept older payloads
+that omit them and treat a missing key as unknown.
+
 The `error` field is a fixed diagnostic code. For `channel_configuration`,
 check channel enablement, destination and credential availability. For SMTP,
 check sender and recipient syntax, the endpoint and listener (`smtp_connect`),
 then greeting, TLS and authentication. For `smtp_mail`, `smtp_rcpt`,
-`smtp_data`, `smtp_body` or `smtp_quit`, compare the relay's sanitized
-transaction timeline before assuming non-delivery. For `submission_rejected`
-or `identity_changed`, check producer permissions and the original binding.
+`smtp_data` or `smtp_body`, compare the relay's sanitized transaction timeline
+before assuming non-delivery. For `submission_rejected` or `identity_changed`,
+check producer permissions and the original binding.
 Never paste addresses, keys, message bodies or provider responses into a ticket.
 
 ## Migrations and compatibility
@@ -236,6 +264,9 @@ writing results and alerts: new columns have defaults and new tables are not
 required by that binary. Existing migration numbers from develop through 20 are
 preserved; notification migrations begin at 21. The event-default migration
 adds only missing global alert rules and leaves existing owner rules intact.
+Migration 42 adds a nullable `hold_reason` column whose only allowed value is
+`quiet_hours`. Existing rows are not backfilled and keep `NULL`, meaning
+unknown.
 
 ## Verification
 
