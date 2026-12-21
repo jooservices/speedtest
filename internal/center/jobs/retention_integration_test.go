@@ -4,10 +4,14 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 	"github.com/jooservices/speedtest/internal/center/db"
@@ -119,19 +123,136 @@ func TestRetentionBoundaryAndSettings(t *testing.T) {
 	}
 }
 
+// cancelAfterResultBatch runs the real PostgreSQL command and cancels only
+// after its result has been acknowledged. Audit deletion cannot trigger it.
+type cancelAfterResultBatch struct {
+	DB
+	cancel context.CancelFunc
+}
+
+func (db cancelAfterResultBatch) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	tag, err := db.DB.Exec(ctx, sql, args...)
+	if err == nil && strings.HasPrefix(sql, "DELETE FROM results ") {
+		db.cancel()
+	}
+	return tag, err
+}
+
+func waitForRetentionLock(t *testing.T, ctx context.Context, locker pgx.Tx, workerPID uint32) {
+	t.Helper()
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		var blocked bool
+		if err := locker.QueryRow(wait, "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))", int32(workerPID)).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			return
+		}
+		select {
+		case <-wait.Done():
+			t.Fatal("retention did not reach the held PostgreSQL lock")
+		case <-poll.C:
+		}
+	}
+}
+
+func holdRetentionResults(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, func()) {
+	t.Helper()
+	locker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := locker.Rollback(cleanup); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(release)
+	// SHARE blocks DELETE, while still allowing the test to read the fixture.
+	if _, err := locker.Exec(ctx, "LOCK TABLE results IN SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	return locker, release
+}
+
+type retentionResultCounts struct {
+	batches   int
+	deleted   int64
+	remaining int
+}
+
 func TestRetentionStopsWhenCancelledAndLoopReturns(t *testing.T) {
+	t.Run("AC2 before first commit", func(t *testing.T) {
+		testRetentionCancellation(t, false, retentionResultCounts{remaining: 20})
+	})
+	t.Run("AC1 after first commit", func(t *testing.T) {
+		testRetentionCancellation(t, true, retentionResultCounts{batches: 1, deleted: 5, remaining: 15})
+	})
+	t.Run("AC3 loop returns after cancellation", testRetentionLoopCancellation)
+}
+
+func testRetentionCancellation(t *testing.T, cancelAfterCommit bool, want retentionResultCounts) {
+	t.Helper()
 	pool, ctx := openPool(t)
 	seed(t, ctx, pool, 20, 400)
 	setRetention(t, ctx, pool, "30")
-	cancelled, cancel := context.WithCancel(ctx)
-	job := &Retention{DB: pool, Now: func() time.Time { return now }, BatchSize: 5, Pause: time.Hour}
-	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
-	res, err := job.Run(cancelled)
-	if err == nil || res.Deleted != 5 || count(t, ctx, pool) != 15 {
-		t.Fatalf("cancelled run: %+v err %v rows %d", res, err, count(t, ctx, pool))
+	locker, releaseLock := holdRetentionResults(t, ctx, pool)
+	worker, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	workerPID := worker.Conn().PgConn().PID()
+
+	cancelled, cancel := context.WithCancel(ctx)
+	job := &Retention{DB: worker, Now: func() time.Time { return now }, BatchSize: 5, Pause: time.Hour}
+	onBlocked := cancel
+	if cancelAfterCommit {
+		job.DB = cancelAfterResultBatch{DB: worker, cancel: cancel}
+		onBlocked = releaseLock
+	}
+	finished := make(chan struct{})
+	var res Result
+	var runErr error
+	go func() {
+		defer close(finished)
+		defer worker.Release()
+		res, runErr = job.Run(cancelled)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		releaseLock()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Error("retention worker did not stop during cleanup")
+		}
+	})
+	waitForRetentionLock(t, ctx, locker, workerPID)
+	onBlocked()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("retention did not return after the lock handoff")
+	}
+	got := retentionResultCounts{batches: res.Batches, deleted: res.Deleted, remaining: count(t, ctx, pool)}
+	if got != want || !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("cancelled run: got %+v, error %v, want %+v and context cancellation", got, runErr, want)
+	}
+	t.Logf("PostgreSQL delete lock observed; batches=%d deleted=%d remaining=%d", got.batches, got.deleted, got.remaining)
+}
+
+func testRetentionLoopCancellation(t *testing.T) {
+	t.Helper()
 	done := make(chan struct{})
-	loopCtx, stop := context.WithCancel(ctx)
+	loopCtx, stop := context.WithCancel(t.Context())
+	defer stop()
+	job := &Retention{}
 	go func() { job.Loop(loopCtx); close(done) }()
 	stop()
 	select {

@@ -81,6 +81,32 @@ export function authSuite(T) {
     async twoFactor(password = OWNER.password) {
       await T.open('#/settings', 'Settings');
       await T.tab('Access');
+      // Cancelling the setup refreshes the status asynchronously; focus moves to the redrawn toggle, found by its stable id.
+      const toggle = page.locator('#two-factor-toggle');
+      const firstToggle = await toggle.elementHandle();
+      await toggle.focus();
+      await toggle.press('Enter');
+      await T.dialog('Turn on two-factor sign-in').getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+      await page.waitForFunction(el => !el.isConnected, firstToggle);
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
+      await firstToggle.dispose();
+      // A failed status refresh replaces the toggle with its message, and focus moves to that message, never to body.
+      const statusURL = url => url.pathname === '/api/auth/2fa';
+      const failStatus = route => (route.request().method() === 'GET'
+        ? route.fulfill({ status: 500, contentType: 'application/problem+json', body: JSON.stringify({ type: '/problems/internal', title: 'Internal Server Error', status: 500, detail: 'Temporary two-factor status failure.' }) })
+        : route.fallback());
+      await toggle.press('Enter');
+      await page.route(statusURL, failStatus);
+      try {
+        await T.dialog('Turn on two-factor sign-in').getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+        await page.waitForFunction(() => document.activeElement?.textContent?.startsWith('Could not read the status'));
+      } finally {
+        await page.unroute(statusURL, failStatus);
+      }
+      T.expectRefusal(500);
+      await T.open('#/', 'Dashboard');
+      await T.open('#/settings', 'Settings');
+      await T.tab('Access');
       await T.press('Turn on…');
       const setup = T.dialog('Turn on two-factor sign-in');
       await T.press('Continue', setup);
@@ -101,12 +127,45 @@ export function authSuite(T) {
       await T.see('not right', setup);
       T.expectRefusal(401);
       await T.fill('Code from the app', authenticatorCode(key), setup);
-      await T.press('Turn on', setup);
+      // SC-AUTH-04: while the real enable request is pending, no dismissal can discard the one-time recovery codes.
+      // The POST is held before it reaches the server and forwarded only after the checks (always, in finally), so nothing hangs.
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const enableURL = url => url.pathname === '/api/auth/2fa/enable';
+      const holdEnable = async route => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        await gate;
+        return route.continue();
+      };
+      await page.route(enableURL, holdEnable);
+      try {
+        const sent = page.waitForRequest(request => request.method() === 'POST' && enableURL(new URL(request.url())), { timeout: 10000 });
+        sent.catch(() => {}); // awaited below; this only prevents an unhandled rejection if the key press fails first
+        await setup.getByRole('button', { name: 'Turn on', exact: true }).press('Enter');
+        await sent;
+        await page.keyboard.press('Escape');
+        assert.equal(await setup.isVisible(), true, 'Escape cannot dismiss the dialog while the enable request is pending');
+        assert.equal(await setup.getByRole('button', { name: 'Turn on', exact: true }).isDisabled(), true, 'Turn on stays disabled while pending');
+      } finally {
+        release();
+        await page.unroute(enableURL, holdEnable);
+      }
       await T.see('Save these recovery codes', setup);
+      // Focus moves to the static code block, never to the acknowledgment, so a second Enter cannot dismiss the codes.
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'two-factor-recovery-codes', 'enrollment success focuses the recovery-code block');
+      await page.keyboard.press('Enter');
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await T.see('Save these recovery codes', setup);
+      assert.equal(await setup.getByRole('button', { name: 'I saved them' }).isVisible(), true, 'a single Enter does not dismiss the codes');
       const codes = (await setup.locator('.recovery-codes').innerText()).trim().split(/\s+/);
       assert.equal(codes.length, 10, 'ten recovery codes are shown once');
-      await T.press('I saved them', setup);
+      // Tab reaches the deliberate acknowledgment (Copy codes, then I saved them) and Enter on it acknowledges.
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Tab');
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'I saved them', 'Tab reaches I saved them');
+      await page.keyboard.press('Enter');
       await T.see('Recovery codes left: 10.');
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
 
       // Sign-in now asks for the code.
       await T.signOut();
@@ -140,6 +199,10 @@ export function authSuite(T) {
       await T.open('#/settings', 'Settings');
       await T.tab('Access');
       await T.see('Recovery codes left: 8.');
+      // Cancelling the turn-off dialog returns focus to the toggle.
+      await T.press('Turn off…');
+      await T.press('Cancel', T.dialog('Turn off two-factor sign-in'));
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
       await T.press('Turn off…');
       const off = T.dialog('Turn off two-factor sign-in');
       await T.press('Turn off', off);
@@ -153,6 +216,36 @@ export function authSuite(T) {
       await T.press('Turn off', off);
       await T.toast('Two-factor sign-in is off').waitFor();
       await T.see('Off.');
+      await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
+
+      // An indeterminate 502 from enable may have committed: Turn on is never offered again in that dialog, and closing it
+      // reloads the real status and returns focus. Setup and enable are stubbed at the UI boundary: no password or secret is sent.
+      await page.evaluate(() => {
+        const ST = window.ST;
+        window.qaTwoFactor = { setup: ST.twoFactorSetup, enable: ST.twoFactorEnable };
+        ST.twoFactorSetup = () => Promise.resolve({ qr: 'data:,', secret: 'A'.repeat(32), uri: 'otpauth://totp/qa' });
+        ST.twoFactorEnable = () => Promise.reject(Object.assign(new Error('Bad Gateway'), { status: 502 }));
+      });
+      try {
+        await T.press('Turn on…');
+        const retry = T.dialog('Turn on two-factor sign-in');
+        await T.fill('Current password', 'synthetic-not-sent', retry);
+        await T.press('Continue', retry);
+        await T.fill('Code from the app', '123456', retry);
+        const turnOn = retry.getByRole('button', { name: 'Turn on', exact: true });
+        await turnOn.press('Enter');
+        await T.see('Two-factor sign-in may already be on', retry);
+        assert.equal(await turnOn.isDisabled(), true, 'an indeterminate 502 never re-enables Turn on');
+        await page.keyboard.press('Escape');
+        await retry.waitFor({ state: 'detached' });
+        await page.waitForFunction(() => document.activeElement?.id === 'two-factor-toggle');
+        await T.see('Off.');
+      } finally {
+        await page.evaluate(() => {
+          Object.assign(window.ST, { twoFactorSetup: window.qaTwoFactor.setup, twoFactorEnable: window.qaTwoFactor.enable });
+          delete window.qaTwoFactor;
+        });
+      }
     },
   };
 }

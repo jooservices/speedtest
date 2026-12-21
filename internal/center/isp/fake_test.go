@@ -24,12 +24,14 @@ type fakeDB struct {
 	trendRows         [][]any
 	exists            bool
 	affected          int64
+	credit            map[uint]bool
+	lastSQL           string
 }
 
 func newFake() *fakeDB {
 	return &fakeDB{
 		isps: map[uint]*Entity{}, byID: map[string]*Entity{}, plans: map[string]map[string]any{},
-		addrISP: map[string]string{}, exists: true, affected: 1,
+		addrISP: map[string]string{}, exists: true, affected: 1, credit: map[uint]bool{},
 	}
 }
 
@@ -44,11 +46,18 @@ func (f *fakeDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 		id, asn := args[0].(string), args[1].(uint)
 		organisation, name := args[2].(string), args[3].(string)
 		e := f.isps[asn]
+		changed := e != nil && (e.Organisation != organisation || e.Name != name)
 		if e == nil {
 			e = &Entity{ID: id, ASN: asn}
 			f.put(e)
 		}
 		e.Organisation, e.Name = organisation, name
+		// Mirrors the SQL: an explicit value replaces; nil keeps a credit only if identity is unchanged.
+		if c, _ := args[4].(*bool); c != nil {
+			f.credit[asn] = *c
+		} else if changed {
+			f.credit[asn] = false
+		}
 		return scanRow{vals: []any{e.ID, e.ASN, e.Organisation, e.Name}}
 	case strings.Contains(sql, "FROM isps WHERE asn"):
 		if e, ok := f.isps[args[0].(uint)]; ok {
@@ -132,6 +141,7 @@ func (f *fakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error
 	if f.queryErr != nil {
 		return nil, f.queryErr
 	}
+	f.lastSQL = sql
 	if strings.Contains(sql, "FROM isp_plans") {
 		var rows [][]any
 		for _, p := range f.plans {
