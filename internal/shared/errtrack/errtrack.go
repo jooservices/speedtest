@@ -90,12 +90,7 @@ func CaptureError(err error, tags map[string]string) {
 	if !enabled || err == nil {
 		return
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
-		for k, v := range tags {
-			scope.SetTag(k, v)
-		}
-		sentry.CaptureException(err)
-	})
+	scopedHub(tags, nil).CaptureException(err)
 }
 
 // CaptureMessage reports a problem that is not a Go error, grouped by the given fingerprint.
@@ -103,15 +98,24 @@ func CaptureMessage(message string, fingerprint []string, tags map[string]string
 	if !enabled {
 		return
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
+	scopedHub(tags, fingerprint).CaptureMessage(message)
+}
+
+// scopedHub returns a private copy of the configured hub that carries one capture's tags and fingerprint. The global
+// hub's scope stack is shared by every goroutine, so WithScope there let concurrent captures read or pop each other's
+// scopes: an event could be sent with another call's tags and without its own fingerprint. The copy keeps the client,
+// so Scrub still runs before sending, and keeps the component tag that Init set.
+func scopedHub(tags map[string]string, fingerprint []string) *sentry.Hub {
+	hub := sentry.CurrentHub().Clone()
+	hub.ConfigureScope(func(scope *sentry.Scope) {
 		for k, v := range tags {
 			scope.SetTag(k, v)
 		}
 		if len(fingerprint) > 0 {
-			scope.SetFingerprint(fingerprint)
+			scope.SetFingerprint(append([]string(nil), fingerprint...))
 		}
-		sentry.CaptureMessage(message)
 	})
+	return hub
 }
 
 // CapturePanic reports a recovered panic value.
