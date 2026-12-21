@@ -73,10 +73,17 @@ func readEventsWithoutJIT(ctx context.Context, tx pgx.Tx, args []any) (EventsRes
 	return queryEventsOn(ctx, tx, args)
 }
 
+// eventsExecMode is passed as the first query argument, so pgx sends the events
+// statement as PostgreSQL's unnamed statement on every call. The default cached
+// mode reuses a named prepared statement. The server may switch that statement
+// to a generic plan that ignores the actual filter values. The mode applies to
+// this call only. Connection and session settings are not changed.
+const eventsExecMode = pgx.QueryExecModeDescribeExec
+
 // queryEventsOn closes the rows before returning, so a transaction can end
 // right after it.
 func queryEventsOn(ctx context.Context, db eventsQuerier, args []any) (EventsResponse, error) {
-	rows, err := db.Query(ctx, eventsSQL, args...)
+	rows, err := db.Query(ctx, eventsSQL, append([]any{eventsExecMode}, args...)...)
 	if err != nil {
 		return EventsResponse{}, fmt.Errorf("query statistics events: %w", err)
 	}

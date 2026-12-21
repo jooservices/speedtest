@@ -209,6 +209,29 @@ func TestEventsAC2DisableJITAndMatchDirectQueryAtCap(t *testing.T) {
 			t.Fatalf("%s: events err=%v items=%d, direct query items=%d", variant.name, err, len(got.Items), len(want.Items))
 		}
 	}
+	assertFilteredEventsNeverPrepared(t, ctx, single, filtered)
+}
+
+// assertFilteredEventsNeverPrepared runs the filtered events query past the
+// server's five custom-plan executions on the same session. It then checks that
+// pg_prepared_statements holds no named statement for the events SQL. Only
+// named statements can switch to a generic plan, and the unnamed statement is
+// never listed in that view.
+func assertFilteredEventsNeverPrepared(t *testing.T, ctx context.Context, session *pgxpool.Pool, filtered Query) {
+	t.Helper()
+	for run := 1; run <= 6; run++ {
+		if _, err := (&Store{DB: session}).Events(ctx, filtered); err != nil {
+			t.Fatalf("filtered events run %d: %v", run, err)
+		}
+	}
+	var named int64
+	err := session.QueryRow(ctx, "SELECT count(*) FROM pg_prepared_statements WHERE statement = $1", eventsSQL).Scan(&named)
+	if err != nil {
+		t.Fatalf("read pg_prepared_statements: %v", err)
+	}
+	if named != 0 {
+		t.Fatalf("events SQL has %d named prepared statements on the session, want 0", named)
+	}
 }
 
 func presetEventsSessionJIT(t *testing.T, presetOff bool, exec func(string) error) string {

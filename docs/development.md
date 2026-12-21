@@ -336,7 +336,13 @@ results, and both groups (primary engine, all ISPs; Ookla, Carrier A) run as
 literal `AC1` subtests. Events are measured on an independent single-connection
 test session opened with `jit=on`. The store disables JIT with `SET LOCAL` inside its own
 transaction (a savepoint when the caller passes a `pgx.Tx`), so the caller's
-session and transaction state are unchanged afterwards.
+session and transaction state are unchanged afterwards. The store sends the events
+statement with a per-call `pgx.QueryExecModeDescribeExec` argument. Each call
+therefore uses PostgreSQL's unnamed statement and is planned with that call's
+filter values. Session settings and the connection's statement cache are not
+affected. `TestEventsAC2DisableJITAndMatchDirectQueryAtCap` runs the Ookla,
+Carrier A filter six more times on its single `jit=on` session. It then asserts
+that `pg_prepared_statements` has no entry whose statement is the events SQL.
 
 Run it with `go test -count=1 -tags integration ./internal/center/stats -run
 TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset -count=1 -v` using only a

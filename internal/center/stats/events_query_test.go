@@ -122,7 +122,7 @@ func TestStoreEventsDisablesJITInsideItsOwnRolledBackTransaction(t *testing.T) {
 	if want := []string{eventsDisableJIT, "query", "close", "rollback"}; !reflect.DeepEqual(db.tx.log.calls, want) {
 		t.Fatalf("transaction calls = %v, want %v", db.tx.log.calls, want)
 	}
-	if db.tx.sql != eventsSQL || !reflect.DeepEqual(db.tx.args, []any{q.nodeIDs(), q.From, q.To, q.Engine, q.ISP}) {
+	if db.tx.sql != eventsSQL || !reflect.DeepEqual(db.tx.args, []any{pgx.QueryExecModeDescribeExec, q.nodeIDs(), q.From, q.To, q.Engine, q.ISP}) {
 		t.Fatalf("events query args = %v", db.tx.args)
 	}
 	if db.tx.rollbackCtxErr != nil || !db.tx.rollbackDeadline {
