@@ -152,6 +152,7 @@ func (s *Store) GetRule(ctx context.Context, id string) (Rule, string, error) {
 }
 
 // ReplaceRule atomically replaces a rule only if its ETag still matches.
+// With in.KeepEngine and an empty in.Engine it keeps the stored engine pin.
 func (s *Store) ReplaceRule(ctx context.Context, id string, in RuleInput, ifMatch string) (Rule, string, error) {
 	if !validUUID(id) {
 		return Rule{}, "", ErrNotFound
@@ -165,15 +166,8 @@ func (s *Store) ReplaceRule(ctx context.Context, id string, in RuleInput, ifMatc
 		return Rule{}, "", err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	var revision int64
-	if err = tx.QueryRow(ctx, `SELECT revision FROM alert_rules WHERE id=$1 FOR UPDATE`, id).Scan(&revision); errors.Is(err, pgx.ErrNoRows) {
-		return Rule{}, "", ErrNotFound
-	}
-	if err != nil {
+	if err = lockRuleForChange(ctx, tx, id, ifMatch); err != nil {
 		return Rule{}, "", err
-	}
-	if ruleETag(id, revision) != ifMatch {
-		return Rule{}, "", ErrStale
 	}
 	if err = checkNodeIDs(ctx, tx, clean); err != nil {
 		return Rule{}, "", err
@@ -182,8 +176,9 @@ func (s *Store) ReplaceRule(ctx context.Context, id string, in RuleInput, ifMatc
 		return Rule{}, "", err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE alert_rules SET name=$2,metric=$3,op=$4,value=$5,for_tests=$6,node_ids=$7,
-		severity=$8,channels=$9,enabled=$10,engine=NULLIF($11,''),revision=revision+1,updated_at=now() WHERE id=$1`,
-		id, clean.Name, clean.Metric, clean.Op, clean.Value, clean.ForTests, ruleNodeIDs(clean), clean.Severity, clean.Channels, clean.Enabled, clean.Engine); err != nil {
+		severity=$8,channels=$9,enabled=$10,engine=CASE WHEN $12::boolean AND $11::text='' THEN engine ELSE NULLIF($11::text,'') END,
+		revision=revision+1,updated_at=now() WHERE id=$1`,
+		id, clean.Name, clean.Metric, clean.Op, clean.Value, clean.ForTests, ruleNodeIDs(clean), clean.Severity, clean.Channels, clean.Enabled, clean.Engine, clean.KeepEngine); err != nil {
 		return Rule{}, "", err
 	}
 	r, err := scanRule(tx.QueryRow(ctx, `SELECT `+ruleColumns+` FROM alert_rules WHERE id=$1`, id))
@@ -206,15 +201,8 @@ func (s *Store) DeleteRule(ctx context.Context, id, ifMatch string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	var revision int64
-	if err = tx.QueryRow(ctx, `SELECT revision FROM alert_rules WHERE id=$1 FOR UPDATE`, id).Scan(&revision); errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
+	if err = lockRuleForChange(ctx, tx, id, ifMatch); err != nil {
 		return err
-	}
-	if ruleETag(id, revision) != ifMatch {
-		return ErrStale
 	}
 	if err = closeRuleStreaks(ctx, tx, id, s.now()); err != nil {
 		return err
@@ -223,6 +211,27 @@ func (s *Store) DeleteRule(ctx context.Context, id, ifMatch string) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// lockRuleForChange takes the rule-set advisory lock exclusively, then FOR UPDATE on the rule, and checks its ETag.
+// The advisory lock comes first, so a change never waits for it while holding a rule row that an evaluation holding
+// the shared lock needs. It also makes evaluations whose snapshot would not match the rule wait (see ruleSetLockKey).
+func lockRuleForChange(ctx context.Context, tx pgx.Tx, id, ifMatch string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, ruleSetLockKey); err != nil {
+		return err
+	}
+	var revision int64
+	err := tx.QueryRow(ctx, `SELECT revision FROM alert_rules WHERE id=$1 FOR UPDATE`, id).Scan(&revision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if ruleETag(id, revision) != ifMatch {
+		return ErrStale
+	}
+	return nil
 }
 
 func closeRuleStreaks(ctx context.Context, tx pgx.Tx, ruleID string, at time.Time) error {

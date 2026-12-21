@@ -140,7 +140,8 @@
     if (i < 0) { rule.id = 'r' + Date.now().toString(36); state.rules.push(rule); } else state.rules[i] = rule;
     persist(); ST.recomputeEvents(); ST.emit('data');
   };
-  ST.deleteRule = function (id) { state.rules = state.rules.filter(function (r) { return r.id !== id; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
+  ST.setRuleEnabled = function (rule, enabled) { return ST.saveRule(Object.assign({}, rule, { enabled: enabled })); };
+  ST.deleteRule = function (rule) { var id = typeof rule === 'object' ? rule.id : rule; state.rules = state.rules.filter(function (r) { return r.id !== id; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
 
   ST.selectedEngine = '';
   ST.engineQuery = function () { return ST.selectedEngine ? '&engine=' + encodeURIComponent(ST.selectedEngine) : ''; };
@@ -289,8 +290,7 @@
     }
   }
   ST.ruleText = function (rule) {
-    var m = { down_pct: 'Download', up_pct: 'Upload', ping: 'Latency', jitter: 'Jitter', loss: 'Packet loss', failed: 'Failed tests', ip_changed: 'Public IP changes' };
-    var u = { down_pct: '% of expected', up_pct: '% of expected', ping: ' ms', jitter: ' ms', loss: '%' };
+    if (rule.metric === 'offline') return tr('No heartbeat for three scheduled intervals');
     if (rule.metric === 'ip_changed') return tr('Public IP address changes');
     if (rule.metric === 'failed') return tr('{count} failed tests in a row', { count: rule.forTests });
     if (rule.metric === 'down_pct') return tr('Download {op} {value}% of expected for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
@@ -298,7 +298,7 @@
     if (rule.metric === 'ping') return tr('Latency {op} {value} ms for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
     if (rule.metric === 'jitter') return tr('Jitter {op} {value} ms for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
     if (rule.metric === 'loss') return tr('Packet loss {op} {value}% for {count} tests in a row', { op: rule.op, value: rule.value, count: rule.forTests });
-    return m[rule.metric] + ' ' + rule.op + ' ' + rule.value + (u[rule.metric] || '') + ' for ' + rule.forTests + ' tests in a row';
+    return rule.metric;
   };
   ST.recomputeEvents = function () {
     var events = [];
@@ -315,7 +315,7 @@
             streak++;
             if (streak === rule.forTests) {
               open = {
-                id: rule.id + ':' + node.id + ':' + r.ts, ruleId: rule.id, nodeId: node.id, ispId: ST.resultISP(r), severity: rule.severity, ts: r.ts, resolvedAt: null,
+                id: rule.id + ':' + node.id + ':' + r.ts, ruleId: rule.id, nodeId: node.id, ispId: ST.resultISP(r), severity: rule.severity, ts: r.ts, resolvedAt: rule.severity === 'info' ? r.ts : null,
                 title: rule.name,
                 detail: rule.metric === 'ip_changed' ? ipChangeText(before, r.ip) : ST.ruleText(rule),
                 triggerResultId: r.id,
@@ -324,7 +324,7 @@
               events.push(open);
             }
           } else {
-            if (open && rule.metric !== 'ip_changed') { open.resolvedAt = r.ts; }
+            if (open && rule.metric !== 'ip_changed' && open.resolvedAt == null) { open.resolvedAt = r.ts; }
             if (rule.metric === 'ip_changed') { /* one-shot */ }
             streak = 0; open = null;
           }
@@ -333,12 +333,15 @@
       });
     });
     events.sort(function (a, b) { return b.ts - a.ts; });
-    events.forEach(function (e) { e.acked = !!state.acked[e.id]; });
+    events.forEach(function (e) {
+      var hasAckOverride = Object.prototype.hasOwnProperty.call(state.acked, e.id);
+      e.acked = hasAckOverride ? !!state.acked[e.id] : e.severity === 'info';
+    });
     state.events = events;
   };
   ST.events = function () { return state.events; };
   ST.openEventCount = function () { return state.events.filter(function (e) { return !e.acked && e.severity !== 'info' && (!e.resolvedAt || Date.now() - e.resolvedAt < 3 * DAY); }).length; };
-  ST.ack = function (id, on) { if (on === false) delete state.acked[id]; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
+  ST.ack = function (id, on) { if (on === false) state.acked[id] = false; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
   ST.ackAll = function () { state.events.forEach(function (e) { state.acked[e.id] = 1; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
 
   /* ---------- Formatting ---------- */
@@ -572,9 +575,11 @@
       delete input.geoKeyConfigured; delete input.enrollKeyConfigured;
       delete input.enrollToken;
       if (!input.geoKey) delete input.geoKey;
+      input.notify = Object.assign({}, response.data.notify);
       Object.keys(input.notify).forEach(function (key) {
-        input.notify[key] = Object.assign({}, input.notify[key]);
+        input.notify[key] = Object.assign({}, input.notify[key], patch.notify && patch.notify[key]);
         delete input.notify[key].configured;
+        if (input.notify[key].secret === '') delete input.notify[key].secret;
       });
       return input;
     }
@@ -597,12 +602,48 @@
         return mutation(path + '?confirm=true', 'DELETE', undefined, { ifMatch: response.etag });
       });
     };
-    ST.saveRule = function (rule) {
-      var input = Object.assign({}, rule); delete input.id;
-      if (rule.id) return editable('/api/alerts/rules/' + encodeURIComponent(rule.id), 'PUT', input);
+    // A rule is changed or deleted only as the user saw it. A fresh read, including the re-read after a 412, that differs
+    // in any field is a conflict, so a retry never lands on a new scope.
+    function sameRule(seen, current) {
+      return Object.keys(Object.assign({}, seen, current)).every(function (key) {
+        return JSON.stringify(seen[key]) === JSON.stringify(current[key]);
+      });
+    }
+    function conflict() { return Object.assign(new Error(), { status: 409 }); }
+    function replaceRule(id, build) {
+      var path = '/api/alerts/rules/' + encodeURIComponent(id);
+      return conditional(path, function (response) {
+        var input = build(response.data);
+        delete input.id;
+        return mutation(path, 'PUT', input, { ifMatch: response.etag });
+      });
+    }
+    ST.setRuleEnabled = function (rule, enabled) {
+      return replaceRule(rule.id, function (current) {
+        // Only the switch itself may differ from what the user saw; anything else is a conflict, never an overlay.
+        if (!sameRule(Object.assign({}, rule, { enabled: current.enabled }), current)) throw conflict();
+        return Object.assign({}, current, { enabled: enabled });
+      });
+    };
+    ST.saveRule = function (rule, original) {
+      var input = structuredClone(rule);
+      if (rule.id) return replaceRule(rule.id, function (current) {
+        // A new ETag only protects the interval since the GET, not the time spent in the editor.
+        if (original && !sameRule(original, current)) throw conflict();
+        return input;
+      });
+      delete input.id;
       return mutation('/api/alerts/rules', 'POST', input, { idempotencyKey: API.key() });
     };
-    ST.deleteRule = function (id) { return editable('/api/alerts/rules/' + encodeURIComponent(id), 'DELETE'); };
+    // Given the rule as shown, delete it only if it is unchanged. A bare ID keeps the previous unchecked call working.
+    ST.deleteRule = function (rule) {
+      var seen = typeof rule === 'object' ? rule : null;
+      var path = '/api/alerts/rules/' + encodeURIComponent(seen ? seen.id : rule);
+      return conditional(path, function (response) {
+        if (seen && !sameRule(seen, response.data)) throw conflict();
+        return mutation(path, 'DELETE', undefined, { ifMatch: response.etag });
+      });
+    };
     ST.ack = function (id, on) {
       var path = '/api/alerts/events/' + encodeURIComponent(id);
       return conditional(path, function (response) {

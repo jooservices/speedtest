@@ -8,19 +8,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def perf_test() -> str:
-    """The name of the statistics latency measurement, read from the one place that declares it.
+    """Read the measurements run once by the serial performance stage.
 
-    JOOST-176 moved that measurement into a serial stage of its own because its budget is a 300 ms median
-    and a stage that shares the machine measures the machine rather than the query. This script runs the
-    stats package twice more - once for the baseline and once per mutant - so without this skip the
-    measurement runs under exactly the load the split was meant to spare it: on JOOST-192 it reported a
-    median of 306.14 ms with all five samples between 303 and 308 ms and cost the whole final. The name
-    lives in the Makefile, which `make test-integration` and `make test-perf-latency` both read, so it is
-    taken from there instead of being written a second time.
+    A storage timeout can fail an untouched baseline or falsely count a mutant
+    as caught. Keep all functional tests in both runs, using the same names as
+    make test-integration and make test-perf-latency.
     """
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    match = re.search(r"^PERF_TEST \?= (\S+)$", makefile, re.MULTILINE)
+    match = re.search(r"^PERF_TEST := (Test\w+\|Test\w+)$", makefile, re.MULTILINE)
     if not match:
+        for line in makefile.splitlines():
+            head, operator, value = line.partition("=")
+            if operator and head.removesuffix(":").rstrip() == "PERF_TEST":
+                raise SystemExit(f"the Makefile PERF_TEST list is malformed: found {value.strip()!r}, expected exactly two test names written as 'PERF_TEST := TestA|TestB'")
         raise SystemExit("the Makefile declares no PERF_TEST: the measurement cannot be skipped by name")
     return match.group(1)
 
@@ -58,8 +58,8 @@ def run_label() -> str:
 
 
 def command(pkg: str) -> list[str]:
-    """The test command for one package set, with the latency measurement skipped (see perf_test)."""
-    return ["go", "test", "-count=1", "-p", "1", "-tags", "integration", "-skip", perf_test(), *pkg.split()]
+    """The test command for one package set, excluding only the serial measurements."""
+    return ["go", "test", "-count=1", "-p", "1", "-tags", "integration", "-skip", f"^({perf_test()})$", *pkg.split()]
 
 
 def run(pkg, *, show_failure=False):

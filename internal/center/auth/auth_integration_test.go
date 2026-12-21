@@ -80,7 +80,7 @@ func TestAuthLoginMeLogoutMeIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	email := fmt.Sprintf("joost12-%s@example.test", hex.EncodeToString(suffix[:]))
-	password := "integration owner password"
+	password := rand.Text()
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestAuthLoginMeLogoutMeIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM audit_log WHERE target_id=$1`, user.ID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM audit_log WHERE target_id=$1 OR actor=$2`, user.ID, email)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, user.ID)
 	})
 
@@ -243,9 +243,10 @@ func TestAuthLoginMeLogoutMeIntegration(t *testing.T) {
 		t.Fatalf("POST /api/auth/password with incorrect current password = %d", wrongPassword.Code)
 	}
 
-	const newPassword = "a newly changed owner password"
+	newPassword := rand.Text()
 	change := httptest.NewRecorder()
 	changeRequest := httptest.NewRequest(http.MethodPost, "http://speedtest.local/api/auth/password", strings.NewReader(fmt.Sprintf(`{"currentPassword":%q,"newPassword":%q}`, password, newPassword)))
+	changeRequest.RemoteAddr = "203.0.113.5:1234"
 	changeRequest.AddCookie(passwordSession)
 	changeRequest.Header.Set("Origin", "http://speedtest.local")
 	changeRequest.Header.Set("X-CSRF-Token", passwordSessionCSRF)
@@ -261,21 +262,7 @@ func TestAuthLoginMeLogoutMeIntegration(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT revoked_at FROM api_access_tokens WHERE id=$1`, apiTokenID).Scan(&revokedAt); err != nil || revokedAt == nil {
 		t.Fatalf("password change did not preserve and revoke the API token: revokedAt=%v err=%v", revokedAt, err)
 	}
-	var resetAuditCount, routeAuditCount int
-	var auditSummary string
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, user.ID).Scan(&resetAuditCount); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action='auth.password' AND target_id=$1`, user.ID).Scan(&routeAuditCount); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT summary FROM audit_log WHERE action='auth.credentials_reset' AND target_id=$1`, user.ID).Scan(&auditSummary); err != nil {
-		t.Fatal(err)
-	}
-	if resetAuditCount != 1 || routeAuditCount != 0 || !strings.Contains(auditSummary, "sessions=1") ||
-		!strings.Contains(auditSummary, "tokens=1") || strings.Contains(auditSummary, hex.EncodeToString(apiTokenHash[:])) {
-		t.Fatalf("password change audit count=%d route count=%d summary=%q", resetAuditCount, routeAuditCount, auditSummary)
-	}
+	assertPasswordResetAudit(t, ctx, pool, user.ID, email, "Credential reset ended sessions=1 and revoked API access tokens=1")
 
 	otherMe := httptest.NewRecorder()
 	otherMeRequest := httptest.NewRequest(http.MethodGet, "http://speedtest.local/api/auth/me", nil)

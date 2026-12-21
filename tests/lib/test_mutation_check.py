@@ -104,14 +104,28 @@ class EvidenceWriteFailureTests(unittest.TestCase):
 class SkippedMeasurementTests(unittest.TestCase):
     def test_AC5_the_command_skips_the_measurement_named_by_the_makefile(self):
         module = load()
-        declared = re.search(r"^PERF_TEST \?= (\S+)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.MULTILINE)
+        declared = re.search(r"^PERF_TEST := (\S+)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.MULTILINE)
         self.assertIsNotNone(declared, "the Makefile must declare PERF_TEST")
         name = declared.group(1)
         self.assertEqual(module.perf_test(), name)
         command = module.command("./internal/center/stats/...")
         self.assertIn("-skip", command)
-        self.assertEqual(command[command.index("-skip") + 1], name)
+        self.assertEqual(command[command.index("-skip") + 1], f"^({name})$")
         self.assertEqual(command[-1], "./internal/center/stats/...")
+
+    def test_only_the_two_timed_measurements_leave_the_mutation_run(self):
+        module = load()
+        declared = set(module.perf_test().split("|"))
+        self.assertEqual(declared, {"TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset", "TestAgentIngestionLoad1000PerMinuteIntegration"})
+        for package in ("stats", "server"):
+            command = module.command(f"./internal/center/{package}/...")
+            pattern = re.compile(command[command.index("-skip") + 1])
+            directory = ROOT / "internal" / "center" / package
+            tests = {name for path in directory.glob("*_test.go")
+                     for name in re.findall(r"^func (Test\w+)\(", path.read_text(encoding="utf-8"), re.MULTILINE)}
+            self.assertEqual(len(tests & declared), 1)
+            self.assertEqual({name for name in tests if pattern.search(name)}, tests & declared)
+            self.assertFalse(any(pattern.search(name + "Control") for name in declared))
 
     def test_AC5_the_measurement_name_is_written_in_no_second_place(self):
         module = load()
@@ -130,6 +144,32 @@ class SkippedMeasurementTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as refused:
                 module.perf_test()
             self.assertIn("PERF_TEST", str(refused.exception))
+
+    def test_AC5_a_malformed_list_is_refused_with_a_specific_message(self):
+        module = load()
+        for declaration in ("PERF_TEST := TestOnlyOne", "PERF_TEST := TestA|TestB|TestC", "PERF_TEST := Test A|TestB"):
+            with tempfile.TemporaryDirectory() as tmp:
+                module.ROOT = pathlib.Path(tmp)
+                (module.ROOT / "Makefile").write_text(declaration + "\n")
+                with self.assertRaises(SystemExit) as refused:
+                    module.perf_test()
+                message = str(refused.exception)
+                self.assertIn("malformed", message)
+                self.assertIn("PERF_TEST := TestA|TestB", message)
+                self.assertIn(declaration.split(":= ")[1], message)
+
+    def test_AC5_an_empty_or_wrongly_assigned_list_is_refused_without_reading_later_lines(self):
+        module = load()
+        for makefile, found in (("PERF_TEST :=\nall:\n\techo nothing\n", "''"), ("PERF_TEST:=   \n\nTestA|TestB\n", "''"), ("PERF_TEST = TestA|TestB\n", "'TestA|TestB'")):
+            with tempfile.TemporaryDirectory() as tmp:
+                module.ROOT = pathlib.Path(tmp)
+                (module.ROOT / "Makefile").write_text(makefile)
+                with self.assertRaises(SystemExit) as refused:
+                    module.perf_test()
+                message = str(refused.exception)
+                self.assertIn("malformed", message)
+                self.assertIn("PERF_TEST := TestA|TestB", message)
+                self.assertIn(f"found {found},", message)
 
 
 class NoSideEffectTests(unittest.TestCase):

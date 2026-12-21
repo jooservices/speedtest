@@ -16,28 +16,94 @@
   var tr = ST.i18n.t;
   var q = { tab: 'events', show: 'open', sev: 'all', ispId: '' };
   var METRICS = [
-    { value: 'down_pct', get label() { return tr('Download (% of expected)'); }, unit: '%', ops: ['<'] },
-    { value: 'up_pct', get label() { return tr('Upload (% of expected)'); }, unit: '%', ops: ['<'] },
-    { value: 'ping', get label() { return tr('Latency'); }, unit: 'ms', ops: ['>'] },
-    { value: 'jitter', get label() { return tr('Jitter'); }, unit: 'ms', ops: ['>'] },
-    { value: 'loss', get label() { return tr('Packet loss'); }, unit: '%', ops: ['>'] },
-    { value: 'failed', get label() { return tr('Test fails'); }, unit: '', ops: [] },
-    { value: 'ip_changed', get label() { return tr('Public IP changes'); }, unit: '', ops: [] }];
+    { value: 'down_pct', threshold: 50, get label() { return tr('Download (% of expected)'); }, unit: '%', ops: ['<'] },
+    { value: 'up_pct', threshold: 50, get label() { return tr('Upload (% of expected)'); }, unit: '%', ops: ['<'] },
+    { value: 'ping', threshold: 60, get label() { return tr('Latency'); }, unit: 'ms', ops: ['>'] },
+    { value: 'jitter', threshold: 20, get label() { return tr('Jitter'); }, unit: 'ms', ops: ['>'] },
+    { value: 'loss', threshold: 2, get label() { return tr('Packet loss'); }, unit: '%', ops: ['>'] },
+    { value: 'failed', threshold: 1, get label() { return tr('Test fails'); }, unit: '', ops: [] },
+    { value: 'ip_changed', threshold: 1, get label() { return tr('Public IP changes'); }, unit: '', ops: [] },
+    { value: 'offline', threshold: 1, get label() { return tr('Node offline'); }, unit: '', ops: [] }];
   var SEV = [{ value: 'info', get label() { return tr('Info'); } }, { value: 'warn', get label() { return tr('Warning'); } }, { value: 'crit', get label() { return tr('Critical'); } }];
+
+  function metric(name) {
+    return METRICS.find(function (item) { return item.value === name; });
+  }
+
+  // The demo simulates results but no heartbeats, so it cannot evaluate offline rules. Offer offline only in the real
+  // app, but keep an existing demo offline rule legible in its editor.
+  function metricOptions(current) {
+    return METRICS.filter(function (item) { return !ST.demo || item.value !== 'offline' || item.value === current; });
+  }
+
+  // A 409 means the rule changed since the user saw it: load the newest rule instead of keeping the stale view.
+  function reloadAfter(error) {
+    if (error && error.status === 409 && ST.load) ST.load();
+    else ST.refresh();
+  }
+
+  function selectMetric(rule, name) {
+    var selected = metric(name);
+    rule.metric = name;
+    rule.op = selected.ops[0] || '=';
+    rule.value = selected.threshold;
+    rule.forTests = selected.ops.length || name === 'failed' ? 3 : 1;
+  }
+
+  // The store reloads confirmed changes. Never change its snapshot while a
+  // request is pending, or a rejected toggle would become the next edit's input.
+  var pendingToggles = new Map();
+  function toggleRule(rule, enabled) {
+    var change = Symbol();
+    pendingToggles.set(rule.id, change);
+    function finish(error) {
+      if (pendingToggles.get(rule.id) !== change) return;
+      pendingToggles.delete(rule.id);
+      if (error) {
+        reloadAfter(error);
+        U.toast(friendly(error), 'error');
+        return;
+      }
+      U.toast(enabled ? tr('{name} turned on', { name: rule.name }) : tr('{name} turned off', { name: rule.name }));
+    }
+    settle(ST.setRuleEnabled(rule, enabled), function () { finish(null); }, finish);
+  }
+
+  function streakInput(rule) {
+    return U.input(rule.forTests, function (v) { rule.forTests = v === '' ? null : +v; }, { type: 'number', min: 1, max: 1000 });
+  }
+
+  function validateRule(rule) {
+    if (!rule.name.trim()) return tr('Give the rule a name.');
+    if (Array.from(rule.name.trim()).length > 200) return tr('Use at most 200 characters for the rule name.');
+    if (rule.nodes !== 'all' && !rule.nodes.length) return tr('Choose at least one node.');
+    if (!rule.channels.length) return tr('Choose at least one way to be notified.');
+    return thresholdProblem(rule);
+  }
+
+  function thresholdProblem(rule) {
+    if (!Number.isInteger(rule.forTests) || rule.forTests < 1 || rule.forTests > 1000) return tr('Enter a whole number of tests from 1 to 1000.');
+    if (!Number.isFinite(rule.value) || rule.value < 0) return tr('Enter a threshold.');
+    if (rule.metric === 'loss' && rule.value > 100) return tr('Packet loss cannot exceed 100%.');
+    return null;
+  }
 
   function ruleDialog(rule) {
     var isNew = !rule;
-    var r = rule ? JSON.parse(JSON.stringify(rule)) : { id: '', name: '', metric: 'down_pct', op: '<', value: 50, forTests: 3, nodes: 'all', severity: 'warn', channels: ['email'], enabled: true };
-    var body = h('div', { class: 'stack' }), err = h('div');
+    var r = rule ? structuredClone(rule) : { id: '', name: '', metric: 'down_pct', op: '<', value: 50, forTests: 3, nodes: 'all', severity: 'warn', channels: ['email'], enabled: true };
+    var body = h('div', { class: 'stack' }), err = h('div', { role: 'alert' });
     function draw() {
       U.clear(body);
-      var m = METRICS.filter(function (x) { return x.value === r.metric; })[0];
-      body.appendChild(U.field(tr('Name'), U.input(r.name, function (v) { r.name = v; }, { placeholder: tr('e.g. Evening slowdown'), maxlength: 60 })));
-      body.appendChild(U.field(tr('Alert me when'), U.select(METRICS, r.metric, function (v) { r.metric = v; var mm = METRICS.filter(function (x) { return x.value === v; })[0]; r.op = mm.ops[0] || '='; if (v === 'ping') r.value = 60; if (v === 'loss') r.value = 2; if (v === 'jitter') r.value = 20; if (v.indexOf('_pct') > 0) r.value = 50; if (v === 'failed' || v === 'ip_changed') r.forTests = v === 'failed' ? 3 : 1; draw(); })));
+      U.clear(err);
+      var m = metric(r.metric);
+      body.appendChild(U.field(tr('Name'), U.input(r.name, function (v) { r.name = v; }, { placeholder: tr('e.g. Evening slowdown') })));
+      body.appendChild(U.field(tr('Alert me when'), U.select(metricOptions(rule && rule.metric), r.metric, function (v) { selectMetric(r, v); draw(); })));
       if (m.ops.length) body.appendChild(h('div', { class: 'field-row' },
-        U.field(tr('Threshold'), U.suffix(U.input(r.value, function (v) { r.value = +v; }, { type: 'number', min: 0, step: 'any' }), m.unit === '%' ? '%' : 'ms')),
-        U.field(tr('For this many tests in a row'), U.input(r.forTests, function (v) { r.forTests = Math.max(1, Math.round(+v) || 1); }, { type: 'number', min: 1, max: 20 }), tr('Avoids alerts from one odd result.'))));
-      else if (r.metric === 'failed') body.appendChild(U.field(tr('Number of failed tests in a row'), U.input(r.forTests, function (v) { r.forTests = Math.max(1, Math.round(+v) || 1); }, { type: 'number', min: 1, max: 20 })));
+        U.field(tr('Threshold'), U.suffix(U.input(r.value, function (v) { r.value = v === '' ? null : +v; }, { type: 'number', min: 0, step: 'any' }), m.unit === '%' ? '%' : 'ms')),
+        U.field(tr('For this many tests in a row'), streakInput(r), tr('Avoids alerts from one odd result.'))));
+      else if (r.metric === 'failed') body.appendChild(U.field(tr('Number of failed tests in a row'), streakInput(r)));
+      else body.appendChild(h('p', { class: 'hint' },
+        r.metric === 'ip_changed' ? tr('One alert per public IP change. No threshold required.') : ST.ruleText(r)));
       var all = r.nodes === 'all';
       body.appendChild(U.field(tr('Applies to'), h('div', { class: 'stack', style: 'gap:8px' },
         h('label', { class: 'check' }, h('input', { type: 'radio', name: 'scope', checked: all, onChange: function () { r.nodes = 'all'; draw(); } }), tr('All nodes')),
@@ -48,26 +114,50 @@
         })) : null)));
       body.appendChild(h('div', { class: 'field-row' },
         U.field(tr('Importance'), U.select(SEV, r.severity, function (v) { r.severity = v; })),
-        U.field(tr('Notify by'), h('div', { class: 'row wrap', style: 'gap:12px;height:34px' }, ['email', 'telegram', 'slack', 'webhook'].map(function (c) {
+        U.field(tr('Notify by'), h('div', { class: 'row wrap', style: 'gap:12px;min-height:34px' }, ['email', 'telegram', 'slack', 'webhook'].map(function (c) {
           return h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: r.channels.indexOf(c) >= 0, onChange: function (e) { var i = r.channels.indexOf(c); if (e.target.checked && i < 0) r.channels.push(c); if (!e.target.checked && i >= 0) r.channels.splice(i, 1); } }), tr({ email: 'Email', telegram: 'Telegram', slack: 'Slack', webhook: 'Webhook' }[c]));
         })))));
       body.appendChild(err);
     }
+    function actions(layer) {
+      var label = isNew ? tr('Create rule') : tr('Save rule');
+      var submit = U.btn(label, { variant: 'primary', onClick: save });
+      function busy(pending) {
+        // Keep the action focusable while the draft is locked. Escape and Cancel still dismiss.
+        body.inert = pending;
+        submit.setAttribute('aria-disabled', String(pending));
+        submit.textContent = pending ? tr('Saving rule…') : label;
+      }
+      async function save() {
+        if (body.inert) return;
+        U.clear(err);
+        var problem = validateRule(r);
+        if (problem) { err.appendChild(U.callout(problem, 'crit', 'alert')); return; }
+        r.name = r.name.trim();
+        submit.focus();
+        busy(true);
+        try {
+          await ST.saveRule(r, rule);
+        } catch (error) {
+          if (!layer.el.isConnected) { U.toast(friendly(error), 'error'); return; }
+          busy(false);
+          err.appendChild(U.callout(friendly(error), 'crit', 'alert'));
+          return;
+        }
+        layer.close();
+        U.toast(isNew ? tr('Rule created') : tr('Rule saved'));
+      }
+      return [U.btn(tr('Cancel'), { onClick: layer.close }), submit];
+    }
     draw();
-    U.modal({ title: isNew ? tr('New alert rule') : tr('Edit alert rule'), wide: true, body: body, actions: function (l) { return [U.btn(tr('Cancel'), { onClick: function () { l.close(); } }), U.btn(isNew ? tr('Create rule') : tr('Save rule'), { variant: 'primary', onClick: function () {
-      U.clear(err);
-      var problem = !r.name.trim() ? tr('Give the rule a name.') : r.nodes !== 'all' && !r.nodes.length ? tr('Choose at least one node.') : !r.channels.length ? tr('Choose at least one way to be notified.') : (METRICS.filter(function (x) { return x.value === r.metric; })[0].ops.length && !(r.value >= 0)) ? tr('Enter a threshold.') : null;
-      if (problem) { err.appendChild(U.callout(problem, 'crit', 'alert')); return; }
-      r.name = r.name.trim();
-      settle(ST.saveRule(r), function () { l.close(); U.toast(isNew ? tr('Rule created') : tr('Rule saved')); }, function (error) { err.appendChild(U.callout(friendly(error), 'crit', 'alert')); });
-    } })]; } });
+    U.modal({ title: isNew ? tr('New alert rule') : tr('Edit alert rule'), wide: true, body: body, actions: actions });
   }
 
   ST.pages.alerts = function (root) {
     var write = ST.can.write();
     var events = ST.events(), rules = ST.rules(), open = events.filter(function (e) { return !e.acked; });
     var head = null;
-    if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !open.length, onClick: function () { settle(ST.ackAll(), function () { U.toast(tr('All alerts acknowledged')); }); } })];
+    if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !open.length, onClick: function () { settle(ST.ackAll(), function () { U.toast(tr('All alerts acknowledged')); }); } })];
     root.appendChild(U.pageHead(tr('Alerts'), tr('Get told when a connection slows down, drops, or changes address.'), head));
     root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: open.length }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; ST.refresh(); }));
 
@@ -97,18 +187,18 @@
       if (list.length > 60) card.appendChild(h('p', { class: 'hint', style: 'padding-top:10px' }, tr('Showing the 60 most recent of {count}.', { count: list.length })));
       root.appendChild(card);
     } else {
-      var rc = h('div', { class: 'card card-pad' });
-      if (!rules.length) rc.appendChild(U.empty(tr('No rules'), tr('Create a rule to be alerted automatically.'), write ? U.btn(tr('New rule'), { icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : null));
+      var rc = h('div', { class: 'card card-pad alert-rules' });
+      if (!rules.length) rc.appendChild(U.empty(tr('No rules'), tr('Create a rule to be alerted automatically.'), write ? U.btn(tr('New rule'), { id: 'new-rule-empty', focusFallback: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : null));
       rules.forEach(function (r) {
         var si = ST.sevInfo(r.severity), scope = r.nodes === 'all' ? tr('All nodes') : r.nodes.map(function (id) { var n = ST.node(id); return n ? n.name : id; }).join(', ');
         rc.appendChild(h('div', { class: 'list-row' },
-          write ? U.toggle(r.enabled, function (v) { r.enabled = v; settle(ST.saveRule(r), function () { U.toast(tr(v ? '{name} turned on' : '{name} turned off', { name: r.name })); }); }, tr('Enable {name}', { name: r.name })) : U.chip(r.enabled ? tr('On') : tr('Off'), r.enabled ? 'good' : ''),
+          write ? U.toggle(r.enabled, function (v) { toggleRule(r, v); }, tr('Enable {name}', { name: r.name })) : U.chip(r.enabled ? tr('On') : tr('Off'), r.enabled ? 'good' : ''),
           h('div', { class: 'grow' }, h('div', { class: 'row wrap', style: 'gap:8px' }, h('b', null, r.name), U.chip(si.label, si.cls)), h('div', { class: 'text-2' }, ST.ruleText(r)), h('div', { class: 'muted' }, scope + ' · ' + r.channels.join(', '))),
-          write ? U.btn(tr('Edit'), { size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
-          write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r.id), function () { U.toast(tr('Rule deleted')); }); }); } }) : null));
+          write ? U.btn(tr('Edit'), { id: 'edit-rule-' + r.id, size: 'sm', icon: 'edit', onClick: function () { ruleDialog(r); } }) : null,
+          write ? U.btn('', { size: 'sm', icon: 'trash', title: tr('Delete {name}', { name: r.name }), onClick: function () { U.confirm({ title: tr('Delete this rule?'), text: tr('“{name}” stops alerting. Past alerts from it disappear.', { name: r.name }), confirm: tr('Delete rule'), danger: true }).then(function (ok) { if (ok) settle(ST.deleteRule(r), function () { U.toast(tr('Rule deleted')); }, function (error) { reloadAfter(error); U.toast(friendly(error), 'error'); }); }); } }) : null));
       });
       root.appendChild(rc);
-      root.appendChild(h('div', { class: 'mt' }, U.callout(ST.demo ? tr('Rules are checked against every new result. Alerts in this preview are worked out from the sample data, so editing a rule changes the Activity tab immediately.') : tr('Rules are checked against every new result as it arrives. Alerts open when the streak is reached and close by themselves when it breaks.'), null, 'info')));
+      root.appendChild(h('div', { class: 'mt alert-rules-info' }, U.callout(ST.demo ? tr('Rules are checked against every new result. Alerts in this preview are worked out from the sample data, so editing a rule changes the Activity tab immediately.') : tr('Speed and failure rules use consecutive tests. IP changes trigger once per change. Offline rules use the time since the last heartbeat.'), null, 'info')));
     }
   };
 })();
