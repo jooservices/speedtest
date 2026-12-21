@@ -92,7 +92,7 @@ applied by the embedded runner (`make migrate`, `make migrate-down`; see `migrat
 Point the worktree `.env` at its owned, disposable PostgreSQL database.
 Run `make test-integration` and then `make test-perf-latency` for the full tagged
 suite. The first target verifies the pinned geolocation fixtures and runs
-functional tests. The second runs the latency measurement in isolation.
+functional tests. The second runs both timed measurements sequentially.
 The local final check and CI run both targets with race detection.
 
 ## Running the center and the agent locally

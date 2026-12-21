@@ -72,11 +72,8 @@ jobs:
           SPEEDTEST_DB_SSLMODE: disable
         run: make test-integration
 
-      # make test-integration skips the statistics latency measurement, because locally it runs in a
-      # concurrent batch and that measurement judges the machine. CI must still run it, or this change
-      # would have removed a gate instead of moving it. It is its own step of the same job, so nothing
-      # else of this workflow runs beside it.
-      - name: Statistics latency measurement
+      # Run both timed tests sequentially after the functional suite with the same database.
+      - name: Statistics latency and ingestion throughput
         env:
           APP_ENV: test
           SPEEDTEST_DB_HOST: 127.0.0.1

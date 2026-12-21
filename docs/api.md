@@ -723,18 +723,29 @@ DB, never `speedtest`):
 ```bash
 python3 scripts/geo-test-fixtures.py
 go test -race ./...
-go test -race -p 1 -tags integration ./cmd/center ./internal/center/db/... ./internal/center/geo ./internal/center/nodes ./internal/center/server
-# Dedicated paced HTTP + authentication + storage CPU measurement:
-go test -p 1 -tags integration ./internal/center/server -run '^TestAgentIngestionLoad1000PerMinuteIntegration$' -count=1 -v
+make test-integration
+make test-perf-latency
 ```
 
-The load test commits 1,000 distinct full-field results over one minute and
-builds/runs the production center executable and reports its process CPU seconds
-/ elapsed seconds as a percentage of one CPU core (including startup/shutdown).
-It includes HTTP handling, credential authentication and database client work;
-CPU of the separate shared PostgreSQL service and load generator is excluded.
-The test driver may use race/coverage instrumentation; the measured production
-executable uses the normal build. Target: at most 5%.
+To run only the ingestion measurement after fixture setup, use
+
+```bash
+go test -race -p 1 -tags integration ./internal/center/server -run '^TestAgentIngestionLoad1000PerMinuteIntegration$' -count=1 -v
+```
+
+The load test posts ten batches of 100 distinct results six seconds apart to
+the production center binary on loopback. Each request must finish within ten
+seconds and return HTTP 207 with 100 ordered, accepted (201) results. The
+database must contain all 1,000 results for the enrolled node. The workload has
+a 61-second limit and the center may consume at most 5% of one CPU core.
+
+The driver samples the center process around the paced workload. This includes
+HTTP handling, authentication and database client work. It excludes startup,
+shutdown, metrics scrapes, PostgreSQL and the load generator. Integration tests
+use a warm address fixture with online lookups and success notifications off.
+Each batch logs elapsed milliseconds and outcome counts. Two loopback metrics
+scrapes report changes in pool waits, seconds waiting and geolocation attempts
+across the process. These deltas include scrape and background activity.
 Use structured access logs (path, request ID, status, duration) with `/readyz` to
 distinguish authentication/rate limits (401/429), rejected input (item 422/409),
 and storage failures (500). An item failure contains only a safe generic problem.
