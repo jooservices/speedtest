@@ -721,6 +721,7 @@ Verification (native Go; database suites must run serially on a verified worktre
 DB, never `speedtest`):
 
 ```bash
+python3 scripts/geo-test-fixtures.py
 go test -race ./...
 make test-integration
 make test-perf-latency
