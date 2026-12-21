@@ -160,3 +160,40 @@ func TestRuleText(t *testing.T) {
 		})
 	}
 }
+
+func TestRuleViewProjectsLegacyEventDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		metric, op string
+		value      float64
+	}{
+		{"offline", ">", 3},
+		{"ip_changed", "=", 0},
+	} {
+		legacy := Rule{Metric: tc.metric, Op: tc.op, Value: tc.value, ForTests: 1, AllNodes: true, Revision: 7}
+		want := legacy
+		want.Op, want.Value, want.Nodes = "=", 1, "all"
+		for _, stored := range []Rule{legacy, want} {
+			if got := ruleView(stored); !reflect.DeepEqual(got, want) {
+				t.Errorf("view of %+v = %+v, want %+v", stored, got, want)
+			}
+		}
+		in := validInput()
+		in.Metric, in.Op, in.Value, in.ForTests = legacy.Metric, legacy.Op, legacy.Value, legacy.ForTests
+		if _, err := NormalizeRule(in); err == nil {
+			t.Errorf("accepted legacy %s on write", tc.metric)
+		}
+	}
+}
+
+func TestRuleViewKeepsOtherThresholds(t *testing.T) {
+	for _, r := range []Rule{
+		{Metric: "ping", Op: ">", Value: 3, ForTests: 1},
+		{Metric: "failed", Op: "=", Value: 0, ForTests: 1},
+		{Metric: "offline", Op: ">", Value: 3, ForTests: 2},
+		{Metric: "ip_changed", Op: ">", Value: 3, ForTests: 1},
+	} {
+		if got := ruleView(r); got.Op != r.Op || got.Value != r.Value || got.ForTests != r.ForTests {
+			t.Errorf("threshold changed for %+v: %+v", r, got)
+		}
+	}
+}

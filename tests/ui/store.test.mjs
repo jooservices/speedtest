@@ -645,3 +645,50 @@ test('shared Telegram test polling preserves submitted and uncertain outcomes', 
   assert.equal(waiting.status, 'pending', 'a recoverable delivery must not become a false failure');
   assert.match(waiting.error, /still pending/);
 });
+
+test('offline summaries explain the heartbeat policy for legacy and current rules', () => {
+  const { ST } = runtime('http://localhost');
+  for (const threshold of [{ op: '>', value: 3 }, { op: '=', value: 1 }]) {
+    const rule = { metric: 'offline', ...threshold, forTests: 1 };
+    ST.i18n.setLanguage('en');
+    assert.equal(ST.ruleText(rule), 'No heartbeat for three scheduled intervals');
+    ST.i18n.setLanguage('vi');
+    assert.equal(ST.ruleText(rule), 'Không nhận được tín hiệu từ node trong ba chu kỳ theo lịch');
+  }
+});
+
+test('a stale editor cannot overwrite another edit with a fresh ETag', async t => {
+  const { ST, data, control } = await setup(t);
+  const opened = { ...data.rule };
+  data.rule.name = 'Renamed elsewhere';
+  await assert.rejects(ST.saveRule({ ...opened, value: 20 }, opened), { status: 409 });
+  assert.equal(control.requests.filter(r => r.method === 'PUT').length, 0);
+});
+
+test('AC3 a switch updates only enabled and keeps the rule as read, including its engine', async t => {
+  const { ST, data, control } = await setup(t);
+  data.rule.engine = 'librespeed';
+  await ST.setRuleEnabled({ ...data.rule }, false);
+  const put = control.requests.find(r => r.method === 'PUT');
+  assert.equal(put.headers['if-match'], '"fixture-v1"');
+  const { id, ...current } = data.rule;
+  assert.deepEqual(put.body, { ...current, enabled: false });
+});
+
+test('demo switches persist a new snapshot and unrecognized local rule names stay legible', () => {
+  const { ST, storage } = runtime('http://localhost', { demo: true });
+  const rule = ST.rules()[0];
+  ST.setRuleEnabled(rule, false);
+  assert.equal(rule.enabled, true, 'the original object was not mutated');
+  const reload = runtime('http://localhost', { demo: true, storage });
+  assert.equal(reload.ST.rules().find(r => r.id === rule.id).enabled, false);
+  assert.equal(ST.ruleText({ metric: 'custom_metric' }), 'custom_metric');
+});
+
+test('AC3 demo deletion accepts the rule as shown or its ID', () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const [first, second] = ST.rules();
+  ST.deleteRule(first);
+  ST.deleteRule(second.id);
+  assert.ok(!ST.rules().some(r => r.id === first.id || r.id === second.id));
+});

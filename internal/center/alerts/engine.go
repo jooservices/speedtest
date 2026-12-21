@@ -17,6 +17,36 @@ import (
 
 const signalBatchSize = 100
 
+// ruleSetLockKey names the transaction advisory lock that orders rule replacement against evaluation. Row locks
+// alone cannot: a READ COMMITTED snapshot filters out a rule that a concurrent replacement is making eligible
+// (enabling it, changing its engine pin or widening its nodes), so the evaluation never reaches that row and never
+// waits. Evaluations take this lock shared, in a statement of its own, before they read or lock any rule row, so
+// their next statement sees whatever a replacement that held it committed. ReplaceRule and DeleteRule take it
+// exclusively as their first lock, before FOR UPDATE on the rule. Shared holders never wait for each other, a
+// transaction that already holds it takes it again without queueing behind a waiting replacement, and a waiting
+// replacement holds no other lock. New shared requests queue behind a waiting replacement, so it is not starved and
+// an evaluation waits only for replacements queued before it. The lock touches no rows.
+const ruleSetLockKey int64 = 0x616c657274727331 // "alertrs1"
+
+// lockRuleSetShared takes the shared rule-set lock until the transaction ends (see ruleSetLockKey).
+func lockRuleSetShared(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, ruleSetLockKey)
+	return err
+}
+
+// beginEvaluation starts a background evaluation transaction that already holds the shared rule-set lock.
+func (s *Store) beginEvaluation(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err = lockRuleSetShared(ctx, tx); err != nil {
+		_ = tx.Rollback(context.Background())
+		return nil, err
+	}
+	return tx, nil
+}
+
 type ruleEvaluationBatchKey struct{}
 
 type ruleEvaluationBatch struct {
@@ -85,7 +115,16 @@ func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, r
 	return nil
 }
 
+// evaluateResult share-locks each matching rule row (FOR SHARE OF r; the nullable
+// settings join is not locked) until the result transaction ends. ReplaceRule and
+// DeleteRule take FOR UPDATE on the rule before resetting its streak. So a replacement
+// either waits for this evaluation to commit, or commits first and this query then
+// re-checks the committed row. No streak is written for a replaced configuration. The shared rule-set lock taken
+// first also makes it wait for a replacement of a rule its snapshot would not match (see ruleSetLockKey).
 func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
+	if err := lockRuleSetShared(ctx, tx); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `SELECT r.id::text,r.name,r.metric,r.op,
 		CASE WHEN r.node_ids IS NULL AND r.engine IS NULL AND es.thresholds_updated_at>r.updated_at
 			THEN COALESCE((es.thresholds->>CASE WHEN r.metric='failed' THEN 'for_tests' ELSE r.metric END)::float8,r.value)
@@ -101,7 +140,7 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 			WHEN 'jitter' THEN 'quality.jitter_high' WHEN 'loss' THEN 'quality.loss_high' ELSE '' END
 		WHERE r.enabled AND COALESCE(r.engine,n.primary_engine)=$2 AND r.metric NOT IN ('ip_changed','offline')
 		AND (r.node_ids IS NULL OR $1=ANY(r.node_ids))
-		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id`, node, measurementEngine(result.Engine))
+		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id FOR SHARE OF r`, node, measurementEngine(result.Engine))
 	if err != nil {
 		return err
 	}
@@ -461,7 +500,7 @@ func (s *Store) processSignal(ctx context.Context, tx pgx.Tx, item signal) error
 	rows, err := tx.Query(ctx, `SELECT id::text,name,metric,op,value,for_tests,node_ids IS NULL,
 		COALESCE(node_ids::text[],ARRAY[]::text[]),severity,channels,enabled,revision
 		FROM alert_rules WHERE enabled AND metric='ip_changed' AND COALESCE(engine,(SELECT primary_engine FROM nodes WHERE id=$1))=(SELECT engine FROM results WHERE id=$2)
-		AND (node_ids IS NULL OR $1=ANY(node_ids)) ORDER BY id`, item.NodeID, item.ResultID)
+		AND (node_ids IS NULL OR $1=ANY(node_ids)) ORDER BY id FOR SHARE`, item.NodeID, item.ResultID)
 	if err != nil {
 		return err
 	}
@@ -511,7 +550,7 @@ func ipChangeDetail(item signal) string {
 // DrainSignals consumes at most one bounded batch of durable IP changes. It is
 // safe to run alongside ingestion because workers lock rows with SKIP LOCKED.
 func (s *Store) DrainSignals(ctx context.Context) (int, error) {
-	tx, err := s.DB.Begin(ctx)
+	tx, err := s.beginEvaluation(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -553,7 +592,7 @@ func (s *Store) DrainSignals(ctx context.Context) (int, error) {
 // EvaluateOffline opens or resolves offline rule events from schedule heartbeats.
 func (s *Store) EvaluateOffline(ctx context.Context) error {
 	now := s.now()
-	tx, err := s.DB.Begin(ctx)
+	tx, err := s.beginEvaluation(ctx)
 	if err != nil {
 		return err
 	}
@@ -563,7 +602,7 @@ func (s *Store) EvaluateOffline(ctx context.Context) error {
 		n.id::text,n.enabled,s.enabled,s.interval_minutes,COALESCE(n.last_seen_at,n.created_at)
 		FROM alert_rules r JOIN nodes n ON r.node_ids IS NULL OR n.id=ANY(r.node_ids)
 		JOIN engine_schedules s ON s.node_id=n.id AND s.engine=COALESCE(r.engine,n.primary_engine) WHERE r.enabled AND r.metric='offline'
-		ORDER BY r.id,n.id`)
+		ORDER BY r.id,n.id FOR SHARE OF r`)
 	if err != nil {
 		return err
 	}
