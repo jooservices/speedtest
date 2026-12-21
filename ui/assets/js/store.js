@@ -745,9 +745,7 @@
       }).sort() });
     }
     function staleSchedule() {
-      var error = new Error(tr('Schedules changed elsewhere. Reload and try again.'));
-      error.status = 412;
-      return error;
+      return Object.assign(new Error(tr('Schedules changed elsewhere. Reload and try again.')), { status: 412 });
     }
     // Node fields mirror the primary engine's schedule. An engine save sets them from the refreshed rows, so later
     // edits never start from the interval that was cached before the save.
