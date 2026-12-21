@@ -103,6 +103,23 @@
       "requiresServices": []
     },
     {
+      "name": "check-targets",
+      "group": "static",
+      "order": 1,
+      "cmd": "python3 scripts/check-target-runners.py",
+      "changedCmd": "python3 scripts/check-target-runners.py",
+      "cwd": ".",
+      "when": [
+        "Makefile",
+        ".github/workflows/**",
+        ".ai/project.json",
+        "scripts/check-target-runners.py"
+      ],
+      "parallel": "static",
+      "expectedSeconds": 5,
+      "requiresServices": []
+    },
+    {
       "name": "secrets",
       "group": "static",
       "order": 1,
@@ -133,10 +150,11 @@
       "name": "unit-ui",
       "group": "test",
       "order": 2,
-      "cmd": "npm test",
-      "changedCmd": "npm test",
+      "cmd": "make test-ui",
+      "changedCmd": "make test-ui",
       "cwd": ".",
       "when": [
+        "Makefile",
         "ui/**/*.js",
         "tests/**/*.mjs",
         "scripts/**/*.mjs",
@@ -154,6 +172,8 @@
       "changedCmd": "make python-tests",
       "cwd": ".",
       "when": [
+        "Makefile",
+        "deploy/observability/provision_openobserve.py",
         "scripts/**/*.py",
         "tests/lib/**/*.py",
         "tests/observability/**/*.py"
@@ -336,16 +356,20 @@
     "internal/**/*_test.go",
     "cmd/**/*_test.go",
     "tests/ui/**/*.test.mjs",
+    "tests/deploy/**/*.test.mjs",
     "tests/e2e/**/*.mjs",
     "tests/lib/test_*.py",
-    "tests/observability/test_*.py"
+    "tests/observability/test_*.py",
+    "scripts/test-install.sh",
+    "tests/install-systemd/run.sh"
   ],
   "testNamePatterns": [
     "func (Test[A-Za-z0-9_]+)\\(",
     "\\bt\\.Run\\(\\s*[\"`]([^\"`\n]*AC[0-9]+[^\"`\n]*)[\"`]\\s*,",
     "(?:it|test)\\(\\s*['\"`]([^'\"`]+)['\"`]",
     "(?m)^\\s*def\\s+(test_[A-Za-z0-9_]+)\\(",
-    "(SC-[A-Z]+-[0-9]+)"
+    "(SC-[A-Z]+-[0-9]+)",
+    "(?m)^\\s*printf\\s+'ok: ([^'\\n]+)"
   ],
   "commitMessage": {
     "regex": "^(?=.{1,120}$)(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\\([^()\\r\\n]+\\): [A-Z](?:.*[^.])? \\([A-Z][A-Z0-9]*-[0-9]+\\)$",

@@ -12,5 +12,6 @@ Agents on nodes run scheduled speed tests and report to a command center that st
 - Configuration comes from `.env` with documented defaults in `.env.example`. Never hard-code a service address and never print or commit a secret.
 - Databases: use only the databases provisioned for this project; run `scripts/docker/shared check-project` before any migrate, seed or test run. Tests use the disposable database that `SPEEDTEST_DB_*` names in your worktree `.env`, never the live one; code reads only `APP_ENV` and the connection variables and knows nothing about the workspace.
 - Work in a ticket worktree from the latest `develop`. Run the Sonar and Gitleaks scans before every push.
+- For every delivery candidate, including after a merge or review fix, run `scripts/verify-final.sh` from the clean ticket worktree. Use it for queued checks too. It runs quick checks, requires lint and the API matrix on that commit, then invokes the full Workspace gate. See `docs/development.md`.
 - Jira content and code comments are English. Record progress and verification in Jira comments, not in the description.
 - Do not define or activate sub-agents.

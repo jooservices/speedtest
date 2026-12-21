@@ -20,6 +20,12 @@ import (
 	"github.com/jooservices/speedtest/internal/agent/testutil"
 )
 
+// Exact argv ("$*") the real Ookla engine passes with its default flags.
+const (
+	automaticArgv = "--accept-license --accept-gdpr -f json"
+	pinnedArgv    = automaticArgv + " --server-id 54321"
+)
+
 type pinnedFailureEngine struct{ calls []engine.Options }
 
 func (e *pinnedFailureEngine) Run(_ context.Context, options engine.Options) (engine.Result, error) {
@@ -120,6 +126,8 @@ func TestPinnedServerFallbackIsLimitedToUnavailableFailures(t *testing.T) {
 	}
 }
 
+// This independent test reports the timeout only after argv is stored, so both
+// real CLI invocations are always logged and are checked exactly, in order.
 func TestAC4PinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 	fixture, err := filepath.Abs("../engine/testdata/legacy.json")
 	if err != nil {
@@ -133,8 +141,8 @@ func TestAC4PinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
 		t.Fatalf("CLI timeout did not fall back: result=%+v err=%v", out, err)
 	}
-	if got := strings.Count(readFallbackArgs(t, argsLog), "\n"); got != 2 {
-		t.Fatalf("engine invocations=%d, want pinned attempt and one automatic retry", got)
+	if got := fallbackArgvLines(t, argsLog); !reflect.DeepEqual(got, []string{pinnedArgv, automaticArgv}) {
+		t.Fatalf("engine argv=%q, want pinned %q then automatic %q", got, pinnedArgv, automaticArgv)
 	}
 }
 
@@ -142,38 +150,103 @@ func TestPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 	t.Run("AC4 live engine fallback", testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun)
 }
 
+// fallbackRecordingEngine records each engine call and the pinned deadline it receives.
+// It leaves the pinned engine timeout untouched and sets 250 ms only for the automatic retry.
+type fallbackRecordingEngine struct {
+	engine.Engine
+	calls          []engine.Options
+	errs           []error
+	pinnedDeadline time.Time
+}
+
+func (e *fallbackRecordingEngine) Run(ctx context.Context, options engine.Options) (engine.Result, error) {
+	if options.ServerID == 0 {
+		options.Timeout = 250 * time.Millisecond
+	} else {
+		e.pinnedDeadline, _ = ctx.Deadline()
+	}
+	result, err := e.Engine.Run(ctx, options)
+	e.calls = append(e.calls, options)
+	e.errs = append(e.errs, err)
+	return result, err
+}
+
 func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
-	fixture, err := filepath.Abs("../engine/testdata/legacy.json")
+	fixture, err := os.ReadFile("../engine/testdata/legacy.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) cat " + shellQuote(fixture) + ";;\nesac\n"
-	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), 25*time.Millisecond)
+	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) printf '%s\\n' " + shellQuote(string(fixture)) + ";;\nesac\n"
+	measurement, err := engine.NewOokla(engine.Config{Binary: writeFallbackEngine(t, script), Timeout: 25 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &fallbackRecordingEngine{Engine: measurement}
+	runner, closeCenter := newFallbackRunner(t, recorder)
 	defer closeCenter()
 	out, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 250*time.Millisecond, false)
-	if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
-		t.Fatalf("timed-out pinned run did not fall back: result=%+v err=%v", out, err)
-	}
-	if got := strings.Count(readFallbackArgs(t, argsLog), "\n"); got != 2 {
-		t.Fatalf("engine invocations=%d, want pinned attempt and one automatic retry", got)
-	}
+	t.Run("AC1 pinned process timed out before automatic success", func(t *testing.T) {
+		if len(recorder.calls) != 2 || recorder.calls[0].ServerID != 54321 || recorder.calls[1].ServerID != 0 {
+			t.Fatalf("engine calls=%+v, want pinned 54321 then automatic", recorder.calls)
+		}
+		var runErr *engine.RunError
+		pinnedErr := recorder.errs[0]
+		if !errors.As(pinnedErr, &runErr) || runErr.Class != engine.Timeout || !errors.Is(pinnedErr, context.DeadlineExceeded) {
+			t.Fatalf("pinned error=%v, want engine.Timeout wrapping context.DeadlineExceeded", pinnedErr)
+		}
+		if recorder.errs[1] != nil {
+			t.Fatalf("automatic error=%v, want success", recorder.errs[1])
+		}
+	})
+	t.Run("AC2", func(t *testing.T) {
+		if err != nil || out.Measurement.Server == nil || out.Measurement.Server.ID != 37471 || !strings.Contains(strings.Join(out.Warnings, " "), "automatically") {
+			t.Fatalf("timed-out pinned run did not fall back: result=%+v err=%v", out, err)
+		}
+	})
+	t.Run("AC3", func(t *testing.T) {
+		// The engine-call boundary (AC1) proves the pinned attempt happened. Its
+		// shell is killed at the 25ms deadline and may die before logging, so the
+		// pinned line is optional; the finished automatic run's line is required.
+		want := []string{pinnedArgv, automaticArgv}
+		lines := fallbackArgvLines(t, argsLog)
+		if len(lines) == 1 {
+			want = want[1:]
+		}
+		if !reflect.DeepEqual(lines, want) {
+			t.Fatalf("engine argv=%q, want optional pinned %q then automatic %q without --server-id", lines, pinnedArgv, automaticArgv)
+		}
+	})
 }
 
+// The caller deadline expires while the real pinned CLI subprocess is still
+// starting or sleeping, so the test never reads files the shell may not have
+// written. The engine wrapper counts real calls instead.
 func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
-	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\nexec sleep 1\n"
-	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
+	binary := writeFallbackEngine(t, "#!/bin/sh\nexec sleep 1\n")
+	measurement, err := engine.NewOokla(engine.Config{Binary: binary, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &fallbackRecordingEngine{Engine: measurement}
+	runner, closeCenter := newFallbackRunner(t, recorder)
 	defer closeCenter()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
 	defer cancel()
-	_, err := runWithServerFallbackForEngine(ctx, runner, 54321, 250*time.Millisecond, false)
+	wantDeadline, _ := ctx.Deadline()
+	_, err = runWithServerFallbackForEngine(ctx, runner, 54321, 250*time.Millisecond, false)
+	if ctx.Err() != context.DeadlineExceeded {
+		t.Fatalf("caller context error=%v, want deadline exceeded", ctx.Err())
+	}
 	var runErr *engine.RunError
 	if !errors.As(err, &runErr) || runErr.Class != engine.Timeout {
 		t.Fatalf("caller deadline error=%v, want engine timeout", err)
 	}
-	if got := strings.Count(readFallbackArgs(t, argsLog), "\n"); got != 1 {
-		t.Fatalf("engine invocations after caller deadline=%d, want 1", got)
+	if len(recorder.calls) != 1 || recorder.calls[0].ServerID != 54321 || recorder.calls[0].Timeout != 0 {
+		t.Fatalf("engine calls=%+v, want exactly one pinned call for 54321 with Timeout 0 and no automatic retry", recorder.calls)
+	}
+	if !recorder.pinnedDeadline.Equal(wantDeadline) {
+		t.Fatalf("pinned call deadline=%v, want caller deadline %v", recorder.pinnedDeadline, wantDeadline)
 	}
 }
 
@@ -208,6 +281,11 @@ func newOoklaFallbackRunner(t *testing.T, binary string, timeout time.Duration) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newFallbackRunner(t, measurement)
+}
+
+func newFallbackRunner(t *testing.T, measurement engine.Engine) (*netpath.Runner, func()) {
+	t.Helper()
 	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"ip":"198.51.100.7"}}`))
@@ -227,6 +305,16 @@ func readFallbackArgs(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// fallbackArgvLines returns the logged argv lines in order, or nil for an empty log.
+func fallbackArgvLines(t *testing.T, path string) []string {
+	t.Helper()
+	data := strings.TrimSuffix(readFallbackArgs(t, path), "\n")
+	if data == "" {
+		return nil
+	}
+	return strings.Split(data, "\n")
 }
 
 func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }

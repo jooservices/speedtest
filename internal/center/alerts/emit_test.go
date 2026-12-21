@@ -17,6 +17,7 @@ import (
 
 type fakeTx struct {
 	settings             map[string]bool
+	severities           map[string]string
 	channels             map[string][]string
 	nodes                map[string]bool
 	nodeName             string
@@ -29,6 +30,8 @@ type fakeTx struct {
 	bandwidthUsageReads  int
 	alertSettingsReads   int
 	combinedEventWrites  int
+	outboxEventID        string
+	outboxChannels       []string
 	alertStateUpserts    int
 	alertStateReads      int
 	lastStateWrite       string
@@ -47,7 +50,7 @@ func (f *fakeTx) LargeObjects() pgx.LargeObjects                         { retur
 func (f *fakeTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
 	return nil, nil
 }
-func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
+func (f *fakeTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if strings.Contains(sql, "INSERT INTO alert_state") {
 		f.alertStateUpserts++
 		f.lastStateWrite = sql
@@ -60,6 +63,10 @@ func (f *fakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTa
 	}
 	if strings.Contains(sql, "WITH inserted AS") && strings.Contains(sql, "INSERT INTO alert_notification_outbox") {
 		f.combinedEventWrites++
+	}
+	if strings.Contains(sql, "INSERT INTO alert_notification_outbox") && len(args) == 2 {
+		f.outboxEventID = args[0].(string)
+		f.outboxChannels = append([]string(nil), args[1].([]string)...)
 	}
 	return pgconn.CommandTag{}, nil
 }
@@ -83,6 +90,9 @@ func (f *fakeTx) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error
 func (f *fakeTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	if strings.Contains(sql, "FROM alert_state") {
 		f.alertStateReads++
+	}
+	if strings.Contains(sql, "INSERT INTO alert_events") && strings.Contains(sql, "RETURNING id::text") {
+		return alertRow{vals: []any{"inserted-event"}}
 	}
 	if row, ok := f.bandwidthBudgetRow(sql); ok {
 		return row
@@ -123,7 +133,7 @@ func (f *fakeTx) countQueryRow(sql string, args []any) {
 	if strings.Contains(sql, "engine_isp FROM results") {
 		f.ispReads++
 	}
-	if strings.Contains(sql, "SELECT server_id FROM nodes") {
+	if strings.Contains(sql, "LEFT JOIN node_engine_servers ns") {
 		f.serverReads++
 	}
 	if strings.Contains(sql, "SELECT enabled,severity,channels,thresholds") && len(args) > 0 && args[0] == "quality.drop_vs_median" {
@@ -169,6 +179,9 @@ func (f *fakeTx) querySettingRow(sql string, args []any) (pgx.Row, bool) {
 			return alertRow{err: pgx.ErrNoRows}, true
 		}
 		severity := "warn"
+		if f.severities != nil && f.severities[key] != "" {
+			severity = f.severities[key]
+		}
 		channels := f.channels[key]
 		return alertRow{vals: []any{f.settings[key], severity, channels, []byte(`{}`), 0, 0, "", "", "UTC", []string{}}}, true
 	case strings.Contains(sql, "notifyQuietTimezone"):
@@ -228,7 +241,7 @@ func (f *fakeTx) queryNodeResultRow(sql string, args []any) (pgx.Row, bool) {
 			return alertRow{err: errors.New("node")}, true
 		}
 		return alertRow{vals: []any{f.nodeName, 300.0, 100.0}}, true
-	case strings.Contains(sql, "SELECT server_id FROM nodes"):
+	case strings.Contains(sql, "LEFT JOIN node_engine_servers ns"):
 		pinned := 7
 		return alertRow{vals: []any{&pinned}}, true
 	case strings.Contains(sql, "FROM nodes"):
@@ -584,6 +597,30 @@ func TestCatalogEventAndOutboxUseOneAtomicWrite(t *testing.T) {
 	}
 }
 
+type allUnitChannelsReady struct{}
+
+func (allUnitChannelsReady) ConfiguredChannels(_ context.Context, _ pgx.Tx, channels []string) ([]string, error) {
+	return channels, nil
+}
+
+func TestAC4InformationalRuleEventStillUsesConfiguredDeliveryChannels(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	tx.settings["network.ip_changed"] = true
+	tx.severities = map[string]string{"network.ip_changed": "info"}
+	tx.channels["network.ip_changed"] = []string{"email"}
+	store.ChannelReadiness = allUnitChannelsReady{}
+	timestamp := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	rule := Rule{Name: "IP changed", Metric: "ip_changed", Op: "=", Value: 1, ForTests: 1, Severity: "crit", Channels: []string{"telegram"}}
+
+	eventID, sent, err := store.insertEvent(ctx, tx, rule, "node-1", timestamp, "", "IP address changed", &timestamp, true)
+	if err != nil || eventID == "" || !sent {
+		t.Fatalf("informational event delivery: id=%q sent=%t err=%v", eventID, sent, err)
+	}
+	if tx.outboxEventID != eventID || len(tx.outboxChannels) != 1 || tx.outboxChannels[0] != "email" {
+		t.Fatalf("outbox handoff = event %q channels %v, want event %q channels [email]", tx.outboxEventID, tx.outboxChannels, eventID)
+	}
+}
+
 func TestUnobservedMetricAdvancesStateWithOneMonotonicUpsert(t *testing.T) {
 	store, tx, ctx := newEmitFixture()
 	if err := store.advanceRule(ctx, tx, Rule{ID: "rule-1"}, "node-1", time.Now(), "", false, false); err != nil {
@@ -638,20 +675,20 @@ func TestPrepareObservedBatchCachesStableSettings(t *testing.T) {
 		t.Fatalf("observed batch state was not prepared: %#v", prepared.Value(observedBatchContextKey{}))
 	}
 	median, hasMedian := state.medianSettings["ookla"]
-	if !state.pinnedLoaded || state.pinnedServerID == nil || *state.pinnedServerID != serverID || !hasMedian || median.Enabled {
+	if !hasMedian || median.Enabled {
 		t.Fatalf("observed batch settings = %+v", state)
 	}
-	if tx.serverReads != 1 || tx.medianConfigReads != 1 {
+	// Server pins are read in the locked result transaction, never during batch preparation.
+	if tx.serverReads != 0 || tx.medianConfigReads != 1 {
 		t.Fatalf("stable event settings read counts: server=%d median=%d", tx.serverReads, tx.medianConfigReads)
 	}
 }
 
-func TestObservedBatchCachesOrderedISPAndPinnedServer(t *testing.T) {
+func TestObservedBatchCachesISPAndReadsPinInTransaction(t *testing.T) {
 	store, tx, ctx := newEmitFixture()
 	first := time.Date(2026, 11, 10, 10, 0, 0, 0, time.UTC)
 	state := &observedBatchState{
-		lastISP:      map[string]observedISP{"ookla": {ts: first, id: "a", value: "Example ISP"}},
-		pinnedLoaded: true, pinnedServerID: intPointer(7),
+		lastISP:        map[string]observedISP{"ookla": {ts: first, id: "a", value: "Example ISP"}},
 		medianSettings: map[string]effectiveEventSettings{"ookla": {Enabled: false}},
 	}
 	ctx = context.WithValue(ctx, observedBatchContextKey{}, state)
@@ -666,8 +703,154 @@ func TestObservedBatchCachesOrderedISPAndPinnedServer(t *testing.T) {
 	if err := store.emitMedianDrop(ctx, tx, "n1", result, first.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if tx.ispReads != 0 || tx.serverReads != 0 || tx.medianConfigReads != 0 || tx.medianScans != 0 {
+	// The server pin is read once in the result transaction; the other paths stay cached.
+	if tx.ispReads != 0 || tx.serverReads != 1 || tx.medianConfigReads != 0 || tx.medianScans != 0 {
 		t.Fatalf("cached event paths repeated reads: isp=%d server=%d medianConfig=%d median=%d", tx.ispReads, tx.serverReads, tx.medianConfigReads, tx.medianScans)
+	}
+}
+
+func TestObservedServerIDPrefersScalarThenNested(t *testing.T) {
+	scalarID, nestedID := 5, 7
+	for _, tc := range []struct {
+		name string
+		in   agentapi.Result
+		want *int
+	}{
+		{"none", agentapi.Result{}, nil},
+		{"server without id", agentapi.Result{Server: &agentapi.Server{Name: "x"}}, nil},
+		{"hosted nested only", agentapi.Result{Server: &agentapi.Server{ID: &nestedID, Host: "h.example"}}, &nestedID},
+		{"non-hosted nested only is not compared", agentapi.Result{Server: &agentapi.Server{ID: &nestedID}}, nil},
+		{"space host is hosted like any non-empty host", agentapi.Result{Server: &agentapi.Server{ID: &nestedID, Host: " "}}, &nestedID},
+		{"tab host is hosted like any non-empty host", agentapi.Result{Server: &agentapi.Server{ID: &nestedID, Host: "\t"}}, &nestedID},
+		{"zero nested id", agentapi.Result{Server: &agentapi.Server{ID: intPointer(0), Host: "h.example"}}, nil},
+		{"largest signed int32", agentapi.Result{Server: &agentapi.Server{ID: intPointer(2147483647), Host: "h.example"}}, intPointer(2147483647)},
+		{"above signed int32", agentapi.Result{Server: &agentapi.Server{ID: intPointer(2147483648), Host: "h.example"}}, nil},
+		{"scalar wins", agentapi.Result{ServerID: &scalarID, Server: &agentapi.Server{ID: &nestedID}}, &scalarID},
+	} {
+		got := observedServerID(tc.in)
+		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Fatalf("%s: observedServerID = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestNestedOnlyServerReadsPinInResultTransaction(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	store.DB = tx
+	down, up, nestedID := 100.0, 50.0, 7
+	result := agentapi.Result{ID: "00000000-0000-4000-8000-000000000009", Status: "ok", Down: &down, Up: &up,
+		Server: &agentapi.Server{ID: &nestedID, Name: "x", Host: "h.example"}}
+	prepared, err := store.PrepareResultBatch(ctx, "n1", []agentapi.Result{result})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx.serverReads != 0 {
+		t.Fatalf("batch preparation read the pin before the locked result transaction: reads=%d", tx.serverReads)
+	}
+	if err := store.emitServerMismatch(prepared, tx, "n1", result, time.Now().UTC()); err != nil || tx.inserted != 0 || tx.serverReads != 1 {
+		t.Fatalf("matching nested pin = %v, inserted=%d reads=%d", err, tx.inserted, tx.serverReads)
+	}
+}
+
+// preparedEmitContext returns ctx, or a prepared batch context for the same results when batch is set.
+func preparedEmitContext(t *testing.T, store *Store, ctx context.Context, batch bool, results ...agentapi.Result) context.Context {
+	t.Helper()
+	if !batch {
+		return ctx
+	}
+	prepared, err := store.PrepareResultBatch(ctx, "n1", results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared
+}
+
+func TestServerMismatchIgnoresMeasurementSnapshot(t *testing.T) {
+	// fakeTx answers Center's pin with 7. A reported snapshot must neither raise a mismatch for a server that
+	// matches Center's pin nor make a non-hosted nested ID comparable.
+	claimed := int64(9)
+	for _, snapshot := range []struct {
+		known  bool
+		pinned *int64
+	}{{true, &claimed}, {true, nil}, {false, nil}} {
+		for _, batch := range []bool{false, true} {
+			store, tx, ctx := newEmitFixture()
+			store.DB = tx
+			hosted := agentapi.Result{ID: "00000000-0000-4000-8000-000000000010", Status: "failed", ServerSelectionKnown: snapshot.known,
+				PinnedServerID: snapshot.pinned, Server: &agentapi.Server{ID: intPointer(7), Name: "x", Host: "h.example"}}
+			unhosted := hosted
+			unhosted.ID, unhosted.Server = "00000000-0000-4000-8000-000000000011", &agentapi.Server{ID: intPointer(9), Name: "x"}
+			evalCtx := preparedEmitContext(t, store, ctx, batch, hosted, unhosted)
+			for _, result := range []agentapi.Result{hosted, unhosted} {
+				if err := store.emitServerMismatch(evalCtx, tx, "n1", result, time.Now().UTC()); err != nil || tx.inserted != 0 {
+					t.Fatalf("%s (known=%t batch=%t): err=%v inserted=%d", result.ID, snapshot.known, batch, err, tx.inserted)
+				}
+			}
+			if tx.serverReads != 1 {
+				t.Fatalf("known=%t batch=%t: Center pin reads=%d, want 1 (hosted result only)", snapshot.known, batch, tx.serverReads)
+			}
+		}
+	}
+}
+
+func TestPrepareObservedBatchDoesNotCacheEnginePins(t *testing.T) {
+	store, tx, ctx := newEmitFixture()
+	store.DB = tx
+	nestedID, captured := 7, int64(7)
+	ookla := agentapi.Result{ID: "00000000-0000-4000-8000-000000000012", Status: "failed", Server: &agentapi.Server{ID: &nestedID, Name: "x", Host: "h.example"}}
+	libre := ookla
+	libre.ID, libre.Engine = "00000000-0000-4000-8000-000000000013", "librespeed"
+	snapshot := ookla
+	snapshot.ID, snapshot.Engine = "00000000-0000-4000-8000-000000000014", "librespeed"
+	snapshot.ServerSelectionKnown, snapshot.PinnedServerID = true, &captured
+	results := []agentapi.Result{ookla, ookla, libre, snapshot}
+	prepared := preparedEmitContext(t, store, ctx, true, results...)
+	if tx.serverReads != 0 {
+		t.Fatalf("batch preparation read engine pins: reads=%d", tx.serverReads)
+	}
+	for _, result := range results {
+		if err := store.emitServerMismatch(prepared, tx, "n1", result, time.Now().UTC()); err != nil || tx.inserted != 0 {
+			t.Fatalf("%s: err=%v inserted=%d", result.ID, err, tx.inserted)
+		}
+	}
+	if tx.serverReads != len(results) {
+		t.Fatalf("each result must read its engine pin in its own transaction: reads=%d", tx.serverReads)
+	}
+}
+
+func TestScalarServerMismatchUsesCenterPinNotReportedSnapshot(t *testing.T) {
+	// fakeTx answers Center's engine pin with 7. A scalar report must be compared with it,
+	// whatever selection snapshot the node reports.
+	claimed := int64(9)
+	for _, tc := range []struct {
+		name   string
+		known  bool
+		pinned *int64
+	}{
+		{"known automatic snapshot", true, nil},
+		{"snapshot pin differs from Center pin", true, &claimed},
+		{"unknown selection", false, nil},
+	} {
+		for _, batch := range []bool{false, true} {
+			store, tx, ctx := newEmitFixture()
+			store.DB = tx
+			serverID := 7
+			result := agentapi.Result{ID: "00000000-0000-4000-8000-0000000000a1", Status: "failed", ServerID: &serverID,
+				ServerSelectionKnown: tc.known, PinnedServerID: tc.pinned, Server: &agentapi.Server{Name: "x"}}
+			evalCtx := ctx
+			if batch {
+				prepared, err := store.PrepareResultBatch(ctx, "n1", []agentapi.Result{result})
+				if err != nil {
+					t.Fatal(err)
+				}
+				evalCtx = prepared
+			}
+			err := store.emitServerMismatch(evalCtx, tx, "n1", result, time.Now().UTC())
+			if err != nil || tx.inserted != 0 || tx.serverReads != 1 {
+				t.Fatalf("%s (batch=%t): err=%v inserted=%d pin reads=%d, want Center pin read once and no event",
+					tc.name, batch, err, tx.inserted, tx.serverReads)
+			}
+		}
 	}
 }
 
