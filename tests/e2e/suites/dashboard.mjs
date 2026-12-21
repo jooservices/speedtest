@@ -78,6 +78,8 @@ async function assertKpi(T, label, value, delta) {
   T.assert.ok((await change.getAttribute('class')).split(/\s+/).includes('up'), `${label} delta uses the good direction`);
 }
 
+import { verifyBandwidthRanges } from '../steps/bandwidth-range.mjs';
+
 function describePhaseError(error) {
   try {
     const name = typeof error === 'object' && error !== null ? error.name : undefined;
@@ -113,10 +115,7 @@ export function dashboardSuite(T, ctx) {
       await page.getByRole('img', { name: 'Daily bandwidth usage by node and engine' }).waitFor();
       const bandwidth = T.bandwidthCard();
       assert.equal(await bandwidth.count(), 1, 'the dashboard has one Bandwidth section');
-      const usage = (await T.api('/api/usage?group=day')).body.data;
-      const expectedBuckets = new Set(usage.series.map(bucket => [bucket.start, bucket.nodeId, bucket.engine, bucket.ispId || ''].join('|'))).size;
-      const dailyRows = bandwidth.locator('table').last().locator('tbody tr');
-      assert.equal(await dailyRows.count(), expectedBuckets, 'the daily bandwidth table shows every available numeric bucket');
+      await verifyBandwidthRanges(T);
       for (const name of ['VM1', 'VM2', 'VM3', 'VM4', 'VM5']) await page.locator('.node-card').filter({ hasText: name }).first().waitFor();
       const emptyBaseline = await page.locator('.stat .delta').allInnerTexts();
       assert.ok(emptyBaseline.includes('No previous period'), 'missing history is explained without an empty dash: ' + emptyBaseline.join(', '));
