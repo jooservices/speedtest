@@ -23,6 +23,7 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Fixed
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).
+- JOOST-220: use the selected time window for bandwidth totals on Dashboard and Statistics, preserve the separate UTC calendar figures, and ignore superseded usage replies.
 - JOOST-260: the sidebar keeps the full active node count inside its background when the translation wraps onto two lines.
 - JOOST-221: phone layouts give rule descriptions the full row width above the controls. The Alerts editor explains missed heartbeats and IP changes in English and Vietnamese, accepts new IP-change rules and safely edits both original and current defaults. Rejected switches show the saved state and an explanation.
 - JOOST-259: agent credential tests now verify the intended file permissions even when a restrictive umask makes new files private.
