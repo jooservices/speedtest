@@ -56,6 +56,7 @@ var enabled bool
 // Init starts error tracking. With an empty DSN it does nothing and returns a no-op flush. The returned function
 // waits up to two seconds for pending events; call it on shutdown.
 func Init(o Options) (func(), error) {
+	FlushOutcomes(outcomeFlushTimeout)
 	enabled = false
 	if o.DSN == "" {
 		return func() {}, nil
@@ -73,8 +74,12 @@ func Init(o Options) (func(), error) {
 		return func() {}, fmt.Errorf("error tracking is off: %w", err)
 	}
 	sentry.ConfigureScope(func(scope *sentry.Scope) { scope.SetTag("component", o.Component) })
+	outcomeHub.Store(sentry.CurrentHub().Clone())
 	enabled = true
-	return func() { sentry.Flush(2 * time.Second) }, nil
+	return func() {
+		FlushOutcomes(outcomeFlushTimeout)
+		sentry.Flush(2 * time.Second)
+	}, nil
 }
 
 // Enabled reports whether events are being sent.
@@ -85,12 +90,7 @@ func CaptureError(err error, tags map[string]string) {
 	if !enabled || err == nil {
 		return
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
-		for k, v := range tags {
-			scope.SetTag(k, v)
-		}
-		sentry.CaptureException(err)
-	})
+	scopedHub(tags, nil).CaptureException(err)
 }
 
 // CaptureMessage reports a problem that is not a Go error, grouped by the given fingerprint.
@@ -98,15 +98,24 @@ func CaptureMessage(message string, fingerprint []string, tags map[string]string
 	if !enabled {
 		return
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
+	scopedHub(tags, fingerprint).CaptureMessage(message)
+}
+
+// scopedHub returns a private copy of the configured hub that carries one capture's tags and fingerprint. The global
+// hub's scope stack is shared by every goroutine, so WithScope there let concurrent captures read or pop each other's
+// scopes: an event could be sent with another call's tags and without its own fingerprint. The copy keeps the client,
+// so Scrub still runs before sending, and keeps the component tag that Init set.
+func scopedHub(tags map[string]string, fingerprint []string) *sentry.Hub {
+	hub := sentry.CurrentHub().Clone()
+	hub.ConfigureScope(func(scope *sentry.Scope) {
 		for k, v := range tags {
 			scope.SetTag(k, v)
 		}
 		if len(fingerprint) > 0 {
-			scope.SetFingerprint(fingerprint)
+			scope.SetFingerprint(append([]string(nil), fingerprint...))
 		}
-		sentry.CaptureMessage(message)
 	})
+	return hub
 }
 
 // CapturePanic reports a recovered panic value.
@@ -148,7 +157,8 @@ func redact(text string) string {
 }
 
 // Scrub removes request data, cookies, headers, user identity, breadcrumbs and anything in messages that looks like a
-// secret, an e-mail address or an IP address. It runs on every event just before it is sent.
+// secret, an e-mail address or an IP address. Only the outcome context survives, limited to its fixed keys. It runs
+// on every event just before it is sent.
 func Scrub(event *sentry.Event) *sentry.Event {
 	if event == nil {
 		return nil
@@ -156,7 +166,7 @@ func Scrub(event *sentry.Event) *sentry.Event {
 	event.Request = nil
 	event.User = sentry.User{}
 	event.Breadcrumbs = nil
-	event.Contexts = nil
+	event.Contexts = outcomeContexts(event.Contexts)
 	event.Message = redact(event.Message)
 	for i := range event.Exception {
 		event.Exception[i].Value = redact(event.Exception[i].Value)

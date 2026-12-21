@@ -43,7 +43,7 @@ func TestMigratedDatabaseCatalogDrift(t *testing.T) {
 	if err := db.Migrate(ctx, pool, "up"); err != nil {
 		t.Fatal(err)
 	}
-	channels, metrics, operators, _, _ := contractNames()
+	channels, metrics, operators, _ := contractNames()
 	for _, tc := range []struct {
 		table, column string
 		want          []string

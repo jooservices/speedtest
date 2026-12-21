@@ -5,8 +5,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 
 if ! command -v docker >/dev/null 2>&1; then
-	printf 'SKIP: Docker CLI is unavailable; systemd installer test was not run.\n'
-	exit 0
+	printf 'FAIL: Docker CLI is required for the systemd installer test\n' >&2
+	exit 1
 fi
 
 mkdir -p "$repo/.tmp"

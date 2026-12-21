@@ -61,8 +61,23 @@ func validateCenterArguments(args []string, cfg config.CenterConfig, stderr io.W
 	if err != nil {
 		return err
 	}
+	if _, err = mapTilesFromEnv(os.Getenv); err != nil {
+		return err
+	}
 	_, _, err = uiFilesystem(uiDir)
 	return err
+}
+
+// mapTilesFromEnv reads the explicit map-tile opt-in. Unset or empty means off; "osm" is the only accepted value.
+func mapTilesFromEnv(getenv func(string) string) (string, error) {
+	switch value := getenv("SPEEDTEST_MAP_TILES"); value {
+	case "":
+		return "", nil
+	case server.MapTilesOSM:
+		return value, nil
+	default:
+		return "", fmt.Errorf("invalid SPEEDTEST_MAP_TILES value: unset it to keep map tiles off, or set it to %q to load OpenStreetMap tiles (this sends the dashboard origin to tile.openstreetmap.org)", server.MapTilesOSM)
+	}
 }
 
 // serve runs the HTTP server until ctx ends.
@@ -107,6 +122,10 @@ func serve(ctx context.Context, args []string, logger *slog.Logger, stderr io.Wr
 
 // buildHandler maps the services and the configuration to the HTTP handler.
 func buildHandler(cfg config.CenterConfig, svc services, logger *slog.Logger, ui fs.FS) (http.Handler, error) {
+	mapTiles, err := mapTilesFromEnv(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	var installHandler http.Handler
 	if cfg.PublicURL != "" {
 		var err error
@@ -137,7 +156,9 @@ func buildHandler(cfg config.CenterConfig, svc services, logger *slog.Logger, ui
 		Installer:            svc.Installer,
 		AgentAPI:             svc.Agent,
 		Logger:               logger,
+		Release:              version,
 		UI:                   ui,
+		MapTiles:             mapTiles,
 		Pinger:               svc.Pinger,
 		Metrics:              svc.Metrics,
 		Telemetry:            svc.Telemetry,

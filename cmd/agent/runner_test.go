@@ -184,9 +184,13 @@ func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal) {
 		close(done)
 	}()
 	defer func() {
-		if t.Failed() {
-			if err := stop(done); err != nil {
+		failed := t.Failed()
+		// Always reap the private group; after a clean stop any survivor is leaked child work.
+		if err := stop(done); err != nil {
+			if failed {
 				t.Logf("stop during cleanup: %v", err)
+			} else {
+				t.Errorf("child work outlived the agent: %v", err)
 			}
 		}
 		// Join the sole waiter even if a readiness or shutdown assertion failed.
