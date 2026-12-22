@@ -1,44 +1,240 @@
-// Maps every operation of docs/openapi.yaml to the tests that exercise it and fails when one has none.
-// A test exercises an operation when its source contains the path (template parameters match any
-// segment). Usage: node scripts/test-matrix.mjs [--write]   (--write regenerates docs/test-matrix.md)
-import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+// Maps every operation of docs/openapi.yaml to executable test evidence and fails when one has none.
+// Evidence is a call to an observed request helper outside comments and skipped tests whose own arguments carry the
+// route: fetch/api.request (default GET), verb-named helpers (get, put, dashboardGet, postJSON, ...) and helpers taking
+// the verb as an argument (do, call, owner, request, http.NewRequest, ...), which prove nothing without a literal verb.
+// Its verb plus the literal-first resolved path give
+// method + operationId. A bare identifier argument stands for its nearest string binding (x := "...", const x = '...')
+// in the same top-level func/function/test; range variables, fields and parameters are never resolved.
+// Comments, string contents, response matchers and unused fixture URLs prove nothing. Only the route-position argument
+// counts, with its query cut. A binding ends at its value and is dropped when rebound or shadowed by a parameter.
+// Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
+// that a helper is called, that a conditional skip is not taken, that a request is served, or its status.
+// A user-defined non-HTTP get/post/put/patch method remains a residual risk.
+// Usage: node scripts/test-matrix.mjs [--write] [--missing] [--root dir]
+//   --write regenerates docs/test-matrix.md; --missing lists non-evidence mentions of each missing operation.
+import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import YAML from 'yaml';
 
-const root = new URL('..', import.meta.url).pathname;
-const spec = YAML.parse(readFileSync(join(root, 'docs/openapi.yaml'), 'utf8'));
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'];
-const ops = Object.entries(spec.paths).flatMap(([path, item]) => METHODS.filter(m => item[m]).map(m => ({ method: m.toUpperCase(), path, id: item[m].operationId })));
+export const loadOps = root => Object.entries(YAML.parse(readFileSync(join(root, 'docs/openapi.yaml'), 'utf8')).paths)
+  .flatMap(([path, item]) => METHODS.filter(m => item[m]).map(m => ({ method: m.toUpperCase(), path, id: item[m].operationId })));
 
-function walk(dir, out = []) {
+function walk(root, dir = root, out = []) {
   for (const name of readdirSync(dir)) {
     if (['node_modules', '.git', '.tmp', 'vendor'].includes(name)) continue;
     const full = join(dir, name), st = statSync(full);
-    if (st.isDirectory()) walk(full, out);
+    if (st.isDirectory()) walk(root, full, out);
     else if (/_test\.go$/.test(name) || /^tests\/.*\.(mjs|sql)$/.test(relative(root, full))) out.push(full);
   }
   return out;
 }
-const files = walk(root).map(f => [relative(root, f), readFileSync(f, 'utf8')]);
-const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const QUOTES = '\'"`';
+// Request helpers observed executing in the test tree; response(), waitForResponse and asserts are not requests.
+const CALL = /\b(fetch|api\.request|request|do|call|owner|withTestOwner|serveAuthTestRequest|ingestRequest|http\.NewRequest(?:WithContext)?|httptest\.NewRequest|dashboardGet|getProvidersAt|postJSON|get|post|put|patch|delete)\s*\(/gi;
+const FIXED = { get: 'GET', dashboardget: 'GET', getprovidersat: 'GET', post: 'POST', postjson: 'POST', put: 'PUT', patch: 'PATCH', delete: 'DELETE' };
+const DEFAULT_GET = new Set(['fetch', 'api.request']);
+const VERB_ARG = /^(?:http\.Method([A-Za-z]+)|["'`](GET|POST|PUT|PATCH|DELETE)["'`])$/;
+// Not requests: the delete operator/builtin and get-style calls on collections, headers and query params.
+const NON_HTTP = /(?:^|[^\w.])delete\s*\($|\bnew\s+(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers|FormData)\s*\([^()]*\)\s*\.\s*\w+\s*\($|\b(?:searchParams|headers|params)\s*\.\s*\w+\s*\($/;
+const COLLECTION = /\b(\w+)\s*=\s*new\s+(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers|FormData)\b/g;
+const SKIPPED = /\b(?:test|it|describe)(?:\.describe)?\.(?:skip|todo|fixme)\s*\(|\b(?:test|it|describe)\s*\((?=[^(){}]*,\s*\{[^{}]*\b(?:skip|todo)\s*:\s*(?:true\b|["'`]))|\bfunc\s+Test\w*\s*\(\s*\w+\s+\*testing\.T\s*\)\s*\{(?=\s*\w+\.Skip(?:f|Now)?\s*\()/;
+// ${expr}, "a/"+id+"/b", "a/"+id and %s/%d/%v each stand for one path segment.
+const PLACEHOLDER = /\$\{[^}]*\}|["'`]\s*\+\s*[\w.[\]()]+\s*\+\s*["'`]|["'`]\s*\+\s*[\w.[\]()]+|%[sdv]/g;
+const ROUTE = /\/[\w.{}%~-]+(?:\/[\w.{}%~-]+)*/g;
 
-const rows = ops.map(op => {
-  // A parameter is a literal segment, a template placeholder, or a string concatenation such as "/api/x/"+id+"/ack".
-  const param = '(?:[^"\'`\\s/?]+|["\'`]\\s*\\+\\s*[\\w.\\[\\]()]+\\s*\\+?\\s*["\'`]?)';
-  const rx = new RegExp(esc(op.path).replace(/\\\{[^}]+\\\}/g, param) + '(?![A-Za-z/_-])');
-  // Reading is the default verb; a write operation additionally needs its method named in the same file
-  // (http.MethodPost, "POST", .post( ...), so one GET mention cannot cover POST/PUT/PATCH/DELETE on the same path.
-  const verb = op.method === 'GET' ? null : new RegExp(`Method${op.method[0]}${op.method.slice(1).toLowerCase()}\\b|["'\`]${op.method}["'\`]|\\.${op.method.toLowerCase()}\\(|method:\\s*["'\`]${op.method}`, 'i');
-  const hits = files.filter(([, text]) => rx.test(text) && (!verb || verb.test(text))).map(([f]) => f);
-  return { ...op, hits };
-});
-
-const missing = rows.filter(r => r.hits.length === 0);
-const md = ['# API test matrix', '', 'Generated by `node scripts/test-matrix.mjs --write`; `make ci` fails when an operation has no test.', '',
+function skipString(text, i) {
+  let j = i + 1;
+  while (j < text.length && text[j] !== text[i]) j += text[j] === '\\' ? 2 : 1;
+  return j + 1;
+}
+function commentEnd(text, i) {
+  const two = text.slice(i, i + 2);
+  if (two === '//') { const nl = text.indexOf('\n', i); return nl < 0 ? text.length : nl; }
+  if (two === '/*') { const end = text.indexOf('*/', i + 2); return end < 0 ? text.length : end + 2; }
+  return -1;
+}
+export function stripComments(text) {
+  let out = '', i = 0;
+  while (i < text.length) {
+    const end = QUOTES.includes(text[i]) ? -1 : commentEnd(text, i);
+    const next = QUOTES.includes(text[i]) ? skipString(text, i) : end >= 0 ? end : i + 1;
+    out += end >= 0 ? ' ' : text.slice(i, next);
+    i = next;
+  }
+  return out;
+}
+function callArgs(text, start, open = '(', close = ')') {
+  let depth = 1, i = start;
+  while (i < text.length && depth > 0) {
+    if (QUOTES.includes(text[i])) { i = skipString(text, i); continue; }
+    depth += text[i] === open ? 1 : text[i] === close ? -1 : 0;
+    i++;
+  }
+  return text.slice(start, depth ? i : i - 1);
+}
+function dropSkipped(code) {
+  let out = code;
+  for (let m = SKIPPED.exec(out); m; m = SKIPPED.exec(out)) {
+    const start = m.index + m[0].length, open = m[0].at(-1);
+    out = out.slice(0, m.index) + out.slice(start + callArgs(out, start, open, open === '{' ? '}' : ')').length + 1);
+  }
+  return out;
+}
+// Same-length copy with string contents blanked, so names inside strings never match as calls.
+function mask(code) {
+  let out = '', i = 0;
+  while (i < code.length) {
+    if (!QUOTES.includes(code[i])) { out += code[i++]; continue; }
+    const j = Math.min(skipString(code, i), code.length);
+    out += code[i] + ' '.repeat(Math.max(0, j - i - 2)) + (j - i > 1 ? code[j - 1] : '');
+    i = j;
+  }
+  return out;
+}
+function splitArgs(args) {
+  const out = [];
+  let depth = 0, from = 0;
+  for (let i = 0; i < args.length; i++) {
+    if (QUOTES.includes(args[i])) { i = skipString(args, i) - 1; continue; }
+    if ('([{'.includes(args[i])) depth++;
+    else if (')]}'.includes(args[i])) depth--;
+    else if (args[i] === ',' && !depth) { out.push(args.slice(from, i).trim()); from = i + 1; }
+  }
+  return [...out, args.slice(from).trim()];
+}
+// [verb, route-position candidates]. fetch/api.request: first argument, GET unless a method option exists (non-literal
+// proves nothing). Verb-named helpers: any argument. Others: arguments after a whole-argument literal verb.
+function request(name, args) {
+  const key = name.toLowerCase(), parts = splitArgs(args);
+  if (FIXED[key]) return [FIXED[key], parts];
+  if (DEFAULT_GET.has(key)) {
+    const opts = parts.slice(1).join(','), lit = /\bmethod\s*:\s*["'`]([A-Za-z]+)["'`]/.exec(opts);
+    return lit ? [lit[1].toUpperCase(), parts.slice(0, 1)] : /\bmethod\b/.test(opts) ? null : ['GET', parts.slice(0, 1)];
+  }
+  const at = parts.findIndex(p => VERB_ARG.test(p)), v = VERB_ARG.exec(parts[at] ?? '');
+  return v ? [(v[1] || v[2]).toUpperCase(), parts.slice(at + 1)] : null;
+}
+export const routesIn = text => text.replace(/\w+:\/\/[^/\s"'`]+/g, '').replace(PLACEHOLDER, '{}').replace(/\?[^"'`\s]*/g, '').match(ROUTE) ?? [];
+function routeScore(tpl, segs) {
+  if (tpl.length !== segs.length) return -1;
+  let score = 0;
+  for (let i = 0; i < tpl.length; i++) {
+    if (tpl[i] === segs[i]) score++;
+    else if (!/^\{[^}]+\}$/.test(tpl[i]) || !segs[i]) return -1;
+  }
+  return score;
+}
+// Literal segments outrank template parameters; equal best scores are ambiguous and resolve to nothing.
+export function resolveRoute(ops, route) {
+  const segs = route.split(/[?#]/)[0].replace(/\/+$/, '').split('/');
+  let best = null, top = -1, tie = false;
+  for (const path of new Set(ops.map(o => o.path))) {
+    const score = routeScore(path.split('/'), segs);
+    if (score > top) [best, top, tie] = [path, score, false];
+    else if (score === top && score >= 0) tie = true;
+  }
+  return top >= 0 && !tie ? best : null;
+}
+const SCOPE = /\n(?:func\b|(?:export\s+)?(?:async\s+)?function\b|test\s*\()/g;
+const BINDING = /(?:\b(?:const|let|var)\s+(\w+)\s*=|(?<![\w,.][ \t]*)(\w+)\s*:=)\s*((?=["'`])(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[^,;\n"'`])+)/dg;
+// Non-literal reassignment and func/function/arrow parameters drop a binding.
+const REBIND = /(?<![\w.])(\w+)\s*(?::=|=(?![=>]))(?!\s*["'`])|\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(([^)]*)\)|\bfunction\b\s*\*?\s*\w*\s*\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
+function bindings(code, masked, at) {
+  let from = 0;
+  for (const m of masked.slice(0, at).matchAll(SCOPE)) from = m.index;
+  const text = masked.slice(from, at), out = new Map();
+  for (const m of [...text.matchAll(BINDING), ...text.matchAll(REBIND)].sort((a, b) => a.index - b.index)) {
+    if (m.indices) out.set(m[1] || m[2], code.slice(from + m.indices[3][0], from + m.indices[3][1]));
+    else for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) out.delete(n);
+  }
+  return out;
+}
+function argRoutes(code, masked, at, candidates) {
+  const bound = bindings(code, masked, at);
+  for (const args of candidates) {
+    const names = args.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '').match(/(?<![\w.])[A-Za-z_]\w*(?![\w.(])/g) ?? [];
+    const found = [args, ...names.filter(n => bound.has(n)).map(n => bound.get(n))].flatMap(routesIn);
+    if (found.length) return found;
+  }
+  return [];
+}
+// Operation IDs with executable request evidence in one test source.
+export function evidence(ops, text) {
+  const code = dropSkipped(stripComments(text)), masked = mask(code), ids = new Set();
+  const cols = new Set([...masked.matchAll(COLLECTION)].map(c => c[1]));
+  for (const m of masked.matchAll(CALL)) {
+    const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
+    const recv = /(\w+)\s*\.\s*\w+\s*\($/.exec(before);
+    const req = NON_HTTP.test(before) || (recv && cols.has(recv[1])) ? null : request(m[1], callArgs(code, end));
+    if (!req) continue;
+    for (const path of argRoutes(code, masked, m.index, req[1]).map(r => resolveRoute(ops, r))) {
+      const op = ops.find(o => o.path === path && o.method === req[0]);
+      if (op) ids.add(op.id);
+    }
+  }
+  return ids;
+}
+// Built-in controls, checked on every run, so a regression in helper recognition fails the gate.
+const CONTROL_OPS = [{ method: 'GET', path: '/api/a/{id}', id: 'getA' }, { method: 'GET', path: '/api/a/export.csv', id: 'exportA' }, { method: 'POST', path: '/api/a', id: 'createA' }, { method: 'DELETE', path: '/api/b/{id}', id: 'deleteB' }];
+const CONTROLS = [
+  ['c.do(http.MethodGet, "/api/a/export.csv", "")', 'exportA'],
+  ['do(h, http.MethodGet, "/api/a/"+id, "", nil)', 'getA'],
+  ['f.owner("POST", "/api/a", body, tag)', 'createA'],
+  ['request(store, "/api/a", data, nil)', ''],
+  ['do(h, tc.method, "/api/a/"+id, "", nil)', ''],
+  ['// c.do(http.MethodPost, "/api/a", "")', ''],
+  ['assert.ok(response("/api/a/export.csv"))', ''],
+  ['path := "/api/a/" + id\ndo(h, http.MethodGet, path, "", nil)', 'getA'],
+  ['path := "/api/a/" + id\ndo(h, http.MethodDelete, path, "", nil)', ''],
+  ['path := "/api/unmatched/" + id + "/a"\ndo(h, http.MethodPost, path, "", nil)', ''],
+  ['x := "/api/a"\nfunc f(x string) {\n\tdo(h, http.MethodPost, x, "", nil)\n}', ''],
+  ['for _, p := range []string{"/api/a"} {\n\tdo(h, http.MethodPost, p, "", nil)\n}', ''],
+  ['const p = \'/api/a/export.csv\';\nawait fetch(p);', 'exportA'],
+  ['console.log("retry get(/api/a/export.csv)");', ''],
+  ["new Map().get('/api/a/1');", ''],
+  ["const seen = new Map();\nseen.get('/api/a/1');", ''],
+  ['delete(seen, "/api/b/1")', ''],
+  ['await request.delete("/api/b/1");', 'deleteB'],
+  ["await fetch('/api/health', { headers: { 'x-ref': '/api/a/export.csv' } });", ''],
+  ["await fetch('/api/login?next=/api/a/export.csv');", ''],
+  ['await fetch(`${base}/api/a/export.csv?x=1`);', 'exportA'],
+  ["const u = '/api/health', spare = '/api/a/export.csv';\nawait fetch(u);", ''],
+  ["const url = '/api/a/1';\nconst hit = async url => fetch(url);", ''],
+  ["const method = 'POST';\nawait fetch('/api/a', { method });", ''],
+  ["await fetch('/api/a', { method: 'POST' });", 'createA'],
+  ['do(h, tc.method, "/api/a/1", `["GET","PUT"]`, nil)', ''],
+  ["test('x', { skip: true }, async () => { await fetch('/api/a/1'); });", ''],
+  ["test.fixme('x', async () => { await fetch('/api/a/1'); });", ''],
+  ['func TestX(t *testing.T) {\n\tt.Skip("later")\n\t_ = httptest.NewRequest("GET", "/api/a/1", nil)\n}', ''],
+];
+export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
+export function renderMarkdown(rows) {
+  const missing = rows.filter(r => r.hits.length === 0);
+  return ['# API test matrix', '', 'Generated by `node scripts/test-matrix.mjs --write`; `make ci` fails when an operation has no executable request evidence (a request call with that verb and literal-first resolved route outside comments and skipped tests).', '',
   `Operations: ${rows.length}. Without a test: ${missing.length}.`, '', '| Operation | Method | Path | Tests |', '|---|---|---|---|',
   ...rows.map(r => `| ${r.id} | ${r.method} | \`${r.path}\` | ${r.hits.length ? r.hits.slice(0, 4).map(h => `\`${h}\``).join('<br>') + (r.hits.length > 4 ? `<br>+${r.hits.length - 4} more` : '') : '**none**'} |`), ''].join('\n');
-if (process.argv.includes('--write')) writeFileSync(join(root, 'docs/test-matrix.md'), md);
-else if (readFileSync(join(root, 'docs/test-matrix.md'), 'utf8') !== md) { console.error('docs/test-matrix.md is stale: run node scripts/test-matrix.mjs --write'); process.exit(1); }
-console.log(`operations ${rows.length}, without a test ${missing.length}`);
-for (const m of missing) console.log(`  MISSING ${m.method} ${m.path} (${m.id})`);
-process.exit(missing.length ? 1 : 0);
+}
+function mentionNote(ops, files, op) {
+  const seen = files.filter(([, text]) => routesIn(text).some(r => resolveRoute(ops, r) === op.path)).map(([f]) => f);
+  return seen.length ? ` mentioned without request evidence in ${seen.join(', ')}` : '';
+}
+export function main(argv) {
+  const at = argv.indexOf('--root'), inspect = argv.includes('--missing');
+  const root = at >= 0 ? argv[at + 1] : new URL('..', import.meta.url).pathname;
+  const broken = controlFailures();
+  if (broken.length) { console.error(`request evidence controls failed: ${broken.join(' | ')}`); return 1; }
+  const ops = loadOps(root);
+  const files = walk(root).sort().map(f => [relative(root, f), readFileSync(f, 'utf8')]);
+  const proven = files.map(([f, text]) => [f, evidence(ops, text)]);
+  const rows = ops.map(op => ({ ...op, hits: proven.filter(([, ids]) => ids.has(op.id)).map(([f]) => f) }));
+  const md = renderMarkdown(rows), doc = join(root, 'docs/test-matrix.md');
+  if (argv.includes('--write')) writeFileSync(doc, md);
+  else if (!inspect && (!existsSync(doc) || readFileSync(doc, 'utf8') !== md)) { console.error('docs/test-matrix.md is stale: run node scripts/test-matrix.mjs --write'); return 1; }
+  const missing = rows.filter(r => r.hits.length === 0);
+  console.log(`operations ${rows.length}, without a test ${missing.length}`);
+  for (const m of missing) console.log(`  MISSING ${m.method} ${m.path} (${m.id})${inspect ? mentionNote(ops, files, m) : ''}`);
+  return missing.length ? 1 : 0;
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(main(process.argv));

@@ -1,0 +1,172 @@
+"""JOOST-280 regression suite for scripts/test-matrix.mjs. Offline; writes only to fresh temp dirs."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / 'scripts' / 'test-matrix.mjs'
+SPEC = REPO / 'docs' / 'openapi.yaml'
+PINNED_OPS = 106
+SKIP_DIRS = {'node_modules', '.git', '.tmp', 'vendor'}
+LOAD = 'const m = await import(process.argv[1]); console.log(JSON.stringify(m.loadOps(process.argv[2])));'
+
+
+def run(root, *args):
+    # Script stays in the repo so its yaml import resolves; --root selects the disposable tree.
+    return subprocess.run(['node', str(SCRIPT), '--root', str(root), *args],
+                          capture_output=True, text=True, timeout=120)
+
+
+def load_ops(root):
+    out = subprocess.run(['node', '--input-type=module', '-e', LOAD, SCRIPT.as_uri(), str(root)],
+                         capture_output=True, text=True, timeout=60, check=True)
+    return json.loads(out.stdout)
+
+
+def counts(proc):
+    m = re.search(r'operations (\d+), without a test (\d+)', proc.stdout)
+    assert m, proc.stdout + proc.stderr
+    return int(m.group(1)), int(m.group(2))
+
+
+def rows(root):
+    table = {}
+    for line in (Path(root) / 'docs' / 'test-matrix.md').read_text().splitlines():
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if line.startswith('| ') and len(cells) == 4 and cells[0] != 'Operation':
+            table[cells[0]] = re.findall(r'`([^`]+)`', cells[3])
+    return table
+
+
+def concrete(path):
+    return re.sub(r'\{[^}]+\}', 't1', path)
+
+
+def tree(tmp, spec_text, files):
+    root = Path(tmp)
+    (root / 'docs').mkdir()
+    (root / 'docs' / 'openapi.yaml').write_text(spec_text)
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    return root
+
+
+class ApiMatrixTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = SPEC.read_text()
+        cls.ops = load_ops(REPO)
+        by_id = {o['id']: o for o in cls.ops}
+        cls.export, cls.detail = by_id['exportFilteredCSV'], by_id['getResult']
+        cls.export_url, cls.detail_url = concrete(cls.export['path']), concrete(cls.detail['path'])
+
+    def witnesses(self):
+        e, d = self.export_url, self.detail_url
+        return {
+            'tests/export.mjs': f"test('export', async () => {{ await fetch('{e}'); }});\n",
+            'tests/detail.mjs': f"test('detail', async () => {{ await fetch('{d}'); }});\n",
+            'tests/post.mjs': f"test('post', async () => {{ await postJSON('{e}', {{}}); await postJSON('{d}', {{}}); }});\n",
+            'tests/fixture.mjs': f"const unused = ['{e}', '{d}'];\n",
+        }
+
+    def test_AC1_pinned_spec_controls_credit_nothing(self):
+        self.assertEqual(len(self.ops), PINNED_OPS)
+        comments = ''.join(f"// await fetch('{concrete(o['path'])}')\n/* postJSON('{concrete(o['path'])}', {{}}) */\n" for o in self.ops)
+        e, d = self.export_url, self.detail_url
+        mock = (f"const unusedExport = '{e}';\nconst unusedDetail = '{d}';\n"
+                f"await page.route('**{e}', r => r.fulfill({{ body: '' }}));\n"
+                f"await page.waitForResponse(r => r.url().includes('{e}'));\n"
+                f"assert.ok(response('{d}'));\n")
+        for name, files in [('empty', {}), ('comment', {'tests/comment.mjs': comments}), ('mock', {'tests/mock.mjs': mock})]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                proc = run(tree(tmp, self.spec, files), '--missing')
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(counts(proc), (PINNED_OPS, PINNED_OPS))
+
+    def test_AC2_attribution_and_gap(self):
+        self.assertEqual((self.export['method'], self.detail['method']), ('GET', 'GET'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tree(tmp, self.spec, self.witnesses())
+            run(root, '--write')
+            table = rows(root)
+            self.assertEqual(table['exportFilteredCSV'], ['tests/export.mjs'])
+            self.assertEqual(table['getResult'], ['tests/detail.mjs'])
+            for op_id, hits in table.items():
+                self.assertNotIn('tests/fixture.mjs', hits)
+                if op_id != 'exportFilteredCSV':
+                    self.assertNotIn('tests/export.mjs', hits)
+                if op_id != 'getResult':
+                    self.assertNotIn('tests/detail.mjs', hits)
+        spec = json.dumps({'openapi': '3.0.0', 'paths': {
+            self.export['path']: {'get': {'operationId': 'exportFilteredCSV'}},
+            self.detail['path']: {'get': {'operationId': 'getResult'}}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tree(tmp, spec, self.witnesses())
+            self.assertEqual(run(root, '--missing').returncode, 0)
+            (root / 'tests' / 'export.mjs').unlink()
+            proc = run(root, '--missing')
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn('MISSING GET ' + self.export['path'] + ' (exportFilteredCSV)', proc.stdout)
+            self.assertNotIn('(getResult)', proc.stdout)
+
+    def test_AC2_reviewer_false_credit_repros(self):
+        e, d = self.export_url, self.detail_url
+        spec = json.dumps({'openapi': '3.0.0', 'paths': {
+            self.export['path']: {'get': {'operationId': 'exportFilteredCSV'}},
+            self.detail['path']: {'get': {'operationId': 'getResult'}}}})
+        repros = [
+            ('tests/s.mjs', f"console.log('retry get({e})');\n"),
+            ('tests/m.mjs', f"new Map().get('{d}');\n"),
+            ('tests/h.mjs', f"await fetch('/api/health', {{ headers: {{ 'x-ref': '{e}' }} }});\n"),
+            ('tests/q.mjs', f"await fetch('/api/login?next={e}');\n"),
+            ('tests/b.mjs', f"const u = '/api/health', spare = '{e}';\nawait fetch(u);\n"),
+            ('tests/p.mjs', f"const url = '{d}';\nconst hit = async url => fetch(url);\nawait hit('/api/health');\n"),
+            ('tests/v.mjs', f"const method = 'POST';\nawait fetch('{e}', {{ method }});\n"),
+            ('v_test.go', f'package v\nfunc TestV(t *testing.T) {{ do(h, tc.method, "{d}", `["GET","PUT"]`, nil) }}\n'),
+            ('tests/k.mjs', f"test('x', {{ skip: true }}, async () => {{ await fetch('{e}'); }});\n"),
+            ('y_test.go', f'package y\nfunc TestX(t *testing.T) {{\n\tt.Skip("later")\n\t_ = httptest.NewRequest("GET", "{e}", nil)\n}}\n'),
+        ]
+        for rel, src in repros:
+            with self.subTest(rel), tempfile.TemporaryDirectory() as tmp:
+                proc = run(tree(tmp, spec, {rel: src}), '--missing')
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(counts(proc), (2, 2), proc.stdout)
+
+    def test_AC3_real_tree_regenerates_and_detects_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for dirpath, dirs, names in os.walk(REPO):
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+                for name in names:
+                    rel = Path(dirpath, name).relative_to(REPO)
+                    if (rel.as_posix() == 'docs/openapi.yaml' or name.endswith('_test.go')
+                            or (rel.parts[0] == 'tests' and name.endswith(('.mjs', '.sql')))):
+                        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(REPO / rel, root / rel)
+            doc = root / 'docs' / 'test-matrix.md'
+            first = run(root, '--write')
+            once = doc.read_bytes()
+            second = run(root, '--write')
+            self.assertEqual(once, doc.read_bytes())
+            self.assertEqual(first.stdout, second.stdout)
+            self.assertEqual(counts(first), (PINNED_OPS, 0), first.stdout)
+            self.assertEqual(first.returncode, 0)
+            self.assertEqual(sorted(rows(root)), sorted(o['id'] for o in self.ops))
+            self.assertEqual(once, (REPO / 'docs' / 'test-matrix.md').read_bytes())
+            self.assertEqual(run(root).returncode, 0)
+            doc.write_bytes(once + b'stale\n')
+            stale = run(root)
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn('stale', stale.stderr)
+            self.assertEqual(doc.read_bytes(), once + b'stale\n')
+
+
+if __name__ == '__main__':
+    unittest.main()
