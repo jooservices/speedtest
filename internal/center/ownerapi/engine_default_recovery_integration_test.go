@@ -130,6 +130,63 @@ func TestFleetEngineDefaultMigrationDowngradeReapplyIntegration(t *testing.T) {
 	f.assertOneSchedulePerEngine(t, id, after)
 }
 
+// createPristineOoklaNode creates an unpinned, unedited node while the default is ookla and
+// returns a check that its config, schedule rows, revisions, marker and primary are unchanged.
+func createPristineOoklaNode(t *testing.T, f *engineDefaultFixture, nodeName string) (string, func(*testing.T)) {
+	t.Helper()
+	f.saveEngine(t, "ookla")
+	id := f.createNode(t, nodeName, nodeName+"-create", nil)
+	f.assertMarker(t, id, "")
+	before, rows, revs := f.config(t, id), f.scheduleRows(t, id), f.scheduleRevisions(t, id)
+	_, configRev := f.nodeMarker(t, id)
+	return id, func(t *testing.T) {
+		t.Helper()
+		after := f.config(t, id)
+		_, configNow := f.nodeMarker(t, id)
+		if !reflect.DeepEqual(after, before) || configNow != configRev || f.scheduleRevisions(t, id) != revs {
+			t.Fatalf("pristine node changed: got %s rev=%d, want %s rev=%d", after.summary(), configNow, before.summary(), configRev)
+		}
+		if got := f.scheduleRows(t, id); got != rows {
+			t.Fatalf("pristine node engine_schedules changed: got %q, want %q", got, rows)
+		}
+		if after.Engine != "ookla" || f.primaryEngine(t, id) != "ookla" {
+			t.Fatalf("pristine node left ookla primary: %s", after.summary())
+		}
+		f.assertMarker(t, id, "")
+		f.assertOneSchedulePerEngine(t, id, after)
+	}
+}
+
+func TestFleetEngineDefaultPristineOoklaNodeIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeName string
+		reapply        bool
+	}{
+		{name: "ordinary update", nodeName: "pristine-node-update"},
+		{name: "downgrade 45 and reapply", nodeName: "pristine-node-reapply", reapply: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEngineDefaultFixture(t)
+			id, assertUnchanged := createPristineOoklaNode(t, f, tc.nodeName)
+			f.saveEngine(t, "librespeed")
+			if tc.reapply {
+				pool := engineDefaultPool(t, f)
+				t.Cleanup(func() {
+					if err := db.Migrate(context.Background(), pool, "up"); err != nil {
+						t.Errorf("restore migrations: %v", err)
+					}
+				})
+				// The default is already librespeed at re-upgrade, so a backfill that marks unpinned rows fails here.
+				downgradeAndReapply(t, f, pool)
+				assertUnchanged(t)
+			}
+			f.heartbeat(t, id, engineDefaultBothEngines)
+			f.heartbeat(t, id, engineDefaultBothEngines)
+			assertUnchanged(t)
+		})
+	}
+}
+
 func TestFleetEngineDefaultAdoptionFailureRetriesIntegration(t *testing.T) {
 	f := newEngineDefaultFixture(t)
 	id, pending := f.newPendingNode(t, "joost194-adopt-fail")
