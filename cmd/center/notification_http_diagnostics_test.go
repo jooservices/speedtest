@@ -1,0 +1,254 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// recordingTB captures failures without failing the parent; Fatal ends the goroutine like testing.T.
+type recordingTB struct {
+	testing.TB
+	mu     sync.Mutex
+	failed bool
+	msgs   []string
+}
+
+func (r *recordingTB) Helper() {}
+func (r *recordingTB) rec(s string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failed = true
+	r.msgs = append(r.msgs, s)
+}
+func (r *recordingTB) Fatal(a ...any)            { r.rec(fmt.Sprint(a...)); runtime.Goexit() }
+func (r *recordingTB) Fatalf(f string, a ...any) { r.rec(fmt.Sprintf(f, a...)); runtime.Goexit() }
+func (r *recordingTB) FailNow()                  { r.rec("FailNow"); runtime.Goexit() }
+func (r *recordingTB) Error(a ...any)            { r.rec(fmt.Sprint(a...)) }
+func (r *recordingTB) Errorf(f string, a ...any) { r.rec(fmt.Sprintf(f, a...)) }
+func (r *recordingTB) Fail()                     { r.rec("Fail") }
+func (r *recordingTB) Log(a ...any) {
+	r.mu.Lock()
+	r.msgs = append(r.msgs, fmt.Sprint(a...))
+	r.mu.Unlock()
+}
+func (r *recordingTB) Logf(f string, a ...any) { r.Log(fmt.Sprintf(f, a...)) }
+
+func runReported(t *testing.T, fn func(tb testing.TB)) (*recordingTB, bool) {
+	t.Helper()
+	rec := &recordingTB{TB: t}
+	completed := false
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn(rec)
+		completed = true
+	}()
+	<-done
+	return rec, completed
+}
+
+type markers struct{ url, user, hdr, cookie, errText string }
+
+func newMarkers(t *testing.T) markers {
+	id := fmt.Sprintf("%x", time.Now().UnixNano())
+	m := func(k string) string { return "SYNTHMARK-" + k + "-" + id }
+	return markers{m("url"), m("user"), m("hdr"), m("cookie"), m("err")}
+}
+
+func (m markers) all() []string { return []string{m.url, m.user, m.hdr, m.cookie, m.errText} }
+
+func (m markers) request(t *testing.T, ctx context.Context) *http.Request {
+	u := "http://u:" + m.user + "@example.invalid/" + m.url + "?token=" + m.url
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		t.Fatal("build request")
+	}
+	req.Header.Set("Authorization", "Bearer "+m.hdr)
+	req.Header.Set("Cookie", "session="+m.cookie)
+	return req
+}
+
+var diagLine = regexp.MustCompile(`^http failure op=([a-z_]+) elapsed_ms=(\d+) category=([a-z_]+)$`)
+
+func assertReported(t *testing.T, rec *recordingTB, completed bool, m markers, op httpOp, cat httpFailureCategory, minMS int64) {
+	t.Helper()
+	if completed || !rec.failed {
+		t.Fatal("failing request was reported as success")
+	}
+	if len(rec.msgs) != 1 {
+		t.Fatalf("want exactly one diagnostic, got %d", len(rec.msgs))
+	}
+	msg := rec.msgs[0]
+	g := diagLine.FindStringSubmatch(msg)
+	if g == nil {
+		t.Fatalf("unexpected diagnostic shape: %q", msg)
+	}
+	if g[1] != string(op) || g[3] != string(cat) {
+		t.Fatalf("got op=%s category=%s, want op=%s category=%s", g[1], g[3], op, cat)
+	}
+	var ms int64
+	fmt.Sscan(g[2], &ms)
+	if ms < minMS {
+		t.Fatalf("elapsed_ms=%d < %d", ms, minMS)
+	}
+	for _, s := range append(m.all(), "example.invalid", "http://", "Bearer", "session=", "Get ") {
+		if strings.Contains(msg, s) {
+			t.Fatal("diagnostic leaked request data") // deliberately not printing msg
+		}
+	}
+}
+
+func TestHTTPDiagBootstrapFailureCategories(t *testing.T) {
+	cases := []struct {
+		name    string
+		cat     httpFailureCategory
+		timeout time.Duration
+		minMS   int64
+		ctx     func() context.Context
+		rt      func(m markers) roundTripFunc
+	}{
+		{name: "deadline", cat: catDeadline, timeout: 50 * time.Millisecond, minMS: 50,
+			rt: func(m markers) roundTripFunc {
+				return func(r *http.Request) (*http.Response, error) {
+					<-r.Context().Done()
+					return nil, fmt.Errorf("%s: %w", m.errText, r.Context().Err())
+				}
+			}},
+		{name: "canceled", cat: catCanceled,
+			ctx: func() context.Context { c, cancel := context.WithCancel(context.Background()); cancel(); return c },
+			rt: func(m markers) roundTripFunc {
+				return func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("%s: %w", m.errText, r.Context().Err())
+				}
+			}},
+		{name: "refused", cat: catRefused, rt: func(m markers) roundTripFunc {
+			return func(*http.Request) (*http.Response, error) {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect "+m.errText, syscall.ECONNREFUSED)}
+			}
+		}},
+		{name: "reset", cat: catReset, rt: func(m markers) roundTripFunc {
+			return func(*http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("%s: %w", m.errText, &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)})
+			}
+		}},
+		{name: "eof", cat: catEOF, rt: func(m markers) roundTripFunc {
+			return func(*http.Request) (*http.Response, error) { return nil, fmt.Errorf("%s: %w", m.errText, io.EOF) }
+		}},
+		{name: "unclassified", cat: catUnclassified, rt: func(m markers) roundTripFunc {
+			return func(*http.Request) (*http.Response, error) { return nil, errors.New(m.errText) }
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMarkers(t)
+			ctx := context.Background()
+			if tc.ctx != nil {
+				ctx = tc.ctx()
+			}
+			client := &http.Client{Transport: tc.rt(m), Timeout: tc.timeout}
+			req := m.request(t, ctx)
+			rec, completed := runReported(t, func(tb testing.TB) {
+				resp := doHTTP(tb, client, req, httpOperation(req.Method, "/api/auth/me"))
+				_ = resp.Body.Close()
+			})
+			assertReported(t, rec, completed, m, opBootstrap, tc.cat, tc.minMS)
+		})
+	}
+}
+
+// Real kernel ECONNREFUSED through the default transport, not a fabricated error.
+func TestHTTPDiagRealRefusedConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("listen")
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	m := newMarkers(t)
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/"+m.url, nil)
+	req.Header.Set("Authorization", "Bearer "+m.hdr)
+	client := &http.Client{Timeout: 3 * time.Second}
+	rec, completed := runReported(t, func(tb testing.TB) { doHTTP(tb, client, req, opBootstrap) })
+	assertReported(t, rec, completed, m, opBootstrap, catRefused, 0)
+	if strings.Contains(rec.msgs[0], addr) {
+		t.Fatal("diagnostic leaked address")
+	}
+}
+
+func TestHTTPDiagDeliveryNotLabelledBootstrap(t *testing.T) {
+	for _, c := range []struct {
+		method, path string
+		want         httpOp
+	}{
+		{"GET", "/api/auth/me", opBootstrap},
+		{"POST", "/api/auth/me", opRequest},
+		{"GET", "/api/notifications/deliveries", opDeliveryStatus},
+		{"GET", "/api/notifications/deliveries?event=x", opDeliveryStatus},
+		{"GET", "/api/notifications/deliveries/abc", opDeliveryStatus},
+		{"POST", "/api/notifications/test/webhook", opDeliveryEnqueue},
+		{"GET", "/api/settings", opSettings},
+		{"GET", "/elsewhere", opRequest},
+	} {
+		if got := httpOperation(c.method, c.path); got != c.want {
+			t.Errorf("%s %s = %s, want %s", c.method, c.path, got, c.want)
+		}
+	}
+	m := newMarkers(t)
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("%s: %w", m.errText, io.ErrUnexpectedEOF)
+	})}
+	req := m.request(t, context.Background())
+	rec, completed := runReported(t, func(tb testing.TB) {
+		doHTTP(tb, client, req, httpOperation("GET", "/api/notifications/deliveries/abc"))
+	})
+	assertReported(t, rec, completed, m, opDeliveryStatus, catEOF, 0)
+	if strings.Contains(rec.msgs[0], "bootstrap") {
+		t.Fatal("delivery labelled bootstrap")
+	}
+}
+
+func TestHTTPDiagUnknownOpIsFixed(t *testing.T) {
+	m := newMarkers(t)
+	msg := formatHTTPFailure(httpOp(m.url), time.Millisecond, errors.New(m.errText))
+	if msg != "http failure op=request elapsed_ms=1 category=unclassified" {
+		t.Fatal("unknown op or error text not mapped to fixed values")
+	}
+}
+
+func TestClassifyHTTPErrorWrapped(t *testing.T) {
+	wrap := func(e error) error {
+		return &url.Error{Op: "Get", URL: "http://x", Err: fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", e))}
+	}
+	for want, e := range map[httpFailureCategory]error{
+		catDeadline:     context.DeadlineExceeded,
+		catCanceled:     context.Canceled,
+		catRefused:      syscall.ECONNREFUSED,
+		catReset:        syscall.ECONNRESET,
+		catEOF:          io.EOF,
+		catUnclassified: errors.New("other"),
+	} {
+		if got := classifyHTTPError(wrap(e)); got != want {
+			t.Errorf("classify(%v) = %s, want %s", e, got, want)
+		}
+	}
+	if classifyHTTPError(wrap(os.ErrDeadlineExceeded)) != catDeadline {
+		t.Error("os deadline")
+	}
+}

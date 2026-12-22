@@ -126,19 +126,17 @@ func TestNotificationCenterEndToEndIntegration(t *testing.T) {
 	csrf := ""
 	call := func(method, path, body string, write bool) (int, http.Header, map[string]any) {
 		t.Helper()
+		op := httpOperation(method, path)
 		req, err := http.NewRequest(method, base+path, strings.NewReader(body))
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("build request op=" + string(safeOp(op)))
 		}
 		if write {
 			req.Header.Set("Origin", base)
 			req.Header.Set("X-CSRF-Token", csrf)
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal("HTTP request failed")
-		}
+		resp := doHTTP(t, client, req, op)
 		defer func() { _ = resp.Body.Close() }()
 		var envelope map[string]any
 		if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
