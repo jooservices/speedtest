@@ -4,10 +4,12 @@ package report_test
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/speedtest/internal/center/alerts"
 	"github.com/jooservices/speedtest/internal/center/report"
@@ -106,6 +108,132 @@ func TestAC3IndependentSignalsAndLateResultsIntegration(t *testing.T) {
 	if rowFor(t, buildEvidence(t, ctx, s, ""), nil, evidenceNode).EstimatedEmptySlots != nil {
 		t.Fatal("revised schedules cannot reconstruct past slots")
 	}
+}
+
+var (
+	ooklaSinceProven = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	ooklaSinceStale  = time.Date(2026, 11, 4, 11, 0, 0, 0, time.UTC)
+)
+
+// secondaryOoklaFixture makes LibreSpeed primary while its mirror equals the Ookla row's revision,
+// interval and offset. A slot can therefore only come from the Ookla row's own valid-since evidence.
+func secondaryOoklaFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *report.Store {
+	t.Helper()
+	s := evidenceFixture(t, ctx, pool)
+	mustExec(t, ctx, pool, `INSERT INTO engine_schedules(node_id,engine,interval_minutes) VALUES ($1,'librespeed',60)`, evidenceNode)
+	mustExec(t, ctx, pool, `UPDATE nodes SET installed_engines=ARRAY['ookla','librespeed'],primary_engine='librespeed' WHERE id=$1`, evidenceNode)
+	mustExec(t, ctx, pool, `UPDATE schedules s SET revision=e.revision FROM engine_schedules e WHERE e.node_id=s.node_id AND e.engine='ookla' AND s.node_id=$1`, evidenceNode)
+	mustExec(t, ctx, pool, `UPDATE engine_schedules SET valid_since=NULL WHERE node_id=$1 AND engine='ookla'`, evidenceNode)
+	reportResult(t, ctx, pool, 1, evidenceNode, "2026-11-04T10:00:00Z", "failed", nil, "", nil)
+	reportResult(t, ctx, pool, 2, evidenceNode, "2026-11-04T12:00:00Z", "failed", nil, "", nil)
+	return s
+}
+
+func setOoklaSince(t *testing.T, ctx context.Context, pool *pgxpool.Pool, since *time.Time) {
+	t.Helper()
+	mustExec(t, ctx, pool, `UPDATE engine_schedules SET valid_since=$2 WHERE node_id=$1 AND engine='ookla'`, evidenceNode, since)
+}
+
+func ooklaSlots(t *testing.T, ctx context.Context, s *report.Store) *int {
+	t.Helper()
+	row := rowFor(t, buildEvidence(t, ctx, s, "ookla"), nil, evidenceNode)
+	if row.Failures != 2 || row.MeasurementGapMin == nil || *row.MeasurementGapMin != 240 {
+		t.Fatalf("schedule evidence must not change the speed-test gap: %+v", row)
+	}
+	return row.EstimatedEmptySlots
+}
+
+func assertOoklaSlots(t *testing.T, ctx context.Context, s *report.Store, want int) {
+	t.Helper()
+	if got := ooklaSlots(t, ctx, s); got == nil || *got != want {
+		t.Fatalf("want %d secondary Ookla slots, got %v", want, got)
+	}
+}
+
+func assertNoOoklaSlots(t *testing.T, ctx context.Context, s *report.Store, why string) {
+	t.Helper()
+	if got := ooklaSlots(t, ctx, s); got != nil {
+		t.Fatalf("%s: want unknown slots, got %d", why, *got)
+	}
+}
+
+func assertSinceReturns(t *testing.T, ctx context.Context, pool *pgxpool.Pool, node, sql string) {
+	t.Helper()
+	var ok bool
+	if err := pool.QueryRow(ctx, sql, node).Scan(&ok); err != nil || !ok {
+		t.Fatalf("valid-since mismatch (%v): %s", err, sql)
+	}
+}
+
+func TestSecondaryOoklaScheduleEvidenceIntegration(t *testing.T) {
+	pool, ctx := openPool(t)
+	s := secondaryOoklaFixture(t, ctx, pool)
+	assertNoOoklaSlots(t, ctx, s, "migrated row without valid-since")
+	setOoklaSince(t, ctx, pool, &ooklaSinceStale)
+	assertNoOoklaSlots(t, ctx, s, "revision took effect after the first result")
+	setOoklaSince(t, ctx, pool, &ooklaSinceProven)
+	assertOoklaSlots(t, ctx, s, 1)
+	reportResult(t, ctx, pool, 3, evidenceNode, "2026-11-04T10:10:00Z", "failed", nil, "", nil)
+	reportResult(t, ctx, pool, 4, evidenceNode, "2026-11-04T12:10:00Z", "failed", nil, "", nil)
+	mustExec(t, ctx, pool, `UPDATE results SET engine='librespeed' WHERE ts IN ('2026-11-04T10:10Z','2026-11-04T12:10Z')`)
+	assertOoklaSlots(t, ctx, s, 1)
+	if got := rowFor(t, buildEvidence(t, ctx, s, ""), nil, evidenceNode); got.EstimatedEmptySlots != nil {
+		t.Fatalf("LibreSpeed slots are never estimated: %+v", got)
+	}
+}
+
+func TestSecondaryOoklaScheduleChangeIntegration(t *testing.T) {
+	pool, ctx := openPool(t)
+	s := secondaryOoklaFixture(t, ctx, pool)
+	assertSinceReturns(t, ctx, pool, otherNode, `INSERT INTO engine_schedules(node_id,engine) VALUES ($1,'librespeed') RETURNING valid_since=now()`)
+	setOoklaSince(t, ctx, pool, &ooklaSinceProven)
+	assertSinceReturns(t, ctx, pool, evidenceNode, `UPDATE engine_schedules SET enabled=enabled,offset_minutes=offset_minutes WHERE node_id=$1 AND engine='ookla' RETURNING valid_since='2026-11-01T00:00Z'::timestamptz`)
+	assertSinceReturns(t, ctx, pool, evidenceNode, `UPDATE engine_schedules SET interval_minutes=30 WHERE node_id=$1 AND engine='ookla' RETURNING valid_since=now()`)
+	setOoklaSince(t, ctx, pool, &ooklaSinceProven)
+	assertOoklaSlots(t, ctx, s, 3)
+	assertSinceReturns(t, ctx, pool, evidenceNode, `UPDATE engine_schedules SET revision=revision+1 WHERE node_id=$1 AND engine='ookla' RETURNING valid_since=now()`)
+	assertSinceReturns(t, ctx, pool, evidenceNode, `UPDATE engine_schedules SET enabled=false WHERE node_id=$1 AND engine='ookla' RETURNING valid_since=now()`)
+	setOoklaSince(t, ctx, pool, &ooklaSinceProven)
+	assertNoOoklaSlots(t, ctx, s, "disabled secondary schedule")
+}
+
+func assertMirrorGuard(t *testing.T, err error) {
+	t.Helper()
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+		t.Fatalf("mismatched legacy schedule write must fail, got %v", err)
+	}
+}
+
+func assertLibreSpeedMirror(t *testing.T, ctx context.Context, pool *pgxpool.Pool, interval, offset int) {
+	t.Helper()
+	var si, so, ei, eo int
+	err := pool.QueryRow(ctx, `SELECT s.interval_minutes,s.offset_minutes,e.interval_minutes,e.offset_minutes FROM schedules s
+ JOIN engine_schedules e ON e.node_id=s.node_id AND e.engine='librespeed' WHERE s.node_id=$1`, evidenceNode).Scan(&si, &so, &ei, &eo)
+	if err != nil || [4]int{si, so, ei, eo} != [4]int{interval, offset, interval, offset} {
+		t.Fatalf("mirror %d/%d engine %d/%d (%v), want %d/%d", si, so, ei, eo, err, interval, offset)
+	}
+}
+
+// A legacy center updates schedules before the Ookla engine row. Rejecting the first statement
+// prevents it from committing and reporting success after a LibreSpeed-only replacement.
+func TestLegacyScheduleMirrorGuardIntegration(t *testing.T) {
+	pool, ctx := openPool(t)
+	evidenceFixture(t, ctx, pool)
+	mustExec(t, ctx, pool, `UPDATE schedules SET interval_minutes=30,offset_minutes=5,enabled=true WHERE node_id=$1`, evidenceNode)
+	mustExec(t, ctx, pool, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes) VALUES ($1,'librespeed',15,5)`, evidenceNode)
+	mustExec(t, ctx, pool, `DELETE FROM engine_schedules WHERE node_id=$1 AND engine='ookla'`, evidenceNode)
+	mustExec(t, ctx, pool, `UPDATE nodes SET installed_engines=ARRAY['ookla','librespeed'],primary_engine='librespeed' WHERE id=$1`, evidenceNode)
+	mustExec(t, ctx, pool, `UPDATE schedules s SET interval_minutes=e.interval_minutes,offset_minutes=e.offset_minutes,enabled=e.enabled,
+ revision=s.revision+1,updated_at=now() FROM engine_schedules e WHERE e.node_id=s.node_id AND s.node_id=$1 AND e.engine='librespeed'`, evidenceNode)
+	assertLibreSpeedMirror(t, ctx, pool, 15, 5)
+	_, err := pool.Exec(ctx, `UPDATE schedules SET interval_minutes=60,offset_minutes=0,enabled=true,revision=revision+1,updated_at=now() WHERE node_id=$1`, evidenceNode)
+	assertMirrorGuard(t, err)
+	assertLibreSpeedMirror(t, ctx, pool, 15, 5)
+	mustExec(t, ctx, pool, `UPDATE schedules SET revision=revision+1,updated_at=now() WHERE node_id=$1`, evidenceNode)
+	mustExec(t, ctx, pool, `DELETE FROM engine_schedules WHERE node_id=$1`, evidenceNode)
+	_, err = pool.Exec(ctx, `UPDATE schedules SET interval_minutes=15,offset_minutes=5,enabled=true WHERE node_id=$1`, evidenceNode)
+	assertMirrorGuard(t, err)
 }
 
 func assertIndependentSignals(t *testing.T, r report.Report, minutes, slots int) {

@@ -22,6 +22,41 @@ type testReporter interface {
 	Log(...any)
 }
 
+// resetRoutine is a no-argument trigger function created by the embedded migrations.
+// DROP TABLE removes the triggers but leaves these functions behind, so a fresh migration run would fail with 42723.
+type resetRoutine struct {
+	name    string
+	drop    string
+	failure string
+}
+
+func speedtestRoutines() []resetRoutine {
+	return []resetRoutine{
+		{"speedtest_record_monthly_usage", `DROP FUNCTION IF EXISTS speedtest_record_monthly_usage()`, "could not reset usage trigger function"},
+		{"speedtest_lock_usage_budget_changes", `DROP FUNCTION IF EXISTS speedtest_lock_usage_budget_changes()`, "could not reset usage lifecycle lock function"},
+		{"engine_schedules_stamp_valid_since", `DROP FUNCTION IF EXISTS public.engine_schedules_stamp_valid_since()`, "could not reset schedule evidence function"},
+		{"schedules_require_primary_mirror", `DROP FUNCTION IF EXISTS public.schedules_require_primary_mirror()`, "could not reset schedule mirror guard function"},
+	}
+}
+
+// dropRoutines drops each known no-argument Speedtest function without CASCADE, then confirms none remain in public.
+func dropRoutines(t testReporter, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	routines := speedtestRoutines()
+	names := make([]string, 0, len(routines))
+	for _, r := range routines {
+		if _, err := pool.Exec(ctx, r.drop); err != nil {
+			t.Fatal(r.failure)
+		}
+		names = append(names, r.name)
+	}
+	var left int
+	err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.pronargs = 0 AND p.proname = ANY($1)`, names).Scan(&left)
+	if err != nil || left != 0 {
+		t.Fatal("test database reset left Speedtest trigger functions")
+	}
+}
+
 func verify(t testReporter, _ context.Context, _ *pgxpool.Pool) {
 	t.Helper()
 	if err := db.CheckDestructiveAllowed(config.AppEnv()); err != nil {
@@ -60,12 +95,7 @@ func Reset(t testReporter, pool *pgxpool.Pool) {
 			t.Fatal("could not reset test database")
 		}
 	}
-	if _, err := pool.Exec(ctx, `DROP FUNCTION IF EXISTS speedtest_record_monthly_usage()`); err != nil {
-		t.Fatal("could not reset usage trigger function")
-	}
-	if _, err := pool.Exec(ctx, `DROP FUNCTION IF EXISTS speedtest_lock_usage_budget_changes()`); err != nil {
-		t.Fatal("could not reset usage lifecycle lock function")
-	}
+	dropRoutines(t, ctx, pool)
 	var count int
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'").Scan(&count); err != nil || count != 0 {
 		t.Fatal("test database reset did not leave an empty schema")

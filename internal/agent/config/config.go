@@ -14,6 +14,7 @@ import (
 
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/netpath"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"gopkg.in/yaml.v3"
 )
 
@@ -133,7 +134,7 @@ func applyFile(path string, cfg *Config) error {
 }
 
 func (c Config) validate() error {
-	if c.Engine != "ookla" && c.Engine != "librespeed" && c.Engine != "speedtestcli" {
+	if !enginecap.Local(c.Engine) {
 		return fmt.Errorf("engine must be ookla, librespeed or speedtestcli, got %q", c.Engine)
 	}
 	if c.ServerID < 0 {

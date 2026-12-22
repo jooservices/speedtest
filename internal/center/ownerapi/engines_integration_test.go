@@ -70,6 +70,62 @@ func TestEngineSchedulesCapabilitiesDualWriteAndConfig(t *testing.T) {
 	t.Log("PASS: unknown capabilities rejected atomically; heartbeat enables LibreSpeed; independent schedules/default 60m; transactional Ookla mirror; stale write rejected; drop removes engine row; missing node; agent config revision changed")
 }
 
+func TestPrimaryRoundTripKeepsCanonicalMirrorRevision(t *testing.T) {
+	pool, ctx := openPool(t)
+	id := seedNode(t, ctx, pool, 8, "roundtrip", nil)
+	s := &Store{DB: pool}
+	agent := &agentapi.Postgres{Pool: pool}
+	if _, err := agent.Heartbeat(ctx, id, agentapi.Heartbeat{Agent: "roundtrip", Engines: []string{"ookla", "librespeed"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, tag, err := s.Schedule(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		in    ScheduleInput
+		check bool
+	}{
+		{in: ScheduleInput{Engines: []EngineSchedule{
+			{Engine: "ookla", Interval: 20, Offset: 1, Enabled: true},
+			{Engine: "librespeed", Interval: 25, Offset: 2, Enabled: true},
+		}}},
+		{in: ScheduleInput{Engines: []EngineSchedule{{Engine: "librespeed", Interval: 30, Offset: 5, Enabled: true}}}},
+		{in: ScheduleInput{Engines: []EngineSchedule{{Engine: "ookla", Interval: 45, Offset: 3, Enabled: true}}}, check: true},
+		{in: ScheduleInput{Interval: 50, Offset: 4, Enabled: true}, check: true},
+	}
+	for i, step := range steps {
+		_, next, err := s.ReplaceSchedule(ctx, id, step.in, tag)
+		if err != nil {
+			t.Fatal("step", i, err)
+		}
+		if next == tag {
+			t.Errorf("step %d: etag did not advance from %q", i, tag)
+		}
+		tag = next
+		if step.check {
+			assertPrimaryMirror(t, s, id)
+		}
+	}
+}
+
+func TestEngineScheduleWriteRecreatesMissingMirror(t *testing.T) {
+	pool, ctx := openPool(t)
+	id := seedNode(t, ctx, pool, 9, "nomirror", nil)
+	s := &Store{DB: pool}
+	if _, err := pool.Exec(ctx, `DELETE FROM schedules WHERE node_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	_, tag, err := s.Schedule(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReplaceSchedule(ctx, id, ScheduleInput{Interval: 40, Offset: 2, Enabled: true}, tag); err != nil {
+		t.Fatal(err)
+	}
+	assertPrimaryMirror(t, s, id)
+}
+
 func TestResultListAndExportKeepEngineIdentity(t *testing.T) {
 	pool, ctx := openPool(t)
 	id := seedNode(t, ctx, pool, 7, "engines", nil)

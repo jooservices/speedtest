@@ -280,13 +280,13 @@ func TestAgentIngestionProtocolIntegration(t *testing.T) {
 	if _, err = pool.Exec(ctx, `UPDATE nodes SET name='renamed',binding_interface='eth0',server_id=7,auto_update=true,primary_engine='librespeed',installed_engines=ARRAY['ookla','librespeed'],config_revision=config_revision+1 WHERE id=$1`, node); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `UPDATE schedules SET interval_minutes=60,offset_minutes=10,revision=revision+1 WHERE node_id=$1`, node); err != nil {
-		t.Fatal(err)
-	}
 	if _, err = pool.Exec(ctx, `UPDATE engine_schedules SET interval_minutes=60,offset_minutes=10,revision=revision+1 WHERE node_id=$1 AND engine='ookla'`, node); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pool.Exec(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision) VALUES ($1,'librespeed',60,0,true,1)`, node); err != nil {
+	if _, err = pool.Exec(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision) VALUES ($1,'librespeed',60,10,true,1)`, node); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `UPDATE schedules SET interval_minutes=60,offset_minutes=10,revision=revision+1 WHERE node_id=$1`, node); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = pool.Exec(ctx, `INSERT INTO settings(key,value) VALUES ('quietStart','"22:00"'),('quietEnd','"06:00"'),('timezone','"Asia/Ho_Chi_Minh"'),('agentRelease','{"version":"v2","url":"https://example.test/agent","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')`); err != nil {

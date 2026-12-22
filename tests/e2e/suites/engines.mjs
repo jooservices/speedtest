@@ -1,3 +1,65 @@
+const replacementId = '71000000-0000-4000-8000-000000000226';
+
+function seedReplacement(T) {
+  // A node now reports only LibreSpeed. Leave the original primary, pin and history intact.
+  T.db(`INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps,installed_engines,server_id,last_seen_at,color_slot)
+    VALUES ('${replacementId}','Engine change fixture',100,50,ARRAY['librespeed'],731,now(),8);
+    INSERT INTO schedules(node_id,interval_minutes) VALUES ('${replacementId}',60);
+    INSERT INTO engine_schedules(node_id,engine) VALUES ('${replacementId}','ookla');
+    INSERT INTO results(id,node_id,ts,status,threads,error,engine,duration_seconds)
+    VALUES ('${replacementId}','${replacementId}',now()-interval '1 day','failed',4,'old result','ookla',1);`);
+}
+
+function replacementSnapshot(T) {
+  return JSON.parse(T.db(`SELECT json_build_object('primary',n.primary_engine,'pin',n.server_id,
+    'schedules',(SELECT json_agg(json_build_array(e.engine,e.interval_minutes,e.enabled) ORDER BY e.engine)
+                 FROM engine_schedules e WHERE e.node_id=n.id),
+    'savedPin',(SELECT pinned_server_id FROM node_engine_servers WHERE node_id=n.id AND engine='ookla'),
+    'history',(SELECT count(*) FROM results WHERE node_id=n.id AND engine='ookla' AND error='old result'))
+    FROM nodes n WHERE n.id='${replacementId}'`));
+}
+
+async function checkReplacement(T) {
+  const { page, assert } = T;
+  const save = 'Save engine schedules';
+  const dialog = T.dialog('Replace unavailable engine schedules?');
+  const path = '/api/schedules/' + replacementId;
+  const before = replacementSnapshot(T);
+  assert.equal(before.history, 1);
+  const writes = [];
+  const onRequest = req => {
+    if (new URL(req.url()).pathname === path && req.method() !== 'GET') writes.push(req.method());
+  };
+  page.on('request', onRequest);
+  try {
+    await T.press(save);
+    await T.press('Cancel', dialog);
+    await dialog.waitFor({ state: 'detached' });
+    assert.deepEqual(writes, [], 'cancel must not submit the replacement');
+    assert.deepEqual(replacementSnapshot(T), before);
+
+    await T.press(save);
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.request().method() === 'PUT' && new URL(res.url()).pathname === path),
+      T.press(save, dialog),
+    ]);
+    assert.equal(response.status(), 200);
+    await T.toast('Engine schedules saved').waitFor();
+    const saved = replacementSnapshot(T);
+    assert.deepEqual(saved, { primary: 'librespeed', pin: null, schedules: [['librespeed', 75, true]], savedPin: 731, history: 1 });
+    await page.reload();
+    await T.heading(/Engine change fixture/).waitFor();
+    await T.tab('Settings');
+    await T.settled();
+    assert.equal(await page.getByLabel('LibreSpeed interval', { exact: true }).inputValue(), '75');
+    assert.equal(await page.getByRole('checkbox', { name: 'LibreSpeed enabled' }).isChecked(), true);
+    assert.deepEqual(replacementSnapshot(T), saved);
+    assert.deepEqual(writes, ['PUT']);
+  } finally {
+    page.off('request', onRequest);
+  }
+}
+
 // Independent schedules and engine selection reuse the shared browser steps.
 export function enginesSuite(T) {
   const { page, assert } = T;
@@ -66,6 +128,27 @@ export function enginesSuite(T) {
         await T.settled();
       }
       T.db("delete from results where id='71000000-0000-4000-8000-000000000071'");
+    },
+    async replaceUnavailableEngine() {
+      seedReplacement(T);
+      try {
+        await page.reload();
+        await T.open('#/nodes', 'Nodes');
+        await T.settled();
+        await T.row('Engine change fixture').click();
+        await T.tab('Settings');
+        await T.settled();
+        await T.see('Not installed. Repair the agent installation, then wait for its heartbeat.');
+        assert.equal(await page.getByLabel('Ookla interval', { exact: true }).count(), 0);
+        await T.fill('LibreSpeed interval', '75', page, true);
+        await page.getByRole('checkbox', { name: 'LibreSpeed enabled' }).click();
+        await checkReplacement(T);
+      } finally {
+        await T.open('#/nodes', 'Nodes');
+        T.db(`DELETE FROM nodes WHERE id='${replacementId}'`);
+        await page.reload();
+        await T.settled();
+      }
     },
   };
 }

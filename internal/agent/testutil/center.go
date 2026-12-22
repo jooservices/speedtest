@@ -417,6 +417,8 @@ type Command struct {
 // CommandAck is the acknowledgement body.
 type CommandAck struct {
 	Status string  `json:"status"`
+	Phase  string  `json:"phase,omitempty"`
+	Pct    float64 `json:"pct"`
 	Error  *string `json:"error,omitempty"`
 }
 

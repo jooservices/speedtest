@@ -5295,6 +5295,10 @@ components:
         - type: object
           required: [serverId]
     NodeEngineSchedulesInput:
+      description: >-
+        Replace schedules with one or two distinct engines reported by the node.
+        A single engine becomes primary. Supplying both retains the current primary.
+        History and server pins are preserved.
       type: object
       additionalProperties: false
       properties:
@@ -5890,12 +5894,7 @@ components:
         quiet:
           $ref: "#/components/schemas/QuietHours"
         engine:
-          type: string
-          enum:
-            - ookla
-            - librespeed
-            - cloudflare
-          default: ookla
+          $ref: "#/components/schemas/Engine"
         serverSelectionSnapshots:
           type: boolean
           description: True when result reports may include the pin captured at measurement time.

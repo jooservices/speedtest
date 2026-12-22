@@ -20,6 +20,17 @@ BOTH = HEADER + CHANGED + FIXED + SECOND + FIRST + b"\n" + HISTORY
 CHECK = ("--check", "JOOST-9", "JOOST-10")
 
 
+class RepositoryChangelogTests(unittest.TestCase):
+    def test_real_unreleased_section_is_valid(self):
+        tool = runpy.run_path(str(SCRIPT))
+        text = (SCRIPT.parents[1] / "CHANGELOG.md").read_bytes().decode("utf-8")
+        try:
+            _, body, _ = tool["sections"](text)
+            self.assertIsInstance(tool["entries"](body), dict)
+        except ValueError as error:
+            self.fail(f"CHANGELOG.md Unreleased section is invalid: {error}")
+
+
 class ChangelogTests(unittest.TestCase):
     def run_tool(self, *args, success=True):
         result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, check=False, timeout=10)

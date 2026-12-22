@@ -25,7 +25,26 @@ Engines are never blended: without `engine` each node uses its primary engine (J
 The window starts at the UTC month boundary and excludes `evidence.through`, the earlier of the next month and `generatedAt`. The JSON `to` field still identifies the next month. The preview uses the selected language. CSV, PDF and scheduled email carry the same explanation in English and Vietnamese.
 
 - **Speed tests** are ordered by measurement time and result ID for each node and selected engine. Any next result, including a manual or failed attempt, ends the preceding interval. An open interval ends at the cutoff. Each interval belongs to the ISP at the failure, even if the next test changes providers. Cap each interval at 1,440 minutes, sum by ISP and node, then round once to the nearest minute with half minutes rounded up. A late result can shorten a gap on the next build. Results outside the window contribute no time.
-- **Estimated empty slots** use the agent's UTC grid of Unix epoch plus offset and multiples of the interval. Only count empty slots strictly between two non-manual results in the same node and engine, including failed attempts. Attribute the estimate to the first result's row. An ad hoc result cannot fill a scheduled slot. The estimate requires an enabled node, an enabled timestamped Ookla schedule already in effect at the first result, matching engine revision, interval and offset, and no configured quiet hours. Other engines lack a timestamped schedule mirror. If the schedule changes later, the old revision may no longer be verifiable and a rebuilt report can return null. The original speed-test interval remains independent of schedule history. No assumption is made before the first comparable pair or after the last. Empty slots can reflect delayed uploads or pauses.
+- **Estimated empty slots** use the agent's UTC grid of Unix epoch plus offset and multiples of the interval. Only count empty slots strictly between two non-manual results in the same node and engine, including failed attempts. Attribute the estimate to the first result's row. An ad hoc result cannot fill a scheduled slot. Only Ookla results are estimated. LibreSpeed and any other engine always report null.
+
+**When Ookla is the node's primary engine**, the estimate requires all of the following:
+
+- an enabled node;
+- an enabled, timestamped Ookla schedule mirror already in effect at the first result;
+- a matching engine revision, interval and offset;
+- no configured quiet hours.
+
+**When Ookla is a secondary engine** (for example under LibreSpeed), the primary engine's mirror is never used. The estimate instead requires all of the following:
+
+- an enabled node;
+- an enabled Ookla engine schedule whose `valid_since` is at or before the first result;
+- no configured quiet hours.
+
+In the secondary case, the grid uses that engine row's own interval and offset.
+
+**How `valid_since` is set.** The database sets it when a row is inserted without an explicit value. It is reset whenever the row's revision, interval, offset or enabled state changes, including stagger and quiet-hour revision bumps. Rows that existed before migration 41 keep a null value. Their slots therefore stay null until the next change.
+
+If the schedule changes later, the old revision is no longer verifiable and a rebuilt report returns null. The original speed-test interval remains independent of schedule history. No assumption is made before the first comparable pair or after the last. Empty slots can reflect delayed uploads or pauses.
 - **Heartbeat alerts** count distinct `node.offline` opening timestamps in the window by node and the ISP from the latest IP history at opening. An explicit transition to an unknown ISP stays unknown. Only if history is absent does the report use the ISP recorded on the alert, which may come from an earlier test on another engine. The alert producer marks reminders acknowledged and resolved at their own timestamp. The report excludes these reminders while retaining an opening that resolves immediately. Recovery leaves the original opening count intact. Alert-only rows can appear without any tests. This signal is independent of the engine filter, so do not sum it across engine reports. The center keeps only the latest heartbeat on each node. Missing alerts cannot establish continuous contact.
 
 Only failed tests contribute minutes. Empty slots and alerts are counts, even when they overlap a measurement gap.
