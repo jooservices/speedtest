@@ -143,7 +143,7 @@ export async function verifyRateLimitedAgent(T, agent, name, receiver) {
   const { assert, page } = T;
   const alertsBefore = Number(T.db(`SELECT count(*) FROM alert_events e JOIN alert_rules r ON r.id=e.rule_id JOIN nodes n ON n.id=e.node_id WHERE n.name='${name}' AND r.metric='failed'`));
   T.db("UPDATE alert_rules SET for_tests=1 WHERE metric='failed'");
-  let webhookDisabled = false, failed = false;
+  let webhookDisabled = false, failure;
   try {
     webhookDisabled = true;
     await setWebhookEnabled(T, false);
@@ -177,21 +177,22 @@ export async function verifyRateLimitedAgent(T, agent, name, receiver) {
     await runManual(T, name, /Mbps ↓|Gbps ↓|kbps ↓/);
     assert.equal(Number(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.status='ok' AND r.manual`)), successfulManuals + 1, 'the real agent resumes successful measurements after the deadline');
   } catch (error) {
-    failed = true;
+    failure = { error };
     try { await T.evidence?.captureFailure(page); } catch { /* keep the original failure */ }
-    throw error;
-  } finally {
-    // Attempt both restores whatever happened; a cleanup error never replaces the first failure.
-    // Only fixed step names are reported: T.db error text may contain credentials.
-    const failedCleanups = [];
-    try { T.db("UPDATE alert_rules SET for_tests=2 WHERE metric='failed'"); } catch { failedCleanups.push('alert-rule restore'); }
-    if (webhookDisabled) {
-      const restore = () => setWebhookEnabled(T, true);
-      try { await (T.evidence ? T.evidence.cleanup(restore) : restore()); } catch { failedCleanups.push('webhook restore'); }
-    }
-    if (failed) for (const step of failedCleanups) console.error(`verifyRateLimitedAgent cleanup failed: ${step}`);
-    else if (failedCleanups.length) throw new Error(`verifyRateLimitedAgent cleanup failed: ${failedCleanups.join(', ')}`);
   }
+  // Attempt both restores whatever happened; a cleanup error never replaces the first failure.
+  // Only fixed step names are reported: T.db error text may contain credentials.
+  const failedCleanups = [];
+  try { T.db("UPDATE alert_rules SET for_tests=2 WHERE metric='failed'"); } catch { failedCleanups.push('alert-rule restore'); }
+  if (webhookDisabled) {
+    const restore = () => setWebhookEnabled(T, true);
+    try { await (T.evidence ? T.evidence.cleanup(restore) : restore()); } catch { failedCleanups.push('webhook restore'); }
+  }
+  if (failure) {
+    for (const step of failedCleanups) console.error(`verifyRateLimitedAgent cleanup failed: ${step}`);
+    throw failure.error;
+  }
+  if (failedCleanups.length) throw new Error(`verifyRateLimitedAgent cleanup failed: ${failedCleanups.join(', ')}`);
 }
 
 export function nodesSuite(T, ctx) {
