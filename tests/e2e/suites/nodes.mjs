@@ -216,6 +216,9 @@ export function nodesSuite(T, ctx) {
     await T.toast('LibreSpeed server selection saved').waitFor();
     await T.toast('LibreSpeed server selection saved').waitFor({ state: 'hidden' });
     assert.equal(T.db("select pinned_server_id from node_engine_servers c join nodes n on n.id=c.node_id where n.name='E2E-1' and c.engine='librespeed'"), '52');
+    const ooklaIntervalSql = "select s.interval_minutes from engine_schedules s join nodes n on n.id=s.node_id where n.name='E2E-1' and s.engine='ookla'";
+    assert.equal(T.db(ooklaIntervalSql), '5', 'SC-NODE-05 leaves the persisted Ookla interval at 5 minutes');
+    assert.equal(await page.getByRole('spinbutton', { name: 'Ookla interval', exact: true }).inputValue(), '5', 'Settings shows the persisted Ookla interval, not a stale pristine draft');
     const enabled = page.getByRole('checkbox', { name: 'LibreSpeed enabled' });
     if (!(await enabled.isChecked())) await enabled.click();
     await T.press('Save engine schedules');
@@ -223,6 +226,7 @@ export function nodesSuite(T, ctx) {
     await T.settled();
     await libreRows.nth(1).waitFor();
     assert.equal(T.db("select s.enabled from engine_schedules s join nodes n on n.id=s.node_id where n.name='E2E-1' and s.engine='librespeed'"), 't');
+    assert.equal(T.db(ooklaIntervalSql), '5', 'saving engine schedules keeps the persisted Ookla interval at 5 minutes');
     return libre;
   }
 

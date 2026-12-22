@@ -231,6 +231,16 @@ func (s *Scheduler) Resume() {
 	s.signalWake()
 }
 
+// ClearPause drops the pause latch atomically without enabling or otherwise
+// modifying the schedule, so a held (disabled) schedule stays disabled until a
+// new schedule is applied.
+func (s *Scheduler) ClearPause() {
+	s.mu.Lock()
+	s.paused = false
+	s.mu.Unlock()
+	s.signalWake()
+}
+
 // RunNow requests an immediate test. It is a manual override that ignores quiet
 // hours and the enabled flag, but it never starts a second test while one is
 // running.

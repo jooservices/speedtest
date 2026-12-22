@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	_ "modernc.org/sqlite" // Pure Go keeps the agent independent of CGO.
 )
 
@@ -228,7 +229,7 @@ func (s *Spool) RateLimitStates() (map[string]RateLimitState, error) {
 		if err := rows.Scan(&engine, &deadline, &state.Attempt, &recorded); err != nil {
 			return nil, err
 		}
-		if (engine != "ookla" && engine != "librespeed") || deadline <= 0 || state.Attempt < 1 || recorded != 1 {
+		if !enginecap.Fleet(engine) || deadline <= 0 || state.Attempt < 1 || recorded != 1 {
 			return nil, errors.New("invalid durable rate-limit state")
 		}
 		state.Deadline = time.Unix(0, deadline).UTC()

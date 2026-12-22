@@ -385,8 +385,9 @@ current binary is running.
 
 Migration 00010 keeps the single-row legacy `schedules` table, backfills
 `engine_schedules`, and adds `results.engine NOT NULL DEFAULT 'ookla'`. New code
-mirrors Ookla writes transactionally; the old binary can still read its schedule
-and insert results. Upgrade center writers before configuring additional engines.
+mirrors the primary schedule transactionally. Legacy result inserts still
+default to Ookla. Upgrade the center and agent before enabling LibreSpeed.
+See [engine compatibility](engine.md#fleet-compatibility) for the switch procedure.
 On a verified disposable worktree database, `make migrate-down` rolls back 00010;
 legacy schedules and result rows survive, while per-engine schedules, capabilities
 and result engine labels are removed. Stop new agents before rollback, and use the

@@ -86,6 +86,39 @@ try {
   await page.getByRole('button', { name: 'Retry', exact: true }).click();
   await ispSelect().waitFor();
 
+  // Mounts an isolated ST.ui.seg and records class|aria-selected per tab after each restore scenario.
+  const recordSegRestoreStates = () => page.evaluate(() => {
+    const host = document.body.appendChild(document.createElement('div'));
+    try {
+      const restores = [];
+      const control = host.appendChild(ST.ui.seg(['a', 'b', 'c'], 'a', (value, restore) => restores.push(restore)));
+      const tabs = [...control.querySelectorAll('[role="tab"]')];
+      const snapshot = () => tabs.map(tab => `${tab.className}|${tab.getAttribute('aria-selected')}`).join(',');
+      const states = [snapshot()];
+      tabs[1].click();
+      states.push(snapshot());
+      restores[0]('a');
+      states.push(snapshot());
+      tabs[1].click();
+      tabs[2].click();
+      restores[1]('a');
+      states.push(snapshot());
+      host.remove();
+      restores[2]('a');
+      states.push(snapshot());
+      return states;
+    } finally {
+      host.remove();
+    }
+  });
+  assert.deepEqual(await recordSegRestoreStates(), [
+    'on|true,|false,|false',
+    '|false,on|true,|false',
+    'on|true,|false,|false',
+    '|false,|false,on|true',
+    '|false,|false,on|true'
+  ]);
+
   for (const route of routes) {
     // Delay each bootstrap so loading is observable on every route.
     server.control.delay = 50;

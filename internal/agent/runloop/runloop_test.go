@@ -337,6 +337,7 @@ func TestRateLimitBackoffSurvivesRestartAndDefersManualRuns(t *testing.T) {
 
 func TestLiveConfigurationAtomicAndBinding(t *testing.T) {
 	cfg := bootstrap(t)
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", os.Getenv("SPEEDTEST_OOKLA_BINARY"))
 	cfg.NetworkInterface = "lo"
 	l, err := New(cfg, parseURL(t, "http://127.0.0.1:1"), "credential", "test", quietLogger())
 	if err != nil {
