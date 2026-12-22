@@ -12,7 +12,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/geo"
-	"github.com/jooservices/speedtest/internal/center/ownerapi"
 )
 
 // ErrInvalid reports input that is not an IPv4 or IPv6 literal.
@@ -60,7 +59,7 @@ func geoOf(ip string, source *string, raw []byte, lookedUpAt *time.Time) any {
 	if lookedUpAt != nil {
 		ageDays = max(0, int(time.Since(*lookedUpAt).Hours()/24))
 	}
-	if g := ownerapi.GeoObjectAt(ip, *source, raw, ageDays); g != nil {
+	if g := GeoObjectAt(ip, *source, raw, ageDays); g != nil {
 		return g
 	}
 	return nil
@@ -222,5 +221,5 @@ func (s *Store) Lookup(ctx context.Context, text string) (map[string]any, error)
 	if err != nil {
 		return nil, err
 	}
-	return ownerapi.GeoObjectAt(ip, source, raw, location.AgeDays), nil
+	return GeoObjectAt(ip, source, raw, location.AgeDays), nil
 }
