@@ -58,25 +58,21 @@ func integrationCipher(t *testing.T) *Cipher {
 
 func validInputWithSecrets() SettingsInput {
 	input := SettingsInput{
-		Theme:          "light",
-		Language:       "en",
-		Range:          "24h",
-		Units:          "Gbps",
-		Timezone:       "Asia/Ho_Chi_Minh",
-		Hour12:         true,
-		Decimals:       2,
-		RetentionDays:  90,
-		GeoProvider:    "geolite2",
-		GeoFallback:    "ip-api",
-		GeoAutoUpdate:  false,
-		Engine:         "ookla",
-		DefaultThreads: 8,
-		ServerMode:     "pinned",
-		MaxConcurrent:  2,
-		Stagger:        false,
-		QuietStart:     "23:00",
-		QuietEnd:       "06:00",
-		CenterURL:      "https://speedtest.example.com",
+		Theme:         "light",
+		Language:      "en",
+		Range:         "24h",
+		Units:         "Gbps",
+		Timezone:      "Asia/Ho_Chi_Minh",
+		Hour12:        true,
+		Decimals:      2,
+		RetentionDays: 90,
+		GeoAutoUpdate: false,
+		Engine:        "ookla",
+		MaxConcurrent: 2,
+		Stagger:       false,
+		QuietStart:    "23:00",
+		QuietEnd:      "06:00",
+		CenterURL:     "https://speedtest.example.com",
 		Notify: NotificationSettingsWrite{
 			Email:    ChannelWrite{On: true, To: "ops@example.com"},
 			Telegram: ChannelWrite{On: true, To: "-1001234567890"},
@@ -160,6 +156,49 @@ func TestSettingsStoreRoundTrip(t *testing.T) {
 	t.Log("PASS: settings round trip, encryption at rest, masking and secret preservation")
 }
 
+func TestAC2GeoUpdaterSettingsReadSavedValuesAndRefresh(t *testing.T) {
+	pool := settingsPool(t)
+	ctx := context.Background()
+	store := NewPostgresStore(pool, integrationCipher(t), Defaults(""))
+	_, etag, err := store.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := validInputWithSecrets()
+	input.GeoAutoUpdate = true
+	firstKey := "stored-geo-license-one"
+	input.GeoKey = &firstKey
+	_, etag, err = store.Replace(ctx, etag, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGeoUpdaterSettings(ctx, t, store, "saved", firstKey, true)
+
+	secondKey := "stored-geo-license-two"
+	input.GeoAutoUpdate = false
+	input.GeoKey = &secondKey
+	_, _, err = store.Replace(ctx, etag, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGeoUpdaterSettings(ctx, t, store, "refreshed", secondKey, false)
+}
+
+// geoUpdaterSettingsReader is the store method the GeoLite2 updater assertions need.
+type geoUpdaterSettingsReader interface {
+	ReadGeoUpdaterSettings(context.Context) (string, bool, bool, error)
+}
+
+// assertGeoUpdaterSettings checks the stored GeoLite2 settings without logging the key value.
+func assertGeoUpdaterSettings(ctx context.Context, t *testing.T, store geoUpdaterSettingsReader, label, wantKey string, wantEnabled bool) {
+	t.Helper()
+	key, enabled, hasSettings, err := store.ReadGeoUpdaterSettings(ctx)
+	if err != nil || key != wantKey || enabled != wantEnabled || !hasSettings {
+		t.Fatalf("%s GeoLite2 settings: keyMatches=%t enabled=%t hasSettings=%t errored=%t", label, key == wantKey, enabled, hasSettings, err != nil)
+	}
+}
+
 func TestSettingsStoreConcurrencyControl(t *testing.T) {
 	pool := settingsPool(t)
 	ctx := context.Background()
@@ -182,6 +221,158 @@ func TestSettingsStoreConcurrencyControl(t *testing.T) {
 		t.Fatalf("reused If-Match = %v, want ErrStale", err)
 	}
 	t.Log("PASS: If-Match precondition enforcement")
+}
+
+// TestLegacyDisplayKeysSurviveReplace pins JOOST-194 AC3: all four retired
+// display keys, with non-default values, keep their exact JSON across two
+// genuine settings changes while unrelated unknown keys are dropped.
+func TestLegacyDisplayKeysSurviveReplace(t *testing.T) {
+	assertLegacyRoundTrips(t, map[string]string{
+		"geoProvider":    `"ipinfo"`,
+		"geoFallback":    `"maxmind"`,
+		"defaultThreads": `16`,
+		"serverMode":     `"pinned"`,
+	}, nil)
+}
+
+// TestPartialLegacyDisplayKeysStayPartial pins JOOST-194 AC3 for partial
+// presence: a stored JSON null survives as null and an absent serverMode is
+// never resurrected.
+func TestPartialLegacyDisplayKeysStayPartial(t *testing.T) {
+	assertLegacyRoundTrips(t, map[string]string{
+		"geoProvider":    `"maxmind"`,
+		"geoFallback":    `null`,
+		"defaultThreads": `2`,
+	}, []string{"serverMode"})
+}
+
+// assertLegacyRoundTrips seeds the expected legacy keys plus an unrelated
+// unknown key, then performs two real theme changes and checks the stored
+// document against the independent expectation after each one.
+func assertLegacyRoundTrips(t *testing.T, want map[string]string, absent []string) {
+	t.Helper()
+	pool := settingsPool(t)
+	ctx := context.Background()
+	store := NewPostgresStore(pool, integrationCipher(t), Defaults(""))
+
+	_, etag, err := store.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, etag, err = store.Replace(ctx, etag, validInputWithSecrets()); err != nil {
+		t.Fatal(err)
+	}
+	assertDisplayKeys(t, pool, nil, []string{"geoProvider", "geoFallback", "defaultThreads", "serverMode", "arbitrary"})
+
+	seedDisplay(t, pool, want)
+	excluded := append([]string{"arbitrary"}, absent...)
+	for change := 0; change < 2; change++ {
+		etag = replaceWithNewTheme(t, store, etag)
+		assertDisplayKeys(t, pool, want, excluded)
+	}
+}
+
+// seedDisplay replaces every legacy key in the stored display document with
+// exactly the given set plus one unrelated unknown key.
+func seedDisplay(t *testing.T, pool *pgxpool.Pool, legacy map[string]string) {
+	t.Helper()
+	seed := map[string]json.RawMessage{"arbitrary": json.RawMessage(`"unknown"`)}
+	for key, raw := range legacy {
+		seed[key] = json.RawMessage(raw)
+	}
+	data, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(context.Background(), `
+		UPDATE settings
+		SET value = (value - ARRAY['geoProvider', 'geoFallback', 'defaultThreads', 'serverMode']) || $1::jsonb
+		WHERE key = 'display'`, string(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readDisplay(t, pool)["arbitrary"]; !ok {
+		t.Fatal("seed did not apply the unknown key")
+	}
+}
+
+// replaceWithNewTheme saves a theme different from the active one and proves
+// the active view and revision actually changed.
+func replaceWithNewTheme(t *testing.T, store *PostgresStore, etag string) string {
+	t.Helper()
+	ctx := context.Background()
+	before, _, err := store.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := validInputWithSecrets()
+	input.Theme = "light"
+	if before.Theme == "light" {
+		input.Theme = "dark"
+	}
+	if _, etag, err = store.Replace(ctx, etag, input); err != nil {
+		t.Fatal(err)
+	}
+	after, current, err := store.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Theme != input.Theme || after.Theme == before.Theme {
+		t.Fatal("active theme did not change to the requested value")
+	}
+	if current != etag {
+		t.Fatal("active revision does not match the replace result")
+	}
+	return etag
+}
+
+// assertDisplayKeys checks each expected key is present with an equal JSON
+// value and each excluded key is absent. Messages name keys, never values.
+func assertDisplayKeys(t *testing.T, pool *pgxpool.Pool, want map[string]string, absent []string) {
+	t.Helper()
+	value := readDisplay(t, pool)
+	for key, expected := range want {
+		got, ok := value[key]
+		if !ok {
+			t.Fatalf("legacy key %q was dropped", key)
+		}
+		if canonicalJSON(t, got) != canonicalJSON(t, []byte(expected)) {
+			t.Fatalf("legacy key %q value changed", key)
+		}
+	}
+	for _, key := range absent {
+		if _, ok := value[key]; ok {
+			t.Fatalf("absent key %q was resurrected or carried forward", key)
+		}
+	}
+}
+
+func readDisplay(t *testing.T, pool *pgxpool.Pool) map[string]json.RawMessage {
+	t.Helper()
+	var raw string
+	if err := pool.QueryRow(context.Background(), `SELECT value::text FROM settings WHERE key = 'display'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var value map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		t.Fatal("display value is not a JSON object")
+	}
+	return value
+}
+
+// canonicalJSON normalises a JSON value so type and value (including null)
+// are compared independently of jsonb formatting.
+func canonicalJSON(t *testing.T, raw []byte) string {
+	t.Helper()
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal("invalid JSON in display value")
+	}
+	out, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
 }
 
 func TestEnrollmentKeyRotation(t *testing.T) {

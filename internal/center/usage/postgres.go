@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jooservices/speedtest/internal/center/agentapi"
+	"github.com/jooservices/speedtest/internal/center/schedules"
 )
 
 var ErrNotFound = errors.New("usage resource not found")
@@ -266,9 +267,9 @@ func (s *Store) lockBudgets(ctx context.Context, tx pgx.Tx, ifMatch string) ([]B
 }
 
 // LockBudgetEvaluation serializes budget and schedule policy changes in a stable DB lock order.
+// It delegates to the single implementation in schedules.
 func LockBudgetEvaluation(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('speedtest:usage-budget-evaluation'))`)
-	return err
+	return schedules.LockBudgetEvaluation(ctx, tx)
 }
 
 func lockResultsForBudgetChange(ctx context.Context, tx pgx.Tx) error {
