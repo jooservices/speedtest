@@ -107,12 +107,13 @@ function mask(code) {
 }
 function splitArgs(args) {
   const out = [];
-  let depth = 0, from = 0;
-  for (let i = 0; i < args.length; i++) {
-    if (QUOTES.includes(args[i])) { i = skipString(args, i) - 1; continue; }
+  let depth = 0, from = 0, i = 0;
+  while (i < args.length) {
+    if (QUOTES.includes(args[i])) { i = skipString(args, i); continue; }
     if ('([{'.includes(args[i])) depth++;
     else if (')]}'.includes(args[i])) depth--;
     else if (args[i] === ',' && !depth) { out.push(args.slice(from, i).trim()); from = i + 1; }
+    i++;
   }
   return [...out, args.slice(from).trim()];
 }
@@ -142,7 +143,7 @@ function request(name, args, bare, bound) {
   const at = parts.findIndex(p => VERB_ARG.test(p)), v = VERB_ARG.exec(parts[at] ?? '');
   return v ? [(v[1] || v[2]).toUpperCase(), parts.slice(at + 1, at + 2)] : null;
 }
-export const routesIn = text => text.replace(/\w+:\/\/[^/\s"'`]+/g, '').replace(PLACEHOLDER, '{}').replace(/\?[^"'`\s]*/g, '').match(ROUTE) ?? [];
+export const routesIn = text => text.replace(/\b\w+:\/\/[^/\s"'`]+/g, '').replace(PLACEHOLDER, '{}').replace(/\?[^"'`\s]*/g, '').match(ROUTE) ?? [];
 function routeScore(tpl, segs) {
   if (tpl.length !== segs.length) return -1;
   let score = 0;
@@ -154,7 +155,10 @@ function routeScore(tpl, segs) {
 }
 // Literal segments outrank template parameters; equal best scores are ambiguous and resolve to nothing.
 export function resolveRoute(ops, route) {
-  const segs = route.split(/[?#]/)[0].replace(/\/+$/, '').split('/');
+  const head = route.split(/[?#]/)[0];
+  let cut = head.length;
+  while (cut > 0 && head[cut - 1] === '/') cut--;
+  const segs = head.slice(0, cut).split('/');
   let best = null, top = -1, tie = false;
   for (const path of new Set(ops.map(o => o.path))) {
     const score = routeScore(path.split('/'), segs);
@@ -164,16 +168,28 @@ export function resolveRoute(ops, route) {
   return top >= 0 && !tie ? best : null;
 }
 const SCOPE = /\n(?:func\b|(?:export\s+)?(?:async\s+)?function\b|test\s*\()/g;
-const BINDING = /(?:\b(?:const|let|var)\s+(\w+)\s*=|(?<![\w,.][ \t]*)(\w+)\s*(?::=|=(?![=>])))\s*((?=["'`])(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[^,;\n"'`])+)/dg;
+const BINDING = /(?:\b(?:const|let|var)\s+(\w+)\s*=|\b(?<![\w,.])(\w+)\s*(?::=|=(?![=>])))\s*((?=["'`])(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[^,;\n"'`])+)/dg;
+// BINDING matches whose bare name (m[2]) follows a word, comma or dot across spaces/tabs; a rejected match resumes one char later, as a lookbehind failure would.
+function* bindingMatches(text) {
+  const re = new RegExp(BINDING);
+  for (let m; (m = re.exec(text));) {
+    if (m[2] !== undefined) {
+      let i = m.index;
+      while (i > 0 && (text[i - 1] === ' ' || text[i - 1] === '\t')) i--;
+      if (i < m.index && i > 0 && /[\w,.]/.test(text[i - 1])) { re.lastIndex = m.index + 1; continue; }
+    }
+    yield m;
+  }
+}
 // Compound (+=), multi-name or non-literal reassignment and func/function/arrow parameters drop a binding.
-const REBIND = /(?<![\w.])(\w+)\s*(?:(?::=|=(?![=>]))(?!\s*["'`])|(?:\*\*|<<|>>>?|&\^|\?\?|&&|\|\||[-+*\/%&|^])=)|(?<![\w.])(\w+(?:\s*,\s*\w+)+)\s*:?=(?![=>])|\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(([^)]*)\)|\bfunction\b\s*\*?\s*\w*\s*\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
+const REBIND = /(?<![\w.])(\w+)\s*(?:(?::=|=(?![=>]))(?!\s*["'`])|(?:\*\*|<<|>>>?|&\^|\?\?|&&|\|\||[-+*\/%&|^])=)|(?<![\w.])(\w+(?:\s*,\s*\w+)+)\s*:?=(?![=>])|\bfunc\s*(?:\([^)]*\)\s*)?(?:\w+\s*)?\(([^)]*)\)|\bfunction\b\s*(?:\*\s*)?(?:\w+\s*)?\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
 // Stack of brace frames over the masked text; each frame saves the prior binding ([value] or null) of names it changes.
 function bindings(code, masked, at) {
   let from = 0;
   for (const m of masked.slice(0, at).matchAll(SCOPE)) from = m.index;
   const text = masked.slice(from, at), out = new Map(), stack = [];
   const touch = n => { const f = stack.at(-1); if (f && !f.saved.has(n)) f.saved.set(n, out.has(n) ? [out.get(n)] : null); };
-  const events = [...text.matchAll(BINDING), ...text.matchAll(REBIND), ...text.matchAll(/[{}]/g)].sort((a, b) => a.index - b.index);
+  const events = [...bindingMatches(text), ...text.matchAll(REBIND), ...text.matchAll(/[{}]/g)].sort((a, b) => a.index - b.index);
   for (const m of events) {
     if (m[0] === '{') {
       const head = text.slice(Math.max(...[';', '{', '}', '\n'].map(c => text.lastIndexOf(c, m.index - 1))) + 1, m.index);
@@ -210,7 +226,7 @@ export function evidence(ops, text) {
   const cols = new Set([...masked.matchAll(COLLECTION)].map(c => c[1]));
   for (const m of masked.matchAll(CALL)) {
     const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
-    const recv = /(\w+)\s*\.\s*\w+\s*\($/.exec(before), bare = !/\.\s*\w+\s*\($/.test(before);
+    const recv = /\b(\w+)\s*\.\s*\w+\s*\($/.exec(before), bare = !/\.\s*\w+\s*\($/.test(before);
     if (NON_HTTP.test(before) || (recv && cols.has(recv[1]))) continue;
     if (!bare && METHODS.includes(m[1].toLowerCase()) && !CLIENT.test(recv?.[1] ?? '')) continue;
     const bound = bindings(code, masked, m.index);
@@ -310,7 +326,7 @@ export function main(argv) {
   const broken = controlFailures();
   if (broken.length) { console.error(`request evidence controls failed: ${broken.join(' | ')}`); return 1; }
   const ops = loadOps(root);
-  const files = walk(root).sort().map(f => [relative(root, f), readFileSync(f, 'utf8')]);
+  const files = walk(root).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(f => [relative(root, f), readFileSync(f, 'utf8')]);
   const proven = files.map(([f, text]) => [f, evidence(ops, text)]);
   const rows = ops.map(op => ({ ...op, hits: proven.filter(([, ids]) => ids.has(op.id)).map(([f]) => f) }));
   const md = renderMarkdown(rows), doc = join(root, 'docs/test-matrix.md');
