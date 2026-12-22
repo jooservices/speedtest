@@ -140,7 +140,8 @@ function settings(response, { lang = 'en' } = {}) {
   const { ST, context } = browser({ lang, request: async path => { assert.equal(path, '/api/ip/providers?include=offlineDatabases'); return response(); } });
   const U = ST.ui;
   let select;
-  U.tabs = (items, active, onChange) => { select = onChange; return new FakeNode('div'); };
+  const realTabs = U.tabs;
+  U.tabs = (items, active, onChange) => { select = onChange; return realTabs.call(U, items, active, onChange); };
   U.pageHead = () => new FakeNode('div');
   Object.assign(ST, { settings: () => ({ language: 'en', geoProvider: 'geolite2', geoFallback: 'none' }), refresh() {}, can: { write: () => true },
     setSettings: async () => {}, fmt: { num: String }, timezone: () => 'UTC', session: ST.session });
