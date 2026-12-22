@@ -354,6 +354,28 @@ test('AC3: missing measurements are shown as unknown, not zero, and one confirma
   assert.deepEqual(page.writes.map(write => ({ ...write.input })), [{ interval: 5, offset: 4, enabled: true }]);
 });
 
+test('a repeated choice after Cancel consults current shared budget advice and writes nothing', async () => {
+  const page = renderPage({ node: baseNode(), rows: [scheduleRow('ookla', { interval: 30, offset: 5, enabled: true })] });
+  // A peer reserves 2 GB of a 12 GB budget: 8.64 GB after the change fits in the 10 GB left.
+  await chooseInterval(page, '5');
+  assert.equal(page.adviceRequests().length, 1);
+  await answerAll(page, { ...knownAdvice(), budgetBytes: 12000000000, remainingBudgetBytes: 10000000000, sharedReservedBytes: 2000000000, proposedBudgetStatus: 'within' });
+  const before = openDialog(page);
+  assert.equal(pair(before, 'Shared budget check'), 'Now: Within the shared budget · After: Within the shared budget');
+  await press(before, 'Cancel');
+  // The peer now reserves 9 GB: the identical choice crosses the 3 GB left.
+  await chooseInterval(page, '5');
+  assert.equal(page.adviceRequests().length, 2, 'the new review asks for current advice instead of reusing the cancelled one');
+  assert.equal(page.dialogs().length, 0, 'the dialog waits for the current advice');
+  await answerAll(page, { ...knownAdvice(), budgetBytes: 12000000000, remainingBudgetBytes: 3000000000, sharedReservedBytes: 9000000000, proposedBudgetStatus: 'crossing' });
+  const after = openDialog(page);
+  assert.notEqual(after, before, 'a fresh review is shown');
+  assert.equal(pair(after, 'Shared budget check'), 'Now: Within the shared budget · After: Crosses the shared budget');
+  assert.equal(page.adviceRequests().length, 2);
+  assert.equal(page.saves.length, 0, 'nothing is written before confirmation');
+  assert.equal(page.writes.length, 0);
+});
+
 test('AC3: failed advice is reported as unknown and retried on the next change instead of reused', async () => {
   const page = renderPage({ node: baseNode(), rows: [scheduleRow('ookla', { interval: 30, offset: 5, enabled: true })] });
   await chooseInterval(page, '5');

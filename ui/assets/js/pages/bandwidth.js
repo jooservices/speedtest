@@ -142,7 +142,7 @@
     return needed > 1440 ? { interval: null, status: 'infeasible' } : { interval: Math.max(5, needed), status: 'feasible' };
   }
 
-  function adviceKey(nodeId, engine, interval, budgetBytes, basis) { return [nodeId, engine, interval, budgetBytes || 0, basis || ''].join('|'); }
+  function adviceKey(nodeId, engine, interval, budgetBytes) { return [nodeId, engine, interval, budgetBytes || 0].join('|'); }
   // Wakes the panel refresh and every preview waiting for the same advice request.
   function settleAdvice(result) {
     result.loading = false;
@@ -181,8 +181,9 @@
       currentBudgetStatus: current == null ? 'notScheduled' : demoBudgetStatus(saved, state) };
   }
 
-  // Schedule change review. A change is { engine, from, to, wasOn, isOn }. Preview advice is cached per persisted schedule
-  // state (basis), so it never reuses figures from before a save, and the advice panel entries stay untouched.
+  // Schedule change review. A change is { engine, from, to, wasOn, isOn }. Each review consults current advice in its own
+  // short-lived cache, so it never reuses figures from an earlier, cancelled or superseded review, and the advice panel
+  // entries stay untouched. The persisted schedule state (basis) guards the write against changes made elsewhere.
   function scheduleBasis(node) {
     var current = ST.node(node.id) || node;
     if (!ST.demo && ST.engineScheduleSnapshot) return ST.engineScheduleSnapshot(current);
@@ -198,15 +199,14 @@
     error.status = 412;
     return error;
   }
-  // Only a failed preview entry is retried; settled and pending entries are shared.
-  function previewAdvice(node, change, basis) {
-    var interval = change.isOn ? change.to : (change.from || change.to), key = adviceKey(node.id, change.engine, interval, 0, basis);
-    if (adviceCache[key] && adviceCache[key].error) delete adviceCache[key];
-    return adviceSettled(ST.bandwidth.advice(node, change.engine, interval, 0, basis));
+  // Changes within one review share a request per interval; a new review always asks again.
+  function previewAdvice(node, change, requests) {
+    var interval = change.isOn ? change.to : (change.from || change.to);
+    return adviceSettled(ST.bandwidth.advice(node, change.engine, interval, 0, requests));
   }
   function prepareScheduleReview(node, changes) {
-    var basis = scheduleBasis(node);
-    return Promise.all(changes.map(function (change) { return previewAdvice(node, change, basis); })).then(function (states) {
+    var basis = scheduleBasis(node), requests = {};
+    return Promise.all(changes.map(function (change) { return previewAdvice(node, change, requests); })).then(function (states) {
       return { node: node, basis: basis, items: changes.map(function (change, i) { return { change: change, state: states[i] }; }) };
     });
   }
@@ -459,10 +459,11 @@
     });
     return { bytes: reserved, complete: complete };
   }
-  ST.bandwidth.advice = function (node, engine, interval, budgetBytes, basis) {
-    var key = adviceKey(node.id, engine, interval, budgetBytes, basis);
-    if (adviceCache[key]) return adviceCache[key];
-    var result = adviceCache[key] = /** @type {any} */ ({ loading: true });
+  // The advice panel shares adviceCache; a schedule review passes its own cache so its figures stay current.
+  ST.bandwidth.advice = function (node, engine, interval, budgetBytes, cache) {
+    var key = adviceKey(node.id, engine, interval, budgetBytes), store = cache || adviceCache;
+    if (store[key]) return store[key];
+    var result = store[key] = /** @type {any} */ ({ loading: true });
     if (ST.demo) {
       var since = Date.now() - 30 * 86400000, values = ST.results({ nodeIds: [node.id], engine: engine, from: since }).filter(function (r) {
         return (r.status === 'ok' || r.status === 'degraded') && r.bytesDown != null && r.bytesUp != null;
