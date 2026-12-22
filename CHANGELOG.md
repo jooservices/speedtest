@@ -77,6 +77,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ### Security
 - JOOST-193: seed staging with its configured owner password before listening and bind to loopback by default.
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
+- JOOST-214: reject token creation if a credential reset revoked the session or the requested token expired while waiting for the account lock.
 
 ## [1.1.0] - 2026-12-16
 
