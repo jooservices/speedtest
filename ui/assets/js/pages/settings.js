@@ -17,6 +17,17 @@
     });
     return h('div', { class: 'setting' }, h('div', null, h('div', { style: 'font-weight:600' }, title), desc ? h('div', { class: 'hint' }, desc) : null), control);
   }
+  function markFocusChoices(control, group, choices) {
+    choices.forEach(function (choice, index) {
+      control.children[index].setAttribute('data-settings-focus', group + ':' + choice.value);
+    });
+    return control;
+  }
+  // Stable, locale-independent focus key for a single field, so a late redraw can return focus to its replacement.
+  function markFocusField(control, key) {
+    control.setAttribute('data-settings-focus', 'field:' + key);
+    return control;
+  }
   function watchTabsOverflow(frame, tabs) {
     var observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
     function update() {
@@ -127,11 +138,12 @@
     if (!ST.can.write()) return viewerSettings(root);
     var s = ST.settings();
     root.appendChild(U.pageHead(tr('Settings'), tr('Preferences for this dashboard and for every node.')));
-    var settingsTabs = U.tabs([
+    var sections = [
       { value: 'general', label: tr('General') }, { value: 'engine', label: tr('Speed test') }, { value: 'geo', label: tr('Location') },
       { value: 'notify', label: tr('Notifications') }, { value: 'data', label: tr('Data') }, { value: 'bandwidth', label: tr('Bandwidth') }, { value: 'access', label: tr('Access') }].concat(real ? [
       { value: 'activity', label: tr('Activity log') }, { value: 'delivery-history', label: tr('Delivery history') }
-    ] : []), tab, function (v) { tab = v; ST.refresh(); });
+    ] : []);
+    var settingsTabs = markFocusChoices(U.tabs(sections, tab, function (v) { tab = v; ST.refresh(); }), 'tab', sections);
     var tabsFrame = h('div', { class: 'tabs-scroll' }, settingsTabs);
     root.appendChild(tabsFrame);
     var body = h('div', { class: 'card card-pad', style: 'max-width:860px' });
@@ -698,11 +710,14 @@
     if (tab === 'general') {
       var tzs = [{ value: 'browser', label: tr('This device ({zone})', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone }) }, { value: 'UTC', label: 'UTC' }, { value: 'Asia/Ho_Chi_Minh', label: tr('Ho Chi Minh City') }, { value: 'Asia/Singapore', label: tr('Singapore') }, { value: 'Europe/London', label: tr('London') }, { value: 'America/New_York', label: tr('New York') }];
       var languageSelect = U.select([{ value: 'en', label: tr('English') }, { value: 'vi', label: tr('Tiếng Việt') }], s.language || 'en', function (value) { saveLanguage(languageSelect, value); });
-      body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), languageSelect));
-      body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), U.seg([{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }], s.theme === 'light' ? 'light' : 'dark', function (v, restore) { Promise.resolve(set({ theme: v })).then(function (saved) { if (saved === false) restore(ST.settings().theme === 'light' ? 'light' : 'dark'); }); })));
-      body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); })));
-      body.appendChild(row(tr('Decimal places'), null, U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); })));
-      body.appendChild(row(tr('Time zone'), tr('Used for charts, tables and the week heatmap.'), U.select(tzs, s.timezone, function (v) { set({ timezone: v }); saved(); })));
+      body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), markFocusField(languageSelect, 'language')));
+      var themes = [{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }];
+      var theme = U.seg(themes, s.theme === 'light' ? 'light' : 'dark', function (v, restore) { Promise.resolve(set({ theme: v })).then(function (saved) { if (saved === false) restore(ST.settings().theme === 'light' ? 'light' : 'dark'); }); });
+      body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), markFocusChoices(theme, 'theme', themes)));
+      var speedUnits = U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); });
+      body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), markFocusField(speedUnits, 'units')));
+      body.appendChild(row(tr('Decimal places'), null, markFocusField(U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); }), 'decimals')));
+      body.appendChild(row(tr('Time zone'), tr('Used for charts, tables and the week heatmap.'), markFocusField(U.select(tzs, s.timezone, function (v) { set({ timezone: v }); saved(); }), 'timezone')));
       body.appendChild(row(tr('12-hour clock'), null, U.toggle(s.hour12, function (v) { set({ hour12: v }); saved(); }, tr('12-hour clock'))));
       body.appendChild(row(tr('Default time range'), tr('What the dashboard shows when you open it.'), U.rangeSelect(s.range, function (v) { set({ range: v }); saved(); })));
     }
