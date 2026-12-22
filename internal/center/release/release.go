@@ -126,7 +126,8 @@ func (c *Catalog) refresh(now time.Time) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if artifact, ok := err.(*artifactError); ok {
+	var artifact *artifactError
+	if errors.As(err, &artifact) {
 		logger = logger.With("manifest_version", artifact.version)
 	}
 	logger.Warn("agent release manifest unavailable", "error", err,
@@ -134,7 +135,21 @@ func (c *Catalog) refresh(now time.Time) {
 }
 
 // Advertisement returns the release for this node's platform, or nil when unavailable.
+// After a failed refresh it keeps returning the verified last-good release, so
+// node configuration stays stable while the publication is repaired.
 func (c *Catalog) Advertisement(agent string) map[string]any {
+	return c.advertise(agent, false)
+}
+
+// CurrentAdvertisement is Advertisement limited to a manifest confirmed by the
+// latest refresh. A retained last-good release is withheld so announcements
+// (heartbeat release events) never fire from stale availability. The refresh
+// and the failure check happen under the same lock, as one catalog read.
+func (c *Catalog) CurrentAdvertisement(agent string) map[string]any {
+	return c.advertise(agent, true)
+}
+
+func (c *Catalog) advertise(agent string, currentOnly bool) map[string]any {
 	if c == nil || c.Dir == "" || c.PublicURL == "" {
 		return nil
 	}
@@ -145,7 +160,7 @@ func (c *Catalog) Advertisement(agent string) map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.refresh(now)
-	if c.cached == nil {
+	if c.cached == nil || (currentOnly && !c.failedSince.IsZero()) {
 		return nil
 	}
 	_, platform := agentid.Parse(agent)

@@ -195,6 +195,76 @@ func TestAC4StaleAdvertisementCannotInstallReplacedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRejected(t, &node)
+	if c.CurrentAdvertisement(olderAgent) != nil {
+		t.Fatal("retained release announced during a failed refresh")
+	}
+
+	// The same version republished with a corrected artifact becomes eligible
+	// again, but only once the documented retry gate has expired.
+	m.Files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte("replacement")))
+	publish(t, dir, m)
+	now = now.Add(time.Minute)
+	if got := c.CurrentAdvertisement(olderAgent); got == nil || got["sha256"] != m.Files[name] {
+		t.Fatalf("recovery not announced with corrected checksum: %v", got)
+	}
+	corrected, err := source(t.Context())
+	if err != nil || corrected == nil {
+		t.Fatalf("corrected offer: %v, %v", corrected, err)
+	}
+	checkCorrectedOffer(t, &node, corrected)
+}
+
+// checkCorrectedOffer replays the corrected same-version offer around the retry
+// boundary. The six-hour policy is fixed here rather than read from
+// update.RetryAfter, so a change to the constant fails this test.
+func checkCorrectedOffer(t *testing.T, node *update.Agent, corrected *update.Release) {
+	t.Helper()
+	const retryPolicy = 6 * time.Hour
+	failed, err := time.Parse(time.RFC3339, node.Result().TS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := failed.Add(retryPolicy - time.Second)
+	node.Now = func() time.Time { return clock }
+	if node.Offer(true, corrected) {
+		t.Fatal("failed version retried before the six-hour retry policy")
+	}
+	clock = failed.Add(retryPolicy)
+	if !node.Offer(true, corrected) {
+		t.Fatal("corrected release not accepted at the six-hour retry boundary")
+	}
+}
+
+func TestAnnouncementsOnlyFromCurrentManifest(t *testing.T) {
+	dir, m := fixture(t)
+	now := time.Now()
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test", now: func() time.Time { return now }}
+	first := c.CurrentAdvertisement(olderAgent)
+	if first == nil || first["version"] != m.Version {
+		t.Fatalf("missing initial announcement: %v", first)
+	}
+	removePublication(t, dir)
+	now = now.Add(time.Minute)
+	if got := c.CurrentAdvertisement(olderAgent); got != nil {
+		t.Fatalf("announced retained release after failed refresh: %v", got)
+	}
+	if got := c.Advertisement(olderAgent); got == nil || got["sha256"] != first["sha256"] {
+		t.Fatalf("config did not retain last-good release: %v", got)
+	}
+	corrected := strings.Repeat("e", 64)
+	m.Files["speedtest-agent-linux-amd64"] = corrected
+	publish(t, dir, m)
+	if got := c.CurrentAdvertisement(olderAgent); got != nil {
+		t.Fatalf("announced before the quiet period ended: %v", got)
+	}
+	now = now.Add(time.Minute)
+	got := c.CurrentAdvertisement(olderAgent)
+	if got == nil || got["version"] != m.Version || got["sha256"] != corrected {
+		t.Fatalf("same-version recovery not announced: %v", got)
+	}
+	if cfg := c.Advertisement(olderAgent); cfg == nil || cfg["sha256"] != corrected {
+		t.Fatalf("config not recovered: %v", cfg)
+	}
 }
 
 func checkRejected(t *testing.T, node *update.Agent) {
