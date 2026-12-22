@@ -26,6 +26,23 @@ type ResultBatchPreparer interface {
 	PrepareResultBatch(context.Context, string, []Result) (context.Context, error)
 }
 
+// QueryRower is the pool read path used to resolve an address before a transaction.
+// The lookup must not write through it; the ingest transaction owns every write.
+type QueryRower interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// AddressLookup resolves one public address before the ingest transaction opens.
+// resultID lets a replay skip a cold provider call; ingest still validates it.
+// The returned context carries that outcome to AfterResultStored. On success the
+// caller must call release once, after its transaction commits or rolls back, so
+// concurrent ingests of the address share the outcome until it is committed. A
+// non-nil error means the lookup already released and the caller must not open a
+// transaction: the request was abandoned, or the failure cannot be recorded and retried.
+type AddressLookup interface {
+	LookupAddress(ctx context.Context, db QueryRower, resultID, ip string) (context.Context, func(), error)
+}
+
 // EventPublisher records agent lifecycle notifications in the supplied transaction.
 type EventPublisher interface {
 	PublishEventTx(context.Context, pgx.Tx, string, string, map[string]string) error
@@ -58,6 +75,17 @@ func (hooks ResultHookChain) PrepareResultBatch(ctx context.Context, node string
 		}
 	}
 	return ctx, nil
+}
+
+func (hooks ResultHookChain) LookupAddress(ctx context.Context, db QueryRower, resultID, ip string) (context.Context, func(), error) {
+	for _, hook := range hooks {
+		lookup, ok := hook.(AddressLookup)
+		if hook == nil || !ok {
+			continue
+		}
+		return lookup.LookupAddress(ctx, db, resultID, ip)
+	}
+	return ctx, func() {}, nil
 }
 
 type Database interface {
@@ -210,6 +238,35 @@ func resultReplayMatches(ctx context.Context, tx pgx.Tx, node string, result *Re
 }
 
 func (s *Postgres) SaveResult(ctx context.Context, node string, r Result) (bool, error) {
+	ctx, release, err := s.lookupAddress(ctx, r.ID, r.IP)
+	if err != nil {
+		return false, err
+	}
+	// Runs after commit or rollback, so a concurrent ingest of the same address
+	// keeps sharing this lookup until its answer is visible in the cache.
+	defer release()
+	return s.saveNewResult(ctx, node, r)
+}
+
+// lookupAddress runs a provider lookup before any transaction. An abandoned
+// request or a hard failure returns here, so neither opens a transaction.
+func (s *Postgres) lookupAddress(ctx context.Context, id string, ip *string) (context.Context, func(), error) {
+	if ip == nil || s.Hook == nil {
+		return ctx, func() {}, nil
+	}
+	lookup, ok := s.Hook.(AddressLookup)
+	if !ok {
+		return ctx, func() {}, nil
+	}
+	ctx, release, err := lookup.LookupAddress(ctx, s.Pool, id, *ip)
+	if release == nil {
+		release = func() {}
+	}
+	return ctx, release, err
+}
+
+func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bool, error) {
+	// Captured before server resolution mutates r, so a replay compares the original identity.
 	original := r
 	serverIdentityMissing := r.ServerID == nil && r.Server != nil && r.Server.Host != ""
 	tx, err := s.Pool.Begin(ctx)
@@ -217,42 +274,64 @@ func (s *Postgres) SaveResult(ctx context.Context, node string, r Result) (bool,
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	inserted, err := insertResult(ctx, tx, node, &r)
+	if err != nil || !inserted {
+		return duplicatedResult(ctx, tx, node, &original, serverIdentityMissing, err)
+	}
+	if err = s.runResultHook(ctx, tx, node, r); err != nil {
+		return false, err
+	}
+	return false, tx.Commit(ctx)
+}
+
+func insertResult(ctx context.Context, tx pgx.Tx, node string, r *Result) (bool, error) {
 	// Serialize all per-node evaluation, including failures whose IP is unknown.
 	// The lock also precedes address locks to avoid ingestion deadlocks.
-	if _, err = tx.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`, node); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`, node); err != nil {
 		return false, err
 	}
-	if r.IP != nil {
-		if _, err = tx.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ($1) ON CONFLICT DO NOTHING`, r.IP); err != nil {
-			return false, err
-		}
-	}
-	if err = resolveMissingServerID(ctx, tx, node, &r); err != nil {
+	if err := ensureResultAddress(ctx, tx, r.IP); err != nil {
 		return false, err
 	}
-	args := r.values(node)
-	tag, err := tx.Exec(ctx, resultInsertQuery, args...)
+	if err := resolveMissingServerID(ctx, tx, node, r); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, resultInsertQuery, r.values(node)...)
 	if err != nil {
 		return false, err
 	}
-	if tag.RowsAffected() == 0 {
-		// A new READ COMMITTED statement sees a concurrent insert after ON CONFLICT
-		// waits for it. Compare every stored field, never return foreign row data.
-		identical, compareErr := resultReplayMatches(ctx, tx, node, &original, serverIdentityMissing)
-		if compareErr != nil {
-			return false, compareErr
-		}
-		if !identical {
-			return false, ErrConflict
-		}
-		return true, nil
+	return tag.RowsAffected() > 0, nil
+}
+
+func ensureResultAddress(ctx context.Context, tx pgx.Tx, ip *string) error {
+	if ip == nil {
+		return nil
 	}
-	if s.Hook != nil {
-		if err = s.Hook.AfterResultStored(ctx, tx, node, r); err != nil {
-			return false, err
-		}
+	_, err := tx.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ($1) ON CONFLICT DO NOTHING`, ip)
+	return err
+}
+
+func duplicatedResult(ctx context.Context, tx pgx.Tx, node string, r *Result, serverIdentityMissing bool, err error) (bool, error) {
+	if err != nil {
+		return false, err
 	}
-	return false, tx.Commit(ctx)
+	// A new READ COMMITTED statement sees a concurrent insert after ON CONFLICT
+	// waits for it. Compare every stored field, never return foreign row data.
+	identical, compareErr := resultReplayMatches(ctx, tx, node, r, serverIdentityMissing)
+	if compareErr != nil {
+		return false, compareErr
+	}
+	if !identical {
+		return false, ErrConflict
+	}
+	return true, nil
+}
+
+func (s *Postgres) runResultHook(ctx context.Context, tx pgx.Tx, node string, r Result) error {
+	if s.Hook == nil {
+		return nil
+	}
+	return s.Hook.AfterResultStored(ctx, tx, node, r)
 }
 
 func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, error) {
