@@ -3452,8 +3452,9 @@ paths:
         - name: asOf
           in: query
           required: false
-          description: Optional RFC 3339 snapshot bound on ts so counts and later pages exclude events that arrive
-            afterwards. When omitted the center's clock bounds the read; the list response does not echo it.
+          description: Optional RFC 3339 inclusive upper bound on event time ts. Only events with ts at or before it match.
+            It is not a snapshot. Events inserted later with an older ts and status changes can still affect later
+            reads. When omitted the center's clock bounds the read and the list response does not echo it.
           schema:
             type: string
             format: date-time
@@ -3600,7 +3601,8 @@ paths:
               schema:
                 type: object
                 description: Success envelope whose data is the unacknowledged scope newest first with total, ids
-                  (at most 500), truncated and asOf, the snapshot to send back on confirmation.
+                  (at most 500), truncated and asOf. Each preview's total and ids come from one database query. asOf is
+                  the inclusive ts bound to send back on confirmation and is not a snapshot.
         "202":
           description: Accepted; poll Location. Selective confirmations also return acknowledged and requested
             counts; only confirmed ids that still match the filter are acknowledged.
@@ -3635,7 +3637,9 @@ paths:
         description: Omit or send {} to acknowledge every currently unacknowledged event. Any other object selects
           unacknowledged events only; preview true returns the scope and must not include ids, otherwise ids
           confirms 1 to 500 distinct previewed event IDs. A preview returns total, ids, truncated and asOf, the
-          snapshot instant (the center's clock when asOf is omitted) that the confirmation sends back unchanged.
+          inclusive ts bound (the center's clock when asOf is omitted) that the confirmation sends back unchanged.
+          Total and ids come from one database query. The bound is not a snapshot, so later inserts with an older ts
+          and status changes can alter the scope. Confirmation acknowledges only requested IDs that still match.
         content:
           application/json:
             schema:
@@ -3663,8 +3667,8 @@ paths:
                 asOf:
                   type: string
                   format: date-time
-                  description: Snapshot bound on ts; omitted uses the center's clock. Send the preview's asOf with the
-                    confirmation.
+                  description: Inclusive upper bound on event time ts, not a snapshot. Omitted uses the center's clock. Send the
+                    preview's asOf with the confirmation.
   /api/notifications/test/{channel}:
     post:
       operationId: testNotification
