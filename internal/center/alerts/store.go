@@ -393,16 +393,28 @@ func eventWhere(filter EventFilter) (string, []any) {
 }
 
 // PreviewAcknowledge returns the unacknowledged events matching filter, newest first and bounded by MaxAckIDs.
-// An unset AsOf is pinned to now and returned, so a confirmation can repeat exactly this scope. It never writes.
+// An unset AsOf is pinned to now, or to the newest matching event's ts when that is later (an event stamped ahead of the
+// center clock is listed by Activity, which has no ts bound), and returned so a confirmation can repeat exactly this
+// scope. It never writes.
 func (s *Store) PreviewAcknowledge(ctx context.Context, filter EventFilter) (AckPreview, error) {
-	if filter.AsOf.IsZero() {
-		filter.AsOf = s.now()
-	}
 	filter.Unacked = "true"
+	preview := AckPreview{IDs: make([]string, 0)}
+	supplied := !filter.AsOf.IsZero()
+	if !supplied {
+		// One round trip: the pinned instant is never before max(ts), so the unbounded count equals the pinned count.
+		unbounded, unboundedArgs := eventWhere(filter)
+		var latest *time.Time
+		if err := s.DB.QueryRow(ctx, `SELECT count(*),max(e.ts) FROM alert_events e WHERE `+unbounded, unboundedArgs...).Scan(&preview.Total, &latest); err != nil {
+			return AckPreview{}, err
+		}
+		filter.AsOf = previewInstant(s.now(), latest)
+	}
 	where, args := eventWhere(filter)
-	preview := AckPreview{IDs: make([]string, 0), AsOf: filter.AsOf.UTC().Format(time.RFC3339Nano)}
-	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&preview.Total); err != nil {
-		return AckPreview{}, err
+	preview.AsOf = filter.AsOf.UTC().Format(time.RFC3339Nano)
+	if supplied {
+		if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&preview.Total); err != nil {
+			return AckPreview{}, err
+		}
 	}
 	rows, err := s.DB.Query(ctx, `SELECT e.id::text FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $8`, append(args, MaxAckIDs)...)
 	if err != nil {
@@ -456,6 +468,15 @@ func (s *Store) AcknowledgeSelected(ctx context.Context, filter EventFilter, ids
 		return "", 0, err
 	}
 	return id, int(tag.RowsAffected()), nil
+}
+
+// previewInstant is the asOf a preview pins: the center clock, or the newest matching event's ts when that is later,
+// so clock skew between the ts source and this process cannot hide a listed event from the bulk scope.
+func previewInstant(now time.Time, latest *time.Time) time.Time {
+	if latest != nil && latest.After(now) {
+		return latest.UTC()
+	}
+	return now.UTC()
 }
 
 func normalizeEventIDs(ids []string) ([]string, error) {

@@ -373,6 +373,41 @@ func TestAlertActivityPagingFiltersAndSelectiveAcknowledgementIntegration(t *tes
 	if !slices.Equal(ackedEventIDs(t, ctx, pool, nodeID), wantAcked) {
 		t.Fatal("repeating a confirmation must not acknowledge anything else")
 	}
+
+	// JOOST-225: with the center clock at asOf, late is stamped ahead of it. Activity lists it (no ts bound), so a
+	// fresh preview without AsOf must include it, while a scope pinned to asOf must keep excluding it.
+	clocked := *store
+	clocked.Now = func() time.Time { return asOf }
+	listed, listedTotal, err := clocked.ListEvents(ctx, alerts.EventFilter{State: "all", NodeID: nodeID, Unacked: "true"}, 1, 100)
+	if err != nil || listedTotal != 31 || len(listed) != 31 || listed[0].ID != late.id {
+		t.Fatalf("unacknowledged activity: total=%d rows=%d err=%v", listedTotal, len(listed), err)
+	}
+	fresh, err := clocked.PreviewAcknowledge(ctx, alerts.EventFilter{State: "all", NodeID: nodeID})
+	if err != nil || fresh.Total != listedTotal || len(fresh.IDs) < 2 || !slices.Equal(fresh.IDs, alertEventIDs(listed)[:len(fresh.IDs)]) ||
+		fresh.AsOf != late.ts.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("fresh preview must cover the event ahead of the center clock: %+v err=%v", fresh, err)
+	}
+	pinnedScope := alerts.EventFilter{State: "all", NodeID: nodeID, AsOf: asOf}
+	pinned, err := clocked.PreviewAcknowledge(ctx, pinnedScope)
+	if err != nil || pinned.Total != listedTotal-1 || pinned.AsOf != asOf.Format(time.RFC3339Nano) || slices.Contains(pinned.IDs, late.id) {
+		t.Fatalf("pinned preview must keep its asOf: %+v err=%v", pinned, err)
+	}
+	if _, changed, err := clocked.AcknowledgeSelected(ctx, pinnedScope, []string{late.id}); err != nil || changed != 0 {
+		t.Fatalf("pinned confirmation acknowledged an event after its asOf: changed=%d err=%v", changed, err)
+	}
+	freshAsOf, err := time.Parse(time.RFC3339Nano, fresh.AsOf)
+	if err != nil {
+		t.Fatal("parse fresh preview asOf:", err)
+	}
+	chosen := []string{late.id, fresh.IDs[1]}
+	if _, changed, err := clocked.AcknowledgeSelected(ctx, alerts.EventFilter{State: "all", NodeID: nodeID, AsOf: freshAsOf}, chosen); err != nil || changed != len(chosen) {
+		t.Fatalf("fresh confirmation: changed=%d err=%v", changed, err)
+	}
+	wantAcked = append(wantAcked, chosen...)
+	slices.Sort(wantAcked)
+	if got := ackedEventIDs(t, ctx, pool, nodeID); !slices.Equal(got, wantAcked) {
+		t.Fatalf("confirmation acknowledged events the user did not select:\n got=%v\nwant=%v", got, wantAcked)
+	}
 }
 
 type allIntegrationChannelsReady struct{}
