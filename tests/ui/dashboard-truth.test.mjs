@@ -360,6 +360,39 @@ test('AC5 offline and paused override test outcomes and a never-tested node show
   }
 });
 
+test('AC2 remote dashboard and Nodes list agree on a failed center snapshot older than the loaded range', async t => {
+  const ts = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  const latest = { ...server.data.result, id: 'res-old-failed', nodeId: 'old-failed', ts, status: 'failed', down: null, up: null, ping: null,
+    ip: '198.51.100.23', engine: 'ookla' };
+  const stale = { ...server.data.node, id: 'old-failed', name: 'Old failure', expectedDown: 500, expectedUp: 100, primaryEngine: 'ookla', colorSlot: 1,
+    status: 'online', enabled: true, ispPlanId: null, isp: null, latest, latestGood: null };
+  const { page, errors } = await openRemote(t, {
+    '/api/nodes': [200, listed([stale])],
+    '/api/results': [200, listed([])],
+    '/api/alerts/rules': [200, listed(rules(60))]
+  });
+
+  const chip = await chipOf(page, 'Old failure');
+  assert.equal(chip.text, 'Last test failed', 'the dashboard uses the center snapshot when the range is empty');
+  const when = await page.evaluate(() => ST.fmt.rel(ST.nodes().find(n => n.id === 'old-failed').latest.ts));
+  const card = (await page.locator('article.node-card').filter({ hasText: 'Old failure' }).innerText()).replace(/\s+/g, ' ');
+  assert.match(card, /198\.51\.100\.23/);
+  assert.ok(card.includes(`Failed ${when}`), card);
+  assert.doesNotMatch(card, /never/);
+
+  await page.evaluate(() => { location.hash = '#/nodes'; });
+  await page.locator('#view h1', { hasText: 'Nodes' }).waitFor();
+  const row = page.getByRole('row').filter({ hasText: 'Old failure' });
+  assert.equal((await row.locator('.chip').innerText()).replace(/\s+/g, ' ').trim(), 'Last test failed', 'the Nodes list matches the dashboard');
+  const rowText = (await row.innerText()).replace(/\s+/g, ' ');
+  assert.match(rowText, /198\.51\.100\.23/, 'the public IP comes from the center snapshot');
+  assert.ok(rowText.includes(when), rowText);
+  assert.doesNotMatch(rowText, /Never/);
+  assert.doesNotMatch(rowText, /Online/);
+  assert.equal(await page.getByText('Something went wrong', { exact: true }).count(), 0, errors.join('\n'));
+  assert.deepEqual(errors, []);
+});
+
 test('AC3 the wizard expected-speed hint names the bill', async t => {
   const page = await openDemo(t, null, '#/nodes');
   await page.getByRole('button', { name: 'Add a node' }).click();

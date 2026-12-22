@@ -139,6 +139,8 @@
     return U.chip(tr('Online'), 'good', 'check');
   }
   ST.connectivityChip = connectivityChip;
+  // Shared with the Nodes list so both show the same latest test for the selected engine.
+  ST.freshestResult = freshest;
 
   ST.sevInfo = function (sev) {
     return { crit: { cls: 'crit', icon: 'alert', label: tr('Critical') }, warn: { cls: 'warn', icon: 'alert', label: tr('Warning') }, info: { cls: 'info', icon: 'info', label: tr('Info') } }[sev] || { cls: 'info', icon: 'info', label: sev };

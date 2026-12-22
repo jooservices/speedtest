@@ -33,7 +33,7 @@
       root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add a node and the app installs a small program on that machine for you.'), write ? U.btn(tr('Add your first node'), { icon: 'plus', variant: 'primary', onClick: openWizard }) : null)));
       return;
     }
-    var rows = nodes.map(function (n) { var last = ST.latest(n.id); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
+    var rows = nodes.map(function (n) { var last = ST.freshestResult(n, n.latest, ST.latest(n.id)); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
     root.appendChild(h('div', { class: 'card' }, U.table({
       columns: [
         { key: 'name', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
