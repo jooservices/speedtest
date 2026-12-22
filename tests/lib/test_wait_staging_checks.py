@@ -190,11 +190,46 @@ def write_exe(path, body):
     path.chmod(0o755)
 
 
-def local_deploy(counter):
-    """Harmless deploy sentinel: increments a local counter only."""
-    count = int(counter.read_text()) + 1 if counter.exists() else 1
-    counter.write_text(str(count))
-    return count
+FAKE_DEPLOY = '''import os
+counter = os.environ['FAKE_DEPLOY_COUNT']
+count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+open(counter, 'w').write(str(count))
+'''
+
+# Only these literal workflow commands may ever run, and only as argv against the sandbox fakes.
+ALLOWED_COMMANDS = {
+    'python3 scripts/wait_staging_checks.py': ('python3', 'scripts/wait_staging_checks.py'),
+    'deploy/docker/stg-deploy.sh': ('deploy/docker/stg-deploy.sh',),
+}
+CHAIN_MARKS = ('|', '&', ';', '>', '<', '$', '`', '\\', '(', ')', '#', '"', "'")
+JOB_HEADER = 'jobs:\n  staging:\n    steps:\n'
+
+
+def workflow_commands(text):
+    """Return the workflow run commands in order as argv tuples; fail closed on anything else."""
+    commands = []
+    for line in _jobs_block_lines(text):
+        body = line.strip()
+        body = body[2:].lstrip() if body.startswith('- ') else body
+        if not body.startswith('run:'):
+            continue
+        command = body[len('run:'):].strip()
+        if command not in ALLOWED_COMMANDS or any(mark in command for mark in CHAIN_MARKS):
+            raise ValueError('refusing unknown or chained workflow command: ' + command)
+        commands.append(ALLOWED_COMMANDS[command])
+    return commands
+
+
+def run_commands(commands, tmp, env):
+    """Run argv tuples in tmp as sequential steps (no shell), stopping at the first failure."""
+    procs = []
+    for argv in commands:
+        exe = tmp / argv[0] if '/' in argv[0] else tmp / 'bin' / argv[0]
+        procs.append(subprocess.run([str(exe), *argv[1:]], cwd=tmp, env=env, capture_output=True,
+                                    text=True, timeout=60, check=False))
+        if procs[-1].returncode != 0:
+            break
+    return procs
 
 
 def read_count(path):
@@ -209,6 +244,8 @@ class WorkflowWaitStepTest(unittest.TestCase):
         bin_dir.mkdir()
         write_exe(bin_dir / 'gh', FAKE_GH)
         write_exe(bin_dir / 'python3', PY_SHIM)
+        (tmp / 'deploy' / 'docker').mkdir(parents=True)
+        write_exe(tmp / 'deploy' / 'docker' / 'stg-deploy.sh', FAKE_DEPLOY)
         (tmp / 'payload.json').write_text(json.dumps([page(green_runs())]))
         if HELPER.exists():
             (tmp / 'scripts').mkdir()
@@ -221,6 +258,7 @@ class WorkflowWaitStepTest(unittest.TestCase):
             'GH_TOKEN': TOKEN,
             'FAKE_GH_STATE': str(tmp / 'gh.count'),
             'FAKE_GH_PAYLOAD': str(tmp / 'payload.json'),
+            'FAKE_DEPLOY_COUNT': str(tmp / 'deploy.count'),
         }
 
     def test_contract_fixture_and_old_regression(self):
@@ -244,19 +282,38 @@ class WorkflowWaitStepTest(unittest.TestCase):
             with self.subTest(label):
                 self.assertTrue(workflow_problems(text))
 
-    def test_AC1_transient_then_green_deploys_exactly_once(self):
-        self.assertEqual(workflow_problems(DEPLOY_WF.read_text(encoding='utf-8')), [])
+    def run_workflow(self, text):
+        commands = workflow_commands(text)
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
-            env = self.prepare(tmp)
-            proc = subprocess.run(
-                [str(tmp / 'bin' / 'python3'), 'scripts/wait_staging_checks.py'],
-                cwd=tmp, env=env, capture_output=True, text=True, timeout=60, check=False)
-            deploys = local_deploy(tmp / 'deploy.count') if proc.returncode == 0 else 0
-            reads = read_count(tmp / 'gh.count')
-        logs = proc.stdout + proc.stderr
+            procs = run_commands(commands, tmp, self.prepare(tmp))
+            counts = (read_count(tmp / 'gh.count'), read_count(tmp / 'deploy.count'))
+        logs = ''.join(proc.stdout + proc.stderr for proc in procs)
+        return [proc.returncode for proc in procs], counts, logs
+
+    def test_command_derivation_fails_closed(self):
+        self.assertEqual(workflow_commands(JOB_HEADER + GOOD_STEPS), list(ALLOWED_COMMANDS.values()))
+        variants = {
+            'block scalar': OLD_STEPS,
+            'chaining': GOOD_STEPS.replace(DEPLOY_RUN, DEPLOY_RUN + ' && echo chained'),
+            'unknown command': GOOD_STEPS.replace(DEPLOY_RUN, 'run: make deploy'),
+        }
+        for label, text in variants.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                workflow_commands(JOB_HEADER + text)
+
+    def test_AC1_transient_then_green_deploys_exactly_once(self):
+        text = DEPLOY_WF.read_text(encoding='utf-8')
+        self.assertEqual(workflow_problems(text), [])
+        codes, (reads, deploys), logs = self.run_workflow(text)
         self.assertNotIn(TOKEN, logs)
-        self.assertEqual((proc.returncode, reads, deploys), (0, 2, 1), msg=logs[-2000:])
+        self.assertEqual((codes, reads, deploys), ([0, 0], 2, 1), msg=logs[-2000:])
+
+    def test_duplicate_deploy_step_mutation_runs_deploy_twice(self):
+        mutated = GOOD_STEPS + STEP_INDENT + DEPLOY_STEP + '\n' + BODY_INDENT + DEPLOY_RUN + '\n'
+        self.assertTrue(workflow_problems(mutated))
+        codes, (reads, deploys), logs = self.run_workflow(JOB_HEADER + mutated)
+        self.assertEqual((codes, reads, deploys), ([0, 0, 0], 2, 2), msg=logs[-2000:])
 
 
 # ---------- helper unit tests ----------
