@@ -6,16 +6,16 @@ Operations: 108. Without a test: 0.
 
 | Operation | Method | Path | Tests |
 |---|---|---|---|
-| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
-| login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
+| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`cmd/center/staging_seed_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>+5 more |
+| login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`cmd/center/staging_seed_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>+5 more |
 | logout | POST | `/api/auth/logout` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go` |
-| changePassword | POST | `/api/auth/password` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>`internal/center/server/viewer_access_test.go`<br>+1 more |
+| changePassword | POST | `/api/auth/password` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_token_reset_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+2 more |
 | getTwoFactorStatus | GET | `/api/auth/2fa` | `internal/center/server/auth_twofactor_test.go` |
 | startTwoFactorSetup | POST | `/api/auth/2fa/setup` | `internal/center/server/auth_twofactor_test.go` |
 | enableTwoFactor | POST | `/api/auth/2fa/enable` | `internal/center/server/auth_twofactor_test.go` |
 | disableTwoFactor | POST | `/api/auth/2fa/disable` | `internal/center/server/auth_twofactor_test.go` |
 | listAccessTokens | GET | `/api/access-tokens` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go` |
-| createAccessToken | POST | `/api/access-tokens` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/audit_test.go` |
+| createAccessToken | POST | `/api/access-tokens` | `internal/center/server/access_token_reset_integration_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go`<br>`internal/center/server/audit_test.go` |
 | revokeAccessToken | DELETE | `/api/access-tokens/{id}` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/access_tokens_test.go` |
 | listViewers | GET | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/viewers_test.go` |
 | createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/viewers_test.go` |

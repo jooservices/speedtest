@@ -98,10 +98,18 @@ func (h *accessTokens) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !apitoken.ValidInput(input, time.Now()) {
-		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "Provide a name, a supported scope, and an expiry in the future.")
+		writeInvalidAccessTokenInput(w, r)
 		return
 	}
 	item, raw, err := h.store.Create(r.Context(), principal, input)
+	if errors.Is(err, apitoken.ErrUnauthorized) {
+		writeUnauthorized(w, r)
+		return
+	}
+	if errors.Is(err, apitoken.ErrInvalidInput) {
+		writeInvalidAccessTokenInput(w, r)
+		return
+	}
 	if err != nil {
 		writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "The API token could not be created.")
 		return
@@ -109,6 +117,11 @@ func (h *accessTokens) create(w http.ResponseWriter, r *http.Request) {
 	setAuditTargetID(r.Context(), item.ID)
 	w.Header().Set("Location", "/api/access-tokens/"+item.ID)
 	writeSuccess(w, r, http.StatusCreated, "API token created. Copy it now; it will not be shown again.", issuedAccessToken{Token: item, Bearer: raw})
+}
+
+// writeInvalidAccessTokenInput writes the one validation problem shared by the early check and the store's recheck.
+func writeInvalidAccessTokenInput(w http.ResponseWriter, r *http.Request) {
+	writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "Provide a name, a supported scope, and an expiry in the future.")
 }
 
 func (h *accessTokens) revoke(w http.ResponseWriter, r *http.Request) {

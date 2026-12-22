@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy the current checkout to the staging container and prove that the project runs.
-# Run from anywhere; it needs Docker, Go (make release), Node and the staging env file (see stg.sh).
+# Run from anywhere; it needs Docker, Go (make release), Node, Python 3 and the staging env file (see stg.sh).
 #
 #   1. stg.sh redeploy             build the binaries and the image, replace the container
 #   2. wait for /readyz            the center answers
@@ -23,10 +23,16 @@ log() { printf '%s stg-deploy: %s\n' "$(date -u +%FT%TZ)" "$*"; }
 [ -f "$ENV_FILE" ] || { log "missing $ENV_FILE (see docs/deployment.md)"; exit 1; }
 COMMIT="$(git rev-parse HEAD)"
 PORT="$(sed -n 's/^STAGING_PORT=//p' "$ENV_FILE" | tail -1)"; PORT="${PORT:-18090}"
+BIND="$(sed -n 's/^STAGING_BIND=//p' "$ENV_FILE" | tail -1)"; BIND="${BIND:-127.0.0.1}"
+# Same endpoint helper as the entrypoint (path relative to the repo root after the cd above): a port number and a
+# literal IP only, wildcards are reached over loopback; any failure stops before a redeploy or request.
+ENDPOINT="$(python3 -I deploy/docker/staging-endpoint.py "$BIND" "$PORT" 2>&1)" || { log "${ENDPOINT:-staging-endpoint.py failed}"; exit 1; }
+read -r HOST LISTEN <<<"$ENDPOINT"
+[ -n "$LISTEN" ] || { log "staging-endpoint.py returned no endpoint"; exit 1; }
 EMAIL="$(sed -n 's/^STAGING_OWNER_EMAIL=//p' "$ENV_FILE" | tail -1)"
 PASSWORD="$(sed -n 's/^STAGING_OWNER_PASSWORD=//p' "$ENV_FILE" | tail -1)"
 if [ -z "$EMAIL" ] || [ -z "$PASSWORD" ]; then log "STAGING_OWNER_EMAIL and STAGING_OWNER_PASSWORD must be set in $ENV_FILE"; exit 1; fi
-URL="http://127.0.0.1:${PORT}"
+URL="http://${HOST}:${PORT}"
 mkdir -p "$(dirname "$REPORT")"
 
 write_report() { # ok reason password public_url
@@ -42,6 +48,7 @@ deploy/docker/stg.sh redeploy >/dev/null || fail "stg.sh redeploy failed"
 for _ in $(seq 1 60); do curl -fs -o /dev/null "$URL/readyz" && break; sleep 2; done
 curl -fs -o /dev/null "$URL/readyz" || fail "the center did not answer /readyz"
 
+log "bound address ${LISTEN}"
 log "smoke test (timeout ${TIMEOUT_S} s)"
 SMOKE_URL="$URL" SMOKE_EMAIL="$EMAIL" SMOKE_PASSWORD="$PASSWORD" SMOKE_TIMEOUT_S="$TIMEOUT_S" node scripts/staging-smoke.mjs \
 	|| fail "the smoke test failed"

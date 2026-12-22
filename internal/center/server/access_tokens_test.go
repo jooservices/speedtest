@@ -125,6 +125,60 @@ func TestAccessTokenHTTPValidationAndSafeFailures(t *testing.T) {
 	}
 }
 
+func TestAC4_HandlerRefusalMatchesUnauthorized(t *testing.T) {
+	store := &accessTokenTestStore{createErr: apitoken.ErrUnauthorized}
+	refused := httptest.NewRecorder()
+	newAccessTokenHandler(store, &serverAuth{}).ServeHTTP(refused, withTestOwner(http.MethodPost, "/api/access-tokens", `{"name":"held","scope":"read"}`))
+	ordinary := httptest.NewRecorder()
+	writeUnauthorized(ordinary, httptest.NewRequest(http.MethodPost, "/api/access-tokens", nil))
+	if refused.Code != ordinary.Code || refused.Header().Get("WWW-Authenticate") != ordinary.Header().Get("WWW-Authenticate") {
+		t.Fatalf("status=%d authenticate=%q", refused.Code, refused.Header().Get("WWW-Authenticate"))
+	}
+	if strings.Contains(strings.ToLower(refused.Body.String()), "reset") {
+		t.Fatalf("refusal names a reset: %s", refused.Body.String())
+	}
+	assertSameProblem(t, ordinary.Body.Bytes(), refused.Body.Bytes())
+}
+
+func TestAccessTokenHTTPStoreInvalidInputMatchesEarlyValidation(t *testing.T) {
+	store := &accessTokenTestStore{raw: "st_at_never-issued", createToken: apitoken.Token{ID: "123e4567-e89b-12d3-a456-426614174000"}, createErr: apitoken.ErrInvalidInput}
+	handler := newAccessTokenHandler(store, &serverAuth{})
+	early := httptest.NewRecorder()
+	handler.ServeHTTP(early, withTestOwner(http.MethodPost, "/api/access-tokens", `{"name":"x","scope":"admin"}`))
+	if store.ownerID != "" {
+		t.Fatalf("early validation reached the store")
+	}
+	late := httptest.NewRecorder()
+	handler.ServeHTTP(late, withTestOwner(http.MethodPost, "/api/access-tokens", `{"name":"held","scope":"read"}`))
+	if store.name != "held" {
+		t.Fatalf("valid request did not reach the store")
+	}
+	if late.Code != http.StatusUnprocessableEntity || early.Code != late.Code || early.Header().Get("Content-Type") != late.Header().Get("Content-Type") {
+		t.Fatalf("status early=%d late=%d", early.Code, late.Code)
+	}
+	if late.Header().Get("Location") != "" || strings.Contains(late.Body.String(), store.raw) || strings.Contains(late.Body.String(), "123e4567-e89b-12d3-a456-426614174000") {
+		t.Fatalf("invalid input issued a token: location=%q", late.Header().Get("Location"))
+	}
+	assertSameProblem(t, early.Body.Bytes(), late.Body.Bytes())
+}
+
+func assertSameProblem(t *testing.T, ordinary, refused []byte) {
+	t.Helper()
+	left, right := problemFrom(t, ordinary), problemFrom(t, refused)
+	if left.Type != right.Type || left.Title != right.Title || left.Status != right.Status || left.Detail != right.Detail || len(left.Errors) != 0 || len(right.Errors) != 0 {
+		t.Fatalf("problem ordinary=%+v refused=%+v", left, right)
+	}
+}
+
+func problemFrom(t *testing.T, body []byte) problemResponse {
+	t.Helper()
+	var problem problemResponse
+	if err := json.Unmarshal(body, &problem); err != nil {
+		t.Fatal(err)
+	}
+	return problem
+}
+
 func TestAccessTokenHTTPRejectsBearerManagementAndInvalidIDs(t *testing.T) {
 	store := &accessTokenTestStore{}
 	handler := newAccessTokenHandler(store, &serverAuth{})
