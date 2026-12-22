@@ -33,6 +33,7 @@ function notificationSettings() {
     classList: { toggle() {} }, appendChild() {}, querySelectorAll: () => [],
     addEventListener() {}, removeEventListener() {}, removeAttribute() {}, setAttribute() {},
   });
+  const choiceControl = (items) => ({ ...element(), children: (Array.isArray(items) ? items : []).map(() => element()) });
   context.addEventListener = () => {};
   context.removeEventListener = () => {};
   ST.session.apply({ id: 'owner', role: 'owner' });
@@ -44,7 +45,8 @@ function notificationSettings() {
       if (attrs?.class === 'card card-pad') node.addEventListener = (event, callback) => { change = callback; };
       return node;
     },
-    tabs(items, active, select) { chooseTab = select; return element(); },
+    tabs(items, active, select) { chooseTab = select; return choiceControl(items); },
+    seg(items) { return choiceControl(items); },
     input(value, update, attrs) { inputs.set(attrs['aria-label'], update); return element(); },
     toggle(value, update, label) { toggles.set(label, update); return element(); },
     select(options, value, update) {
@@ -52,7 +54,7 @@ function notificationSettings() {
       return element();
     },
     btn(label, options) { buttons.push({ label, click: options?.onClick }); return element(); },
-    pageHead: element, seg: element, rangeSelect: element, icon: element, field: element, callout: element,
+    pageHead: element, rangeSelect: element, icon: element, field: element, callout: element,
     clear() {}, toast(message) { toasts.push(message); },
   };
   ST.settings = () => rendered;
