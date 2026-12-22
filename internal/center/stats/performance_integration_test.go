@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -116,12 +117,24 @@ FROM results WHERE engine='ookla' AND engine_isp='Carrier A' ORDER BY ts,id LIMI
 	if _, err := pool.Exec(ctx, `ANALYZE results, nodes, alert_events, ip_addresses`); err != nil {
 		t.Fatalf("could not analyze benchmark tables: %v", err)
 	}
-	runGroup := func(t *testing.T, q Query) {
+	var reported []string
+	runGroup := func(t *testing.T, group string, q Query) {
 		logStatisticsPlans(t, pool, ctx, q, totalSamples)
-		measureStatisticsQueries(t, store, eventsStore, ctx, q, nodeIDs[0], nodeCount, totalSamples, end)
+		measureStatisticsQueries(t, store, eventsStore, ctx, q, nodeIDs[0], nodeCount, totalSamples, end, func(query string, samples []time.Duration) {
+			t.Helper()
+			line, err := latencyReportLine(group, query, samples, totalSamples, os.Getenv)
+			if err != nil {
+				t.Fatalf("PERF_GROUP %s: %v", group, err)
+			}
+			t.Log(line)
+			reported = append(reported, group)
+		})
 	}
-	t.Run("AC1 primary engine, all ISPs", func(t *testing.T) { runGroup(t, baseQuery) })
-	t.Run("AC1 Ookla, Carrier A", func(t *testing.T) { runGroup(t, filteredQuery) })
+	t.Run(latencyReportGroups[0], func(t *testing.T) { runGroup(t, latencyReportGroups[0], baseQuery) })
+	t.Run(latencyReportGroups[1], func(t *testing.T) { runGroup(t, latencyReportGroups[1], filteredQuery) })
+	if err := missingLatencyGroups(reported, latencyReportGroups[:]); err != nil {
+		t.Error(err)
+	}
 	verifyBandwidthUsageLatency(t, pool, ctx, baseQuery.From, end, totalSamples, func(name string, run func() error) {
 		t.Helper()
 		median, slowest, _, err := statisticsLatency(run, time.Now)
@@ -163,14 +176,18 @@ func logStatisticsPlan(t *testing.T, pool *pgxpool.Pool, ctx context.Context, na
 		name, totalSamples, plans[0].ExecutionTime, plans[0].Plan.SharedHitBlocks, plans[0].Plan.SharedReadBlocks, scans)
 }
 
-func checkStatisticsLatency(t *testing.T, name string, totalSamples int, run func() error) {
+func checkStatisticsLatency(t *testing.T, name string, totalSamples int, run func() error, report func([]time.Duration)) {
 	t.Helper()
 	median, slowest, samples, err := statisticsLatency(run, time.Now)
 	if err != nil {
 		t.Fatalf("%s query failed: %v", name, err)
 	}
-	t.Logf("PERF %s: median %.2f ms, slowest %.2f ms of %d runs on %d results; samples=%v",
-		name, float64(median)/float64(time.Millisecond), float64(slowest)/float64(time.Millisecond), len(samples), totalSamples, samples)
+	if report != nil {
+		report(samples)
+	} else {
+		t.Logf("PERF %s: median %.2f ms, slowest %.2f ms of %d runs on %d results; samples=%v",
+			name, float64(median)/float64(time.Millisecond), float64(slowest)/float64(time.Millisecond), len(samples), totalSamples, samples)
+	}
 	if failure := latencyBudgetFailure(name, median, slowest); failure != "" {
 		t.Fatal(failure)
 	}
@@ -185,11 +202,11 @@ func measureEventsQuery(t *testing.T, measure func(string, func() error), events
 	}
 }
 
-func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx context.Context, q Query, heatNode string, nodeCount, totalSamples int, end time.Time) {
+func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx context.Context, q Query, heatNode string, nodeCount, totalSamples int, end time.Time, report func(query string, samples []time.Duration)) {
 	t.Helper()
 	measure := func(name string, run func() error) {
 		t.Helper()
-		checkStatisticsLatency(t, name, totalSamples, run)
+		checkStatisticsLatency(t, name, totalSamples, run, nil)
 	}
 	var summary []SummaryComparison
 	measure("summary", func() error { var err error; summary, err = store.Summary(ctx, q); return err })
@@ -220,7 +237,10 @@ func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx conte
 	if len(distributions) != nodeCount || len(distributions[0].Bins) != q.Bins {
 		t.Fatalf("distribution returned %d nodes / %d bins", len(distributions), len(distributions[0].Bins))
 	}
-	measureEventsQuery(t, measure, eventsStore, ctx, q)
+	measureEventsQuery(t, func(name string, run func() error) {
+		t.Helper()
+		checkStatisticsLatency(t, name, totalSamples, run, func(samples []time.Duration) { report(name, samples) })
+	}, eventsStore, ctx, q)
 }
 
 func TestStatisticsStoreReportsDatabaseFailures(t *testing.T) {
