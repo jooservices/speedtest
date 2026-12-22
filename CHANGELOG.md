@@ -15,7 +15,9 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Changed
 - JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
+- JOOST-196: distinguish current speeds from older results on the dashboard. Show paused and offline states and label speed comparisons by verified plan or expected speed.
 - JOOST-251: monthly ISP reports label failed-test intervals as measurement gaps and show availability as unknown. Estimated empty schedule slots and recorded heartbeat alerts are counted separately. JSON keeps `downtimeMinutes` and CSV keeps `downtime_minutes` in column 16 as deprecated aliases. Read `measurementGapMinutes` or `measurement_gap_minutes` to distinguish a missing sample from zero.
+- JOOST-225: the Alerts Activity tab adds Ongoing and Acknowledgement filters next to importance and ISP and pages through every matching alert, so older ongoing incidents that were already acknowledged can be found again. Acknowledge all now previews the unacknowledged alerts that match the current filters, asks for confirmation and acknowledges only the previewed alerts, in batches when more match, without sending notifications. Viewers can filter and page but cannot acknowledge or reopen alerts.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 - JOOST-203: the two suppression comments in the TOTP code are gone. The required HMAC-SHA1 of RFC 6238 is stated once in the linter configuration, scoped to that one file and that one rule with its reason, and the time-step conversion is made non-negative in code instead of excused in a comment. The algorithm is unchanged, so existing authenticator enrollments keep working.
 - JOOST-183: the agent identifier parser tests are split into `TestCurrent` and a table-driven `TestParse` with named subtests that cover supported Linux platforms, the legacy default, and malformed or unsupported suffixes (linux/386, windows/amd64, extra slash, trailing text); test-only, no parser change.
@@ -23,9 +25,11 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-283: integration checks retain failed package and test names in a bounded summary without exposing raw test logs.
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 - JOOST-221: the owner alert rule API accepts an optional `engine` on `POST` and `PUT`. A `PUT` without `engine` keeps the previous pin instead of clearing it. `null` and `""` return 422. Replacing or deleting a rule waits for active evaluations, which share a transaction advisory lock, including when a simultaneous replacement makes the rule newly eligible. See [docs/alerts.md](docs/alerts.md#engine-pins-evaluation-locking-and-rollback).
+- JOOST-195: a node card joins on a typed identifier and the dashboard request fails when that identifier is missing, instead of rendering an empty card; notification rendering, the IP API and the dashboard no longer import a neighbouring package for one helper each.
 
 ### Fixed
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
+- JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
 - JOOST-280: require a matching request method and route in the API test matrix so comments and rejected response fixtures cannot hide gaps.
 - JOOST-226: lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
 - JOOST-270: expose the selected option of tabs and segmented controls to assistive technology on initial render and redraw.
@@ -34,6 +38,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-260: the sidebar keeps the full active node count inside its background when the translation wraps onto two lines.
 - JOOST-221: phone layouts give rule descriptions the full row width above the controls. The Alerts editor explains missed heartbeats and IP changes in English and Vietnamese, accepts new IP-change rules and safely edits both original and current defaults. Rejected switches show the saved state and an explanation.
 - JOOST-259: agent credential tests now verify the intended file permissions even when a restrictive umask makes new files private.
+- JOOST-287: CI status lookups now retry transient failures a bounded number of times, and deployment is refused unless the full set of required checks is verified as complete and green.
 - JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits. IP history now reads the stored result and both adjacent samples in one query, saving two database reads per result with an address.
 - JOOST-285: report each error, message and recovered panic on its own Sentry scope, so concurrent requests and jobs no longer send events with another capture's tags or without their own fingerprint.
 - JOOST-258: Tab and Shift+Tab stay inside the active dialog. Closing it returns keyboard focus to the control that opened it, including after editing an alert condition.

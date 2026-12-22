@@ -4,13 +4,30 @@ package dashboard
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/alerts"
-	"github.com/jooservices/speedtest/internal/center/ownerapi"
 	"github.com/jooservices/speedtest/internal/center/stats"
 )
+
+// ErrMissingNodeID reports a node view with nothing to join its summary and sparkline on.
+var ErrMissingNodeID = errors.New("node view is missing its identifier")
+
+// NodeView is one node card's view and the identifier the summary and sparkline join on.
+type NodeView struct {
+	ID   string
+	Node map[string]any
+}
+
+// ResultFilter is the latest-results query the snapshot builds. It carries only
+// the fields the dashboard sets.
+type ResultFilter struct {
+	Engine string
+	Sort   string
+	Dir    string
+}
 
 const (
 	// RecentResults and OpenAlerts are the sizes of the lists in the snapshot.
@@ -24,18 +41,18 @@ const (
 
 // Sources are what the snapshot is assembled from; the center wires the real stores.
 type (
-	// Nodes lists node views in a stable order.
+	// Nodes lists node views in a stable order. The identifier is a typed field, not a key of the view map.
 	Nodes interface {
-		List(ctx context.Context, page, size int) ([]map[string]any, int, error)
+		ListNodeViews(ctx context.Context, page, size int) ([]NodeView, int, error)
 	}
 	// Stats provides the per-node summaries and sparkline series.
 	Stats interface {
 		Summary(ctx context.Context, q stats.Query) ([]stats.SummaryComparison, error)
 		Series(ctx context.Context, q stats.Query, percent bool, maxPoints int) ([]stats.Series, error)
 	}
-	// Results lists results.
+	// Results lists results for the snapshot.
 	Results interface {
-		ListResults(ctx context.Context, f ownerapi.ResultFilter, page, size int) ([]map[string]any, int, error)
+		ListForDashboard(ctx context.Context, f ResultFilter, page, size int) ([]map[string]any, int, error)
 	}
 	// Alerts lists alert events.
 	Alerts interface {
@@ -136,10 +153,10 @@ func (s *Store) fleet(ctx context.Context, summaries []stats.SummaryComparison, 
 	return f, err
 }
 
-func (s *Store) allNodes(ctx context.Context) ([]map[string]any, error) {
-	var all []map[string]any
+func (s *Store) allNodes(ctx context.Context) ([]NodeView, error) {
+	var all []NodeView
 	for page := 1; ; page++ {
-		items, total, err := s.Nodes.List(ctx, page, nodePage)
+		items, total, err := s.Nodes.ListNodeViews(ctx, page, nodePage)
 		if err != nil {
 			return nil, err
 		}
@@ -153,48 +170,87 @@ func (s *Store) allNodes(ctx context.Context) ([]map[string]any, error) {
 // Snapshot builds the dashboard for the window [q.From, q.To) and the equally long period before it.
 func (s *Store) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) {
 	out := Snapshot{Nodes: []NodeCard{}, LatestResults: []map[string]any{}, OpenAlerts: []alerts.Event{}}
-	nodes, err := s.allNodes(ctx)
+	nodes, summaries, err := s.nodesAndSummaries(ctx, q)
 	if err != nil {
 		return out, err
+	}
+	if out.Current, out.Previous, err = s.bothFleets(ctx, summaries, q); err != nil {
+		return out, err
+	}
+	if out.Nodes, err = s.nodeCards(ctx, q, nodes, summaries); err != nil {
+		return out, err
+	}
+	if out.LatestResults, _, err = s.Results.ListForDashboard(ctx, ResultFilter{Engine: q.Engine, Sort: "ts", Dir: "desc"}, 1, RecentResults); err != nil {
+		return out, err
+	}
+	return s.withOpenAlerts(ctx, out)
+}
+
+func (s *Store) nodesAndSummaries(ctx context.Context, q stats.Query) ([]NodeView, []stats.SummaryComparison, error) {
+	nodes, err := s.allNodes(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	summaries, err := s.Stats.Summary(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo})
 	if err != nil {
-		return out, err
+		return nil, nil, err
 	}
-	if out.Current, err = s.fleet(ctx, summaries, true, q.From, q.To, q.Engine); err != nil {
-		return out, err
-	}
-	if out.Previous, err = s.fleet(ctx, summaries, false, q.PreviousFrom, q.PreviousTo, q.Engine); err != nil {
-		return out, err
-	}
+	return nodes, summaries, nil
+}
 
-	now := s.now()
-	spark, err := s.Stats.Series(ctx, stats.Query{Engine: q.Engine, From: now.Add(-SparkHours * time.Hour), To: now.Add(time.Second), Metric: stats.Download}, false, SparkPoints)
-	if err != nil {
-		return out, err
+func (s *Store) bothFleets(ctx context.Context, summaries []stats.SummaryComparison, q stats.Query) (current, previous Fleet, err error) {
+	if current, err = s.fleet(ctx, summaries, true, q.From, q.To, q.Engine); err != nil {
+		return Fleet{}, Fleet{}, err
 	}
-	sparkByNode := map[string][]stats.Point{}
-	for _, series := range spark {
-		if series.NodeID != nil {
-			sparkByNode[*series.NodeID] = series.Points
-		}
+	if previous, err = s.fleet(ctx, summaries, false, q.PreviousFrom, q.PreviousTo, q.Engine); err != nil {
+		return Fleet{}, Fleet{}, err
+	}
+	return current, previous, nil
+}
+
+func (s *Store) nodeCards(ctx context.Context, q stats.Query, nodes []NodeView, summaries []stats.SummaryComparison) ([]NodeCard, error) {
+	byNode, err := s.sparklineByNode(ctx, q)
+	if err != nil {
+		return nil, err
 	}
 	summaryByNode := map[string]stats.NodeSummary{}
 	for _, item := range summaries {
 		summaryByNode[item.NodeID] = item.Current
 	}
+	return joinNodeCards(nodes, summaryByNode, byNode)
+}
+
+func (s *Store) sparklineByNode(ctx context.Context, q stats.Query) (map[string][]stats.Point, error) {
+	now := s.now()
+	spark, err := s.Stats.Series(ctx, stats.Query{Engine: q.Engine, From: now.Add(-SparkHours * time.Hour), To: now.Add(time.Second), Metric: stats.Download}, false, SparkPoints)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]stats.Point{}
+	for _, series := range spark {
+		if series.NodeID != nil {
+			out[*series.NodeID] = series.Points
+		}
+	}
+	return out, nil
+}
+
+func joinNodeCards(nodes []NodeView, summaryByNode map[string]stats.NodeSummary, sparkByNode map[string][]stats.Point) ([]NodeCard, error) {
+	cards := make([]NodeCard, 0, len(nodes))
 	for _, node := range nodes {
-		id, _ := node["id"].(string)
-		points := sparkByNode[id]
+		if node.ID == "" {
+			return nil, ErrMissingNodeID
+		}
+		points := sparkByNode[node.ID]
 		if points == nil {
 			points = []stats.Point{}
 		}
-		out.Nodes = append(out.Nodes, NodeCard{Node: node, Summary: summaryByNode[id], Sparkline: points})
+		cards = append(cards, NodeCard{Node: node.Node, Summary: summaryByNode[node.ID], Sparkline: points})
 	}
+	return cards, nil
+}
 
-	if out.LatestResults, _, err = s.Results.ListResults(ctx, ownerapi.ResultFilter{Engine: q.Engine, Sort: "ts", Dir: "desc"}, 1, RecentResults); err != nil {
-		return out, err
-	}
+func (s *Store) withOpenAlerts(ctx context.Context, out Snapshot) (Snapshot, error) {
 	events, total, err := s.Alerts.ListEvents(ctx, alerts.EventFilter{State: "open"}, 1, OpenAlerts)
 	if err != nil {
 		return out, err

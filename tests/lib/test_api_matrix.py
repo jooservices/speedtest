@@ -6,14 +6,21 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / 'scripts' / 'test-matrix.mjs'
 SPEC = REPO / 'docs' / 'openapi.yaml'
-PINNED_OPS = 106
+PINNED_OPS = 106  # historical spec-106 floor; live count is derived from the YAML
 SKIP_DIRS = {'node_modules', '.git', '.tmp', 'vendor'}
 LOAD = 'const m = await import(process.argv[1]); console.log(JSON.stringify(m.loadOps(process.argv[2])));'
+# Independent structural read: operationId of every HTTP-method entry under paths (null if absent).
+SPEC_IDS = ("import YAML from 'yaml'; import { readFileSync } from 'node:fs';"
+            " const verbs = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];"
+            " const paths = YAML.parse(readFileSync(0, 'utf8')).paths ?? {};"
+            " console.log(JSON.stringify(Object.values(paths).flatMap(item =>"
+            " verbs.filter(v => item && v in item).map(v => item[v]?.operationId ?? null))));")
 
 
 def run(root, *args):
@@ -30,7 +37,8 @@ def load_ops(root):
 
 def counts(proc):
     m = re.search(r'operations (\d+), without a test (\d+)', proc.stdout)
-    assert m, proc.stdout + proc.stderr
+    if not m:
+        raise AssertionError(proc.stdout + proc.stderr)
     return int(m.group(1)), int(m.group(2))
 
 
@@ -41,6 +49,13 @@ def rows(root):
         if line.startswith('| ') and len(cells) == 4 and cells[0] != 'Operation':
             table[cells[0]] = re.findall(r'`([^`]+)`', cells[3])
     return table
+
+
+def spec_op_ids(text):
+    # cwd=REPO so the installed yaml package resolves wherever the suite is launched from.
+    out = subprocess.run(['node', '--input-type=module', '-e', SPEC_IDS], input=text, cwd=REPO,
+                         capture_output=True, text=True, timeout=60, check=True)
+    return sorted(json.loads(out.stdout), key=str)
 
 
 def concrete(path):
@@ -62,6 +77,8 @@ class ApiMatrixTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.spec = SPEC.read_text()
+        cls.ids = spec_op_ids(cls.spec)
+        cls.total = len(cls.ids)
         cls.ops = load_ops(REPO)
         by_id = {o['id']: o for o in cls.ops}
         cls.export, cls.detail = by_id['exportFilteredCSV'], by_id['getResult']
@@ -77,7 +94,10 @@ class ApiMatrixTest(unittest.TestCase):
         }
 
     def test_AC1_pinned_spec_controls_credit_nothing(self):
-        self.assertEqual(len(self.ops), PINNED_OPS)
+        bad = [i for i, n in Counter(self.ids).items() if n > 1 or not isinstance(i, str)]
+        self.assertEqual(bad, [], 'duplicate or missing operationId')
+        self.assertGreaterEqual(self.total, PINNED_OPS)
+        self.assertEqual(sorted((o['id'] for o in self.ops), key=str), self.ids)
         comments = ''.join(f"// await fetch('{concrete(o['path'])}')\n/* postJSON('{concrete(o['path'])}', {{}}) */\n" for o in self.ops)
         e, d = self.export_url, self.detail_url
         mock = (f"const unusedExport = '{e}';\nconst unusedDetail = '{d}';\n"
@@ -88,7 +108,7 @@ class ApiMatrixTest(unittest.TestCase):
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
                 proc = run(tree(tmp, self.spec, files), '--missing')
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertEqual(counts(proc), (PINNED_OPS, PINNED_OPS))
+                self.assertEqual(counts(proc), (self.total, self.total))
 
     def test_AC2_attribution_and_gap(self):
         self.assertEqual((self.export['method'], self.detail['method']), ('GET', 'GET'))
@@ -183,9 +203,11 @@ class ApiMatrixTest(unittest.TestCase):
             second = run(root, '--write')
             self.assertEqual(once, doc.read_bytes())
             self.assertEqual(first.stdout, second.stdout)
-            self.assertEqual(counts(first), (PINNED_OPS, 0), first.stdout)
+            self.assertEqual(counts(first), (self.total, 0), first.stdout)
             self.assertEqual(first.returncode, 0)
-            self.assertEqual(sorted(rows(root)), sorted(o['id'] for o in self.ops))
+            table = rows(root)
+            self.assertEqual(sorted(table), self.ids)
+            self.assertEqual([op for op, hits in table.items() if not hits], [])
             self.assertEqual(once, (REPO / 'docs' / 'test-matrix.md').read_bytes())
             self.assertEqual(run(root).returncode, 0)
             doc.write_bytes(once + b'stale\n')
