@@ -25,6 +25,23 @@ the installation, so a compromised agent user cannot plant code that runs as roo
 A failed attempt (download error, checksum mismatch, wrong architecture, unwritable directory) leaves the installed
 binary untouched, records `failed`, and the agent does not retry that version for 6 hours.
 
+## Manifest refresh
+
+Unless an owner has set an explicit `settings.agentRelease`, the center reads
+`release.json` on demand, at most once per minute per catalog. A new center
+advertises nothing from disk until its first successful load. It keeps the last
+validated manifest in memory through missing, unreadable or invalid refreshes.
+Platform and version checks still apply. The next valid load replaces the whole
+manifest. Refreshes run one at a time so an older read cannot overwrite a newer one.
+
+The warning `agent release manifest unavailable` appears once per failed check.
+`unreadable_seconds` measures elapsed time since the first consecutive failure
+observed by this catalog. It starts at zero and resets after a successful load.
+For a missing artifact the warning includes the parsed manifest version and file
+name. Publish the complete release directory atomically. If a file changes
+under a retained advertisement, the agent checks the downloaded bytes against
+the advertised SHA-256 and discards mismatches before replacing its binary.
+
 ## Files
 
 | File | Owner | Purpose |
