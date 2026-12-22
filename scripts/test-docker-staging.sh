@@ -48,6 +48,7 @@ case "$url" in
 *) printf '{"data":{}}\n' ;;
 esac
 EOF
+printf '#!/bin/sh\nexit 1\n' >"$bin/speedtest"
 chmod +x "$bin"/*
 
 # new_case NAME: a fresh log and state directory for one run.
@@ -178,9 +179,25 @@ test_rejects_unsafe_settings() {
 	if grep -qF -- '-X POST http://127.0.0.1:18090/api/nodes -H' "$FAKE_LOG_DIR/calls.log"; then fail "no node may be created from a bad request body"; fi
 }
 
+# AC4: new nodes must use the requested CLI and update the seeded row.
+test_engine_profile() {
+ new_case missing-cli
+ if entrypoint STAGING_ENGINE=librespeed SPEEDTEST_LIBRESPEED_BINARY="$bin/missing"; then fail "missing LibreSpeed accepted"; fi
+ if node_entrypoint NODE_ENGINE=librespeed SPEEDTEST_LIBRESPEED_BINARY="$bin/missing"; then fail "missing node CLI accepted"; fi
+ has 'Missing librespeed executable' "$case_dir/out.txt" "missing CLI must offer a remedy"
+ [ ! -s "$FAKE_LOG_DIR/calls.log" ] || fail "missing CLI made requests before rejection"
+ new_case custom-cli
+ entrypoint STAGING_ENGINE=librespeed SPEEDTEST_LIBRESPEED_BINARY="$bin/speedtest" || fail "explicit LibreSpeed CLI not supported"
+ has "engine='librespeed' WHERE node_id=" "$FAKE_LOG_DIR/calls.log" "requested engine must replace the default"
+ has "AND engine='ookla'" "$FAKE_LOG_DIR/calls.log" "new schedule must target the seed"
+ has "primary_engine='librespeed'" "$FAKE_LOG_DIR/calls.log" "primary must match"
+}
+
+test_engine_profile
+
 test_default_interval_is_60
 test_explicit_interval_wins
 test_interval_reaches_center_and_agent
 test_offsets_valid_at_minimum_interval
 test_rejects_unsafe_settings
-printf 'docker staging interval tests: 5 passed\n'
+printf 'docker staging profile and interval tests: 6 passed\n'

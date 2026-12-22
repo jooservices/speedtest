@@ -11,6 +11,53 @@ The node's `engine` config key selects `ookla` (the default), `librespeed` or `s
 The optional node `parallel_connections` value overrides LibreSpeed's
 concurrency default; zero leaves the `.env` value in effect.
 
+## Fleet compatibility
+
+| Config name | Standalone adapter | Shell installer | Staging image | Heartbeat, schedule and results API | Database, history filter and label |
+| --- | --- | --- | --- | --- | --- |
+| `ookla` | Yes | Supply separately | Official CLI 1.2.0 | Yes | `ookla` / Ookla |
+| `librespeed` | Yes | CLI 1.0.14 | Supply separately | Yes | `librespeed` / LibreSpeed |
+| `speedtestcli` | Yes | Supply separately | Python CLI | Rejected | Unsupported |
+| `cloudflare` | No | No | No | Rejected | Unsupported |
+
+`internal/shared/enginecap` lists the supported Go identities. The standalone
+path uses `Config.NewEngine`. The managed service requires a fleet engine.
+A legacy global Settings value does not select a node's primary. Existing
+results without an engine keep the historical Ookla identity.
+
+**Upgrade the center first.** Earlier centers require an Ookla schedule even
+when the agent reports only LibreSpeed. Upgrade the agent after the center,
+then select the engine. Use the shell installer only for a fresh host. It stops
+before downloads when a credential, YAML file or service environment already
+exists. Use the agent update procedure for an existing node.
+
+1. The shell installer verifies the downloaded CLI checksum and its version
+   banner before enrollment. It seeds `librespeed` and explicit executable
+   paths. To use an authorized Ookla install, put it at
+   `/usr/local/bin/ookla-speedtest` or set `SPEEDTEST_OOKLA_BINARY` to its path.
+   The Docker build checks the pinned Ookla checksum and version. A custom
+   staging image can provide `SPEEDTEST_LIBRESPEED_BINARY` for new nodes.
+2. For isolated targets set `SPEEDTEST_LIBRESPEED_SERVER_JSON` to the approved
+   HTTP(S) list in the agent's service environment and restart the agent
+   before enabling the schedule. A blank value permits the CLI default list.
+   Discovery checks executability and configuration without calling wrappers.
+   Verify custom programs separately against the adapter contract below.
+3. Wait for the first heartbeat. A fresh center node starts with an Ookla
+   schedule. A LibreSpeed-only agent keeps reporting while measurements wait.
+   Open **Nodes → Settings → Test engines**, enable LibreSpeed, save and
+   confirm removal of unavailable schedules. Verify `primaryEngine` and the
+   next result in **History → LibreSpeed**. Missing loss stays unavailable.
+4. An explicit one-engine replacement selects that primary. A two-engine
+   replacement keeps the existing primary. Each engine retains its own pin.
+   Heartbeats never change schedules. See the [API](api.md) for owner writes.
+
+The SSH installer provisions the agent and systemd unit only. Supply the
+measurement executable on the target before using SSH enrollment. Verify the
+service environment after a repair. The installer's heartbeat check alone cannot
+prove that a measurement succeeded. Check the installed engines and a new result.
+
+## Standalone configuration
+
 Export the values from `.env` using the application's existing launcher, then:
 
 ```go

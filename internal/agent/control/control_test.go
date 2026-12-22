@@ -180,6 +180,7 @@ type fakeScheduler struct {
 	schedules []sched.Schedule
 	paused    int
 	resumed   int
+	cleared   int
 	runNow    int
 	lastRun   time.Time
 }
@@ -200,6 +201,12 @@ func (f *fakeScheduler) Resume() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resumed++
+}
+
+func (f *fakeScheduler) ClearPause() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleared++
 }
 
 func (f *fakeScheduler) RunNow() {

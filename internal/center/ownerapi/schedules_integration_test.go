@@ -4,9 +4,14 @@ package ownerapi
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jooservices/speedtest/internal/center/agentapi"
 	"github.com/jooservices/speedtest/internal/center/notify"
 	"github.com/jooservices/speedtest/internal/center/schedules"
 )
@@ -221,4 +226,177 @@ func TestStaggerEndpoint(t *testing.T) {
 	if err != nil || sameTag != newTag || len(nodeViews(t, again)) != 3 {
 		t.Fatalf("idempotent stagger: %v %q", err, sameTag)
 	}
+}
+
+// assertPrimaryMirror checks that the legacy mirror carries the primary engine tuple and revision.
+func assertPrimaryMirror(t *testing.T, s *Store, id string) {
+	t.Helper()
+	var same bool
+	err := s.DB.QueryRow(t.Context(), `SELECT (s.revision,s.interval_minutes,s.offset_minutes,s.enabled)=(e.revision,e.interval_minutes,e.offset_minutes,e.enabled)
+	 FROM schedules s JOIN nodes n ON n.id=s.node_id JOIN engine_schedules e ON e.node_id=n.id AND e.engine=n.primary_engine
+	 WHERE s.node_id=$1`, id).Scan(&same)
+	if err != nil || !same {
+		t.Fatalf("mirror of %s diverged from the primary engine schedule: %v", id, err)
+	}
+}
+
+// inTx runs fn in a committed transaction; the store DB exposes Begin but not Exec.
+func inTx(t *testing.T, s *Store, fn func(pgx.Tx) error) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err = fn(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// makeLibreSpeedPrimary declares LibreSpeed through a real heartbeat (seeded nodes only run Ookla),
+// copies the legacy tuple onto the LibreSpeed row and makes it primary.
+func makeLibreSpeedPrimary(t *testing.T, s *Store, id string) {
+	t.Helper()
+	pool, ok := s.DB.(*pgxpool.Pool)
+	if !ok {
+		t.Fatalf("store DB is %T, want *pgxpool.Pool", s.DB)
+	}
+	agent := &agentapi.Postgres{Pool: pool}
+	if _, err := agent.Heartbeat(t.Context(), id, agentapi.Heartbeat{Agent: "agent/1", Engines: []string{"ookla", "librespeed"}}); err != nil {
+		t.Fatal(err)
+	}
+	inTx(t, s, func(tx pgx.Tx) error { return promoteLibreSpeed(t, tx, id) })
+}
+
+// promoteLibreSpeed requires an enabled primary whose offset is off the 10-minute stagger grid,
+// so a stagger must rewrite it.
+func promoteLibreSpeed(t *testing.T, tx pgx.Tx, id string) error {
+	ctx := t.Context()
+	var offset int
+	var enabled bool
+	if err := tx.QueryRow(ctx, `INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
+	 SELECT node_id,'librespeed',interval_minutes,offset_minutes,enabled,revision FROM schedules WHERE node_id=$1
+	 ON CONFLICT (node_id,engine) DO UPDATE SET interval_minutes=EXCLUDED.interval_minutes,offset_minutes=EXCLUDED.offset_minutes,enabled=EXCLUDED.enabled,revision=EXCLUDED.revision
+	 RETURNING offset_minutes,enabled`, id).Scan(&offset, &enabled); err != nil {
+		return err
+	}
+	if !enabled || offset%10 == 0 {
+		return fmt.Errorf("librespeed row of %s: offset=%d enabled=%t, want enabled and off-grid", id, offset, enabled)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE nodes SET primary_engine='librespeed' WHERE id=$1`, id)
+	if err == nil && tag.RowsAffected() != 1 {
+		err = fmt.Errorf("primary engine of %s not updated", id)
+	}
+	return err
+}
+
+// budgetChangePrimary mimics the budget controller, which edits only the primary engine row.
+func budgetChangePrimary(t *testing.T, s *Store, id string, interval int) {
+	t.Helper()
+	inTx(t, s, func(tx pgx.Tx) error {
+		ctx := t.Context()
+		var before, after int
+		var enabled bool
+		if err := tx.QueryRow(ctx, `SELECT e.interval_minutes FROM engine_schedules e JOIN nodes n ON n.id=e.node_id AND e.engine=n.primary_engine
+		 WHERE e.node_id=$1`, id).Scan(&before); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `UPDATE engine_schedules e SET interval_minutes=$2 FROM nodes n
+		 WHERE n.id=e.node_id AND e.engine=n.primary_engine AND e.node_id=$1 RETURNING e.interval_minutes,e.enabled`, id, interval).Scan(&after, &enabled); err != nil {
+			return err
+		}
+		if before == interval || after != interval || !enabled {
+			return fmt.Errorf("budget change on %s: interval %d -> %d (want %d), enabled=%t", id, before, after, interval, enabled)
+		}
+		return nil
+	})
+}
+
+func TestStaggerAndRulesKeepBudgetChangedPrimaryMirror(t *testing.T) {
+	s, _ := scheduleStore(t)
+	ctx := t.Context()
+	makeLibreSpeedPrimary(t, s, uid(3))
+	budgetChangePrimary(t, s, uid(3), 60)
+	_, tag, err := s.Schedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.Stagger(ctx, tag); err != nil {
+		t.Fatalf("stagger with a budget-changed primary: %v", err)
+	}
+	assertPrimaryMirror(t, s, uid(3))
+	budgetChangePrimary(t, s, uid(3), 120)
+	if _, tag, err = s.Schedules(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.ReplaceRules(ctx, ScheduleRules{Stagger: true, MaxConcurrent: 1}, tag); err != nil {
+		t.Fatalf("rules with a budget-changed primary: %v", err)
+	}
+	assertPrimaryMirror(t, s, uid(3))
+}
+
+// seedExhaustedWidenBudget inserts a node-scoped widening budget for the fixed November 2026 period
+// and monthly usage that already exceeds it.
+func seedExhaustedWidenBudget(t *testing.T, s *Store, id string) {
+	t.Helper()
+	inTx(t, s, func(tx pgx.Tx) error {
+		ctx := t.Context()
+		if _, err := tx.Exec(ctx, `INSERT INTO usage_budgets(scope_key,node_id,monthly_bytes,action,widen_multiplier)
+		 VALUES ($1,$2,1000,'widen',2)`, id, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO usage_monthly_totals(period_start,node_id,engine,bytes_down,bytes_up)
+		 VALUES (DATE '2026-11-01',$1,'librespeed',1500,500)
+		 ON CONFLICT (period_start,node_id,engine) DO UPDATE SET bytes_down=EXCLUDED.bytes_down,bytes_up=EXCLUDED.bytes_up`, id)
+		return err
+	})
+}
+
+type primarySchedule struct {
+	interval, offset int
+	enabled          bool
+	revision         int64
+}
+
+// loadPrimarySchedule reads the effective schedule of the node's primary engine.
+func loadPrimarySchedule(t *testing.T, s *Store, id string) primarySchedule {
+	t.Helper()
+	var p primarySchedule
+	if err := s.DB.QueryRow(t.Context(), `SELECT e.interval_minutes,e.offset_minutes,e.enabled,e.revision
+	 FROM engine_schedules e JOIN nodes n ON n.id=e.node_id AND e.engine=n.primary_engine WHERE e.node_id=$1`, id).Scan(&p.interval, &p.offset, &p.enabled, &p.revision); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestReplaceScheduleReconcilesExhaustedWidenBudgetOnPrimary(t *testing.T) {
+	s, _ := scheduleStore(t)
+	ctx := t.Context()
+	makeLibreSpeedPrimary(t, s, uid(3))
+	seedExhaustedWidenBudget(t, s, uid(3))
+	before := loadPrimarySchedule(t, s, uid(3))
+	_, tag, err := s.Schedule(ctx, uid(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.ReplaceSchedule(ctx, uid(3), ScheduleInput{Interval: 60, Offset: 7, Enabled: true}, tag); err != nil {
+		t.Fatalf("replace with an exhausted widening budget: %v", err)
+	}
+	got := loadPrimarySchedule(t, s, uid(3))
+	if got.interval != 120 || got.offset != 7 || !got.enabled || got.revision <= before.revision {
+		t.Fatalf("primary schedule = %+v (before %+v), want widened 120/7 enabled with a newer revision", got, before)
+	}
+	var original, applied int
+	if err = s.DB.QueryRow(ctx, `SELECT original_interval_minutes,applied_interval_minutes FROM usage_budget_overrides
+	 WHERE node_id=$1 AND engine='librespeed' AND period_start=DATE '2026-11-01'`, uid(3)).Scan(&original, &applied); err != nil {
+		t.Fatalf("budget override: %v", err)
+	}
+	if original != 60 || applied != 120 {
+		t.Fatalf("override original=%d applied=%d, want 60 and 120", original, applied)
+	}
+	assertPrimaryMirror(t, s, uid(3))
 }
