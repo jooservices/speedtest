@@ -23,6 +23,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-283: integration checks retain failed package and test names in a bounded summary without exposing raw test logs.
 - JOOST-172: the final check runs its integration, UI coverage, mutation and Sonar stages as one batch, each heavy stage in its own checkout and its own run-owned test database, so they no longer share one tree and one database.
 - JOOST-221: the owner alert rule API accepts an optional `engine` on `POST` and `PUT`. A `PUT` without `engine` keeps the previous pin instead of clearing it. `null` and `""` return 422. Replacing or deleting a rule waits for active evaluations, which share a transaction advisory lock, including when a simultaneous replacement makes the rule newly eligible. See [docs/alerts.md](docs/alerts.md#engine-pins-evaluation-locking-and-rollback).
+- JOOST-195: a node card joins on a typed identifier and the dashboard request fails when that identifier is missing, instead of rendering an empty card; notification rendering, the IP API and the dashboard no longer import a neighbouring package for one helper each.
 
 ### Fixed
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.

@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/catalog"
 	"github.com/jooservices/speedtest/internal/center/notify/template"
-	"github.com/jooservices/speedtest/internal/center/report"
+	"github.com/jooservices/speedtest/internal/center/settings"
 )
 
 const (
@@ -103,7 +103,7 @@ func prepareDigestVariables(data map[string]string, channel, centerURL string) e
 	data["node"] = "Command center"
 	data["center"] = ""
 	if digestHasResults(data["summary"]) {
-		link, err := report.DashboardLink(centerURL)
+		link, err := settings.DashboardLink(centerURL)
 		if err != nil {
 			return err
 		}
@@ -152,7 +152,7 @@ func digestTemplateBody(body string, data map[string]string) (string, error) {
 	}
 	populated := digestHasResults(data["summary"])
 	if populated && (data["digest_link_safe"] != "true" || data["link"] == "") {
-		return "", report.ErrInvalidDashboardURL
+		return "", settings.ErrInvalidDashboardURL
 	}
 	return includeDigestRequirements(body, populated), nil
 }
@@ -181,7 +181,7 @@ func renderBoundedTelegramDigest(data map[string]string) (string, error) {
 	body := "{period}\n{summary}"
 	if digestHasResults(bounded["summary"]) {
 		if bounded["digest_link_safe"] != "true" || bounded["link"] == "" {
-			return "", report.ErrInvalidDashboardURL
+			return "", settings.ErrInvalidDashboardURL
 		}
 		body += "\nDashboard: {link}"
 	}
