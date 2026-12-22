@@ -53,8 +53,9 @@ func summaryQuery(period Period) (string, []any) {
 	return fmt.Sprintf(primaryEngineSummarySQL, strings.Join(predicates, " OR ")), args
 }
 
-// Summarize returns one row per node with results from that node's primary engine in period.
-func (s *Store) Summarize(ctx context.Context, period Period) (PeriodSummary, error) {
+// Summarize returns one row per node with results from that node's primary engine in period. It issues exactly
+// one query on db and never opens a transaction, so callers may pass a pool or reuse an existing pgx.Tx.
+func Summarize(ctx context.Context, db querier, period Period) (PeriodSummary, error) {
 	if !period.to.After(period.from) {
 		return PeriodSummary{}, fmt.Errorf("%w: period must be created with NewPeriod", ErrInvalidPeriod)
 	}
@@ -70,7 +71,7 @@ func (s *Store) Summarize(ctx context.Context, period Period) (PeriodSummary, er
 		Nodes:     []NodeSummary{},
 	}
 	query, args := summaryQuery(period)
-	err := collect(ctx, s.DB, query, args, func(rows pgx.Rows) error {
+	err := collect(ctx, db, query, args, func(rows pgx.Rows) error {
 		var node NodeSummary
 		if err := rows.Scan(&node.NodeID, &node.Node, &node.Engine, &node.Successes, &node.Failures, &node.AvgDown, &node.AvgUp); err != nil {
 			return err

@@ -30,11 +30,6 @@ func (p *summaryPool) Query(_ context.Context, query string, args ...any) (pgx.R
 	return &rows{data: p.data, err: p.rowsErr}, nil
 }
 
-// BeginTx fails closed: Summarize issues one independent query and must never open a transaction.
-func (p *summaryPool) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
-	return nil, errors.New("summaryPool: BeginTx not supported")
-}
-
 func TestAC1AC2SummarizeMapsPrimaryEngineNodeAggregates(t *testing.T) {
 	period, err := NewPeriod(DailyPeriod, "2026-03-08", "America/New_York")
 	if err != nil {
@@ -44,7 +39,7 @@ func TestAC1AC2SummarizeMapsPrimaryEngineNodeAggregates(t *testing.T) {
 		{"node-1", "alpha", "ookla", 2, 1, 200.0, 40.0},
 		{"node-2", "beta", "librespeed", 0, 1, nil, nil},
 	}}
-	got, err := (&Store{DB: pool}).Summarize(context.Background(), period)
+	got, err := Summarize(context.Background(), pool, period)
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
@@ -122,7 +117,7 @@ func TestAC2SummarizeReturnsExplicitEmptyNodeList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := (&Store{DB: &summaryPool{}}).Summarize(context.Background(), period)
+	got, err := Summarize(context.Background(), &summaryPool{}, period)
 	if err != nil || got.Nodes == nil || len(got.Nodes) != 0 {
 		t.Fatalf("empty summary = %+v, %v", got, err)
 	}
@@ -134,7 +129,7 @@ func TestAC1SummarizeBuildsOneIndexablePredicatePerLocalDateInterval(t *testing.
 		t.Fatal(err)
 	}
 	pool := &summaryPool{}
-	if _, err := (&Store{DB: pool}).Summarize(context.Background(), period); err != nil {
+	if _, err := Summarize(context.Background(), pool, period); err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
 	wantArgs := []any{
@@ -158,7 +153,7 @@ func TestAC2SummarizeReturnsInvalidPeriodAndDatabaseErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	invalidPool := &summaryPool{}
-	if _, err := (&Store{DB: invalidPool}).Summarize(context.Background(), Period{}); !errors.Is(err, ErrInvalidPeriod) || invalidPool.queries != 0 {
+	if _, err := Summarize(context.Background(), invalidPool, Period{}); !errors.Is(err, ErrInvalidPeriod) || invalidPool.queries != 0 {
 		t.Fatalf("invalid period error = %v, queries = %d", err, invalidPool.queries)
 	}
 	for _, tc := range []struct{ date, zone string }{
@@ -170,7 +165,7 @@ func TestAC2SummarizeReturnsInvalidPeriodAndDatabaseErrors(t *testing.T) {
 			t.Fatalf("NewPeriod(%s, %s): %v", tc.date, tc.zone, err)
 		}
 		pool := &summaryPool{}
-		if _, err := (&Store{DB: pool}).Summarize(context.Background(), period); !errors.Is(err, ErrInvalidPeriod) || pool.queries != 0 {
+		if _, err := Summarize(context.Background(), pool, period); !errors.Is(err, ErrInvalidPeriod) || pool.queries != 0 {
 			t.Fatalf("unencodable UTC bound for %s/%s: err=%v queries=%d", tc.date, tc.zone, err, pool.queries)
 		}
 	}
@@ -183,7 +178,7 @@ func TestAC2SummarizeReturnsInvalidPeriodAndDatabaseErrors(t *testing.T) {
 		{name: "iteration", pool: &summaryPool{rowsErr: errors.New("iteration failed")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := (&Store{DB: tc.pool}).Summarize(context.Background(), valid); err == nil {
+			if _, err := Summarize(context.Background(), tc.pool, valid); err == nil {
 				t.Fatal("Summarize() swallowed a database error")
 			}
 		})

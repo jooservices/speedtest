@@ -39,7 +39,7 @@ func TestAC1AC2PeriodSummaryUsesDSTHalfOpenPrimaryEngineBoundsIntegration(t *tes
 	periodResult(t, ctx, pool, 10006, primaryLibre, "2026-03-08T06:00:00Z", "failed", "librespeed", nil)
 	periodResult(t, ctx, pool, 10007, primaryLibre, "2026-03-08T07:00:00Z", "ok", "ookla", 2000.0)
 
-	got, err := (&report.Store{DB: pool}).Summarize(ctx, period)
+	got, err := report.Summarize(ctx, pool, period)
 	if err != nil || got.Nodes == nil || len(got.Nodes) != 2 {
 		t.Fatalf("period summary: %v, nodes=%+v", err, got.Nodes)
 	}
@@ -57,7 +57,7 @@ func TestAC1AC2PeriodSummaryUsesDSTHalfOpenPrimaryEngineBoundsIntegration(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	empty, err := (&report.Store{DB: pool}).Summarize(ctx, emptyPeriod)
+	empty, err := report.Summarize(ctx, pool, emptyPeriod)
 	if err != nil || empty.Nodes == nil || len(empty.Nodes) != 0 {
 		t.Fatalf("empty period summary = %+v, %v", empty, err)
 	}
@@ -95,7 +95,7 @@ func TestAC1PeriodSummaryUsesExactLocalDatesAcrossMidnightRollbackIntegration(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := (&report.Store{DB: pool}).Summarize(ctx, period)
+		got, err := report.Summarize(ctx, pool, period)
 		if err != nil || len(got.Nodes) != 1 {
 			t.Fatalf("summary for %s: %v nodes=%+v", tc.date, err, got.Nodes)
 		}
@@ -108,7 +108,7 @@ func TestAC1PeriodSummaryUsesExactLocalDatesAcrossMidnightRollbackIntegration(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	weekly, err := (&report.Store{DB: pool}).Summarize(ctx, week)
+	weekly, err := report.Summarize(ctx, pool, week)
 	if err != nil || len(weekly.Nodes) != 1 || weekly.Nodes[0].Successes != 6 || weekly.Nodes[0].AvgDown == nil || *weekly.Nodes[0].AvgDown != 350 {
 		t.Fatalf("summary for weekly period containing rollback: %v nodes=%+v", err, weekly.Nodes)
 	}
@@ -126,7 +126,7 @@ func TestAC1PrimaryEngineSummaryUsesTimestampIndexForLargeFixtureIntegration(t *
 		t.Fatal(err)
 	}
 	captured := &summaryPlanPool{pool: pool}
-	got, err := (&report.Store{DB: captured}).Summarize(ctx, period)
+	got, err := report.Summarize(ctx, captured, period)
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
@@ -264,26 +264,6 @@ func (p *summaryPlanPool) Query(ctx context.Context, query string, args ...any) 
 	p.query = query
 	p.args = append([]any(nil), args...)
 	return p.pool.Query(ctx, query, args...)
-}
-
-func (p *summaryPlanPool) BeginTx(ctx context.Context, options pgx.TxOptions) (pgx.Tx, error) {
-	tx, err := p.pool.BeginTx(ctx, options)
-	if err != nil {
-		return nil, err
-	}
-	return &summaryPlanTx{Tx: tx, capture: p}, nil
-}
-
-// summaryPlanTx records queries issued inside the snapshot transaction so the captured summary SQL is still available for EXPLAIN.
-type summaryPlanTx struct {
-	pgx.Tx
-	capture *summaryPlanPool
-}
-
-func (tx *summaryPlanTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
-	tx.capture.query = query
-	tx.capture.args = append([]any(nil), args...)
-	return tx.Tx.Query(ctx, query, args...)
 }
 
 type summaryExplainDocument struct {
