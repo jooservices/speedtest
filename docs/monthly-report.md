@@ -104,7 +104,7 @@ Plan and expected percentages compare measurements with plan or target values. T
 
 ### Rollback
 
-Migrating down past migration 00044 drops both history tables, `isp_plan_versions` and `node_plan_assignments`, together with their triggers. The recorded history cannot be rebuilt afterwards, and reports fall back to `unknown_history`. Back up both tables before migrating down.
+Migrating down past migration 00044 drops the `isp_plan_versions` and `node_plan_assignments` tables and their triggers. Before migrating down, stop the affected reporting processes and confirm compatible backups exist for both tables. Roll back to the previous binary together with its matching earlier schema, because the current version still queries the dropped tables and reports that contain data can fail. Reapplying migration 00044 only seeds a new snapshot of the rows present then, so past versions cannot be restored without a compatible backup.
 
 ## Where
 - UI: ISPs page, "Monthly report": month picker, preview table, Download CSV, Download PDF, Download evidence CSV (shareable) and, for users with write access, Download plan periods CSV (private).

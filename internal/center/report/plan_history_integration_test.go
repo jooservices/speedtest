@@ -58,13 +58,55 @@ func checkEditedOctober(t *testing.T, ctx context.Context, pool *pgxpool.Pool, f
 	wantEqual(t, "before history quality", before.Quality, "unknown_history")
 	wantEqual(t, "expected is not the contract", before.Plan == nil && before.PlanDown == nil && before.PlanDownPct == nil, true)
 	wantFloat(t, "separate expected target", before.ExpectedDown, 300)
+	wantTime(t, "before history from", before.EffectiveFrom, "2026-10-01T00:00:00Z")
+	wantTime(t, "before history ends at the first version", before.EffectiveTo, "2026-10-05T00:00:00Z")
 	wantMatched(t, "100 Mbps version", first.Quality, first.PlanDownPct, first.PlanUpPct, 80, 100)
 	wantEqual(t, "100 Mbps tests", first.Tests, 2)
 	wantTime(t, "100 Mbps from", first.EffectiveFrom, "2026-10-05T00:00:00Z")
 	wantTime(t, "100 Mbps to", first.EffectiveTo, "2026-10-15T00:00:00Z")
 	wantMatched(t, "200 Mbps version", second.Quality, second.PlanDownPct, second.PlanUpPct, 40, 50)
 	wantTime(t, "200 Mbps from", second.EffectiveFrom, "2026-10-15T00:00:00Z")
+	wantTime(t, "200 Mbps to", second.EffectiveTo, "2026-11-01T00:00:00Z")
 	wantEqual(t, "boundary sample", second.FirstSample.Equal(mustTime(t, "2026-10-15T00:00:00Z")), true)
+}
+
+// TestPlanHistoryVersionGapBounds covers samples with an assignment but no plan version in force, before the first
+// version and in a gap between versions. Each period is bounded by the nearest version transitions, without overlap.
+func TestPlanHistoryVersionGapBounds(t *testing.T) {
+	pool, ctx := openPool(t)
+	_, fpt := historyISPs(t, ctx, pool)
+	plan := historyNodeOnPlan(t, ctx, pool, historyNode, fpt, fpt, historyFPTIP)
+	mustExec(t, ctx, pool, `UPDATE isp_plans SET advertised_down_mbps=200, advertised_up_mbps=100 WHERE id=$1::uuid`, plan)
+	restamp(t, ctx, pool, "node_plan_assignments", "node_id", historyNode, "2026-09-01T00:00:00Z", "2026-09-15T00:00:00Z")
+	restamp(t, ctx, pool, "isp_plan_versions", "plan_id", plan, "2026-10-05T00:00:00Z", "2026-10-15T00:00:00Z")
+	// Close the 100 Mbps version early, leaving no version in force from October 10 to 15.
+	mustExec(t, ctx, pool, `UPDATE isp_plan_versions SET valid_to='2026-10-10T00:00:00Z' WHERE id=$1`,
+		historyIDs(t, ctx, pool, "isp_plan_versions", "plan_id", plan)[0])
+	for i, at := range []string{"2026-10-02T10:00:00Z", "2026-10-03T10:00:00Z", "2026-10-12T10:00:00Z", "2026-10-20T10:00:00Z"} {
+		historySample(t, ctx, pool, 8301+i, historyNode, at, historyFPTIP)
+	}
+	row := rowFor(t, octoberReport(t, ctx, pool, ""), &fpt, historyNode)
+	want := []struct {
+		quality, from, to string
+		tests             int
+	}{
+		{"unknown_history", "2026-10-01T00:00:00Z", "2026-10-05T00:00:00Z", 2},
+		{"unknown_history", "2026-10-10T00:00:00Z", "2026-10-15T00:00:00Z", 1},
+		{"matched", "2026-10-15T00:00:00Z", "2026-11-01T00:00:00Z", 1},
+	}
+	wantEqual(t, "tests", row.Tests, 4)
+	wantEqual(t, "unmatched tests", row.UnmatchedTests, 3)
+	wantEqual(t, "periods", len(row.PlanPeriods), len(want))
+	for i, w := range want {
+		p := row.PlanPeriods[i]
+		label := "period from " + w.from
+		wantEqual(t, label+" quality", p.Quality, w.quality)
+		wantEqual(t, label+" tests", p.Tests, w.tests)
+		wantTime(t, label+" effective from", p.EffectiveFrom, w.from)
+		wantTime(t, label+" effective to", p.EffectiveTo, w.to)
+	}
+	last := row.PlanPeriods[2]
+	wantMatched(t, "200 Mbps version", last.Quality, last.PlanDownPct, last.PlanUpPct, 40, 50)
 }
 
 func TestPlanHistoryProviderMismatch(t *testing.T) {

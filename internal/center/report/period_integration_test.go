@@ -266,6 +266,26 @@ func (p *summaryPlanPool) Query(ctx context.Context, query string, args ...any) 
 	return p.pool.Query(ctx, query, args...)
 }
 
+func (p *summaryPlanPool) BeginTx(ctx context.Context, options pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := p.pool.BeginTx(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return &summaryPlanTx{Tx: tx, capture: p}, nil
+}
+
+// summaryPlanTx records queries issued inside the snapshot transaction so the captured summary SQL is still available for EXPLAIN.
+type summaryPlanTx struct {
+	pgx.Tx
+	capture *summaryPlanPool
+}
+
+func (tx *summaryPlanTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	tx.capture.query = query
+	tx.capture.args = append([]any(nil), args...)
+	return tx.Tx.Query(ctx, query, args...)
+}
+
 type summaryExplainDocument struct {
 	Plan summaryExplainNode `json:"Plan"`
 }

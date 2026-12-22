@@ -30,6 +30,11 @@ func (p *summaryPool) Query(_ context.Context, query string, args ...any) (pgx.R
 	return &rows{data: p.data, err: p.rowsErr}, nil
 }
 
+// BeginTx fails closed: Summarize issues one independent query and must never open a transaction.
+func (p *summaryPool) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+	return nil, errors.New("summaryPool: BeginTx not supported")
+}
+
 func TestAC1AC2SummarizeMapsPrimaryEngineNodeAggregates(t *testing.T) {
 	period, err := NewPeriod(DailyPeriod, "2026-03-08", "America/New_York")
 	if err != nil {

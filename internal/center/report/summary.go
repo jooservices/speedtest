@@ -70,7 +70,7 @@ func (s *Store) Summarize(ctx context.Context, period Period) (PeriodSummary, er
 		Nodes:     []NodeSummary{},
 	}
 	query, args := summaryQuery(period)
-	err := s.collect(ctx, query, args, func(rows pgx.Rows) error {
+	err := collect(ctx, s.DB, query, args, func(rows pgx.Rows) error {
 		var node NodeSummary
 		if err := rows.Scan(&node.NodeID, &node.Node, &node.Engine, &node.Successes, &node.Failures, &node.AvgDown, &node.AvgUp); err != nil {
 			return err

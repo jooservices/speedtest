@@ -21,15 +21,66 @@ import (
 )
 
 type fakePool struct {
+	txOptions                  []pgx.TxOptions
+	beginErr, commitErr        error
+	commits, rollbacks, direct int
+
 	main, worst, changes, periods [][]any
 	err                           error
 	failOn, failQuery             string
 	args, periodArgs              [][]any
 }
 
-// Query routes each report query to its fixture rows. Plan period arguments are kept apart from args,
-// so assertions on the last metric query keep pointing at the changes query.
+// Query counts reads outside a transaction, which Build must never make.
 func (f *fakePool) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.direct++
+	return f.query(sql, args)
+}
+
+// BeginTx opens a fake snapshot whose reads come from the same fixtures.
+func (f *fakePool) BeginTx(_ context.Context, options pgx.TxOptions) (pgx.Tx, error) {
+	if f.beginErr != nil {
+		return nil, f.beginErr
+	}
+	f.txOptions = append(f.txOptions, options)
+	return &fakeTx{pool: f}, nil
+}
+
+// fakeTx embeds pgx.Tx for the methods the report never calls; calling one would panic.
+type fakeTx struct {
+	pgx.Tx
+	pool   *fakePool
+	closed bool
+}
+
+func (t *fakeTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if t.closed {
+		return nil, pgx.ErrTxClosed
+	}
+	return t.pool.query(sql, args)
+}
+
+func (t *fakeTx) Commit(context.Context) error {
+	if t.closed {
+		return pgx.ErrTxClosed
+	}
+	t.closed = true
+	t.pool.commits++
+	return t.pool.commitErr
+}
+
+func (t *fakeTx) Rollback(context.Context) error {
+	if t.closed {
+		return pgx.ErrTxClosed
+	}
+	t.closed = true
+	t.pool.rollbacks++
+	return nil
+}
+
+// query routes each report query to its fixture rows. Plan period arguments are kept apart from args,
+// so assertions on the last metric query keep pointing at the changes query.
+func (f *fakePool) query(sql string, args []any) (pgx.Rows, error) {
 	kind := fakeQueryKind(sql)
 	if kind == "periods" {
 		f.periodArgs = append(f.periodArgs, args)
@@ -284,6 +335,54 @@ func TestBuildPartialEmptyAndErrors(t *testing.T) {
 	}
 	if (&Store{DB: &fakePool{}}).now().IsZero() {
 		t.Fatal("default clock")
+	}
+}
+
+func TestBuildReadsOneReadOnlySnapshot(t *testing.T) {
+	plan := "p"
+	full := [][]any{mainRow("A", "n1", &plan, 100.0, 90.0)}
+	t.Run("empty", func(t *testing.T) { checkCommittedSnapshot(t, &fakePool{}, 1) })
+	t.Run("full", func(t *testing.T) { checkCommittedSnapshot(t, &fakePool{main: full}, 4) })
+	t.Run("errors", func(t *testing.T) { checkSnapshotErrors(t, full) })
+}
+
+// buildSnapshot runs Build for October against f with the fixed test clock.
+func buildSnapshot(t *testing.T, f *fakePool) error {
+	t.Helper()
+	_, err := (&Store{DB: f, Now: func() time.Time { return now }}).Build(t.Context(), "2026-10", "", "")
+	return err
+}
+
+// checkCommittedSnapshot asserts one committed read-only snapshot that serves all reads.
+func checkCommittedSnapshot(t *testing.T, f *fakePool, reads int) {
+	t.Helper()
+	if err := buildSnapshot(t, f); err != nil {
+		t.Fatal(err)
+	}
+	want := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	if len(f.txOptions) != 1 || f.txOptions[0] != want || f.commits != 1 || f.rollbacks != 0 || f.direct != 0 {
+		t.Fatalf("want one committed snapshot and no direct reads: %+v", f)
+	}
+	if len(f.args)+len(f.periodArgs) != reads {
+		t.Fatal("row totals and enrichment must share the snapshot")
+	}
+}
+
+// checkSnapshotErrors asserts begin, commit and query errors surface and a failed read rolls back.
+func checkSnapshotErrors(t *testing.T, main [][]any) {
+	t.Helper()
+	failed := &fakePool{main: main, failQuery: "periods"}
+	for name, f := range map[string]*fakePool{
+		"begin":  {beginErr: errors.New("begin failed")},
+		"commit": {commitErr: errors.New("commit failed")},
+		"query":  failed,
+	} {
+		if err := buildSnapshot(t, f); err == nil {
+			t.Fatalf("%s: error swallowed", name)
+		}
+	}
+	if failed.rollbacks != 1 || failed.commits != 0 {
+		t.Fatalf("failed read must roll back: %+v", failed)
 	}
 }
 

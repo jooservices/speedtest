@@ -327,7 +327,7 @@ func ac3CheckBound(t *testing.T, col, v string) {
 	}
 	tm, err := time.Parse(time.RFC3339, v)
 	lo, hi := ac3T("2026-10-01T00:00:00Z"), ac3T("2026-11-01T00:00:00Z")
-	if err != nil || tm.Before(lo) || tm.After(hi) || v != tm.UTC().Format(time.RFC3339) {
+	if err != nil || tm.Before(lo) || tm.After(hi) || v != tm.UTC().Format(time.RFC3339Nano) {
 		t.Errorf("%s = %q is not a UTC bound inside the month", col, v)
 	}
 }
@@ -381,6 +381,32 @@ func TestAC3MonthAndBoundaries(t *testing.T) {
 			c.edit(&r)
 			ac3Render(t, EvidenceCSV, r).expect(t, 2, map[string]string{"month": c.month, "effective_from_utc": c.from, "effective_to_utc": c.to})
 		})
+	}
+}
+
+// TestAC3FractionalBoundsKeepPrecision feeds microsecond times, as clock_timestamp stores them, through both CSV
+// exports and checks that the JSON report carries the same instants.
+func TestAC3FractionalBoundsKeepPrecision(t *testing.T) {
+	const cut, first = "2026-10-20T00:00:00.123456Z", "2026-10-03T04:05:06.654321Z"
+	r := ac3Report()
+	r.Rows[0].PlanPeriods[0].EffectiveTo = ac3TP(cut)
+	r.Rows[0].PlanPeriods[0].FirstSample = ac3T(first)
+	r.Rows[0].PlanPeriods[1].EffectiveFrom = ac3TP(cut)
+	ev := ac3Render(t, EvidenceCSV, r)
+	ac3CheckAll(t, ev)
+	ev.expect(t, 1, map[string]string{"effective_to_utc": cut})
+	ev.expect(t, 2, map[string]string{"effective_from_utc": cut})
+	own := ac3Render(t, PlanPeriodsCSV, r)
+	own.expect(t, 1, map[string]string{"effective_to_utc": cut, "first_sample_utc": first})
+	own.expect(t, 2, map[string]string{"effective_from_utc": cut})
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{ev.cell(t, 1, "effective_to_utc"), ev.cell(t, 2, "effective_from_utc"), own.cell(t, 1, "first_sample_utc")} {
+		if !bytes.Contains(raw, []byte(strconv.Quote(v))) {
+			t.Errorf("JSON report lacks CSV time %q", v)
+		}
 	}
 }
 

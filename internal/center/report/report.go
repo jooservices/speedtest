@@ -15,10 +15,20 @@ import (
 // ErrInvalid reports a month, engine or ISP the caller may correct.
 var ErrInvalid = errors.New("invalid report request")
 
-// Pool is the part of a pgx pool the report needs.
+// Pool is the part of a pgx pool the report needs. *pgxpool.Pool satisfies it. Build reads only inside one
+// BeginTx snapshot and never falls back to reads outside a transaction.
 type Pool interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
 }
+
+// querier is the snapshot transaction Build passes to every read.
+type querier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+// snapshot makes row totals and enrichment, plan periods included, one consistent read.
+var snapshot = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 
 // Row is one ISP on one node for the month.
 type Row struct {
@@ -206,6 +216,8 @@ WHERE ts >= $1 AND ts < $2 AND from_ip IS NOT NULL %s GROUP BY to_isp_id, node_i
 // A run entered by an observed ISP switch starts no earlier than its own first sample, and a run left by one ends no later
 // than the next run's first sample. Assignment and plan version transitions keep their real effective timestamps.
 // Both bounds stay inside the real assignment and plan validity. Unknown assignments keep null bounds.
+// A sample with an assignment but no plan version in force is bounded by the nearest preceding version end and the
+// nearest following version start. Those lookups are gated on a missing version, so matched rows never run them.
 // Unmatched periods keep explicit per-direction targets but drop plan-defaulted ones. The flags are preserved.
 // This SQL is the single place targets are suppressed; a missing provenance flag keeps the target.
 const periodSQL = `, sampled AS (
@@ -213,7 +225,7 @@ const periodSQL = `, sampled AS (
 		asg.id AS assignment_id, asg.isp_plan_id, asg.valid_from AS asg_from, asg.valid_to AS asg_to,
 		asg.expected_down_mbps, asg.expected_up_mbps, asg.expected_down_isp_default, asg.expected_up_isp_default,
 		pv.id AS version_id, pv.isp_id AS plan_isp_id, pv.name AS plan_name,
-		pv.advertised_down_mbps, pv.advertised_up_mbps, pv.valid_from AS pv_from, pv.valid_to AS pv_to
+		pv.advertised_down_mbps, pv.advertised_up_mbps, pv.valid_from AS pv_from, pv.valid_to AS pv_to, gap.gap_from, gap.gap_to
 	FROM attributed a
 	LEFT JOIN LATERAL (
 		SELECT x.* FROM node_plan_assignments x
@@ -225,6 +237,15 @@ const periodSQL = `, sampled AS (
 		WHERE v.plan_id = asg.isp_plan_id AND v.valid_from <= a.ts
 		ORDER BY v.valid_from DESC, v.id DESC LIMIT 1
 	) pv ON pv.valid_to IS NULL OR pv.valid_to > a.ts
+	LEFT JOIN LATERAL (
+		SELECT (SELECT v.valid_to FROM isp_plan_versions v
+				WHERE v.plan_id = asg.isp_plan_id AND v.valid_from <= a.ts
+				ORDER BY v.valid_from DESC, v.id DESC LIMIT 1) AS gap_from,
+			(SELECT v.valid_from FROM isp_plan_versions v
+				WHERE v.plan_id = asg.isp_plan_id AND v.valid_from > a.ts
+				ORDER BY v.valid_from, v.id LIMIT 1) AS gap_to
+		WHERE asg.isp_plan_id IS NOT NULL AND pv.id IS NULL
+	) gap ON true
 ), classified AS (
 	SELECT sampled.*, CASE
 		WHEN report_isp_id IS NULL THEN 'unknown_isp'
@@ -239,7 +260,8 @@ const periodSQL = `, sampled AS (
 		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id THEN 1 ELSE 0 END AS isp_change,
 		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND (LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id
 			OR LAG(quality) OVER w IS DISTINCT FROM quality OR LAG(assignment_id) OVER w IS DISTINCT FROM assignment_id
-			OR LAG(version_id) OVER w IS DISTINCT FROM version_id) THEN 1 ELSE 0 END AS change
+			OR LAG(version_id) OVER w IS DISTINCT FROM version_id OR LAG(gap_from) OVER w IS DISTINCT FROM gap_from
+			OR LAG(gap_to) OVER w IS DISTINCT FROM gap_to) THEN 1 ELSE 0 END AS change
 	FROM classified
 	WINDOW w AS (PARTITION BY node_id, engine ORDER BY ts, sample_id)
 ), runs AS (
@@ -248,9 +270,9 @@ const periodSQL = `, sampled AS (
 	WINDOW w AS (PARTITION BY node_id, engine ORDER BY ts, sample_id ROWS UNBOUNDED PRECEDING)
 )
 SELECT COALESCE(report_isp_id::text, ''), node_id::text, quality, engine, assignment_id, version_id,
-	CASE WHEN assignment_id IS NOT NULL THEN GREATEST(MIN(asg_from), MIN(pv_from), $1::timestamptz,
+	CASE WHEN assignment_id IS NOT NULL THEN GREATEST(MIN(asg_from), MIN(pv_from), MIN(gap_from), $1::timestamptz,
 		MIN(ts) FILTER (WHERE isp_change = 1)) END,
-	CASE WHEN assignment_id IS NOT NULL THEN LEAST(MIN(asg_to), MIN(pv_to), $2::timestamptz,
+	CASE WHEN assignment_id IS NOT NULL THEN LEAST(MIN(asg_to), MIN(pv_to), MIN(gap_to), $2::timestamptz,
 		MIN(next_ts) FILTER (WHERE next_isp_change = 1)) END,
 	MIN(ts), MAX(ts),
 	CASE WHEN quality = 'matched' THEN MIN(plan_name) END,
@@ -351,28 +373,31 @@ func (s *Store) Build(ctx context.Context, month, engine, ispID string) (Report,
 	out := Report{Month: month, From: from, To: to, Partial: to.After(now), Engine: engine, Generated: now, Evidence: evidence, Rows: []Row{},
 		Timezone: "UTC", PlanHistory: planHistoryBasis}
 	rowArgs, filter := q.ispFilter("g.report_isp_id")
-	if err := s.scanRows(ctx, &out, fmt.Sprintf(attributedSQL, clause)+fmt.Sprintf(rowsSQL, evidence.CapMinutes, filter), rowArgs); err != nil {
-		return Report{}, err
-	}
-	if len(out.Rows) == 0 {
-		return out, nil
-	}
-	if err := s.enrich(ctx, &out, q); err != nil {
+	rowSQL := fmt.Sprintf(attributedSQL, clause) + fmt.Sprintf(rowsSQL, evidence.CapMinutes, filter)
+	// One read-only snapshot covers row totals and enrichment, so a result committed meanwhile appears only in
+	// the next report. BeginTxFunc rolls back on any error and commits otherwise, also when there are no rows.
+	err = pgx.BeginTxFunc(ctx, s.DB, snapshot, func(tx pgx.Tx) error {
+		if err := scanRows(ctx, tx, &out, rowSQL, rowArgs); err != nil || len(out.Rows) == 0 {
+			return err
+		}
+		return enrich(ctx, tx, &out, q)
+	})
+	if err != nil {
 		return Report{}, err
 	}
 	return out, nil
 }
 
-func (s *Store) enrich(ctx context.Context, out *Report, q query) error {
-	worst, err := s.worstHours(ctx, q)
+func enrich(ctx context.Context, db querier, out *Report, q query) error {
+	worst, err := worstHours(ctx, db, q)
 	if err != nil {
 		return err
 	}
-	changes, err := s.ipChanges(ctx, q)
+	changes, err := ipChanges(ctx, db, q)
 	if err != nil {
 		return err
 	}
-	periods, err := s.planPeriods(ctx, q)
+	periods, err := planPeriods(ctx, db, q)
 	if err != nil {
 		return err
 	}
@@ -388,9 +413,9 @@ func (s *Store) enrich(ctx context.Context, out *Report, q query) error {
 	return nil
 }
 
-func (s *Store) worstHours(ctx context.Context, q query) (map[metricKey][]int, error) {
+func worstHours(ctx context.Context, db querier, q query) (map[metricKey][]int, error) {
 	worst := map[metricKey][]int{}
-	return worst, s.collect(ctx, fmt.Sprintf(attributedSQL, q.clause)+worstSQL, q.args, func(rows pgx.Rows) error {
+	return worst, collect(ctx, db, fmt.Sprintf(attributedSQL, q.clause)+worstSQL, q.args, func(rows pgx.Rows) error {
 		var key metricKey
 		var hour int
 		if err := rows.Scan(&key.isp, &key.node, &hour); err != nil {
@@ -401,17 +426,17 @@ func (s *Store) worstHours(ctx context.Context, q query) (map[metricKey][]int, e
 	})
 }
 
-func (s *Store) ipChanges(ctx context.Context, q query) (map[metricKey]int, error) {
+func ipChanges(ctx context.Context, db querier, q query) (map[metricKey]int, error) {
 	changes := map[metricKey]int{}
 	args, filter := query{args: []any{q.from, q.through}, ispID: q.ispID}.ispFilter("to_isp_id")
-	return changes, s.collect(ctx, fmt.Sprintf(changesSQL, filter), args, scanCount(changes))
+	return changes, collect(ctx, db, fmt.Sprintf(changesSQL, filter), args, scanCount(changes))
 }
 
-func (s *Store) planPeriods(ctx context.Context, q query) (map[metricKey][]PlanPeriod, error) {
+func planPeriods(ctx context.Context, db querier, q query) (map[metricKey][]PlanPeriod, error) {
 	periods := map[metricKey][]PlanPeriod{}
 	args, filter := q.ispFilter("report_isp_id")
 	sql := fmt.Sprintf(attributedSQL, q.clause) + fmt.Sprintf(periodSQL, filter)
-	return periods, s.collect(ctx, sql, args, func(rows pgx.Rows) error {
+	return periods, collect(ctx, db, sql, args, func(rows pgx.Rows) error {
 		var key metricKey
 		p, err := scanPeriod(rows, &key)
 		if err != nil {
@@ -508,8 +533,8 @@ func scanCount(into map[metricKey]int) func(pgx.Rows) error {
 	}
 }
 
-func (s *Store) collect(ctx context.Context, sql string, args []any, each func(pgx.Rows) error) error {
-	rows, err := s.DB.Query(ctx, sql, args...)
+func collect(ctx context.Context, db querier, sql string, args []any, each func(pgx.Rows) error) error {
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return err
 	}
@@ -522,8 +547,8 @@ func (s *Store) collect(ctx context.Context, sql string, args []any, each func(p
 	return rows.Err()
 }
 
-func (s *Store) scanRows(ctx context.Context, out *Report, sql string, args []any) error {
-	return s.collect(ctx, sql, args, func(rows pgx.Rows) error {
+func scanRows(ctx context.Context, db querier, out *Report, sql string, args []any) error {
+	return collect(ctx, db, sql, args, func(rows pgx.Rows) error {
 		var r Row
 		if err := rows.Scan(&r.ISPID, &r.ISP, &r.ASN, &r.NodeID, &r.Node,
 			&r.Tests, &r.Failures, &r.AvgDown, &r.P95Down, &r.AvgUp, &r.P95Up, &r.DowntimeMin, &r.EstimatedEmptySlots, &r.HeartbeatAlerts); err != nil {

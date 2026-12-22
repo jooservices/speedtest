@@ -277,11 +277,13 @@ func exportMonth(r Report) string {
 	return ""
 }
 
+// exportUTC keeps sub-second precision. Stored bounds come from clock_timestamp and carry microseconds, so
+// truncating to seconds would make adjacent period bounds collide or drift from the JSON report.
 func exportUTC(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339)
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func exportInt(v *int) string {

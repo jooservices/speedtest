@@ -6,7 +6,13 @@
   var detailTab = {}, planFocus = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {}, engineScheduleEdited = {};
   /* One-shot request from the monthly report: open Settings and focus the ISP plan field once. Role checks still apply. */
   ST.openNodePlan = function (id) { detailTab[id] = 'settings'; planFocus[id] = true; };
+  /* Plans load asynchronously. If the user has meanwhile focused another control, such as notes or a dialog,
+     neither scroll nor steal focus. Proceed only when nothing, the body, the route root main#view (which app.js
+     focuses during route transitions), or the plan field itself holds focus. */
   function focusPlanField(field) {
+    var active = document.activeElement;
+    var viewRoot = document.getElementById('view');
+    if (active && active !== document.body && active !== document.documentElement && active !== viewRoot && !field.contains(active)) return;
     var control = field.querySelector('select, input, button');
     if (!control) return;
     if (field.scrollIntoView) field.scrollIntoView({ block: 'center' });
