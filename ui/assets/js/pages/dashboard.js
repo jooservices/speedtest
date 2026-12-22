@@ -92,14 +92,34 @@
     return !!(plan && ST.resultISP(r) === n.isp.id && plan[advertisedKey] === n[expectedKey]);
   }
 
-  // 'plan' when a crossed series is billed, 'expected' for a target-only comparison, null for no claim.
-  function speedVerdict(n, r) {
-    var verdict = null;
-    [['down', 'expectedDown', 'advertisedDown'], ['up', 'expectedUp', 'advertisedUp']].forEach(function (s) {
-      if (floorCrossed(n, r, s[0] + '_pct', seriesPct(r[s[0]], n[s[1]])) !== true) return;
-      verdict = billedSeries(n, r, s[1], s[2]) ? 'plan' : verdict || 'expected';
+  // Each displayed series as a percentage of the denominator it is labelled with: 'plan' when billed, otherwise 'expected'.
+  function readings(n, r) {
+    return [['down', 'expectedDown', 'advertisedDown'], ['up', 'expectedUp', 'advertisedUp']].map(function (s) {
+      return { key: s[0], pct: r ? seriesPct(r[s[0]], n[s[1]]) : null, ref: billedSeries(n, r, s[1], s[2]) ? 'plan' : 'expected' };
     });
-    return verdict;
+  }
+
+  function belowText(x) {
+    if (x.key === 'down') return x.ref === 'plan' ? tr('Download below your plan') : tr('Download below expected speed');
+    return x.ref === 'plan' ? tr('Upload below your plan') : tr('Upload below expected speed');
+  }
+
+  function pctText(x) {
+    var values = { percent: F.num(x.pct, 0) };
+    if (x.key === 'down') return x.ref === 'plan' ? tr('Download {percent}% of your plan', values) : tr('Download {percent}% of expected', values);
+    return x.ref === 'plan' ? tr('Upload {percent}% of your plan', values) : tr('Upload {percent}% of expected', values);
+  }
+
+  // One chip per series whose applicable floor is crossed, naming the series and its reference; none means no claim.
+  function belowChips(n, r, list) {
+    return list.filter(function (x) { return floorCrossed(n, r, x.key + '_pct', x.pct) === true; })
+      .map(function (x) { return U.chip(belowText(x), 'warn', 'alert'); });
+  }
+
+  // Every percentage states its series and reference; No data when neither series has one.
+  function pctCaption(list) {
+    var parts = list.filter(function (x) { return x.pct != null; }).map(pctText);
+    return parts.length ? parts.join(' · ') : tr('No data');
   }
 
   // The failure time and the age of older figures are separate facts; each is stated when it applies.
@@ -110,7 +130,7 @@
     return parts.length ? h('div', { class: 'hint' }, parts.join(' · ')) : null;
   }
 
-  // Paused and offline from the center override every test outcome.
+  // Paused and offline from the center override every test outcome. Shared with the Nodes list.
   function connectivityChip(n, last) {
     if (!n.enabled || n.status === 'paused') return U.chip(tr('Paused'), '', 'pause');
     if (n.status === 'offline') return U.chip(tr('Not reporting'), 'warn', 'alert');
@@ -118,6 +138,7 @@
     if (last && last.status === 'degraded') return U.chip(tr('Degraded'), 'warn', 'alert');
     return U.chip(tr('Online'), 'good', 'check');
   }
+  ST.connectivityChip = connectivityChip;
 
   ST.sevInfo = function (sev) {
     return { crit: { cls: 'crit', icon: 'alert', label: tr('Critical') }, warn: { cls: 'warn', icon: 'alert', label: tr('Warning') }, info: { cls: 'info', icon: 'info', label: tr('Info') } }[sev] || { cls: 'info', icon: 'info', label: sev };
@@ -175,7 +196,7 @@
     tiles.appendChild(tile(tr('IP changes'), 'swap', F.count(cur.ips), cur.ips === 1 ? tr('change') : tr('changes'),
       h('span', { class: 'row wrap', style: 'gap:8px' }, delta(cur.ips, prev.ips, false), h('a', { href: '#/network', class: 'hint' }, tr('See history'))), null, 'ips', F.count, false));
     root.appendChild(tiles);
-    root.appendChild(h('p', { class: 'hint' }, tr('The tiles above are for the selected period. Each node card shows the speeds from its latest successful test.')));
+    root.appendChild(h('p', { class: 'hint' }, tr('The tiles above and each card’s Avg are for the selected period. Card speeds and percentages come from the latest successful test, its address and time from the latest test, and its sparkline from the last 24 hours.')));
 
     /* ---- node cards ---- */
     var cards = h('div', { class: 'grid cols-3 mb' });
@@ -183,22 +204,21 @@
       var last = freshest(n, n.latest, ST.latest(n.id)), ok = freshest(n, n.latestGood, ST.latestOk(n.id)), sum = S.nodeSummary(n.id, from, now), color = ST.nodeColor(n);
       var down24 = ST.results({ nodeIds: [n.id], from: now - 24 * ST.HOUR }).map(function (r) { return r.down; });
       var geo = last ? ST.geo(last.ip) : null;
-      var pct = ok ? seriesPct(ok.down, n.expectedDown) : null, downBilled = billedSeries(n, ok, 'expectedDown', 'advertisedDown');
+      var seriesList = readings(n, ok);
       var isCurrent = !!(ok && last && ok.id === last.id && ok.ts === last.ts) && n.enabled && n.status !== 'paused' && n.status !== 'offline';
-      var verdict = isCurrent ? speedVerdict(n, ok) : null, statusChip = connectivityChip(n, last);
-      var speedChip = verdict ? U.chip(verdict === 'plan' ? tr('Below your plan') : tr('Below expected speed'), 'warn', 'alert') : null;
+      var statusChip = connectivityChip(n, last), speedChips = isCurrent ? belowChips(n, ok, seriesList) : [];
       var card = h('article', { class: 'card node-card', tabindex: 0, role: 'link', onClick: function (e) { if (e.target.closest('button')) return; location.hash = '#/nodes/' + n.id; },
         onKeydown: function (e) { if (e.key === 'Enter' && e.target === e.currentTarget) location.hash = '#/nodes/' + n.id; } },
         h('div', { class: 'node-top' },
           h('div', null, h('div', { class: 'node-name' }, U.dot(color), n.name, h('span', { style: 'font-weight:500' }, n.label)), h('div', { class: 'node-meta' }, tr('Expected {down} down · {up} up', { down: F.speed(n.expectedDown), up: F.speed(n.expectedUp) }))),
-          h('div', { class: 'row wrap', style: 'gap:6px' }, statusChip, speedChip)),
+          h('div', { class: 'row wrap', style: 'gap:6px' }, statusChip, speedChips)),
         figuresAge(last, ok),
         h('div', { class: 'speeds' },
           h('div', null, h('div', { class: 'speed-big tabnum' }, F.speedParts(ok && ok.down).v, h('small', null, F.speedParts(ok && ok.down).u)), h('div', { class: 'speed-cap' }, U.icon('down', 12), tr('Download'))),
           h('div', null, h('div', { class: 'speed-big tabnum' }, F.speedParts(ok && ok.up).v, h('small', null, F.speedParts(ok && ok.up).u)), h('div', { class: 'speed-cap' }, U.icon('up', 12), tr('Upload'))),
           h('div', null, h('div', { class: 'speed-big tabnum' }, ok ? F.num(ok.ping, 0) : '—', h('small', null, 'ms')), h('div', { class: 'speed-cap' }, tr('Ping')))),
         h('div', null, U.meter(ok && ok.down, n.expectedDown, color),
-          h('div', { class: 'meter-cap' }, h('span', null, pct == null ? tr('No data') : downBilled ? tr('{percent}% of your plan', { percent: F.num(pct, 0) }) : tr('{percent}% of expected', { percent: F.num(pct, 0) })), h('span', null, tr('Avg {speed}', { speed: F.speed(sum.down.mean) })))),
+          h('div', { class: 'meter-cap' }, h('span', null, pctCaption(seriesList)), h('span', null, tr('Avg {speed}', { speed: F.speed(sum.down.mean) })))),
         C_spark(down24, color),
         h('div', { class: 'node-foot' },
           h('span', { class: 'row', style: 'gap:5px;min-width:0' }, U.icon('pin', 13), h('span', { class: 'mono', style: 'overflow:hidden;text-overflow:ellipsis' }, last ? last.ip : '—'), geo ? h('span', { class: 'muted' }, geo.city) : null),

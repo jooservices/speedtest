@@ -67,10 +67,10 @@ async function openDemo(t, state, hash) {
 async function chipOf(page, name) {
   const card = page.locator('article.node-card').filter({ hasText: name }).first();
   await card.waitFor();
-  const [status, speed] = await card.locator('.node-top .chip').evaluateAll(chips => chips.map(chip => ({
+  const [status, ...speeds] = await card.locator('.node-top .chip').evaluateAll(chips => chips.map(chip => ({
     text: chip.innerText.replace(/\s+/g, ' ').trim(), classes: chip.className.split(/\s+/)
   })));
-  return { ...status, speed: speed ? speed.text : null, speedClasses: speed ? speed.classes : [] };
+  return { ...status, speed: speeds.length ? speeds.map(chip => chip.text).join(' | ') : null, speedClasses: speeds.flatMap(chip => chip.classes) };
 }
 
 function speedChip(page, name, text) {
@@ -96,14 +96,14 @@ test('AC1 a node at 200 of 500 Mbps shows Below expected speed without a billed 
   ], 60), '#/');
 
   const low = await chipOf(page, 'Plan low');
-  assert.equal(low.speed, 'Below expected speed', '200 of 500 Mbps is beyond the stored download margin of a target-only node');
+  assert.equal(low.speed, 'Download below expected speed', '200 of 500 Mbps is beyond the stored download margin of a target-only node');
   assert.ok(low.speedClasses.includes('warn'), 'the Below expected speed chip uses the warning colour');
   assert.equal(low.speedClasses.includes('good'), false, 'the Below expected speed chip is not the good colour');
   assert.equal(low.text, 'Online', 'connectivity is shown independently of speed');
   assert.match(await page.locator('article.node-card').filter({ hasText: 'Plan low' }).innerText(), /40% of expected/);
 
   const sixty = await chipOf(page, 'Plan sixty');
-  assert.equal(sixty.speed, 'Below expected speed', '60 percent is under the stricter enabled floor of 65');
+  assert.equal(sixty.speed, 'Download below expected speed', '60 percent is under the stricter enabled floor of 65');
   assert.equal(sixty.speedClasses.includes('good'), false);
 
   const margin = await chipOf(page, 'Plan margin');
@@ -117,15 +117,15 @@ test('AC1 a node at 200 of 500 Mbps shows Below expected speed without a billed 
   assert.equal(full.speed, null);
 
   const linked = await chipOf(page, 'Unlisted plan');
-  assert.equal(linked.speed, 'Below expected speed', 'a plan id not listed for the active ISP is not a billed plan');
+  assert.equal(linked.speed, 'Download below expected speed', 'a plan id not listed for the active ISP is not a billed plan');
   const linkedText = await page.locator('article.node-card').filter({ hasText: 'Unlisted plan' }).innerText();
   assert.match(linkedText, /40% of expected/);
   assert.doesNotMatch(linkedText, /of your plan/);
 
   const upload = await chipOf(page, 'Upload short');
-  assert.equal(upload.speed, 'Below expected speed', 'upload 20 of 100 Mbps is judged against the expected upload');
+  assert.equal(upload.speed, 'Upload below expected speed', 'upload 20 of 100 Mbps is judged against the expected upload and named as upload');
   assert.equal(upload.text, 'Online');
-  assert.match(await page.locator('article.node-card').filter({ hasText: 'Upload short' }).innerText(), /100% of expected/);
+  assert.match((await page.locator('article.node-card').filter({ hasText: 'Upload short' }).innerText()).replace(/\s+/g, ' '), /Download 100% of expected · Upload 20% of expected/);
 
   await page.evaluate(() => {
     const rule = ST.rules().find(item => item.id === 'r65');
@@ -135,7 +135,7 @@ test('AC1 a node at 200 of 500 Mbps shows Below expected speed without a billed 
   const equal = await chipOf(page, 'Plan sixty');
   assert.equal(equal.speed, null, 'at exactly 60 percent the < 60 floor is not crossed');
   assert.equal(equal.text, 'Online');
-  assert.equal((await chipOf(page, 'Plan low')).speed, 'Below expected speed', '40 percent stays under the remaining floor of 60');
+  assert.equal((await chipOf(page, 'Plan low')).speed, 'Download below expected speed', '40 percent stays under the remaining floor of 60');
 
   await page.evaluate(() => {
     const rule = ST.rules().find(item => item.id === 'r1');
@@ -164,7 +164,7 @@ test('AC1 a node at 200 of 500 Mbps shows Below expected speed without a billed 
   await speedChip(page, 'Plan low', 'Below expected speed').waitFor({ state: 'detached' });
   assert.equal((await chipOf(page, 'Plan sixty')).speed, null, 'an unclear floor makes no below claim even when another floor is crossed');
   assert.equal((await chipOf(page, 'Plan margin')).speed, null);
-  assert.equal((await chipOf(page, 'Upload short')).speed, 'Below expected speed', 'the upload floor is judged on its own');
+  assert.equal((await chipOf(page, 'Upload short')).speed, 'Upload below expected speed', 'the upload floor is judged on its own');
   const stillFull = await chipOf(page, 'Plan full');
   assert.equal(stillFull.text, 'Online', 'connectivity stays Online when the stored floor is above 100');
   assert.equal(stillFull.speed, null);
@@ -205,6 +205,7 @@ test('AC1 remote mode says Below your plan only for a billed plan of the measure
     ['billed-upload', 'Billed upload', 500, assigned, 500, 20, isp.id],
     ['download-only', 'Download-only plan', 500, { ispPlanId: 'plan-down', isp: linked }, 500, 20, isp.id],
     ['manual-override', 'Manual override', 400, assigned, 200, 40, isp.id],
+    ['mixed-reference', 'Mixed reference', 400, assigned, 200, 20, isp.id],
     ['target-only', 'Target only', 500, { isp: linked }, 200, 40, isp.id],
     ['other-network', 'Other network', 500, assigned, 200, 40, 'isp-elsewhere'],
     ['foreign-plan', 'Foreign plan', 500, { ispPlanId: 'plan-foreign', isp: linked }, 200, 40, isp.id],
@@ -233,7 +234,7 @@ test('AC1 remote mode says Below your plan only for a billed plan of the measure
   const cardText = async name => (await page.locator('article.node-card').filter({ hasText: name }).innerText()).replace(/\s+/g, ' ');
 
   const billed = await chipOf(page, 'Billed slow');
-  assert.equal(billed.speed, 'Below your plan', 'a listed plan of the measured ISP advertising the expected download is billed');
+  assert.equal(billed.speed, 'Download below your plan', 'a listed plan of the measured ISP advertising the expected download is billed');
   assert.ok(billed.speedClasses.includes('warn'));
   assert.equal(billed.text, 'Online', 'connectivity is shown independently of speed');
   assert.match(await cardText('Billed slow'), /40% of your plan/);
@@ -244,21 +245,27 @@ test('AC1 remote mode says Below your plan only for a billed plan of the measure
   assert.equal(full.speed, null, 'a billed node at its plan makes no below claim');
   assert.match(await cardText('Billed full'), /100% of your plan/);
 
-  assert.equal((await chipOf(page, 'Billed upload')).speed, 'Below your plan', 'the billed upload series crosses its own floor');
+  assert.equal((await chipOf(page, 'Billed upload')).speed, 'Upload below your plan', 'the billed upload series crosses its own floor');
+  assert.match(await cardText('Billed upload'), /Download 100% of your plan · Upload 20% of your plan/);
 
   const downloadOnly = await chipOf(page, 'Download-only plan');
-  assert.equal(downloadOnly.speed, 'Below expected speed', 'the upload is crossed but its advertised speed is not the expected upload');
-  assert.match(await cardText('Download-only plan'), /100% of your plan/);
+  assert.equal(downloadOnly.speed, 'Upload below expected speed', 'the upload is crossed but its advertised speed is not the expected upload');
+  assert.match(await cardText('Download-only plan'), /Download 100% of your plan · Upload 20% of expected/);
 
   const manual = await chipOf(page, 'Manual override');
-  assert.equal(manual.speed, 'Below expected speed', 'a manual expected speed that differs from the plan is not billed');
+  assert.equal(manual.speed, 'Download below expected speed', 'a manual expected speed that differs from the plan is not billed');
   const manualText = await cardText('Manual override');
-  assert.match(manualText, /50% of expected/);
-  assert.doesNotMatch(manualText, /of your plan/);
+  assert.match(manualText, /Download 50% of expected · Upload 40% of your plan/);
+  assert.doesNotMatch(manualText, /Download \d+% of your plan/);
+
+  const mixed = await chipOf(page, 'Mixed reference');
+  assert.equal(mixed.speed, 'Download below expected speed | Upload below your plan', 'each crossed series names its own reference');
+  assert.equal(mixed.text, 'Online');
+  assert.match(await cardText('Mixed reference'), /Download 50% of expected · Upload 20% of your plan/);
 
   for (const name of ['Target only', 'Other network', 'Foreign plan', 'Missing plan', 'Plans unreadable', 'No ISP link']) {
     const chip = await chipOf(page, name);
-    assert.equal(chip.speed, 'Below expected speed', name);
+    assert.equal(chip.speed, 'Download below expected speed', name);
     assert.equal(chip.text, 'Online', name);
     const text = await cardText(name);
     assert.match(text, /40% of expected/, name);
@@ -318,6 +325,13 @@ test('AC5 offline and paused override test outcomes and a never-tested node show
   assert.match(fresh, /No data/);
   assert.match(fresh, /never/);
   assert.doesNotMatch(fresh, /% of/);
+
+  await page.evaluate(() => { location.hash = '#/nodes'; });
+  await page.locator('#view h1', { hasText: 'Nodes' }).waitFor();
+  for (const [name, status] of [['Node offline', 'Not reporting'], ['Node disabled', 'Paused'], ['Node paused', 'Paused']]) {
+    const listChip = page.getByRole('row').filter({ hasText: name }).locator('.chip');
+    assert.equal((await listChip.innerText()).replace(/\s+/g, ' ').trim(), status, `${name} in the Nodes list`);
+  }
 });
 
 test('AC3 the wizard expected-speed hint names the bill', async t => {
@@ -341,5 +355,5 @@ test('AC4 the latency tile states its direction and the period line is present',
   const line = page.locator('p.hint').filter({ hasText: 'selected period' });
   await line.waitFor();
   assert.equal((await line.innerText()).replace(/\s+/g, ' ').trim(),
-    'The tiles above are for the selected period. Each node card shows the speeds from its latest successful test.');
+    'The tiles above and each card’s Avg are for the selected period. Card speeds and percentages come from the latest successful test, its address and time from the latest test, and its sparkline from the last 24 hours.');
 });

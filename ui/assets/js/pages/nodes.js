@@ -37,7 +37,7 @@
     root.appendChild(h('div', { class: 'card' }, U.table({
       columns: [
         { key: 'name', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
-        { key: 'status', label: tr('Status'), render: function (r) { return !r.n.enabled ? U.chip(tr('Paused'), '', 'pause') : r.last && r.last.status === 'failed' ? U.chip(tr('Last test failed'), 'crit', 'x') : U.chip(tr('Online'), 'good', 'check'); } },
+        { key: 'status', label: tr('Status'), render: function (r) { return ST.connectivityChip(r.n, r.last); } },
         { key: 'exp', label: tr('Expected'), num: true, render: function (r) { return F.speed(r.n.expectedDown) + ' / ' + F.speed(r.n.expectedUp); } },
         { key: 'avg', label: tr('Average {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.down.mean == null ? '—' : tr('{speed} ({percent}% of expected)', { speed: F.speed(r.sum.down.mean), percent: F.num(r.sum.downPct, 0) }); } },
         { key: 'avgup', label: tr('Upload {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.up.mean == null ? '—' : tr('{speed} ({percent}% of expected)', { speed: F.speed(r.sum.up.mean), percent: F.num(r.sum.upPct, 0) }); } },
