@@ -33,14 +33,14 @@
       root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add a node and the app installs a small program on that machine for you.'), write ? U.btn(tr('Add your first node'), { icon: 'plus', variant: 'primary', onClick: openWizard }) : null)));
       return;
     }
-    var rows = nodes.map(function (n) { var last = ST.latest(n.id); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
+    var rows = nodes.map(function (n) { var last = ST.freshestResult(n, n.latest, ST.latest(n.id)); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
     root.appendChild(h('div', { class: 'card' }, U.table({
       columns: [
         { key: 'name', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
-        { key: 'status', label: tr('Status'), render: function (r) { return !r.n.enabled ? U.chip(tr('Paused'), '', 'pause') : r.last && r.last.status === 'failed' ? U.chip(tr('Last test failed'), 'crit', 'x') : U.chip(tr('Online'), 'good', 'check'); } },
+        { key: 'status', label: tr('Status'), render: function (r) { return ST.connectivityChip(r.n, r.last); } },
         { key: 'exp', label: tr('Expected'), num: true, render: function (r) { return F.speed(r.n.expectedDown) + ' / ' + F.speed(r.n.expectedUp); } },
-        { key: 'avg', label: tr('Average {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.down.mean == null ? '—' : F.speed(r.sum.down.mean) + ' (' + F.num(r.sum.downPct, 0) + '%)'; } },
-        { key: 'avgup', label: tr('Upload {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.up.mean == null ? '—' : F.speed(r.sum.up.mean) + ' (' + F.num(r.sum.upPct, 0) + '%)'; } },
+        { key: 'avg', label: tr('Average {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.down.mean == null ? '—' : tr('{speed} ({percent}% of expected)', { speed: F.speed(r.sum.down.mean), percent: F.num(r.sum.downPct, 0) }); } },
+        { key: 'avgup', label: tr('Upload {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.up.mean == null ? '—' : tr('{speed} ({percent}% of expected)', { speed: F.speed(r.sum.up.mean), percent: F.num(r.sum.upPct, 0) }); } },
         { key: 'ping', label: tr('Latency'), num: true, render: function (r) { return F.ms(r.sum.ping.median); } },
         { key: 'ip', label: tr('Public IP'), render: function (r) { return h('span', { class: 'mono' }, r.last ? r.last.ip : '—'); } },
         { key: 'seen', label: tr('Last test'), render: function (r) { return r.last ? F.rel(r.last.ts) : tr('Never'); } },
@@ -76,7 +76,7 @@
         U.field(tr('Node name'), name, tr('A short name you will recognise.')),
         U.field(tr('What does it measure?'), label, tr('Optional. For example the provider and plan, or “All connections”.')),
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(down, 'Mbps')), U.field(tr('Expected upload'), U.suffix(up, 'Mbps'))),
-        h('span', { class: 'hint' }, tr('The expected speed is the figure this node is compared against. Use what you actually get, not only what the plan promises.')));
+        h('span', { class: 'hint' }, tr('Enter the download and upload speeds on your bill if you know them. Otherwise enter your own target; it is shown as expected speed, not as a contracted plan.')));
     }
     var probe = null, installation = null;
     function confirmView() {
@@ -472,6 +472,7 @@
         h('div', { class: 'field-row' }, U.field(tr('Node name'), U.input(d.name, function (v) { d.name = v; })), U.field(tr('What does it measure?'), U.input(d.label, function (v) { d.label = v; }))),
         n.isp && n.isp.id && !ST.demo ? planField : null,
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(downInput, 'Mbps')), U.field(tr('Expected upload'), U.suffix(upInput, 'Mbps'))),
+        h('span', { class: 'hint' }, tr('Use the speeds on your bill when known. Otherwise these are your own target and are shown as expected speed, not as a contracted plan.')),
         h('div', { class: 'field-row' }, ST.demo ? U.field(tr('Test server'), U.select(serverOpts, d.server, function (v) { d.server = v; }), tr('Which speed test server this node talks to.')) : null,
           U.field(tr('Parallel connections'), U.select([1, 2, 4, 6, 8, 12, 16, 32].map(function (x) { return { value: x, label: String(x) }; }), d.threads, function (v) { d.threads = +v; }), tr('Number of simultaneous download connections.'))),
         U.field(tr('Notes'), h('textarea', { class: 'input', rows: 3, onInput: function (e) { d.note = e.target.value; } }, d.note)),

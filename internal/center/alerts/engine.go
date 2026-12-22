@@ -201,12 +201,12 @@ func metricObservation(rule Rule, result agentapi.Result, expectedDown, expected
 		if result.Down == nil || expectedDown <= 0 {
 			return false, false
 		}
-		value = *result.Down / expectedDown * 100
+		value = *result.Down * 100 / expectedDown
 	case "up_pct":
 		if result.Up == nil || expectedUp <= 0 {
 			return false, false
 		}
-		value = *result.Up / expectedUp * 100
+		value = *result.Up * 100 / expectedUp
 	case "ping":
 		if result.Ping == nil {
 			return false, false
