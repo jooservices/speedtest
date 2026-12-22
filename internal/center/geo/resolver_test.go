@@ -364,7 +364,7 @@ func TestResolverUsesPurposeAwareFallbackAndPreservesStorageErrors(t *testing.T)
 	})
 }
 
-func TestResolverWaiterCancellationDoesNotCancelSharedLookup(t *testing.T) {
+func TestResolverWaiterCancellationDoesNotCancelSharedLookup_AC1_AC2(t *testing.T) {
 	synctest.Test(t, testResolverWaiterCancellationDoesNotCancelSharedLookup)
 }
 
