@@ -12,12 +12,11 @@ INTEGRATION_WORKFLOW = WORKFLOWS / "integration-suite.yml"
 # The static and unit stages of the project profile that pull requests must run.
 STATIC_AND_UNIT = {"vet", "lint", "typecheck", "ui-syntax", "shell", "secrets",
                    "unit-go", "unit-ui", "python", "scripts", "test-matrix", "e2e-scenarios"}
-# lint runs through golangci/golangci-lint-action, which is the CI form of `golangci-lint run`.
-RUN_THROUGH_ACTION = {"lint"}
 LIB_SUITE = "python3 -m unittest discover -s tests/lib"
 OBSERVABILITY_SUITE = "python3 -m unittest discover -s tests/observability"
 # In CI the python stage is its two suites, each in its own job, not the single aggregate make target.
-CI_SUITES = {"python": [LIB_SUITE, OBSERVABILITY_SUITE]}
+CI_SUITES = {"python": [LIB_SUITE, OBSERVABILITY_SUITE],
+             "lint": ["make lint-repo", "make lint-new-code BASE=origin/${{ github.base_ref }}"]}
 
 
 def workflow_text():
@@ -156,7 +155,7 @@ class CiStageTests(unittest.TestCase):
         commands = workflow_commands(workflow_text())
         missing = []
         for stage in stages:
-            if stage["name"] not in STATIC_AND_UNIT - RUN_THROUGH_ACTION:
+            if stage["name"] not in STATIC_AND_UNIT:
                 continue
             for command in CI_SUITES.get(stage["name"], [stage["cmd"]]):
                 if command not in commands:
@@ -238,8 +237,12 @@ class CiStageTests(unittest.TestCase):
         self.assertEqual(stage["cmd"], "node scripts/e2e-scenarios.mjs")
         self.assertIn("node scripts/e2e-scenarios.mjs", workflow_commands(workflow_text()))
 
-    def test_lint_stage_runs_through_the_golangci_action(self):
-        self.assertIn("golangci/golangci-lint-action", workflow_text())
+    def test_lint_new_code_step_runs_only_on_pull_requests(self):
+        lint_workflow = (WORKFLOWS / "lint.yml").read_text(encoding="utf-8")
+        self.assertIn("- name: Lint new code", lint_workflow)
+        step = lint_workflow.split("- name: Lint new code", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("if: github.event_name == 'pull_request'", step)
+        self.assertIn("run: " + CI_SUITES["lint"][1], step)
 
 
 if __name__ == "__main__":
