@@ -14,6 +14,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
 - JOOST-251: monthly ISP reports label failed-test intervals as measurement gaps and show availability as unknown. Estimated empty schedule slots and recorded heartbeat alerts are counted separately. JSON keeps `downtimeMinutes` and CSV keeps `downtime_minutes` in column 16 as deprecated aliases. Read `measurementGapMinutes` or `measurement_gap_minutes` to distinguish a missing sample from zero.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 - JOOST-203: the two suppression comments in the TOTP code are gone. The required HMAC-SHA1 of RFC 6238 is stated once in the linter configuration, scoped to that one file and that one rule with its reason, and the time-step conversion is made non-negative in code instead of excused in a comment. The algorithm is unchanged, so existing authenticator enrollments keep working.

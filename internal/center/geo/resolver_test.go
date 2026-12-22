@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jooservices/speedtest/internal/center/geo/budget"
@@ -364,6 +365,10 @@ func TestResolverUsesPurposeAwareFallbackAndPreservesStorageErrors(t *testing.T)
 }
 
 func TestResolverWaiterCancellationDoesNotCancelSharedLookup(t *testing.T) {
+	synctest.Test(t, testResolverWaiterCancellationDoesNotCancelSharedLookup)
+}
+
+func testResolverWaiterCancellationDoesNotCancelSharedLookup(t *testing.T) {
 	providerGeo := &testGeo{location: Location{Country: "GB"}, wait: 50 * time.Millisecond}
 	resolver := NewResolver(nil, nil, testFallback{name: "ipwho", geo: providerGeo})
 	first := make(chan error, 1)
@@ -371,9 +376,9 @@ func TestResolverWaiterCancellationDoesNotCancelSharedLookup(t *testing.T) {
 		_, err := resolver.Lookup(context.Background(), "8.8.8.8")
 		first <- err
 	}()
-	deadline := time.Now().Add(time.Second)
-	for providerGeo.calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if calls := providerGeo.calls.Load(); calls != 1 {
+		t.Fatalf("leader provider calls before waiter = %d", calls)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	waiter := make(chan error, 1)
@@ -381,7 +386,7 @@ func TestResolverWaiterCancellationDoesNotCancelSharedLookup(t *testing.T) {
 		_, err := resolver.Lookup(ctx, "8.8.8.8")
 		waiter <- err
 	}()
-	time.Sleep(5 * time.Millisecond)
+	synctest.Wait()
 	cancel()
 	if err := <-waiter; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled waiter error = %v", err)
