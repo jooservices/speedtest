@@ -281,6 +281,10 @@ address, then health-check through the proxy:
 curl -sS https://speedtest.example.com/healthz
 ```
 
+## Staging center bind and owner password
+
+The Docker staging center binds to `127.0.0.1` by default and serves plain HTTP without TLS. Set `STAGING_BIND` explicitly in the staging environment file to listen on another interface. The value must be a literal IPv4 or IPv6 address without brackets, zone, port or path. For a wildcard bind (`0.0.0.0` or `::`), local clients connect through the matching loopback address (`127.0.0.1` or `::1`). The staging deploy script requires `python3` on the host to validate the bind address and port. The deploy logs the configured bind address after the center becomes healthy. `STAGING_OWNER_EMAIL` must match the documented default administrator email. `STAGING_OWNER_PASSWORD` must satisfy the password policy and differ from the documented default password. The entrypoint seeds the owner with this password before starting the listener and signs in with it for its smoke steps. On restart an existing custom password is preserved, so it must match the environment for the smoke steps to pass. When an existing owner still has the legacy default password, the entrypoint replaces it and revokes that owner's sessions and API tokens before the listener starts.
+
 ## Extra node containers ("VMs") on the staging host
 
 `deploy/docker/nodes.sh` starts extra agent-only containers that report to the running staging center, to rehearse
