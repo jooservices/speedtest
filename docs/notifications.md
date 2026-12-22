@@ -188,7 +188,8 @@ An unknown remote outcome stays `uncertain` for manual investigation.
   encoding return 422; a malformed filter is rejected before the list is read.
   Pages are capped at 1,000,000.
 - `GET /api/notifications/deliveries/{id}` reads safe delivery metadata. The
-  message body, credentials and internal `next_attempt_at` are not exposed.
+  message body and credentials are not exposed; the retry schedule appears
+  only as `nextAttemptAt` (see Reading delivery diagnostics).
 
 Poll the returned `Location` modestly, such as once per second. The routes use
 the owner rate limiter. Worker storage failures log a fixed, secret-free message;
@@ -238,12 +239,17 @@ end of quiet hours.
 A hold does not change any of the following:
 
 - the status, which stays `pending`
-- the `error` code
 - the attempt count
 - retry timing
 - escalation
 - sending
 - the 24-hour expiry
+
+While held, `error` is `notification attempt failed` when an earlier attempt
+failed (for the shared Telegram service, only after a recorded service
+failure) and `null` otherwise. The specific reason, such as an HTTP
+rejection, is in that attempt's warning log; the first attempt after quiet
+hours records its own result.
 
 Current servers always include both keys. Clients must accept older payloads
 that omit them and treat a missing key as unknown.
