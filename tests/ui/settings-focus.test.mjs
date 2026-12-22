@@ -59,15 +59,23 @@ async function holdThemeResponse(page, value, action, whilePending, afterCommit)
 // Holds only the post-write ST.load GET /api/nodes (any query string) so the interim loading state stays on screen.
 // Every other request, including the settings ETag GET and the PUT, passes through untouched.
 async function holdReload(page, action, whileLoading) {
+  const requested = Promise.withResolvers();
   const release = Promise.withResolvers();
   const matches = url => url.pathname === '/api/nodes';
   const handler = async route => {
-    if (route.request().method() === 'GET') await release.promise;
+    const request = route.request();
+    if (request.method() === 'GET') {
+      requested.resolve(request);
+      await release.promise;
+    }
     await route.fallback();
   };
   await page.route(matches, handler);
   try {
     await action();
+    const request = await requested.promise;
+    assert.equal(request.method(), 'GET', 'fixture entered the held GET /api/nodes handler');
+    assert.equal(new URL(request.url()).pathname, '/api/nodes');
     await page.waitForFunction(() => window.ST.remote?.status === 'loading');
     await whileLoading();
     release.resolve();
@@ -215,6 +223,26 @@ test('AC1 AC2 AC3 Settings redraw keeps keyboard focus and respects a newer focu
       assert.equal(new URL(page.url()).hash, '#/settings');
       assert.equal(await viewHandle.evaluate(element => element.isConnected && element === document.activeElement), true,
         'ready redraw keeps focus on the persistent main view');
+
+      // A sidebar link takes real focus during the held reload, then a .brand click drops focus to body; the carried key is stale.
+      assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
+      const nodesLink = page.getByRole('link', { name: labels.nodes, exact: true });
+      await dark.focus();
+      await holdReload(page, () => dark.press('Space'), async () => {
+        await nodesLink.focus();
+        assert.equal(await focused(nodesLink), true, 'the attached sidebar link takes real focus after the held request starts');
+        await page.locator('#sidebar .brand').click();
+        assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+      });
+      await page.waitForFunction(() => window.ST.settings().theme === 'dark');
+      assert.equal(await selected(dark), 'true');
+      assert.equal(await focused(dark), false, 'ready redraw does not return focus to the stale theme key');
+      assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+      await holdReload(page, () => light.click(), async () => {
+        assert.equal(await page.evaluate(() => window.ST.remote.status), 'loading', 'Light save is held in the interim loading state');
+      });
+      await page.waitForFunction(() => window.ST.settings().theme === 'light');
+      assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
 
       await dark.focus();
       await holdThemeResponse(page, 'dark', () => dark.press('Space'), async () => {

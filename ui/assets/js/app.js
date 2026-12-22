@@ -150,6 +150,8 @@
   var lastPageKey = '';
   // Settings focus key carried across interim loading placeholders, which lack the marked controls.
   var pendingFocusKey = null;
+  // Any actual focus entry is newer than the carried key, even if focus later falls back to body.
+  window.addEventListener('focusin', function () { pendingFocusKey = null; }, true);
 
   // Settings only: read the marked control that owns focus, or resume a carried key while nothing newer owns focus.
   function settingsFocusKey(samePage) {
