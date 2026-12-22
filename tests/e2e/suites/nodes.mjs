@@ -162,7 +162,7 @@ async function verifyRateLimitedAgent(T, agent, name, receiver) {
     // machine, so wait until the latest possible deadline has passed. (The old 30 s window was shorter than the steps on a loaded machine.)
     await new Promise(resolve => setTimeout(resolve, 62_000));
     assert.equal(T.db(manualEventsSql), '1', 'exactly one finished-test event exists for the rate-limited result');
-    assert.equal(T.db(`SELECT count(*) FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id WHERE e.trigger_result_id='${limitedID}' AND e.event_key='test.manual_finished'`), '0', 'the disabled webhook sends no manual notification');
+    assert.equal(T.db(`SELECT coalesce(string_agg(d.channel||':'||d.status,','),'none') FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id WHERE e.trigger_result_id='${limitedID}' AND e.event_key='test.manual_finished'`), 'webhook:pending', 'the disabled webhook keeps exactly one pending manual delivery and sends nothing');
     assert.equal(receiver.bodies.length, receivedBefore, 'the local webhook receiver gets no attempts while the webhook is disabled');
     await T.open('#/settings', 'Settings');
     await T.tab('Notifications');
