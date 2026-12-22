@@ -78,7 +78,9 @@ type Event struct {
 
 // EventFilter selects alert activity without changing its stable ordering. State "open" keeps the historical
 // unacknowledged-only view. Ongoing (unresolved) and Unacked are independent: "" matches any, otherwise "true" or
-// "false". A non-zero AsOf bounds ts so offset pages over a fixed set stay stable while new events arrive.
+// "false". A non-zero AsOf bounds ts so new events cannot enter a fixed set. A non-zero CursorTS with CursorID makes
+// ListEvents continue strictly after that (ts, id) in newest-first order: acknowledging, resolving or adding events
+// before the cursor then cannot shift or hide the remaining pages, as an offset over the live set would.
 type EventFilter struct {
 	State    string
 	Severity string
@@ -87,6 +89,8 @@ type EventFilter struct {
 	Ongoing  string
 	Unacked  string
 	AsOf     time.Time
+	CursorTS time.Time
+	CursorID string
 }
 
 // MaxAckIDs bounds one selective acknowledgement preview or confirmation.

@@ -233,7 +233,7 @@ func (h *ownerAlerts) eventCollection(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	filter, ok := eventFilterFrom(w, r, q.Get("state"), q.Get("severity"), q.Get("node"), q.Get("isp"), q.Get("ongoing"), q.Get("unacked"), q.Get("asOf"))
-	if !ok {
+	if !ok || !eventCursorFrom(w, r, &filter, q.Get("cursorTs"), q.Get("cursorId")) {
 		return
 	}
 	items, total, err := h.store.ListEvents(r.Context(), filter, page, size)
@@ -242,6 +242,22 @@ func (h *ownerAlerts) eventCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writePage(w, items, page, size, total)
+}
+
+// eventCursorFrom applies the optional keyset cursor: cursorTs and cursorId are the timestamp and ID of the last event
+// shown, and the page continues strictly after it. Both or neither must be given.
+func eventCursorFrom(w http.ResponseWriter, r *http.Request, filter *alerts.EventFilter, ts, id string) bool {
+	if ts == "" && id == "" {
+		return true
+	}
+	at, err := time.Parse(time.RFC3339Nano, ts)
+	id = strings.ToLower(id)
+	if err != nil || !uuidPattern.MatchString(id) {
+		invalid(w, r, "cursorTs and cursorId must be the timestamp and ID of the last event shown.")
+		return false
+	}
+	filter.CursorTS, filter.CursorID = at.UTC(), id
+	return true
 }
 
 func (h *ownerAlerts) acknowledge(w http.ResponseWriter, r *http.Request, id string) {

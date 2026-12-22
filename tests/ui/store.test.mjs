@@ -170,6 +170,21 @@ test('demo activity pages the whole history at one asOf instant and narrows by e
   const empty = await ST.listEvents({ node: 'missing', isp: 'missing' }, 1, 10);
   assert.equal(empty.items.length, 0); assert.equal(empty.total, 0); assert.equal(empty.lastPage, 1);
 });
+test('demo activity cursor reaches every alert once when an earlier row is acknowledged between pages', async () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const all = await ST.listEvents({ unacked: true }, 1, 500);
+  assert.ok(all.total >= 11 && all.total <= 500, 'the fixture needs more than two pages of unacknowledged alerts');
+  const filter = { unacked: true, asOf: all.asOf };
+  const first = await ST.listEvents(filter, 1, 5);
+  assert.equal(JSON.stringify(first.next), JSON.stringify({ ts: all.items[4].ts, id: all.items[4].id }));
+  ST.ack(first.items[2].id);
+  const offset = await ST.listEvents(filter, 2, 5);
+  assert.equal(offset.items[0].id, all.items[6].id, 'an offset over the live set skips a row');
+  const second = await ST.listEvents({ ...filter, cursor: first.next }, 2, 5);
+  assert.equal(JSON.stringify(second.items.map(e => e.id)), JSON.stringify(all.items.slice(5, 10).map(e => e.id)));
+  assert.equal(second.total, all.total, 'the numerator counts the rows shown before plus the rows after the cursor');
+  assert.equal(second.lastPage, Math.ceil(all.total / 5)); assert.equal(second.asOf, all.asOf);
+});
 test('demo selective acknowledgement previews the unacknowledged scope, confirms it once and ignores replays', async () => {
   const { ST } = runtime('http://localhost', { demo: true });
   const target = ST.events().find(e => e.severity !== 'info');
@@ -194,6 +209,8 @@ test('remote activity queries the whole history with empty and populated filters
   let query = control.requests.filter(r => r.path === '/api/alerts/events').at(-1).query;
   assert.equal(query.get('state'), 'all'); assert.equal(query.get('page'), '1'); assert.equal(query.get('size'), '25');
   assert.equal(query.get('asOf'), empty.asOf); assert.equal(query.has('severity'), false); assert.equal(query.has('unacked'), false);
+  assert.equal(empty.asOf, null, 'the center clock bounds an unpinned read, never the browser clock'); assert.equal(empty.next, null);
+  assert.equal(query.has('cursorTs'), false); assert.equal(query.has('cursorId'), false);
   const request = ST.api.request;
   t.after(() => { ST.api.request = request; });
   let override = response => ({ ...response, data: [data.event], meta: { pagination: { ...response.meta.pagination, total: 1 } } });
@@ -212,6 +229,25 @@ test('remote activity queries the whole history with empty and populated filters
   await assert.rejects(ST.listEvents({}, 1, 10), /pagination/);
   ST.api.request = request; control.status = 500;
   await assert.rejects(ST.listEvents({}, 1, 10));
+});
+test('remote activity continues after the raw cursor without a browser asOf and takes counts from the center', async t => {
+  const { ST, data, control } = await setup(t);
+  await ST.load();
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  ST.api.request = async (path, options) => {
+    const response = await request.call(ST.api, path, options);
+    return path.startsWith('/api/alerts/events?')
+      ? { ...response, data: [data.event], meta: { pagination: { ...response.meta.pagination, current_page: 2, total: 26, last_page: 2 } } } : response;
+  };
+  const cursor = { ts: '2026-01-02T03:04:05.123456789Z', id: data.event.id };
+  const page = await ST.listEvents({ unacked: true, cursor }, 2, 25);
+  const query = control.requests.filter(r => r.path === '/api/alerts/events').at(-1).query;
+  assert.equal(query.get('cursorTs'), cursor.ts, 'the cursor keeps nanosecond precision'); assert.equal(query.get('cursorId'), cursor.id);
+  assert.equal(query.get('page'), '2'); assert.equal(query.has('asOf'), false); assert.equal(page.asOf, null);
+  assert.equal(page.total, 26); assert.equal(page.lastPage, 2);
+  assert.equal(JSON.stringify(page.next), JSON.stringify({ ts: data.event.ts, id: data.event.id }), 'next carries the raw center timestamp');
+  assert.equal(page.items[0].ts, Date.parse(data.event.ts));
 });
 test('remote acknowledgement previews the scope without changes and confirms IDs with fresh idempotency keys', async t => {
   const { ST, data, control } = await setup(t);

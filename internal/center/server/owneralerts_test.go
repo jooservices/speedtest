@@ -360,7 +360,14 @@ func TestOwnerAlertEventsIndependentStateFilters(t *testing.T) {
 	if rec.Code != http.StatusOK || !store.filter.AsOf.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) || store.page != 2 || store.size != 25 {
 		t.Fatalf("bounded page = %d filter=%+v page=%d size=%d", rec.Code, store.filter, store.page, store.size)
 	}
-	for _, query := range []string{"?ongoing=yes", "?unacked=1", "?state=open&unacked=false", "?asOf=yesterday"} {
+	// A cursor continues after the last event shown; no browser clock value is implied.
+	rec = do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events?unacked=true&cursorTs=2026-01-02T03:04:05.123456Z&cursorId="+strings.ToUpper(nodeID)+"&page=2&size=25", "", ownerRead)
+	if rec.Code != http.StatusOK || !store.filter.CursorTS.Equal(time.Date(2026, 1, 2, 3, 4, 5, 123456000, time.UTC)) || store.filter.CursorID != strings.ToLower(nodeID) ||
+		!store.filter.AsOf.IsZero() || store.page != 2 {
+		t.Fatalf("cursor page = %d filter=%+v page=%d", rec.Code, store.filter, store.page)
+	}
+	for _, query := range []string{"?ongoing=yes", "?unacked=1", "?state=open&unacked=false", "?asOf=yesterday", "?cursorTs=2026-01-02T03:04:05Z",
+		"?cursorId=" + nodeID, "?cursorTs=yesterday&cursorId=" + nodeID, "?cursorTs=2026-01-02T03:04:05Z&cursorId=bad"} {
 		if rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events"+query, "", ownerRead); rec.Code != http.StatusUnprocessableEntity {
 			t.Errorf("invalid filter %s = %d", query, rec.Code)
 		}

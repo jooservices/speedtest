@@ -352,10 +352,15 @@
     return (!f.asOf || e.ts <= Date.parse(f.asOf)) && (!f.severity || e.severity === f.severity) && (!f.node || e.nodeId === f.node) &&
       (!f.isp || e.ispId === f.isp) && (f.ongoing == null || !e.resolvedAt === f.ongoing) && (f.unacked == null || !e.acked === f.unacked);
   }
+  // Newest first with ties by ID, and a cursor continues after the last alert shown, as the center pages.
+  function newestFirst(a, b) { return b.ts - a.ts || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0); }
+  function afterCursor(e, c) { return e.ts < c.ts || (e.ts === c.ts && e.id < c.id); }
   ST.listEvents = function (filter, page, size) {
-    var scope = Object.assign({}, filter, { asOf: filter.asOf || new Date().toISOString() });
-    var rows = state.events.filter(function (e) { return eventMatches(e, scope); });
-    return Promise.resolve({ items: rows.slice((page - 1) * size, page * size), total: rows.length, lastPage: Math.max(1, Math.ceil(rows.length / size)), asOf: scope.asOf });
+    var scope = Object.assign({}, filter, { asOf: filter.asOf || new Date().toISOString() }), c = filter.cursor;
+    var rows = state.events.filter(function (e) { return eventMatches(e, scope); }).sort(newestFirst);
+    var rest = c ? rows.filter(function (e) { return afterCursor(e, c); }) : rows.slice((page - 1) * size);
+    var total = c ? (page - 1) * size + rest.length : rows.length, items = rest.slice(0, size), last = items[items.length - 1];
+    return Promise.resolve({ items: items, total: total, lastPage: Math.max(1, Math.ceil(total / size)), asOf: scope.asOf, next: last ? { ts: last.ts, id: last.id } : null });
   };
   ST.previewAck = function (filter) {
     var scope = Object.assign({}, filter, { unacked: true, asOf: filter.asOf || new Date().toISOString() });
@@ -677,10 +682,13 @@
       });
     };
     ST.ackAll = function () { return mutation('/api/alerts/acknowledgements', 'POST', undefined, { idempotencyKey: API.key() }); };
-    // Activity reads the whole history page by page at one asOf instant, independent of the dashboard range.
+    // Activity reads the whole history page by page, independent of the dashboard range. The browser clock never bounds
+    // it: a later page continues after the cursor (the raw ts and ID of the last alert shown) and the center's clock
+    // bounds the rest, so clock skew cannot hide alerts or shift pages.
     ST.listEvents = function (filter, page, size, options) {
-      var asOf = filter.asOf || new Date().toISOString();
-      var query = new URLSearchParams({ state: 'all', page: String(page), size: String(size), asOf: asOf });
+      var query = new URLSearchParams({ state: 'all', page: String(page), size: String(size) });
+      if (filter.asOf) query.set('asOf', filter.asOf);
+      if (filter.cursor) { query.set('cursorTs', filter.cursor.ts); query.set('cursorId', filter.cursor.id); }
       if (filter.severity) query.set('severity', filter.severity);
       if (filter.node) query.set('node', filter.node);
       if (filter.isp) query.set('isp', filter.isp);
@@ -692,8 +700,11 @@
             !Number.isInteger(pagination.last_page) || pagination.last_page < 1) {
           throw new Error(tr('Invalid alert history pagination returned by the command center. Retry.'));
         }
+        var last = response.data[response.data.length - 1];
         return { items: response.data.map(function (e) { return Object.assign({}, e, { ts: timestamp(e.ts), resolvedAt: timestamp(e.resolvedAt) }); }),
-          total: pagination.total, lastPage: pagination.last_page, asOf: asOf };
+          total: pagination.total, lastPage: pagination.last_page, next: last ? { ts: last.ts, id: last.id } : null,
+          // The snapshot this read was bounded by: the caller's asOf, or null when the center's clock bounds it.
+          asOf: filter.asOf || null };
       });
     };
     function ackSelection(filter, extra) {

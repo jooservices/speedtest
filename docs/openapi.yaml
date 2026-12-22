@@ -3452,11 +3452,26 @@ paths:
         - name: asOf
           in: query
           required: false
-          description: RFC 3339 snapshot bound on ts so offset pages over a fixed set stay stable while new events
-            arrive.
+          description: Optional RFC 3339 snapshot bound on ts so counts and later pages exclude events that arrive
+            afterwards. When omitted the center's clock bounds the read; the list response does not echo it.
           schema:
             type: string
             format: date-time
+        - name: cursorTs
+          in: query
+          required: false
+          description: RFC 3339 ts of the last event shown, exactly as returned. With cursorId the page continues
+            strictly after that (ts, id) in newest-first order, so acknowledging, resolving or adding earlier events
+            cannot shift or hide later rows. cursorTs and cursorId must be given together, otherwise 422.
+          schema:
+            type: string
+            format: date-time
+        - name: cursorId
+          in: query
+          required: false
+          description: ID of the last event shown; required together with cursorTs.
+          schema:
+            $ref: "#/components/schemas/ID"
   /api/alerts/events/{id}:
     get:
       operationId: getEvent
@@ -3619,7 +3634,8 @@ paths:
         required: false
         description: Omit or send {} to acknowledge every currently unacknowledged event. Any other object selects
           unacknowledged events only; preview true returns the scope and must not include ids, otherwise ids
-          confirms 1 to 500 distinct previewed event IDs.
+          confirms 1 to 500 distinct previewed event IDs. A preview returns total, ids, truncated and asOf, the
+          snapshot instant (the center's clock when asOf is omitted) that the confirmation sends back unchanged.
         content:
           application/json:
             schema:
@@ -3647,6 +3663,8 @@ paths:
                 asOf:
                   type: string
                   format: date-time
+                  description: Snapshot bound on ts; omitted uses the center's clock. Send the preview's asOf with the
+                    confirmation.
   /api/notifications/test/{channel}:
     post:
       operationId: testNotification

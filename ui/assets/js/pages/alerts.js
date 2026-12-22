@@ -14,9 +14,10 @@
   }
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
   var tr = ST.i18n.t;
-  var q = { tab: 'events', ongoing: '', unacked: 'true', sev: 'all', ispId: '', page: 1, asOf: null };
-  // Activity pages through the whole history at one asOf instant; a newer request discards older answers.
-  var PAGE = 25, listRun = 0, listController = null, openTotal = null, pagerFocus = null, bulkRun = 0, pagerTurn = false;
+  var q = { tab: 'events', ongoing: '', unacked: 'true', sev: 'all', ispId: '', page: 1, cursors: [] };
+  // Activity pages newest first; each later page continues after the last alert shown (q.cursors[page]), so alerts that
+  // arrive, are acknowledged or resolve elsewhere never shift a page. A newer request discards older answers.
+  var PAGE = 25, listRun = 0, listController = null, openTotal = null, pagerFocus = null, bulkRun = 0;
   var METRICS = [
     { value: 'down_pct', threshold: 50, get label() { return tr('Download (% of expected)'); }, unit: '%', ops: ['<'] },
     { value: 'up_pct', threshold: 50, get label() { return tr('Upload (% of expected)'); }, unit: '%', ops: ['<'] },
@@ -155,38 +156,34 @@
     U.modal({ title: isNew ? tr('New alert rule') : tr('Edit alert rule'), wide: true, body: body, actions: actions });
   }
 
-  // A changed filter is a new scope: start at its first page and take a new asOf instant.
+  // A changed filter is a new scope: start at its first page and forget the cursors of the old one.
   function rescope(key, value) {
     q[key] = value;
     q.page = 1;
-    q.asOf = null;
+    q.cursors = [];
     ST.refresh();
   }
 
+  // No asOf: the center bounds reads and previews with its own clock, never the browser's.
   function eventFilter() {
     return { severity: q.sev === 'all' ? '' : q.sev, isp: q.ispId, ongoing: q.ongoing === '' ? null : q.ongoing === 'true',
-      unacked: q.unacked === '' ? null : q.unacked === 'true', asOf: q.asOf };
+      unacked: q.unacked === '' ? null : q.unacked === 'true', cursor: q.page > 1 ? q.cursors[q.page] || null : null };
   }
 
   function scopeKey() { return JSON.stringify([q.sev, q.ispId, q.ongoing, q.unacked]); }
 
   function loadEvents(card, draw) {
-    var run = ++listRun, filter = eventFilter(), traversing = pagerTurn;
-    // Only a pager step keeps the shown asOf; any other load reads up to now, so later alerts appear.
-    pagerTurn = false;
-    if (!traversing) filter.asOf = null;
+    var run = ++listRun, filter = eventFilter();
     if (listController) listController.abort();
     listController = new AbortController();
     var options = { signal: listController.signal };
-    var unacked = Object.assign({}, filter, { severity: '', isp: '', ongoing: null, unacked: true });
+    var unacked = Object.assign({}, filter, { severity: '', isp: '', ongoing: null, unacked: true, cursor: null });
     Promise.all([ST.listEvents(filter, q.page, PAGE, options), ST.listEvents(unacked, 1, 1, options)]).then(function (pages) {
       if (run !== listRun || !card.isConnected) return;
       var list = pages[0];
-      q.asOf = list.asOf;
       if (q.page > list.lastPage || openTotal !== pages[1].total) {
         q.page = Math.min(q.page, list.lastPage);
         openTotal = pages[1].total;
-        pagerTurn = traversing;
         ST.refresh();
         return;
       }
@@ -203,11 +200,11 @@
   }
 
   function pager(list) {
-    function step(id, label, page, off) {
+    function step(id, label, page, off, cursor) {
       var button = U.btn(label, { id: id, size: 'sm', onClick: function () {
         if (off) return;
         pagerFocus = id;
-        pagerTurn = true;
+        if (cursor) q.cursors[page] = cursor;
         q.page = page;
         ST.refresh();
       } });
@@ -218,7 +215,7 @@
     return h('nav', { class: 'row wrap', style: 'gap:8px;padding-top:10px;align-items:center', 'aria-label': tr('Alert pages') },
       step('alerts-prev', tr('Previous page'), q.page - 1, q.page <= 1),
       h('span', { class: 'muted', role: 'status' }, tr('Page {page} of {pages} · {count} alerts', { page: q.page, pages: list.lastPage, count: list.total })),
-      step('alerts-next', tr('Next page'), q.page + 1, q.page >= list.lastPage));
+      step('alerts-next', tr('Next page'), q.page + 1, q.page >= list.lastPage, list.next));
   }
 
   // Bulk acknowledgement: preview what matches the current filters, confirm that exact list, then send only those IDs.
@@ -249,7 +246,7 @@
     var head = null, openCount = openTotal == null ? open.length : openTotal;
     if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !openCount || q.unacked === 'false', onClick: ackMatching })];
     root.appendChild(U.pageHead(tr('Alerts'), tr('Get told when a connection slows down, drops, or changes address.'), head));
-    root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: openCount }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; q.asOf = null; ST.refresh(); }));
+    root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: openCount }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; ST.refresh(); }));
 
     if (q.tab === 'events') {
       var filt = h('div', { class: 'row wrap mb' },

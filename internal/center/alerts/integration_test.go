@@ -204,6 +204,71 @@ func ackedEventIDs(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID
 	return ids
 }
 
+// TestActivityCursorPagingIntegration: acknowledging or resolving an event already shown must not hide a later one.
+// Each later page continues after the last event shown, so changes before the cursor cannot shift it.
+func TestActivityCursorPagingIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store := integrationAlertStore(t, pool)
+	const nodeID = "22510000-0000-4000-8000-000000000000"
+	asOf := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, nodeID, "JOOST-225 cursor fixture", asOf.AddDate(-1, 0, 0), 60)
+	fixture := make([]ackFixtureEvent, 30)
+	for i := range fixture {
+		// Two events share each ts, so the cursor also has to break ties by ID.
+		fixture[i] = ackFixtureEvent{id: fmt.Sprintf("22510000-0000-4000-8000-%012d", i+1), ts: asOf.Add(-time.Duration(i/2) * time.Minute), ongoing: true}
+	}
+	insertAckFixture(t, ctx, pool, nodeID, fixture)
+	sort.Slice(fixture, func(i, j int) bool {
+		if !fixture[i].ts.Equal(fixture[j].ts) {
+			return fixture[i].ts.After(fixture[j].ts)
+		}
+		return fixture[i].id > fixture[j].id
+	})
+	want := fixtureIDs(fixture, "", "")
+	for _, tc := range []struct {
+		name, change string
+		filter       alerts.EventFilter
+	}{
+		{"acknowledged", `UPDATE alert_events SET acked=true WHERE id=$1`, alerts.EventFilter{State: "all", NodeID: nodeID, Unacked: "true"}},
+		{"resolved", `UPDATE alert_events SET resolved_at=ts WHERE id=$1`, alerts.EventFilter{State: "all", NodeID: nodeID, Ongoing: "true"}},
+	} {
+		if got := cursorPages(t, ctx, pool, store, tc.filter, tc.change); !slices.Equal(got, want) {
+			t.Fatalf("%s mid-paging:\n got=%v\nwant=%v", tc.name, got, want)
+		}
+	}
+}
+
+// cursorPages reads three pages of ten, applies change to the third event of page 1 after reading it, and continues
+// each later page after the last event shown.
+func cursorPages(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, filter alerts.EventFilter, change string) []string {
+	t.Helper()
+	const size = 10
+	var got []string
+	var events []alerts.Event
+	for page := 1; page <= 3; page++ {
+		if page > 1 {
+			last := events[len(events)-1]
+			at, err := time.Parse(time.RFC3339Nano, last.TS)
+			if err != nil {
+				t.Fatal("parse cursor timestamp:", err)
+			}
+			filter.CursorTS, filter.CursorID = at, last.ID
+		}
+		listed, total, err := store.ListEvents(ctx, filter, page, size)
+		if err != nil || total != 3*size || len(listed) != size {
+			t.Fatalf("page %d: total=%d rows=%d err=%v", page, total, len(listed), err)
+		}
+		events = listed
+		got = append(got, alertEventIDs(events)...)
+		if page == 1 {
+			if _, err = pool.Exec(ctx, change, events[2].ID); err != nil {
+				t.Fatal("change a shown event:", err)
+			}
+		}
+	}
+	return got
+}
+
 func TestAlertActivityPagingFiltersAndSelectiveAcknowledgementIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	store := integrationAlertStore(t, pool)

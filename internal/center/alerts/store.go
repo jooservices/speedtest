@@ -266,14 +266,16 @@ func ruleNodeIDs(in RuleInput) []string {
 	return in.NodeIDs
 }
 
-// ListEvents returns a newest-first page matching the event activity filters.
+// ListEvents returns a newest-first page matching the event activity filters. With a cursor the page starts right
+// after it and the total counts the earlier pages as full, so a traversal stays consistent with what it has shown.
 func (s *Store) ListEvents(ctx context.Context, filter EventFilter, page, size int) ([]Event, int, error) {
 	where, args := eventWhere(filter)
+	where, args, skipped := eventCursor(filter, where, args, (page-1)*size)
 	var total int
 	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $8 OFFSET $9`, append(args, size, (page-1)*size)...)
+	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $10 OFFSET $11`, append(args, size, (page-1)*size-skipped)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -286,7 +288,19 @@ func (s *Store) ListEvents(ctx context.Context, filter EventFilter, page, size i
 		}
 		events = append(events, e)
 	}
-	return events, total, rows.Err()
+	return events, skipped + total, rows.Err()
+}
+
+// eventCursor adds the keyset predicate ($8, $9) to the shared filter. With a cursor it returns the rows already paged
+// (before), which replace the offset; without one it matches every row and returns 0.
+func eventCursor(filter EventFilter, where string, args []any, before int) (string, []any, int) {
+	var ts, id any
+	if filter.CursorTS.IsZero() {
+		before = 0
+	} else {
+		ts, id = filter.CursorTS.UTC(), filter.CursorID
+	}
+	return where + ` AND ($8::timestamptz IS NULL OR (e.ts,e.id)<($8::timestamptz,$9::uuid))`, append(args, ts, id), before
 }
 
 // GetEvent reads a single event and its acknowledgement ETag.
