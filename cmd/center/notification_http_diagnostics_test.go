@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,8 +104,7 @@ func assertReported(t *testing.T, rec *recordingTB, completed bool, m markers, o
 	if g[1] != string(op) || g[3] != string(cat) {
 		t.Fatalf("got op=%s category=%s, want op=%s category=%s", g[1], g[3], op, cat)
 	}
-	var ms int64
-	fmt.Sscan(g[2], &ms)
+	ms := elapsedMS(t, g[2])
 	if ms < minMS {
 		t.Fatalf("elapsed_ms=%d < %d", ms, minMS)
 	}
@@ -112,6 +112,28 @@ func assertReported(t *testing.T, rec *recordingTB, completed bool, m markers, o
 		if strings.Contains(msg, s) {
 			t.Fatal("diagnostic leaked request data") // deliberately not printing msg
 		}
+	}
+}
+
+// elapsedMS parses the regex-validated elapsed_ms digits, failing on overflow instead of yielding 0.
+func elapsedMS(tb testing.TB, s string) int64 {
+	tb.Helper()
+	ms, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		tb.Fatalf("elapsed_ms %q is not a valid int64", s)
+	}
+	return ms
+}
+
+func TestHTTPDiagElapsedMSParse(t *testing.T) {
+	var got int64
+	rec, completed := runReported(t, func(tb testing.TB) { got = elapsedMS(tb, "42") })
+	if !completed || rec.failed || got != 42 {
+		t.Fatalf("valid elapsed_ms: completed=%v failed=%v got=%d", completed, rec.failed, got)
+	}
+	rec, completed = runReported(t, func(tb testing.TB) { elapsedMS(tb, "99999999999999999999") })
+	if completed || !rec.failed {
+		t.Fatal("overflowing elapsed_ms was not reported as a failure")
 	}
 }
 
