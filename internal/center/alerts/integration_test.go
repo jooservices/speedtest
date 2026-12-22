@@ -1973,3 +1973,52 @@ func TestServerMismatchTreatsSubmittedAndEnrichedIDsAlikeIntegration(t *testing.
 		}
 	}
 }
+
+// TestPreviewAcknowledgeSingleSnapshotIntegration: a matching event committed while a preview runs must not split its
+// count from its IDs. Store.Now runs once per unpinned preview (between the count and ID reads before the fix), so an
+// insert there lands mid-preview; each preview must describe one snapshot, before or after that insert.
+func TestPreviewAcknowledgeSingleSnapshotIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store := integrationAlertStore(t, pool)
+	const nodeID = "22530000-0000-4000-8000-000000000000"
+	asOf := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, nodeID, "JOOST-225 snapshot fixture", asOf.AddDate(-1, 0, 0), 60)
+	fixture := []ackFixtureEvent{
+		{id: "22530000-0000-4000-8000-000000000001", ts: asOf, ongoing: true},
+		{id: "22530000-0000-4000-8000-000000000002", ts: asOf.Add(-time.Minute)},
+		{id: "22530000-0000-4000-8000-000000000003", ts: asOf.Add(-time.Minute), ongoing: true, acked: true},
+		{id: "22530000-0000-4000-8000-000000000004", ts: asOf.Add(-2 * time.Minute), ongoing: true},
+	}
+	insertAckFixture(t, ctx, pool, nodeID, fixture)
+	// Older than every fixture event, so it sorts last and cannot move the pinned instant.
+	late := ackFixtureEvent{id: "22530000-0000-4000-8000-000000000005", ts: asOf.Add(-time.Hour), ongoing: true}
+	before := fixtureIDs(fixture, "", "true")
+	after := append(slices.Clone(before), late.id)
+	inserted := false
+	store.Now = func() time.Time {
+		if !inserted {
+			inserted = true
+			insertAckFixture(t, ctx, pool, nodeID, []ackFixtureEvent{late})
+		}
+		return asOf
+	}
+	filter := alerts.EventFilter{State: "all", NodeID: nodeID}
+	wantAsOf := asOf.Format(time.RFC3339Nano)
+	// The racing preview may see either snapshot; the next one must see the insert.
+	for i, snapshots := range [][][]string{{before, after}, {after}} {
+		preview, err := store.PreviewAcknowledge(ctx, filter)
+		if err != nil {
+			t.Fatalf("preview %d: %v", i+1, err)
+		}
+		if preview.Total != len(preview.IDs) || preview.Truncated || preview.AsOf != wantAsOf {
+			t.Fatalf("preview %d count and IDs disagree: total=%d ids=%v truncated=%v asOf=%s want asOf=%s",
+				i+1, preview.Total, preview.IDs, preview.Truncated, preview.AsOf, wantAsOf)
+		}
+		if !slices.ContainsFunc(snapshots, func(ids []string) bool { return slices.Equal(ids, preview.IDs) }) {
+			t.Fatalf("preview %d ids=%v, want one of %v", i+1, preview.IDs, snapshots)
+		}
+	}
+	if !inserted {
+		t.Fatal("Store.Now never ran, so the mid-preview insert was not exercised")
+	}
+}

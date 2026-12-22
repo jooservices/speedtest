@@ -395,35 +395,27 @@ func eventWhere(filter EventFilter) (string, []any) {
 // PreviewAcknowledge returns the unacknowledged events matching filter, newest first and bounded by MaxAckIDs.
 // An unset AsOf is pinned to now, or to the newest matching event's ts when that is later (an event stamped ahead of the
 // center clock is listed by Activity, which has no ts bound), and returned so a confirmation can repeat exactly this
-// scope. It never writes.
+// scope. Total, the newest ts and the IDs come from one statement, so they always describe the same snapshot. It never
+// writes.
 func (s *Store) PreviewAcknowledge(ctx context.Context, filter EventFilter) (AckPreview, error) {
 	filter.Unacked = "true"
 	preview := AckPreview{IDs: make([]string, 0)}
 	supplied := !filter.AsOf.IsZero()
-	if !supplied {
-		// One round trip: the pinned instant is never before max(ts), so the unbounded count equals the pinned count.
-		unbounded, unboundedArgs := eventWhere(filter)
-		var latest *time.Time
-		if err := s.DB.QueryRow(ctx, `SELECT count(*),max(e.ts) FROM alert_events e WHERE `+unbounded, unboundedArgs...).Scan(&preview.Total, &latest); err != nil {
-			return AckPreview{}, err
-		}
-		filter.AsOf = previewInstant(s.now(), latest)
-	}
+	// Unsupplied scopes run without a ts bound: the pinned instant is never before max(ts), so the unbounded rows are
+	// exactly the pinned rows. The window aggregates are computed before LIMIT, so Total counts every match while at most
+	// MaxAckIDs IDs are returned; zero matches return no row and leave Total 0 and latest nil.
 	where, args := eventWhere(filter)
-	preview.AsOf = filter.AsOf.UTC().Format(time.RFC3339Nano)
-	if supplied {
-		if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&preview.Total); err != nil {
-			return AckPreview{}, err
-		}
-	}
-	rows, err := s.DB.Query(ctx, `SELECT e.id::text FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $8`, append(args, MaxAckIDs)...)
+	rows, err := s.DB.Query(ctx, `SELECT e.id::text,count(*) OVER(),max(e.ts) OVER() FROM alert_events e WHERE `+where+
+		` ORDER BY e.ts DESC,e.id DESC LIMIT $8`, append(args, MaxAckIDs)...)
 	if err != nil {
 		return AckPreview{}, err
 	}
 	defer rows.Close()
+	var latest *time.Time
 	for rows.Next() {
 		var id string
-		if err = rows.Scan(&id); err != nil {
+		// Every row repeats the same count and max, so rescanning them per row is harmless.
+		if err = rows.Scan(&id, &preview.Total, &latest); err != nil {
 			return AckPreview{}, err
 		}
 		preview.IDs = append(preview.IDs, id)
@@ -431,6 +423,11 @@ func (s *Store) PreviewAcknowledge(ctx context.Context, filter EventFilter) (Ack
 	if err = rows.Err(); err != nil {
 		return AckPreview{}, err
 	}
+	rows.Close()
+	if !supplied {
+		filter.AsOf = previewInstant(s.now(), latest)
+	}
+	preview.AsOf = filter.AsOf.UTC().Format(time.RFC3339Nano)
 	preview.Truncated = preview.Total > len(preview.IDs)
 	return preview, nil
 }
