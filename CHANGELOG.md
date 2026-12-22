@@ -9,14 +9,20 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-249: Interval and enable changes now open a review before saving. The review shows daily tests, the measured 30-day traffic estimate and difference, and the shared budget check. Unknown evidence is labelled; see [docs/operations.md](docs/operations.md).
 - JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
+- JOOST-252: monthly reports attribute each sample to the ISP plan and node targets in effect at the time it was taken, with per-period plan quality and coverage and new `evidence.csv` and `periods.csv` exports. History starts at upgrade; earlier samples show as unknown.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
 - JOOST-227: group Settings browser tests by feature and check the local webhook receiver before running them.
+- JOOST-278: show the five Statistics alert timings for each filter group with the revision and run attempt, preserving threshold failures.
+- JOOST-211: `make lint-repo`, run by `make lint` and by the CI lint job, lints the default build and the `integration` build with the same configuration, then runs fixture checks proving that tagged tests get `funlen`, that only `gocyclo` is relaxed for integration flows and that docs/quality.md matches the configuration. Two unchecked errors and a formatting defect in integration-tagged tests are fixed; no product change.
 - JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
+- JOOST-196: distinguish current speeds from older results on the dashboard. Show paused and offline states and label speed comparisons by verified plan or expected speed.
 - JOOST-251: monthly ISP reports label failed-test intervals as measurement gaps and show availability as unknown. Estimated empty schedule slots and recorded heartbeat alerts are counted separately. JSON keeps `downtimeMinutes` and CSV keeps `downtime_minutes` in column 16 as deprecated aliases. Read `measurementGapMinutes` or `measurement_gap_minutes` to distinguish a missing sample from zero.
+- JOOST-225: the Alerts Activity tab adds Ongoing and Acknowledgement filters next to importance and ISP and pages through every matching alert, so older ongoing incidents that were already acknowledged can be found again. Acknowledge all now previews the unacknowledged alerts that match the current filters, asks for confirmation and acknowledges only the previewed alerts, in batches when more match, without sending notifications. Viewers can filter and page but cannot acknowledge or reopen alerts.
 - JOOST-212: clarify that the language setting changes the whole interface and show a fade where Settings tabs continue.
 - JOOST-203: the two suppression comments in the TOTP code are gone. The required HMAC-SHA1 of RFC 6238 is stated once in the linter configuration, scoped to that one file and that one rule with its reason, and the time-step conversion is made non-negative in code instead of excused in a comment. The algorithm is unchanged, so existing authenticator enrollments keep working.
 - JOOST-183: the agent identifier parser tests are split into `TestCurrent` and a table-driven `TestParse` with named subtests that cover supported Linux platforms, the legacy default, and malformed or unsupported suffixes (linux/386, windows/amd64, extra slash, trailing text); test-only, no parser change.
@@ -28,6 +34,8 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Fixed
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
+- JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
+- JOOST-210: keep the last validated agent update available when a release refresh fails, and report the time since the first failed check.
 - JOOST-226: lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
 - JOOST-270: expose the selected option of tabs and segmented controls to assistive technology on initial render and redraw.
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).
@@ -42,6 +50,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-215: new informational alerts are acknowledged and resolved at their event time. They stay visible in Activity and continue to use their configured notification channels.
 - JOOST-269: follow the exact staging smoke command to its successful measurement and report provider rate limits and command failures without waiting for the full deadline.
 - JOOST-281: preserve a supplied server ID when replaying a result after a lost acknowledgement. The same submission no longer goes to quarantine when only `server.id` is present. A changed ID still returns 409. Server-mismatch alerts compare the reported server, submitted or catalog-enriched, with Center's configured pin read under the ingestion lock; the reported selection snapshot is kept for result reads only.
+- JOOST-223: when `test.manual_finished` is enabled, a provider-limited manual test emits one such event that shows its classified reason, respects the configured channels and quiet hours and does not affect failure or recovery streaks.
 - JOOST-205: use one failure vocabulary for agent fallback and stored results. A pinned-server deadline can trigger one automatic retry, and the final attempt determines the stored result class. Licence refusals stay in the existing `other` filter.
 - JOOST-279: check all six failure labels on Results after the filtered response and table render complete.
 - JOOST-277: Fix a flaky test for no retry after caller expiry, with no user behavior change.
@@ -63,6 +72,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 - JOOST-176: a mutation baseline failure writes its log beside the repository rather than inside the stage's temporary checkout, so the evidence the message points at still exists after the stage is cleaned up.
+- JOOST-198: a public address the center has not seen is resolved before the ingest transaction opens, so a slow or failed geolocation provider no longer holds the node row lock; the address is still recorded and resolved on a later attempt.
 
 ### Security
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.

@@ -4,7 +4,7 @@ PERF_TEST := TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset|TestAgentIng
 PERF_PATTERN := ^($(PERF_TEST))$$
 BASE ?= origin/develop
 
-.PHONY: build test vet lint lint-new-code ci run-center run-agent release test-install test-docker-staging test-staging-deploy test-install-systemd shellcheck typecheck test-timing python-tests
+.PHONY: build test vet lint lint-repo lint-new-code ci run-center run-agent release test-install test-docker-staging test-staging-deploy test-install-systemd shellcheck typecheck test-timing python-tests
 
 ## build compiles every package.
 build:
@@ -19,10 +19,19 @@ test:
 vet:
 	$(GO) vet ./...
 
-## lint runs golangci-lint with the repository configuration.
+## lint runs the repository gate (lint-repo) and then the new-code gate against BASE.
 lint:
-	golangci-lint run
+	$(MAKE) lint-repo
 	$(MAKE) lint-new-code BASE="$(BASE)"
+
+## lint-repo runs the repository gate shared by make lint and CI.
+# Go leaves //go:build integration files out of the default build, so the default
+# pass and the integration pass are separate runs with the same .golangci.yml.
+# The fixture checks then prove both passes and the documented policy.
+lint-repo:
+	golangci-lint run
+	golangci-lint run --build-tags integration
+	python3 scripts/test_integration_lint.py
 
 ## lint-new-code checks complexity and auth security findings on changed lines against BASE.
 lint-new-code:

@@ -11,11 +11,12 @@ import (
 
 func TestReplayEncryptionRejectsTamperingAndWrongIdentity(t *testing.T) {
 	s := &Store{AppKey: bytes.Repeat([]byte{7}, 32)}
-	ciphertext, err := s.encryptReplay([]byte(`{"id":"example"}`), "owner", "key")
+	scope := idempotentScope{principal: "owner", operation: createRuleOperation, keyHash: "key"}
+	ciphertext, err := s.encryptReplay([]byte(`{"id":"example"}`), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := s.decryptReplay(ciphertext, "owner", "key")
+	plain, err := s.decryptReplay(ciphertext, scope)
 	if err != nil || string(plain) != `{"id":"example"}` {
 		t.Fatalf("round trip %s %v", plain, err)
 	}
@@ -25,26 +26,28 @@ func TestReplayEncryptionRejectsTamperingAndWrongIdentity(t *testing.T) {
 	}{
 		{nil, "owner", "key"}, {ciphertext[:10], "owner", "key"}, {ciphertext, "other", "key"}, {ciphertext, "owner", "other"},
 	} {
-		if _, err := s.decryptReplay(tc.data, tc.owner, tc.key); err == nil {
+		wrong := scope
+		wrong.principal, wrong.keyHash = tc.owner, tc.key
+		if _, err := s.decryptReplay(tc.data, wrong); err == nil {
 			t.Fatal("invalid replay accepted")
 		}
 	}
 	ciphertext[len(ciphertext)-1] ^= 1
-	if _, err := s.decryptReplay(ciphertext, "owner", "key"); err == nil {
+	if _, err := s.decryptReplay(ciphertext, scope); err == nil {
 		t.Fatal("tampered replay accepted")
 	}
 	s.Random = bytes.NewReader(nil)
-	if _, err := s.encryptReplay(nil, "owner", "key"); err == nil {
+	if _, err := s.encryptReplay(nil, scope); err == nil {
 		t.Fatal("entropy failure swallowed")
 	}
 	if _, err := s.newUUID(); err == nil {
 		t.Fatal("UUID entropy failure swallowed")
 	}
 	s.AppKey = nil
-	if _, err := s.encryptReplay(nil, "owner", "key"); err == nil {
+	if _, err := s.encryptReplay(nil, scope); err == nil {
 		t.Fatal("invalid encryption key accepted")
 	}
-	if _, err := s.decryptReplay(nil, "owner", "key"); err == nil {
+	if _, err := s.decryptReplay(nil, scope); err == nil {
 		t.Fatal("invalid decryption key accepted")
 	}
 }

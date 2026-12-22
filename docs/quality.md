@@ -5,11 +5,11 @@
 Two passes check function size. Both read the repository configuration files.
 
 1. **Repository gate (`.golangci.yml`).** `funlen` and `gocyclo` are enabled for every package. `gocyclo` has `min-complexity: 30`, so no function outside the exclusion may exceed complexity 30. `funlen` has the limits of 286 lines and 193 statements.
-2. **New-code gate (`.golangci-new-code.yml`, `make lint-new-code BASE=<ref>`).** Runs `gocyclo` at `min-complexity: 10` with `--new-from-merge-base`. `gocyclo` reports a function at its declaration line, and the merge-base filter keeps only findings on lines changed since `BASE`. So this pass checks a function only when its declaration line is in the diff: a new function, or an existing one whose signature changed. An existing function whose body changed but whose signature did not is not checked here; it is covered by the repository gate at 30 only, so keep changed bodies within 10 in review. Lowering the new-code threshold is a separate change.
+2. **New-code gate (`.golangci-new-code.yml`, `make lint-new-code BASE=<ref>`).** Runs `gocyclo` at `min-complexity: 10` with `--new-from-merge-base`. `gocyclo` reports a function at its declaration line, and the merge-base filter keeps only findings on lines changed since `BASE`. So this pass checks a function only when its declaration line is in the diff: a new function, or an existing one whose signature changed. An existing function whose body changed but whose signature did not is not checked here. The repository gate still checks it at 30, so keep changed bodies within 10 in review. Lowering the new-code threshold is a separate change.
 
 ### Exclusion
 
-Integration test files are excluded from `gocyclo` only. The rule in `.golangci.yml` matches any file named `integration_test.go` or `*_integration_test.go`, and `funlen` still applies to them. Their long end-to-end flows are the reason for the exclusion; do not use the exclusion for any other file.
+Integration test files are excluded from `gocyclo` only. The rule in `.golangci.yml` matches any file named `integration_test.go` or `*_integration_test.go`, and `funlen` still applies to them. Their long end-to-end flows are the reason for the exclusion. Do not use the exclusion for any other file.
 
 ### Baseline
 
@@ -22,7 +22,7 @@ The baseline was measured with Go 1.27.3 and golangci-lint v2.15.0. The gated `g
 | `funlen` lines | 177 | 281 | 286 lines |
 | `funlen` statements | 79 | 192 | 193 statements |
 
-The gated `gocyclo` maxima are `TestTwoFactorHTTPLifecycle`, `TestFromEngineOK` and `TestBatchOutcomes` (29 each). The excluded integration maxima are `TestOwnerStatisticsHTTPFlowIntegration` (119) and `TestAgentIngestionProtocolIntegration` (83). The integration `funlen` maximum is `TestNotificationCenterEndToEndIntegration` (281 lines and 192 statements, reported by `funlen` at limits of 280 lines and 191 statements). Each `funlen` limit is set above its measured maximum.
+The gated `gocyclo` maxima are `TestTwoFactorHTTPLifecycle`, `TestFromEngineOK` and `TestBatchOutcomes` (29 each). The excluded integration maxima are `TestOwnerStatisticsHTTPFlowIntegration` (119) and `TestAgentIngestionProtocolIntegration` (83). The integration `funlen` maximum is `TestNotificationCenterEndToEndAC3Integration` (281 lines and 192 statements, reported by `funlen` at limits of 280 lines and 191 statements). Each `funlen` limit is set above its measured maximum.
 
 ### Lowering the ratchet
 
@@ -33,9 +33,19 @@ Lower `gocyclo` `min-complexity` in `.golangci.yml` in small steps, and only aft
 3. Run `golangci-lint run` and `golangci-lint run --build-tags integration`; both must exit zero.
 4. Update the baseline table above with the new measured maxima.
 
-Run `golangci-lint run` and `golangci-lint run --build-tags integration` locally before pushing. `make lint` runs the repository gate and then the new-code gate against `BASE` (default `origin/develop`).
+### Running the gates
 
-CI (`.github/workflows/lint.yml`) runs the repository gate with `--enable=funlen --enable=gocyclo` on pushes to `develop` and `master` and on every pull request. It runs the new-code gate only for pull requests (`if: github.event_name == 'pull_request'`), so the new-code gate is not run by CI on pushes to `develop` or `master`.
+Go compiles a file only when its `//go:build` constraint holds. A file that starts with `//go:build integration` is left out of the default build, so `golangci-lint run` does not load it, while `golangci-lint run --build-tags integration` does. The repository gate runs both passes with the same `.golangci.yml`, and both must report zero findings. The configuration sets no global `build-tags`, so the default pass still leaves integration files out.
+
+`make lint-repo` is the one definition of the repository gate. It runs, in order:
+
+1. `golangci-lint run`
+2. `golangci-lint run --build-tags integration`
+3. `python3 scripts/test_integration_lint.py`, which writes dependency-free Go modules into a temporary directory with an unchanged copy of `.golangci.yml` and runs the real golangci-lint on them. An over-limit tagged test is not seen by the default pass, fails `funlen` in the tagged pass and passes once split. A function above the `gocyclo` limit passes in a `*_integration_test.go` file and fails `gocyclo` in a regular test file. It also checks that the limits, the exclusion and the commands in this document match `.golangci.yml`, the `Makefile` and the workflow. It needs `go` and `golangci-lint` on `PATH` and no network.
+
+Run `make lint` before pushing. It runs `make lint-repo` and then the new-code gate against `BASE` (default `origin/develop`).
+
+CI (`.github/workflows/lint.yml`) installs golangci-lint v2.15.0 with `golangci/golangci-lint-action` (`install-only: true`) and runs `make lint-repo` on pushes to `develop` and `master` and on every pull request. It runs the new-code gate only for pull requests (`if: github.event_name == 'pull_request'`).
 
 ## Serial performance checks
 

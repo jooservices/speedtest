@@ -24,7 +24,7 @@ func newDigestScheduler(database report.DigestDB, notifications *notify.Store, l
 				return err
 			}
 			return notifications.PublishDigestEventTx(ctx, tx, eventKey, func(view settings.Settings) (map[string]string, bool, error) {
-				summary, err := (&report.Store{DB: tx}).Summarize(ctx, period)
+				summary, err := report.Summarize(ctx, tx, period)
 				if err != nil {
 					return nil, false, err
 				}

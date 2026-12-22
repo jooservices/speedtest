@@ -453,9 +453,10 @@ export function dashboardSuite(T, ctx) {
         try {
           touchPage = await touchContext.newPage();
           await touchPage.goto(stack.origin);
-          const touchHint = touchPage.locator('.stat-hint');
+          const touchHint = touchPage.locator('.stat').filter({ hasText: 'Tests succeeded' }).locator('.stat-hint');
           await touchHint.waitFor();
           assert.match(await touchHint.innerText(), /1 rate-limited test excluded from success rate/);
+          assert.equal((await touchPage.locator('.stat').filter({ hasText: 'Median latency' }).locator('.stat-hint').innerText()).trim(), 'Lower is better', 'the median latency tile explains that lower is better');
           await touchPage.getByRole('button', { name: 'Open menu' }).tap();
           await touchPage.locator('#sidebar.open').waitFor();
           await touchPage.getByRole('link', { name: 'Dashboard' }).tap();

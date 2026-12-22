@@ -83,7 +83,8 @@ type ruleForEvaluation struct {
 // change signal in the result's transaction. Duplicate result replays never
 // reach this hook because agentapi.Postgres rejects them before calling hooks.
 func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) error {
-	if result.Status == "failed" && result.FailureClass == failureclass.RateLimited {
+	rateLimited := result.Status == "failed" && result.FailureClass == failureclass.RateLimited
+	if rateLimited && !result.Manual {
 		return nil
 	}
 	// The result was validated at ingestion, so its timestamp parses; the stored value is only a fallback.
@@ -92,6 +93,9 @@ func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, r
 		if err := tx.QueryRow(ctx, `SELECT ts FROM results WHERE id=$1 AND node_id=$2`, result.ID, node).Scan(&ts); err != nil {
 			return err
 		}
+	}
+	if rateLimited {
+		return s.emitTestOutcome(ctx, tx, node, result, ts)
 	}
 	if err := s.evaluateResult(ctx, tx, node, result, ts); err != nil {
 		return err
@@ -201,12 +205,12 @@ func metricObservation(rule Rule, result agentapi.Result, expectedDown, expected
 		if result.Down == nil || expectedDown <= 0 {
 			return false, false
 		}
-		value = *result.Down / expectedDown * 100
+		value = *result.Down * 100 / expectedDown
 	case "up_pct":
 		if result.Up == nil || expectedUp <= 0 {
 			return false, false
 		}
-		value = *result.Up / expectedUp * 100
+		value = *result.Up * 100 / expectedUp
 	case "ping":
 		if result.Ping == nil {
 			return false, false

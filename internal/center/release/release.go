@@ -33,13 +33,14 @@ type manifest struct {
 	Files   map[string]string `json:"files"`
 }
 
-// Catalog caches both valid and invalid manifests for one minute.
+// Catalog keeps the last valid manifest and attempts at most one read per minute.
 // It is safe to share between all HTTP handlers.
 type Catalog struct {
 	Dir, PublicURL string
 	Logger         *slog.Logger
 	mu             sync.Mutex
 	checked        time.Time
+	failedSince    time.Time
 	cached         *manifest
 	now            func() time.Time
 }
@@ -59,6 +60,12 @@ func validVersion(v string) bool {
 	return true
 }
 
+// Keep the parsed release version for diagnostics without returning a partial manifest.
+type artifactError struct {
+	error
+	version string
+}
+
 func load(dir string) (*manifest, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "release.json"))
 	if err != nil {
@@ -69,7 +76,7 @@ func load(dir string) (*manifest, error) {
 		return nil, errors.New("invalid release metadata")
 	}
 	if err = validateFiles(dir, m.Files); err != nil {
-		return nil, err
+		return nil, &artifactError{error: err, version: m.Version}
 	}
 	return &m, nil
 }
@@ -99,30 +106,61 @@ func validateFiles(dir string, files map[string]string) error {
 	return nil
 }
 
+// refresh runs under mu for the entire read and replacement. Only successful
+// reads replace the manifest, but failed reads also start a quiet period.
+func (c *Catalog) refresh(now time.Time) {
+	if !c.checked.IsZero() && now.Sub(c.checked) < time.Minute {
+		return
+	}
+	c.checked = now
+	next, err := load(c.Dir)
+	if err == nil {
+		c.cached = next
+		c.failedSince = time.Time{}
+		return
+	}
+	if c.failedSince.IsZero() {
+		c.failedSince = now
+	}
+	logger := c.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var artifact *artifactError
+	if errors.As(err, &artifact) {
+		logger = logger.With("manifest_version", artifact.version)
+	}
+	logger.Warn("agent release manifest unavailable", "error", err,
+		"unreadable_seconds", int64(now.Sub(c.failedSince)/time.Second))
+}
+
 // Advertisement returns the release for this node's platform, or nil when unavailable.
+// After a failed refresh it keeps returning the verified last-good release, so
+// node configuration stays stable while the publication is repaired.
 func (c *Catalog) Advertisement(agent string) map[string]any {
+	return c.advertise(agent, false)
+}
+
+// CurrentAdvertisement is Advertisement limited to a manifest confirmed by the
+// latest refresh. A retained last-good release is withheld so announcements
+// (heartbeat release events) never fire from stale availability. The refresh
+// and the failure check happen under the same lock, as one catalog read.
+func (c *Catalog) CurrentAdvertisement(agent string) map[string]any {
+	return c.advertise(agent, true)
+}
+
+func (c *Catalog) advertise(agent string, currentOnly bool) map[string]any {
 	if c == nil || c.Dir == "" || c.PublicURL == "" {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	now := time.Now()
 	if c.now != nil {
 		now = c.now()
 	}
-	if c.checked.IsZero() || now.Sub(c.checked) >= time.Minute {
-		c.checked = now
-		var err error
-		c.cached, err = load(c.Dir)
-		if err != nil {
-			logger := c.Logger
-			if logger == nil {
-				logger = slog.Default()
-			}
-			logger.Warn("agent release manifest unavailable", "error", err)
-		}
-	}
-	if c.cached == nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refresh(now)
+	if c.cached == nil || (currentOnly && !c.failedSince.IsZero()) {
 		return nil
 	}
 	_, platform := agentid.Parse(agent)
