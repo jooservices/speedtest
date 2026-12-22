@@ -101,7 +101,25 @@ type Advice struct {
 	SharedMeasurementsAvailable bool     `json:"sharedMeasurementsAvailable"`
 	RecommendedInterval         *int     `json:"recommendedIntervalMinutes"`
 	RecommendationStatus        string   `json:"recommendationStatus"`
+	SampleCount                 int      `json:"sampleCount"`
+	IncompleteSampleCount       int      `json:"incompleteSampleCount"`
+	CurrentIntervalMinutes      *int     `json:"currentIntervalMinutes"`
+	CurrentEstimatedMonthly     *float64 `json:"currentEstimatedBytesPerMonth"`
+	ProjectedMonthlyChange      *float64 `json:"projectedMonthlyBytesChange"`
+	CurrentBudgetStatus         string   `json:"currentBudgetStatus"`
+	ProposedBudgetStatus        string   `json:"proposedBudgetStatus"`
 }
+
+// Budget projection labels compare a 30-day estimate with the remaining shared allowance.
+const (
+	BudgetProjectionNoBudget            = "noBudget"
+	BudgetProjectionWithin              = "within"
+	BudgetProjectionCrossing            = "crossing"
+	BudgetProjectionExhausted           = "exhausted"
+	BudgetProjectionPeerMissing         = "peerMeasurementsMissing"
+	BudgetProjectionMeasurementsMissing = "measurementsMissing"
+	BudgetProjectionNotScheduled        = "notScheduled"
+)
 
 // BudgetStatus is the current utilization of one configured budget.
 type BudgetStatus struct {
@@ -198,6 +216,86 @@ func recommendationStatus(avgBytes float64, budget int64, interval *int) string 
 		return "infeasible"
 	}
 	return "unavailable"
+}
+
+// adviceBudgetState is the tightest measured shared allowance read from one constraint snapshot.
+// A configured budget whose other schedules are all unmeasured keeps budget 0 with complete false.
+type adviceBudgetState struct {
+	budget    int64
+	scope     string
+	remaining int64
+	complete  bool
+}
+
+// configured reports whether a node, global or requested budget applies; with no budget the state stays complete at 0.
+func (s adviceBudgetState) configured() bool { return s.budget > 0 || !s.complete }
+
+// applyAdviceEstimates fills proposed and current 30-day estimates from one measured average.
+func applyAdviceEstimates(result *Advice, average float64) {
+	result.MeasurementAvailable = true
+	result.AverageBytesPerTest = floatPointer(average)
+	perDay := average * 1440 / float64(result.IntervalMinutes)
+	result.EstimatedBytesPerDay, result.EstimatedBytesPerMonth = floatPointer(perDay), floatPointer(perDay*30)
+	if result.CurrentIntervalMinutes == nil {
+		return
+	}
+	current := average * 1440 / float64(*result.CurrentIntervalMinutes) * 30
+	result.CurrentEstimatedMonthly = floatPointer(current)
+	result.ProjectedMonthlyChange = floatPointer(perDay*30 - current)
+}
+
+// applyMissingAdviceEvidence labels advice without complete samples: no estimate and no recommendation.
+func applyMissingAdviceEvidence(result *Advice, state adviceBudgetState) {
+	result.RecommendationStatus = "unavailable"
+	applyAdviceBudgetStatus(result, state)
+}
+
+// applyAdviceBudgetStatus labels the proposed and saved estimates against one allowance snapshot.
+func applyAdviceBudgetStatus(result *Advice, state adviceBudgetState) {
+	result.BudgetBytes, result.BudgetScope = state.budget, state.scope
+	result.SharedMeasurementsAvailable = state.complete
+	result.ProposedBudgetStatus = budgetProjection(result.EstimatedBytesPerMonth, state)
+	result.CurrentBudgetStatus = currentBudgetProjection(result.CurrentIntervalMinutes, budgetProjection(result.CurrentEstimatedMonthly, state))
+}
+
+// applyAdviceAllowance applies the existing shared allowance and recommendation rules.
+func applyAdviceAllowance(result *Advice, average float64, state adviceBudgetState) {
+	applyAdviceBudgetStatus(result, state)
+	if state.budget == 0 || !state.complete {
+		result.RecommendationStatus = "unavailable"
+		return
+	}
+	if state.remaining <= 0 {
+		result.RecommendationStatus = "infeasible"
+		return
+	}
+	result.RemainingBudgetBytes = state.remaining
+	result.RecommendedInterval = RecommendedInterval(average, state.remaining)
+	result.RecommendationStatus = recommendationStatus(average, state.remaining, result.RecommendedInterval)
+}
+
+// budgetProjection follows demoBudgetStatus: no budget, then missing own evidence, then unmeasured peer schedules.
+func budgetProjection(monthly *float64, state adviceBudgetState) string {
+	switch {
+	case !state.configured():
+		return BudgetProjectionNoBudget
+	case monthly == nil:
+		return BudgetProjectionMeasurementsMissing
+	case !state.complete:
+		return BudgetProjectionPeerMissing
+	case state.remaining <= 0:
+		return BudgetProjectionExhausted
+	case *monthly > float64(state.remaining):
+		return BudgetProjectionCrossing
+	}
+	return BudgetProjectionWithin
+}
+
+func currentBudgetProjection(interval *int, status string) string {
+	if interval == nil {
+		return BudgetProjectionNotScheduled
+	}
+	return status
 }
 
 // ValidateBudget enforces positive monthly limits and the supported automatic action.

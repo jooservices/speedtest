@@ -6458,7 +6458,41 @@ components:
         recommendationStatus:
           type: string
           enum: [feasible, infeasible, unavailable]
-      required: [nodeId, engine, intervalMinutes, averageBytesPerTest, estimatedBytesPerDay, estimatedBytesPerMonth, measurementAvailable, sharedMeasurementsAvailable, recommendedIntervalMinutes, recommendationStatus]
+        sampleCount:
+          type: integer
+          minimum: 0
+          description: Complete ok or degraded results with both byte counters in the last 30 days. 0 means no evidence, not zero traffic.
+        incompleteSampleCount:
+          type: integer
+          minimum: 0
+          description: Results in the same 30-day window excluded from the average because they failed, have another status, or lack bytes_down or bytes_up.
+        currentIntervalMinutes:
+          type:
+            - integer
+            - "null"
+          minimum: 1
+          maximum: 1440
+          description: Saved interval of the enabled schedule for this node and engine, null when no enabled schedule exists.
+        currentEstimatedBytesPerMonth:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          description: 30-day estimate at currentIntervalMinutes using averageBytesPerTest, null without complete samples or enabled schedule.
+        projectedMonthlyBytesChange:
+          type:
+            - number
+            - "null"
+          description: estimatedBytesPerMonth minus currentEstimatedBytesPerMonth, null when either is null.
+        currentBudgetStatus:
+          type: string
+          enum: [noBudget, within, crossing, exhausted, peerMeasurementsMissing, measurementsMissing, notScheduled]
+          description: Current 30-day estimate compared with the remaining shared allowance after other enabled schedules.
+        proposedBudgetStatus:
+          type: string
+          enum: [noBudget, within, crossing, exhausted, peerMeasurementsMissing, measurementsMissing]
+          description: Proposed 30-day estimate compared with the same remaining shared allowance.
+      required: [nodeId, engine, intervalMinutes, averageBytesPerTest, estimatedBytesPerDay, estimatedBytesPerMonth, measurementAvailable, sharedMeasurementsAvailable, recommendedIntervalMinutes, recommendationStatus, sampleCount, incompleteSampleCount, currentIntervalMinutes, currentEstimatedBytesPerMonth, projectedMonthlyBytesChange, currentBudgetStatus, proposedBudgetStatus]
     Result:
       type: object
       additionalProperties: false

@@ -32,16 +32,30 @@ async function checkReplacement(T) {
   };
   page.on('request', onRequest);
   try {
+    const review = T.dialog('Review schedule change for Engine change fixture');
     await T.press(save);
     await T.press('Cancel', dialog);
     await dialog.waitFor({ state: 'detached' });
     assert.deepEqual(writes, [], 'cancel must not submit the replacement');
+    assert.equal(await review.count(), 0, 'cancelling the replacement opens no schedule review');
+    assert.deepEqual(replacementSnapshot(T), before);
+
+    // Accepting the replacement still previews it; cancelling that review writes nothing either.
+    await T.press(save);
+    await T.press(save, dialog);
+    await review.waitFor();
+    await review.getByText('Tests per continuous day', { exact: true }).first().waitFor();
+    await T.press('Cancel', review);
+    await review.waitFor({ state: 'detached' });
+    assert.deepEqual(writes, [], 'cancelling the review must not submit the replacement');
     assert.deepEqual(replacementSnapshot(T), before);
 
     await T.press(save);
+    await T.press(save, dialog);
+    await review.waitFor();
     const [response] = await Promise.all([
       page.waitForResponse(res => res.request().method() === 'PUT' && new URL(res.url()).pathname === path),
-      T.press(save, dialog),
+      T.press('Confirm schedule change', review),
     ]);
     assert.equal(response.status(), 200);
     await T.toast('Engine schedules saved').waitFor();
@@ -65,6 +79,37 @@ export function enginesSuite(T) {
   const { page, assert } = T;
   return {
     async enableSecondEngine() {
+      const review = T.dialog('Review schedule change for VM1');
+      const librespeed = () => T.db("select s.interval_minutes||':'||s.enabled from engine_schedules s join nodes n on n.id=s.node_id where n.name='VM1' and s.engine='librespeed'");
+      // Each save previews first: Cancel writes nothing, then one confirmation writes once.
+      const saveWithReview = async slots => {
+        const path = '/api/schedules/' + T.db("select id from nodes where name='VM1'");
+        const writes = [];
+        const onRequest = req => { if (new URL(req.url()).pathname === path && req.method() !== 'GET') writes.push(req.method()); };
+        page.on('request', onRequest);
+        try {
+          const before = librespeed();
+          await T.press('Save engine schedules');
+          await review.waitFor();
+          await review.getByText('Tests per continuous day', { exact: true }).first().waitFor();
+          if (slots) await review.getByText(slots, { exact: true }).waitFor();
+          await T.press('Cancel', review);
+          await review.waitFor({ state: 'detached' });
+          assert.deepEqual(writes, [], 'Cancel writes nothing');
+          assert.equal(librespeed(), before, 'the engine schedule is unchanged after Cancel');
+          await T.press('Save engine schedules');
+          await review.waitFor();
+          const [response] = await Promise.all([
+            page.waitForResponse(res => res.request().method() !== 'GET' && new URL(res.url()).pathname === path),
+            T.press('Confirm schedule change', review),
+          ]);
+          assert.equal(response.status(), 200);
+          await T.toast('Engine schedules saved').waitFor();
+          assert.equal(writes.length, 1, 'one confirmation writes once');
+        } finally {
+          page.off('request', onRequest);
+        }
+      };
       // Seeded fleet nodes have no live agent process; set installed engines the way a heartbeat would.
       T.db("update nodes set installed_engines=ARRAY['ookla','librespeed']::text[] where name='VM1'");
       assert.equal(T.db("select array_to_string(installed_engines,',') from nodes where name='VM1'"), 'ookla,librespeed');
@@ -78,8 +123,8 @@ export function enginesSuite(T) {
       await page.getByLabel('LibreSpeed interval', { exact: true }).waitFor();
       assert.equal(await page.getByLabel('LibreSpeed interval', { exact: true }).inputValue(), '60');
       await page.getByRole('checkbox', { name: 'LibreSpeed enabled' }).click();
-      await T.press('Save engine schedules');
-      await T.toast('Engine schedules saved').waitFor();
+      // Enabling an engine is reviewed.
+      await saveWithReview(null);
       assert.equal(T.db("select s.interval_minutes||':'||s.enabled from engine_schedules s join nodes n on n.id=s.node_id where n.name='VM1' and s.engine='librespeed'"), '60:true');
       await page.reload();
       await T.heading(/VM1/).waitFor();
@@ -90,8 +135,8 @@ export function enginesSuite(T) {
       assert.equal(await page.getByLabel('LibreSpeed interval', { exact: true }).inputValue(), '60', 'new engine schedule default survives reload');
       await T.fill('LibreSpeed interval', '90', page, true);
       await T.settled();
-      await T.press('Save engine schedules');
-      await T.toast('Engine schedules saved').waitFor();
+      // Changing an enabled interval is reviewed with exact test counts.
+      await saveWithReview('Now: 24 · After: 16');
       assert.equal(T.db("select s.interval_minutes||':'||s.enabled from engine_schedules s join nodes n on n.id=s.node_id where n.name='VM1' and s.engine='librespeed'"), '90:true');
       await page.reload();
       await T.heading(/VM1/).waitFor();
@@ -101,8 +146,8 @@ export function enginesSuite(T) {
       assert.equal(await page.getByLabel('LibreSpeed interval', { exact: true }).inputValue(), '90');
       assert.equal(await page.getByRole('checkbox', { name: 'LibreSpeed enabled' }).isChecked(), true);
       await page.getByRole('checkbox', { name: 'LibreSpeed enabled' }).click();
-      await T.press('Save engine schedules');
-      await T.toast('Engine schedules saved').waitFor();
+      // Disabling an engine is reviewed.
+      await saveWithReview(null);
       assert.equal(T.db("select s.enabled from engine_schedules s join nodes n on n.id=s.node_id where n.name='VM1' and s.engine='librespeed'"), 'f');
     },
     async selectEngine() {

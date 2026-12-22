@@ -13,6 +13,9 @@
 
   // The half-typed pause window survives a redraw (a reload of the data); it resets when the center's values change.
   var quietDraft = null;
+  // One quick-edit guard outlives redraws, so only the newest staged interval can open a preview or write.
+  var quickGuardState = null;
+  function quickGuard() { return quickGuardState || (quickGuardState = ST.bandwidth.draftGuard()); }
 
   function failed(error) { U.toast(error.message, 'error'); }
   function scheduleFailed(error) { U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }
@@ -75,22 +78,42 @@
       if (!row || !row.config) return null;
       return Object.freeze({ reviewed: ST.engineScheduleSnapshot(n), interval: +row.config.interval, offset: +(row.config.offset || 0), enabled: !!row.config.enabled });
     }
-    function saveSeen(r, build) {
-      if (!r.seen) { scheduleFailed({ status: 412 }); return; }
+    function saveSeen(r, build) { commitSeen(r, build).then(null, scheduleFailed); }
+    function commitSeen(r, build) {
+      if (!r.seen) return Promise.reject({ status: 412 });
       var edit = build(r.seen);
-      ST.saveSchedule(r.n.id, edit.input, r.seen.reviewed).then(function () { U.toast(edit.message); }, scheduleFailed);
+      return ST.saveSchedule(r.n.id, edit.input, r.seen.reviewed).then(function () { U.toast(edit.message); });
     }
     var rows = nodes.map(function (n) { return { n: n, seen: real ? seenSchedule(n) : null }; });
     // Real quick edits show the primary row the handlers save, not the possibly stale cached node values.
     function shownInterval(r) { return r.seen ? r.seen.interval : r.n.interval; }
     function shownOffset(r) { return r.seen ? r.seen.offset : r.n.offset || 0; }
+    // A quick choice is staged: the newest one opens the preview and the write runs once after confirmation.
+    function intervalChange(r, v) {
+      var on = r.n.enabled !== false && (!r.seen || r.seen.enabled);
+      return { engine: r.n.primaryEngine || 'ookla', from: shownInterval(r), to: v, wasOn: on, isOn: on };
+    }
+    function commitInterval(r, v) {
+      var message = tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(v).toLowerCase() });
+      if (real) return commitSeen(r, function (seen) { return { input: { interval: v, offset: Math.min(seen.offset, v - 1), enabled: seen.enabled }, message: message }; });
+      ST.updateNode(r.n.id, { interval: v, offset: Math.min(r.n.offset || 0, v - 1) }); U.toast(message);
+      return Promise.resolve();
+    }
+    function reviewInterval(r, select, status, v) {
+      var guard = quickGuard(), ticket = r.ticket = guard.stage();
+      var restore = function () { if (r.ticket !== ticket) return; status.textContent = ''; select.value = String(shownInterval(r)); };
+      if (v === shownInterval(r)) { restore(); return; }
+      if (real && !r.seen) { restore(); scheduleFailed({ status: 412 }); return; }
+      status.textContent = tr('Preparing the change preview…');
+      ST.bandwidth.reviewScheduleChange(guard, ticket, r.n, [intervalChange(r, v)], function () { return commitInterval(r, v); })
+        .then(function (outcome) { if (outcome === 'saved') status.textContent = ''; else restore(); }, function (error) { restore(); scheduleFailed(error); });
+    }
     function intervalSelect(r) {
-      var select = U.select(INTERVALS.map(function (m) { return { value: m, label: ivLabel(m) }; }), shownInterval(r), function (v) {
-        if (real) { saveSeen(r, function (seen) { return { input: { interval: +v, offset: Math.min(seen.offset, +v - 1), enabled: seen.enabled }, message: tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() }) }; }); return; }
-        ST.updateNode(r.n.id, { interval: +v, offset: Math.min(r.n.offset || 0, +v - 1) }); U.toast(tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() }));
+      var status = h('p', { class: 'hint', role: 'status', 'aria-live': 'polite' }), select = U.select(INTERVALS.map(function (m) { return { value: m, label: ivLabel(m) }; }), shownInterval(r), function (v) {
+        reviewInterval(r, select, status, +v);
       }, 'auto');
       select.setAttribute('aria-label', tr('How often for {name}', { name: r.n.name }));
-      return select;
+      return h('div', { class: 'stack' }, select, status);
     }
     var columns = [
       { key: 'n', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
