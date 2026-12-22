@@ -26,6 +26,67 @@ const (
 	stagingEmailEnv    = "STAGING_OWNER_EMAIL"
 )
 
+// Fixed phase labels for TestAC2ConfiguredSignInAfterFirstReadinessIntegration. On failure the test logs exactly
+// one phaseMarker line naming the first failed phase; scripts/integration-report.py accepts only these values.
+const (
+	phaseMarker           = "integration-phase failed="
+	phaseSeed             = "seed"
+	phaseReadiness        = "readiness"
+	phaseBootstrap        = "bootstrap"
+	phaseDefaultRejection = "default-rejection"
+	phaseConfiguredSignIn = "configured-signin"
+	phaseShutdown         = "shutdown"
+)
+
+// phaseT is the part of testing.TB the phase tracker uses, so a fake can drive it in isolation.
+type phaseT interface {
+	Cleanup(func())
+	Failed() bool
+	Log(args ...any)
+}
+
+// phaseTracker remembers the first phase in which the test failed. It logs one fixed marker, from cleanup,
+// only when the test failed, so a passing run never carries a phase. A nil tracker is a no-op.
+type phaseTracker struct {
+	t       phaseT
+	current string
+	failed  string
+}
+
+// trackPhases registers the marker cleanup first, so it runs after every later cleanup (such as fixture
+// shutdown) and still sees failures from t.Fatal exits, including those inside doHTTP.
+func trackPhases(t phaseT) *phaseTracker {
+	p := &phaseTracker{t: t}
+	t.Cleanup(p.report)
+	return p
+}
+
+// enter starts phase and returns the previous one. A failure seen on entry stays with the phase it happened in.
+func (p *phaseTracker) enter(phase string) string {
+	if p == nil {
+		return ""
+	}
+	if p.failed == "" && p.t.Failed() {
+		p.failed = p.current
+	}
+	previous := p.current
+	p.current = phase
+	return previous
+}
+
+// report logs the marker for a failed test only. It never logs on success or without a known phase.
+func (p *phaseTracker) report() {
+	if !p.t.Failed() {
+		return
+	}
+	if p.failed == "" {
+		p.failed = p.current
+	}
+	if p.failed != "" {
+		p.t.Log(phaseMarker + p.failed)
+	}
+}
+
 // fixtureOwnerPassword derives a strong credential that exists only for this test run.
 func fixtureOwnerPassword(t *testing.T) string {
 	t.Helper()
@@ -130,6 +191,8 @@ type fixtureCenter struct {
 	readyAfter  time.Duration
 	readyStatus int
 	stop        func() string
+	// phases, when set, attributes signIn's session bootstrap to phaseBootstrap.
+	phases *phaseTracker
 }
 
 // startFixtureCenter serves the command centre in-process on a loopback ephemeral port with external providers disabled.
@@ -212,6 +275,8 @@ type signInResult struct {
 // signIn performs the only authentication attempt, against the in-process fixture centre.
 func (c fixtureCenter) signIn(t *testing.T, password string) signInResult {
 	t.Helper()
+	// The bootstrap step has its own phase; the caller's phase resumes for the sign-in request.
+	resume := c.phases.enter(phaseBootstrap)
 	meRequest, err := http.NewRequest(http.MethodGet, c.base+"/api/auth/me", nil)
 	if err != nil {
 		t.Fatal("build session bootstrap request")
@@ -227,6 +292,7 @@ func (c fixtureCenter) signIn(t *testing.T, password string) signInResult {
 	if decodeErr != nil || envelope.Data.CSRFToken == "" {
 		t.Fatal("session bootstrap returned no CSRF token")
 	}
+	c.phases.enter(resume)
 	body, err := json.Marshal(map[string]string{"email": auth.DefaultAdminEmail, "password": password})
 	if err != nil {
 		t.Fatal("encode sign-in body")
@@ -253,9 +319,21 @@ func (c fixtureCenter) signIn(t *testing.T, password string) signInResult {
 // assertDefaultRejected proves, at first readiness of the isolated fixture, that the built-in credential cannot sign in.
 func (c fixtureCenter) assertDefaultRejected(t *testing.T) int {
 	t.Helper()
+	return c.assertDefaultStatus(t, func(status int) bool { return status/100 == 4 }, "4xx")
+}
+
+// assertDefaultUnauthorized narrows assertDefaultRejected to 401, so a CSRF, origin or rate-limit 4xx
+// cannot pass as a credential rejection.
+func (c fixtureCenter) assertDefaultUnauthorized(t *testing.T) int {
+	t.Helper()
+	return c.assertDefaultStatus(t, func(status int) bool { return status == http.StatusUnauthorized }, "401")
+}
+
+func (c fixtureCenter) assertDefaultStatus(t *testing.T, accept func(int) bool, want string) int {
+	t.Helper()
 	result := c.signIn(t, auth.DefaultAdminPassword)
-	if result.status/100 != 4 {
-		t.Fatalf("default sign-in path=/api/auth/login status=%d problem_type=%q, want 4xx", result.status, result.problemType)
+	if !accept(result.status) {
+		t.Fatalf("default sign-in path=/api/auth/login status=%d problem_type=%q, want %s", result.status, result.problemType, want)
 	}
 	return result.status
 }
@@ -322,6 +400,8 @@ func TestStagingSeedRejectsConflictingOwnerEmailIntegration(t *testing.T) {
 }
 
 func TestAC2ConfiguredSignInAfterFirstReadinessIntegration(t *testing.T) {
+	phases := trackPhases(t)
+	phases.enter(phaseSeed)
 	pool := resetCommandPool(t)
 	password := fixtureOwnerPassword(t)
 	seedOutput := runStagingSeed(t, password)
@@ -329,19 +409,24 @@ func TestAC2ConfiguredSignInAfterFirstReadinessIntegration(t *testing.T) {
 	if auth.VerifyPassword(auth.DefaultAdminPassword, hash) {
 		t.Fatal("stored owner accepts the built-in default before startup")
 	}
+	assertSecretsAbsent(t, "seed output", seedOutput, password, auth.DefaultAdminPassword, hash)
 
+	phases.enter(phaseReadiness)
 	center := startFixtureCenter(t)
-	defaultStatus := center.assertDefaultRejected(t)
+	center.phases = phases
+	phases.enter(phaseDefaultRejection)
+	defaultStatus := center.assertDefaultUnauthorized(t)
+	phases.enter(phaseConfiguredSignIn)
 	signInStart := time.Now()
 	result := center.signIn(t, password)
 	status := result.status
 	signInAfter := time.Since(signInStart)
-	startupOutput := center.stop()
-
 	if status != http.StatusOK {
 		t.Fatalf("configured sign-in path=/api/auth/login status=%d problem_type=%q, want 200", status, result.problemType)
 	}
-	assertSecretsAbsent(t, "seed output", seedOutput, password, auth.DefaultAdminPassword, hash)
+
+	phases.enter(phaseShutdown)
+	startupOutput := center.stop()
 	assertSecretsAbsent(t, "startup output", startupOutput, password, auth.DefaultAdminPassword, hash)
 	t.Logf("evidence: ready_status=%d ready_after=%s default_status=%d signin_status=%d signin_after=%s", center.readyStatus, center.readyAfter.Round(time.Millisecond), defaultStatus, status, signInAfter.Round(time.Millisecond))
 }
