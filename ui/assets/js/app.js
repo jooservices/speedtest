@@ -127,12 +127,55 @@
     return scroll;
   }
 
+  function settingsFocusTarget(focusKey) {
+    return Array.from(document.getElementById('view').querySelectorAll('button, select')).find(function (control) {
+      return control.getAttribute('data-settings-focus') === focusKey;
+    });
+  }
+
+  function revealInTabs(target) {
+    var tabs = target?.closest('.tabs');
+    if (!tabs) return;
+    var item = target.getBoundingClientRect(), frame = tabs.getBoundingClientRect();
+    tabs.scrollLeft += item.left < frame.left ? item.left - frame.left : Math.max(0, item.right - frame.right);
+  }
+
+  function restoreSettingsFocus(focusKey) {
+    if (!focusKey || document.activeElement !== document.body) return;
+    var target = settingsFocusTarget(focusKey);
+    if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+    revealInTabs(target);
+  }
+
   var lastPageKey = '';
+  // Settings focus key carried across interim loading placeholders, which lack the marked controls.
+  var pendingFocusKey = null;
+
+  // Settings only: read the marked control that owns focus, or resume a carried key while nothing newer owns focus.
+  function settingsFocusKey(samePage) {
+    if (!samePage) return null;
+    var active = document.activeElement;
+    var focused = active?.closest('#view [data-settings-focus]');
+    var key = focused?.getAttribute('data-settings-focus');
+    if (!key && active === document.body) key = pendingFocusKey;
+    return key || null;
+  }
+
+  // Carry the key across a Settings loading placeholder; ST.remote is undefined in demo mode.
+  function carrySettingsFocus(focusKey) {
+    pendingFocusKey = focusKey && ST.remote?.status === 'loading' && document.activeElement === document.body ? focusKey : null;
+  }
+
   function refresh(keepScroll) {
     var r = route(), key = r.page + JSON.stringify(r.params);
     var y = window.scrollY;
+    var sameKey = keepScroll && key === lastPageKey;
+    // Read focus immediately before redraw so a late save cannot restore an earlier target.
+    var focusKey = settingsFocusKey(sameKey && r.page === 'settings');
     renderPage();
-    if (keepScroll && key === lastPageKey) window.scrollTo(0, y); else window.scrollTo(0, 0);
+    restoreSettingsFocus(focusKey);
+    carrySettingsFocus(focusKey);
+    if (sameKey) window.scrollTo(0, y); else window.scrollTo(0, 0);
     lastPageKey = key;
   }
 
