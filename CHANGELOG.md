@@ -74,6 +74,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-198: a public address the center has not seen is resolved before the ingest transaction opens, so a slow or failed geolocation provider no longer holds the node row lock; the address is still recorded and resolved on a later attempt.
 
 ### Security
+- JOOST-193: seed staging with its configured owner password before listening and bind to loopback by default.
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
 
 ## [1.1.0] - 2026-12-16
