@@ -16,6 +16,19 @@ async function openBrowser() {
 
 const focused = control => control.evaluate(element => element === document.activeElement);
 const selected = control => control.getAttribute('aria-selected');
+// Outline extent (offset + width past the border box) of the focused control versus the clipping box of its scroll strip.
+const focusRing = (control, strip) => control.evaluate((element, selector) => {
+  const style = getComputedStyle(element), frame = element.closest(selector);
+  const width = parseFloat(style.outlineWidth), extent = parseFloat(style.outlineOffset) + width;
+  const item = element.getBoundingClientRect(), box = frame.getBoundingClientRect();
+  const left = box.left + frame.clientLeft, top = box.top + frame.clientTop;
+  return {
+    ring: element.matches(':focus-visible') && style.outlineStyle === 'solid' && width >= 2,
+    inside: item.left - extent >= left - 0.5 && item.top - extent >= top - 0.5 &&
+      item.right + extent <= left + frame.clientWidth + 0.5 && item.bottom + extent <= top + frame.clientHeight + 0.5,
+    extent, underline: parseFloat(style.borderBottomWidth),
+  };
+}, strip);
 
 async function assertNeighbors(page, current, next, previous) {
   assert.equal(await focused(current), true);
@@ -100,6 +113,10 @@ test('AC1 AC2 AC3 Settings redraw keeps keyboard focus and respects a newer focu
         ? route.continue() : route.abort('blockedbyclient'));
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
+      // The isolated fixture has no delivery list endpoint: answer only that GET with an empty history.
+      await page.route(url => url.pathname === '/api/notifications/deliveries', route => route.request().method() !== 'GET' ? route.fallback()
+        : route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, code: 200, message: 'OK', data: [],
+          meta: { pagination: { current_page: 1, per_page: 10, total: 0, last_page: 1 } }, errors: null }) }));
       await page.goto(`${server.origin}/#/settings`);
       await page.waitForFunction(code => window.ST?.remote.status === 'ready' && document.documentElement.lang === code, language);
       const tab = name => page.locator('#view .tabs').getByRole('tab', { name, exact: true });
@@ -114,6 +131,11 @@ test('AC1 AC2 AC3 Settings redraw keeps keyboard focus and respects a newer focu
       await page.getByText(labels.speedHeading, { exact: true }).waitFor();
       assert.equal(await originalTab.evaluate(element => element.isConnected), false);
       assert.equal(await selected(speed), 'true');
+      const tabRing = await focusRing(speed, '.tabs');
+      assert.equal(tabRing.ring, true, 'the restored tab shows a solid 2px :focus-visible outline');
+      assert.equal(tabRing.inside, true, 'the tab outline is not clipped by the scrolling tab strip');
+      assert.equal(tabRing.underline, 2, 'the selected tab keeps its 2px underline');
+      assert.ok(tabRing.extent <= -tabRing.underline - 1, 'the tab outline stays clear of the selected underline');
       await assertNeighbors(page, speed, location, general);
 
       await general.click();
@@ -124,6 +146,9 @@ test('AC1 AC2 AC3 Settings redraw keeps keyboard focus and respects a newer focu
       await page.waitForFunction(element => !element.isConnected && window.ST.settings().theme === 'light', originalTheme);
       assert.equal(server.data.settings.theme, 'light');
       assert.equal(await selected(light), 'true');
+      const segRing = await focusRing(light, '.seg');
+      assert.equal(segRing.ring, true, 'the restored theme segment shows a solid 2px :focus-visible outline');
+      assert.equal(segRing.inside, true, 'the theme segment outline is not clipped by the scrolling segment control');
       await assertNeighbors(page, light, units, dark);
 
       // The user moves from the activating Dark button to Light while the response is pending.
