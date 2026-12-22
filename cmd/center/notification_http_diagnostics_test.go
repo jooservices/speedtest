@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -298,5 +299,82 @@ func TestClassifyHTTPErrorWrapped(t *testing.T) {
 	}
 	if classifyHTTPError(wrap(os.ErrDeadlineExceeded)) != catDeadline {
 		t.Error("os deadline")
+	}
+}
+
+// failingBody yields data, then err; records Close.
+type failingBody struct {
+	data   []byte
+	err    error
+	closed atomic.Bool
+}
+
+func (b *failingBody) Read(p []byte) (int, error) {
+	if len(b.data) > 0 {
+		n := copy(p, b.data)
+		b.data = b.data[n:]
+		return n, nil
+	}
+	return 0, b.err
+}
+func (b *failingBody) Close() error { b.closed.Store(true); return nil }
+
+func TestHTTPDiagBodyDecodeFailures(t *testing.T) {
+	const delay = 20 * time.Millisecond
+	cases := []struct {
+		name string
+		cat  httpFailureCategory
+		err  func(m markers) error
+	}{
+		{"partial_json_unexpected_eof", catEOF, func(markers) error { return io.EOF }},
+		{"read_deadline", catDeadline, func(m markers) error {
+			return &net.OpError{Op: "read", Net: "tcp", Err: fmt.Errorf("%s: %w", m.errText, os.ErrDeadlineExceeded)}
+		}},
+		{"reset", catReset, func(m markers) error {
+			return fmt.Errorf("%s: %w", m.errText, &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMarkers(t)
+			body := &failingBody{data: []byte(`{"echo":"` + m.url + `","n":1`), err: tc.err(m)}
+			var calls atomic.Int32
+			client := &http.Client{Timeout: 3 * time.Second, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				time.Sleep(delay)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Set-Cookie": {"session=" + m.cookie}}, Body: body, Request: r}, nil
+			})}
+			req := m.request(t, context.Background())
+			op := httpOperation(http.MethodGet, "/api/notifications/deliveries/abc")
+			rec, completed := runReported(t, func(tb testing.TB) {
+				resp, start := doHTTPTimed(tb, client, req, op)
+				defer func() { _ = resp.Body.Close() }()
+				var v map[string]any
+				decodeHTTPBody(tb, op, start, func() error { return json.NewDecoder(resp.Body).Decode(&v) })
+			})
+			assertReported(t, rec, completed, m, opDeliveryStatus, tc.cat, delay.Milliseconds())
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("round trips=%d, want 1", n)
+			}
+			if !body.closed.Load() {
+				t.Fatal("body not closed")
+			}
+		})
+	}
+}
+
+func TestHTTPDiagBodyDecodeSuccess(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`)), Request: r}, nil
+	})}
+	req := newMarkers(t).request(t, context.Background())
+	var v map[string]any
+	rec, completed := runReported(t, func(tb testing.TB) {
+		resp, start := doHTTPTimed(tb, client, req, opSettings)
+		defer func() { _ = resp.Body.Close() }()
+		decodeHTTPBody(tb, opSettings, start, func() error { return json.NewDecoder(resp.Body).Decode(&v) })
+	})
+	if !completed || rec.failed || v["ok"] != true {
+		t.Fatalf("decode success: completed=%v failed=%v", completed, rec.failed)
 	}
 }

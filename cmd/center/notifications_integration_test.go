@@ -115,10 +115,11 @@ func TestNotificationCenterEndToEndAC3Integration(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	// Unauthenticated reads must not expose delivery history.
-	unauth, err := client.Get(base + "/api/notifications/deliveries")
+	unauthReq, err := http.NewRequest(http.MethodGet, base+"/api/notifications/deliveries", nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("build request op=" + string(opDeliveryStatus))
 	}
+	unauth := doHTTP(t, client, unauthReq, httpOperation(http.MethodGet, "/api/notifications/deliveries"))
 	_ = unauth.Body.Close()
 	if unauth.StatusCode != 401 {
 		t.Fatal("delivery session bypass")
@@ -136,12 +137,10 @@ func TestNotificationCenterEndToEndAC3Integration(t *testing.T) {
 			req.Header.Set("X-CSRF-Token", csrf)
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp := doHTTP(t, client, req, op)
+		resp, start := doHTTPTimed(t, client, req, op)
 		defer func() { _ = resp.Body.Close() }()
 		var envelope map[string]any
-		if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-			t.Fatal("JSON response")
-		}
+		decodeHTTPBody(t, op, start, func() error { return json.NewDecoder(resp.Body).Decode(&envelope) })
 		raw, _ := json.Marshal(envelope)
 		if strings.Contains(string(raw), "private-webhook-token") || strings.Contains(string(raw), "private-telegram-token") || strings.Contains(string(raw), "private-slack-token") {
 			t.Fatal("credential leaked in API")

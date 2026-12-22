@@ -98,10 +98,27 @@ func formatHTTPFailure(op httpOp, elapsed time.Duration, err error) string {
 // doHTTP sends once (no retry) and fails the test via Fatal on transport error.
 func doHTTP(tb testing.TB, client *http.Client, req *http.Request, op httpOp) *http.Response {
 	tb.Helper()
+	resp, _ := doHTTPTimed(tb, client, req, op)
+	return resp
+}
+
+// doHTTPTimed is doHTTP that also returns the start time captured before the
+// request, so body read/decode failures report total elapsed time.
+func doHTTPTimed(tb testing.TB, client *http.Client, req *http.Request, op httpOp) (*http.Response, time.Time) {
+	tb.Helper()
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		tb.Fatal(formatHTTPFailure(op, time.Since(start), err))
 	}
-	return resp
+	return resp, start
+}
+
+// decodeHTTPBody runs decode (body read + JSON decode) and on failure reports
+// the same allowlisted diagnostic as doHTTP; never the raw error or body.
+func decodeHTTPBody(tb testing.TB, op httpOp, start time.Time, decode func() error) {
+	tb.Helper()
+	if err := decode(); err != nil {
+		tb.Fatal(formatHTTPFailure(op, time.Since(start), err))
+	}
 }
