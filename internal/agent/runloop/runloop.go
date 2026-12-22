@@ -40,9 +40,13 @@ type measurementConfig struct {
 	serverSnapshots bool
 }
 
+// commandState is the journaled record of one accepted command. ConfigPending
+// marks restored work that already used its one redelivery waiting for a
+// trusted configuration.
 type commandState struct {
-	Ack    control.CommandAck `json:"ack"`
-	Result string             `json:"result"`
+	Ack           control.CommandAck `json:"ack"`
+	Result        string             `json:"result"`
+	ConfigPending bool               `json:"configPending,omitempty"`
 }
 
 // Loop owns one spool and the three workers. Close only after Run returns.
@@ -549,8 +553,9 @@ func terminal(ack control.CommandAck) bool {
 // journaledCommand reports an accepted command's durable state without
 // scheduling work. Uncommitted work from before a restart is reported at its
 // journaled progress until a trusted configuration lets a redelivery retry it.
-// While the primary engine is held, such unowned work is failed durably so it
-// cannot occupy the manual slot forever.
+// Such unowned work gets one untrusted redelivery to wait for a configuration
+// and is failed durably on the next one, or at once while the primary engine
+// is held, so it cannot occupy the manual slot forever.
 func (l *Loop) journaledCommand(id string) (control.CommandAck, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -564,18 +569,39 @@ func (l *Loop) journaledCommand(id string) (control.CommandAck, bool) {
 	if err != nil {
 		return waitingCommandAck(0), true
 	}
-	if restored && l.engineHeld {
+	if !restored {
+		return state.Ack, false
+	}
+	if l.engineHeld || state.ConfigPending {
 		return l.failRestoredLocked(id, state), true
 	}
-	return state.Ack, restored
+	return l.awaitConfigLocked(id, state), true
 }
 
-// failRestoredLocked journals a terminal engine-unavailable failure for
-// uncommitted work no worker in this process owns. The failure is reported at
-// 100%, so progress never regresses; if the journal write fails the journaled
+// awaitConfigLocked durably records that restored work used its one
+// redelivery waiting for a trusted configuration and reports its journaled
+// progress; a failed write changes nothing. l.mu must be held.
+func (l *Loop) awaitConfigLocked(id string, state commandState) control.CommandAck {
+	state.ConfigPending = true
+	data, _ := json.Marshal(state)
+	if err := l.spool.SaveCommand(id, data); err != nil {
+		l.fail(errors.New("command journal write failed"))
+	}
+	return state.Ack
+}
+
+// failRestoredLocked journals a terminal failure for uncommitted work no
+// worker in this process owns: engine unavailable while the primary engine is
+// held, otherwise configuration unavailable. The failure is reported at 100%,
+// so progress never regresses; if the journal write fails the journaled
 // progress is reported unchanged. l.mu must be held.
 func (l *Loop) failRestoredLocked(id string, state commandState) control.CommandAck {
-	l.holdMeasurement(id)
+	if l.engineHeld {
+		l.holdMeasurement(id)
+	} else {
+		detail := "Configuration unavailable. No trusted configuration was received from the center; request a new test once the node configuration is valid."
+		l.failCommandLocked(id, &detail, "configuration unavailable")
+	}
 	if owned, ok := l.commands[id]; ok {
 		return owned.Ack
 	}
@@ -766,7 +792,7 @@ func (l *Loop) restoreCommands() error {
 			// The worker that accepted this command is gone. Keep the journal
 			// entry unclaimed so a redelivery reports its progress and retries
 			// it once a trusted configuration is accepted, or fails it durably
-			// while the primary engine is held.
+			// while the primary engine is held or after one untrusted redelivery.
 			continue
 		}
 		l.commands[id] = state

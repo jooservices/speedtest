@@ -259,16 +259,27 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 	if ifMatch != nodeScheduleETag(rows) {
 		return nil, "", ErrStale
 	}
-	if err := s.applySchedule(ctx, tx, id, rows, in); err != nil {
-		return nil, "", err
-	}
-	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
+	if err := s.editSchedule(ctx, tx, id, rows, in); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, "", err
 	}
 	return s.Schedule(ctx, id)
+}
+
+// editSchedule writes an owner edit, reapplies current budgets, and then copies the
+// effective primary tuple and revision into the legacy mirror in the same transaction.
+// This is the only mirror sync of an edit. It runs once, after reconciliation, so the
+// mirror reflects the final primary schedule. Any failure aborts the whole transaction.
+func (s *Store) editSchedule(ctx context.Context, tx pgx.Tx, id string, rows []scheduleRow, in ScheduleInput) error {
+	if err := s.applySchedule(ctx, tx, id, rows, in); err != nil {
+		return err
+	}
+	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
+		return err
+	}
+	return syncMirrors(ctx, tx, &id)
 }
 
 func (s *Store) applySchedule(ctx context.Context, tx pgx.Tx, id string, rows []scheduleRow, in ScheduleInput) error {

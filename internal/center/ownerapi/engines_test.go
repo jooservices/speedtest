@@ -73,11 +73,24 @@ func TestAC1PrimarySwitchErrors(t *testing.T) {
 	store := &Store{}
 	input := ScheduleInput{Engines: []EngineSchedule{{Engine: "librespeed", Enabled: true, Interval: 30}}}
 	rows := []scheduleRow{{Engine: "ookla", Primary: true, Installed: []string{"librespeed"}, Interval: 15, Enabled: true}}
-	for i := 1; i <= 5; i++ {
+	// editSchedule order without the budget step: upsert, delete, two switch writes,
+	// then the two statements of the single syncMirrors call.
+	applyAndSync := func(tx pgx.Tx) error {
+		if err := store.applySchedule(t.Context(), tx, "node", rows, input); err != nil {
+			return err
+		}
+		id := "node"
+		return syncMirrors(t.Context(), tx, &id)
+	}
+	for i := 1; i <= 6; i++ {
 		tx := &scheduleWriteFailure{failAt: i, err: boom}
-		if err := store.applySchedule(t.Context(), tx, "node", rows, input); !errors.Is(err, boom) || tx.calls != i {
+		if err := applyAndSync(tx); !errors.Is(err, boom) || tx.calls != i {
 			t.Fatalf("failure at write %d: got %d writes and %v", i, tx.calls, err)
 		}
+	}
+	ok := &scheduleWriteFailure{}
+	if err := store.applySchedule(t.Context(), ok, "node", rows, input); err != nil || ok.calls != 4 {
+		t.Fatalf("applySchedule must not sync mirrors: got %d writes and %v", ok.calls, err)
 	}
 	if err := store.applySchedule(t.Context(), nil, "node", nil, input); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)

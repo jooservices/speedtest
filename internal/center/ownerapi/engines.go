@@ -60,6 +60,9 @@ func upsertEngineSchedule(ctx context.Context, tx pgx.Tx, id string, e EngineSch
 	return nil
 }
 
+// writeEngineSchedules writes the engine rows and, for a replacement, removes
+// omitted engines and switches a dropped primary. It does not sync the legacy
+// mirror. editSchedule syncs it once, after budget reconciliation.
 func writeEngineSchedules(ctx context.Context, tx pgx.Tx, id, primary string, engines []EngineSchedule, replace bool) error {
 	names := make([]string, 0, len(engines))
 	for _, e := range engines {
@@ -73,13 +76,10 @@ func writeEngineSchedules(ctx context.Context, tx pgx.Tx, id, primary string, en
 			return err
 		}
 		if !slices.Contains(names, primary) {
-			primary = names[0]
-			if err := switchPrimary(ctx, tx, id, primary); err != nil {
-				return err
-			}
+			return switchPrimary(ctx, tx, id, names[0])
 		}
 	}
-	return syncMirrors(ctx, tx, &id)
+	return nil
 }
 
 // advanceCanonicalSQL moves a primary engine schedule past its legacy mirror

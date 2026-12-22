@@ -1076,6 +1076,91 @@ func verifyStableHeldFailure(t *testing.T, first, again control.CommandAck, floo
 	}
 }
 
+func TestAC4UntrustedRedeliveryFailsAfterOneConfigChance(t *testing.T) {
+	cfg := bootstrap(t)
+	center := testutil.NewCenter()
+	defer center.Close()
+	open := func() *Loop {
+		l, err := New(cfg, parseURL(t, center.URL), "fixture", "test", quietLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	loop := open()
+	data, _ := json.Marshal(commandState{Ack: control.CommandAck{Status: "running", Phase: "testing", Pct: 20}})
+	if err := loop.spool.SaveCommand("orphan", data); err != nil {
+		t.Fatal(err)
+	}
+	if ack, known := loop.journaledCommand("orphan"); !known || ack.Status != "running" || ack.Pct != 20 {
+		t.Fatalf("first untrusted redelivery changed progress: %+v", ack)
+	}
+	verifyConfigChance(t, loop, "orphan")
+	if err := loop.Close(); err != nil {
+		t.Fatal(err)
+	}
+	loop = open()
+	defer func() { _ = loop.Close() }()
+	first, _ := loop.journaledCommand("orphan")
+	again, _ := loop.journaledCommand("orphan")
+	verifyStableHeldFailure(t, first, again, 20)
+	verifyConfigFailure(t, loop, "orphan")
+	if rows, _ := loop.spool.Peek(1); len(rows) != 0 || len(center.Results()) > 0 {
+		t.Fatal("untrusted redelivery ran a provider")
+	}
+}
+
+func savedCommand(t *testing.T, loop *Loop, id string) commandState {
+	t.Helper()
+	saved, err := loop.spool.Commands()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state commandState
+	if err := json.Unmarshal(saved[id], &state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// verifyConfigChance checks that the first untrusted redelivery journaled its
+// one configuration chance without claiming the work, and that a trusted
+// configuration still lets the command through for a retry.
+func verifyConfigChance(t *testing.T, loop *Loop, id string) {
+	t.Helper()
+	state := savedCommand(t, loop, id)
+	loop.mu.Lock()
+	_, claimed := loop.commands[id]
+	loop.mu.Unlock()
+	if !state.ConfigPending || state.Ack.Status != "running" || state.Ack.Pct != 20 || claimed {
+		t.Fatalf("configuration chance not journaled: %+v claimed=%v", state, claimed)
+	}
+	loop.mu.Lock()
+	loop.engineConfigs = map[string]measurementConfig{}
+	loop.mu.Unlock()
+	_, known := loop.journaledCommand(id)
+	loop.mu.Lock()
+	loop.engineConfigs = nil
+	loop.mu.Unlock()
+	if known || savedCommand(t, loop, id).Ack.Status != "running" {
+		t.Fatal("trusted configuration did not leave the command retryable")
+	}
+}
+
+// verifyConfigFailure checks the durable and reported failure blames the
+// configuration rather than a missing engine.
+func verifyConfigFailure(t *testing.T, loop *Loop, id string) {
+	t.Helper()
+	loop.mu.Lock()
+	owned := loop.commands[id].Ack
+	loop.mu.Unlock()
+	for _, ack := range []control.CommandAck{savedCommand(t, loop, id).Ack, owned} {
+		if ack.Status != "failed" || ack.Pct != 100 || !mentions(ack.Error, "Configuration unavailable") || mentions(ack.Error, "Engine") || mentions(ack.Error, "engine") {
+			t.Fatalf("untrusted command not failed durably: %+v", ack)
+		}
+	}
+}
+
 // verifyMonotonicAcks checks that acknowledgements for id never fall below
 // floor or below an earlier acknowledgement.
 func verifyMonotonicAcks(t *testing.T, records []testutil.AckRecord, id string, floor float64) {

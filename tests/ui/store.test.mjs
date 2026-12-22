@@ -712,6 +712,27 @@ test('changing the password posts both passwords to the center', async t => {
   const call = control.requests.filter(r => r.path === '/api/auth/password' && r.method === 'POST').at(-1);
   assert.deepEqual(call.body, { currentPassword: 'current one', newPassword: 'a much longer new passphrase' });
 });
+test('a reviewed quick schedule edit rejects a changed primary and a 412 after the read, without retrying', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const node = ST.node(data.node.id), path = '/api/schedules/' + data.node.id;
+  const row = ST.scheduleInfo().nodes.find(x => x.nodeId === data.node.id);
+  const reviewed = ST.engineScheduleSnapshot(node);
+  const request = ST.api.request, calls = [];
+  let primary = node.primaryEngine === 'librespeed' ? 'ookla' : 'librespeed';
+  ST.api.request = async (p, options = {}) => {
+    if (p !== path) return request(p, options);
+    calls.push((options.method || 'GET') + ' ' + (options.ifMatch || ''));
+    if (!options.method) return { data: { ...row, engine: primary, engines: [row] }, etag: '"v1"' };
+    throw Object.assign(new Error('Precondition failed'), { status: 412 });
+  };
+  const tuple = { interval: 60, offset: 0, enabled: true };
+  await assert.rejects(ST.saveSchedule(data.node.id, tuple, reviewed), error => error.status === 412);
+  assert.deepEqual(calls, ['GET '], 'a successor primary is never overwritten');
+  primary = node.primaryEngine; calls.length = 0;
+  await assert.rejects(ST.saveSchedule(data.node.id, tuple, reviewed), error => error.status === 412);
+  assert.deepEqual(calls, ['GET ', 'PUT "v1"'], 'a change between read and write fails once without a refreshed retry');
+});
 test('ISP plans are requested for a known ISP and never requested without one', async t => {
   const { ST, control, data } = await setup(t);
   await ST.load();

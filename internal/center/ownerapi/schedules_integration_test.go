@@ -338,3 +338,65 @@ func TestStaggerAndRulesKeepBudgetChangedPrimaryMirror(t *testing.T) {
 	}
 	assertPrimaryMirror(t, s, uid(3))
 }
+
+// seedExhaustedWidenBudget inserts a node-scoped widening budget for the fixed November 2026 period
+// and monthly usage that already exceeds it.
+func seedExhaustedWidenBudget(t *testing.T, s *Store, id string) {
+	t.Helper()
+	inTx(t, s, func(tx pgx.Tx) error {
+		ctx := t.Context()
+		if _, err := tx.Exec(ctx, `INSERT INTO usage_budgets(scope_key,node_id,monthly_bytes,action,widen_multiplier)
+		 VALUES ($1,$2,1000,'widen',2)`, id, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO usage_monthly_totals(period_start,node_id,engine,bytes_down,bytes_up)
+		 VALUES (DATE '2026-11-01',$1,'librespeed',1500,500)
+		 ON CONFLICT (period_start,node_id,engine) DO UPDATE SET bytes_down=EXCLUDED.bytes_down,bytes_up=EXCLUDED.bytes_up`, id)
+		return err
+	})
+}
+
+type primarySchedule struct {
+	interval, offset int
+	enabled          bool
+	revision         int64
+}
+
+// loadPrimarySchedule reads the effective schedule of the node's primary engine.
+func loadPrimarySchedule(t *testing.T, s *Store, id string) primarySchedule {
+	t.Helper()
+	var p primarySchedule
+	if err := s.DB.QueryRow(t.Context(), `SELECT e.interval_minutes,e.offset_minutes,e.enabled,e.revision
+	 FROM engine_schedules e JOIN nodes n ON n.id=e.node_id AND e.engine=n.primary_engine WHERE e.node_id=$1`, id).Scan(&p.interval, &p.offset, &p.enabled, &p.revision); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestReplaceScheduleReconcilesExhaustedWidenBudgetOnPrimary(t *testing.T) {
+	s, _ := scheduleStore(t)
+	ctx := t.Context()
+	makeLibreSpeedPrimary(t, s, uid(3))
+	seedExhaustedWidenBudget(t, s, uid(3))
+	before := loadPrimarySchedule(t, s, uid(3))
+	_, tag, err := s.Schedule(ctx, uid(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.ReplaceSchedule(ctx, uid(3), ScheduleInput{Interval: 60, Offset: 7, Enabled: true}, tag); err != nil {
+		t.Fatalf("replace with an exhausted widening budget: %v", err)
+	}
+	got := loadPrimarySchedule(t, s, uid(3))
+	if got.interval != 120 || got.offset != 7 || !got.enabled || got.revision <= before.revision {
+		t.Fatalf("primary schedule = %+v (before %+v), want widened 120/7 enabled with a newer revision", got, before)
+	}
+	var original, applied int
+	if err = s.DB.QueryRow(ctx, `SELECT original_interval_minutes,applied_interval_minutes FROM usage_budget_overrides
+	 WHERE node_id=$1 AND engine='librespeed' AND period_start=DATE '2026-11-01'`, uid(3)).Scan(&original, &applied); err != nil {
+		t.Fatalf("budget override: %v", err)
+	}
+	if original != 60 || applied != 120 {
+		t.Fatalf("override original=%d applied=%d, want 60 and 120", original, applied)
+	}
+	assertPrimaryMirror(t, s, uid(3))
+}
