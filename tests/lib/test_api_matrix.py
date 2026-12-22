@@ -186,6 +186,64 @@ class ApiMatrixTest(unittest.TestCase):
             self.assertEqual(table['getResult'], ['w_test.go'])
             self.assertEqual(table['exportFilteredCSV'], ['tests/n.mjs', 'w_test.go'])
 
+    def test_AC2_shadowing_composition_and_fixture_scope(self):
+        # JOOST-280: each fixture runs alone against a one-operation spec; credited means getA is covered.
+        spec = json.dumps({'openapi': '3.0.0', 'paths': {'/api/a/{id}': {'get': {'operationId': 'getA'}}}})
+        go = 'package a\nfunc TestA(t *testing.T) {\n    %s\n}\n'
+        cases = [
+            ('identity arrow', 'tests/i.mjs', True,
+             "const url = '/api/a/1';\nconst identity = url => url;\nawait fetch(url);\n"),
+            ('identity block arrow', 'tests/ib.mjs', True,
+             "const url = '/api/a/1';\nconst identity = (url) => {\n  return url;\n};\nawait fetch(url);\n"),
+            ('outer call after block arrow', 'tests/ob.mjs', True,
+             "const url = '/api/a/1';\nconst hit = (url) => {\n  return fetch(url);\n};\nawait hit('/api/health');\nawait fetch(url);\n"),
+            ('shadowed expression arrow', 'tests/se.mjs', False,
+             "const url = '/api/a/1';\nconst hit = url => fetch(url);\nawait hit('/api/health');\n"),
+            ('shadowed block arrow', 'tests/sb.mjs', False,
+             "const url = '/api/a/1';\nconst hit = async (url) => {\n  await fetch(url);\n};\nawait hit('/api/health');\n"),
+            ('nested shadowed arrow', 'tests/sn.mjs', False,
+             "const url = '/api/a/1';\nconst outer = () => {\n  const inner = url => fetch(url);\n  return inner('/api/health');\n};\nawait outer();\n"),
+            ('call wraps literal', 'tests/cw.mjs', False,
+             "import { stub } from './helpers.mjs';\nawait fetch(stub('/api/a/1'));\n"),
+            ('bound concat with call', 'tests/cc.mjs', False,
+             "import { stub } from './helpers.mjs';\nlet u = '/api/a/1' + stub();\nawait fetch(u);\n"),
+            ('inline concatenation', 'tests/ic.mjs', True, "const id = 1;\nawait fetch('/api/a/' + id);\n"),
+            ('bound concatenation', 'tests/bc.mjs', True, "const id = 1;\nconst u = '/api/a/' + id;\nawait fetch(u);\n"),
+            ('template', 'tests/tp.mjs', True, "const id = 1;\nawait fetch(`/api/a/${id}`);\n"),
+            ('local Map then fixture', 'tests/mf.mjs', True,
+             "test('local', async () => {\n  const request = new Map();\n  request.set('k', 1);\n});\n"
+             "test('fixture', async ({ request }) => {\n  await request.get('/api/a/1');\n});\n"),
+            ('fixture then local Map', 'tests/fm.mjs', True,
+             "test('fixture', async ({ request }) => {\n  await request.get('/api/a/1');\n});\n"
+             "test('local', async () => {\n  const request = new Map();\n  request.set('k', 1);\n});\n"),
+            ('local Map get', 'tests/lm.mjs', False,
+             "test('local', async () => {\n  const request = new Map();\n  request.get('/api/a/1');\n});\n"),
+            ('go inline concat', 'a_test.go', True, go % 'do(h, http.MethodGet, "/api/a/"+id, "", nil)'),
+            ('go bound path', 'b_test.go', True, go % 'path := "/api/a/" + id\n    do(h, http.MethodGet, path, "", nil)'),
+            ('go client verb', 'c_test.go', True, go % 'c.do(http.MethodGet, "/api/a/1", "")'),
+            ('go dynamic verb', 'd_test.go', False, go % 'do(h, tc.method, "/api/a/"+id, "", nil)'),
+            ('go comment', 'e_test.go', False, go % '// do(h, http.MethodGet, "/api/a/"+id, "", nil)'),
+            ('newline expression arrow', 'tests/ne.mjs', False,
+             "const url = '/api/a/1';\nconst hit = (url) =>\n  request\n    .get(url);\nawait hit('/api/health');\n"),
+            ('outer call after newline expression arrow', 'tests/on.mjs', True,
+             "const url = '/api/a/1';\nconst hit = (url) =>\n  request\n    .get(url);\nawait hit('/api/health');\nawait fetch(url);\n"),
+            ('hook reassigns Map', 'tests/hm.mjs', False,
+             "let request;\nbeforeEach(() => {\n  request = new Map();\n});\ntest('local', async () => {\n  request.get('/api/a/1');\n});\n"),
+            ('slash then opaque call', 'tests/sc.mjs', False,
+             "const other = () => '/api/health';\nawait fetch('/api/a/' + other());\n"),
+            ('go strconv segment', 'f_test.go', True, go % 'do(h, http.MethodGet, "/api/a/"+strconv.Itoa(id), "", nil)'),
+        ]
+        for name, rel, credited, src in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                proc = run(tree(tmp, spec, {rel: src}), '--missing')
+                out = proc.stdout + proc.stderr
+                self.assertEqual(counts(proc), (1, 0 if credited else 1), out)
+                self.assertEqual(proc.returncode, 0 if credited else 1, out)
+                if credited:
+                    self.assertNotIn('MISSING', proc.stdout)
+                else:
+                    self.assertIn('MISSING GET /api/a/{id} (getA)', proc.stdout)
+
     def test_AC3_real_tree_regenerates_and_detects_stale(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -12,7 +12,14 @@
 // resolve, a route in a body or option argument proves nothing. fetch/api.request options must be one inline object
 // literal without top-level spread, computed or accessor keys, or a repeated method key, else the verb is unknown.
 // Residual: a bare helper whose unresolved target is followed by a path-shaped string body credits that path. A binding ends at its value; a plain literal reassignment
-// (x = '...') rebinds it, compound (+=), multi-name or non-literal assignment and parameter shadowing drop it.
+// (x = '...') rebinds it, compound (+=), multi-name or non-literal assignment drop it, and a parameter of the same name
+// shadows it only inside that function's block or expression body (a newline ends one only where JS would insert a
+// semicolon). A call in the route argument or its binding (stub('/x'), '/x/' + f()) is opaque and proves nothing,
+// except fmt.Sprintf, a Go segment formatter (strconv.Itoa/FormatInt/FormatUint, url.PathEscape) filling one whole
+// segment after a literal ending in '/' ("/x/" + strconv.Itoa(id)), or any call after a literal '?' (query, cut anyway);
+// an allowed call's own arguments must be route-free (fmt.Sprintf: after its format). A bare identifier or binding
+// after '/' is assumed to fill one segment, unchecked. const/let collection receivers (x = new Map()) are scoped to
+// their block; bare-assigned or var ones to the whole file.
 // Braces scope bindings: a block's own declarations and any write inside a nested function body end with that block;
 // other writes inside a block (an if/loop body may not run) drop the binding after the block.
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
@@ -50,7 +57,7 @@ const CLIENT = /^(?:request|api|client)$/i;
 const VERB_ARG = /^(?:http\.Method([A-Za-z]+)|["'`](GET|POST|PUT|PATCH|DELETE)["'`])$/;
 // Not requests: the delete operator/builtin and get-style calls on collections, headers and query params.
 const NON_HTTP = /(?:^|[^\w.])delete\s*\($|\bnew\s+(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers|FormData)\s*\([^()]*\)\s*\.\s*\w+\s*\($|\b(?:searchParams|headers|params)\s*\.\s*\w+\s*\($/;
-const COLLECTION = /\b(\w+)\s*=\s*new\s+(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers|FormData)\b/g;
+const COLLECTION = /(\b(?:const|let)\s+)?\b(\w+)\s*=\s*new\s+(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers|FormData)\b/g;
 const SKIPPED = /\b(?:test|it|describe)(?:\.describe)?\.(?:skip|todo|fixme)\s*\(|\b(?:test|it|describe)\s*\((?=[^(){}]*,\s*\{[^{}]*\b(?:skip|todo)\s*:\s*(?:true\b|["'`]))|\bfunc\s+Test\w*\s*\(\s*\w+\s+\*testing\.T\s*\)\s*\{(?=\s*\w+\.Skip(?:f|Now)?\s*\()/;
 // ${expr}, "a/"+id+"/b", "a/"+id and %s/%d/%v each stand for one path segment.
 const PLACEHOLDER = /\$\{[^}]*\}|["'`]\s*\+\s*[\w.[\]()]+\s*\+\s*["'`]|["'`]\s*\+\s*[\w.[\]()]+|%[sdv]/g;
@@ -181,7 +188,34 @@ function* bindingMatches(text) {
     yield m;
   }
 }
-// Compound (+=), multi-name or non-literal reassignment and func/function/arrow parameters drop a binding.
+// True when the func/function/arrow body after a parameter list ending at i is still open at the end of text (the
+// call site), so its parameters shadow outer bindings only there. Expression bodies end at a top-level , or ; or a
+// closing bracket, or a newline where JS would insert a semicolon (see asiEnds).
+const BLOCK_BODY = /\s*\{/y;
+// A newline at j ends the expression body started at i only after some body text not ending in an operator and before
+// a line not opening with an operator, '.', '(', '[', '`', in or instanceof; doubtful cases keep the body open.
+const CONTINUED = /[-+*\/%&|^!~=<>?:.]\s*$/, CONTINUES = /\s*(?:[-+*\/%&|^=<>?:.([`]|(?:in|instanceof)\b)/y;
+function asiEnds(text, i, j) {
+  const body = text.slice(i, j);
+  CONTINUES.lastIndex = j + 1;
+  return body.trim() !== '' && !CONTINUED.test(body) && !CONTINUES.test(text);
+}
+function openBody(text, i, arrow) {
+  BLOCK_BODY.lastIndex = i;
+  const brace = !arrow || BLOCK_BODY.test(text) ? text.indexOf('{', i) : -1;
+  if (brace >= 0) return brace + 1 + callArgs(text, brace + 1, '{', '}').length >= text.length;
+  if (!arrow) return true;
+  for (let depth = 0, j = i; j < text.length; j++) {
+    const c = text[j];
+    if (QUOTES.includes(c)) { j = skipString(text, j) - 1; continue; }
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c) && --depth < 0) return false;
+    else if (!depth && (c === ',' || c === ';' || (c === '\n' && asiEnds(text, i, j)))) return false;
+  }
+  return true;
+}
+// Compound (+=), multi-name or non-literal reassignment and func/function/arrow parameters (while their body is open,
+// see openBody) drop a binding.
 const REBIND = /(?<![\w.])(\w+)\s*(?:(?::=|=(?![=>]))(?!\s*["'`])|(?:\*\*|<<|>>>?|&\^|\?\?|&&|\|\||[-+*\/%&|^])=)|(?<![\w.])(\w+(?:\s*,\s*\w+)+)\s*:?=(?![=>])|\bfunc\s*(?:\([^)]*\)\s*)?(?:\w+\s*)?\(([^)]*)\)|\bfunction\b\s*(?:\*\s*)?(?:\w+\s*)?\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
 // Stack of brace frames over the masked text; each frame saves the prior binding ([value] or null) of names it changes.
 function bindings(code, masked, at) {
@@ -208,26 +242,62 @@ function bindings(code, masked, at) {
       touch(n);
       if (m[1] || /^\w+\s*:=/.test(m[0])) stack.at(-1)?.decl.add(n);
       out.set(n, code.slice(from + m.indices[3][0], from + m.indices[3][1]));
-    } else for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) { touch(n); out.delete(n); }
+    } else {
+      // Parameters (groups 3-6) shadow only while their function body is open at the call site.
+      const p = m.slice(3).findIndex(g => g !== undefined);
+      if (p >= 0 && !openBody(text, m.index + m[0].length, p >= 2)) continue;
+      for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) { touch(n); out.delete(n); }
+    }
   }
   return out;
 }
+// A call in a route argument or binding value is opaque (its result may be any route) unless it is fmt.Sprintf, a
+// SEGMENT_CALL filling one whole segment (after a literal ending in '/', before the end or a literal starting with
+// '/', '?' or '#'), or follows a literal '?' (query, cut by routesIn). Allowed calls must have route-free arguments
+// (fmt.Sprintf: after its format), so no route nested in them is credited.
+const SEGMENT_CALL = /^(?:strconv\.(?:Itoa|FormatInt|FormatUint)|url\.PathEscape)$/;
+function opaqueCall(arg) {
+  const masked = mask(arg), re = /(?<![\w.])([\w.]+)\s*\(/g;
+  const query = arg.split('').findIndex((ch, k) => ch === '?' && masked[k] !== '?');
+  for (let c; (c = re.exec(masked));) {
+    const inner = arg.slice(re.lastIndex, re.lastIndex + callArgs(masked, re.lastIndex).length);
+    const close = re.lastIndex + inner.length + 1, sprintf = c[1] === 'fmt.Sprintf';
+    const segment = SEGMENT_CALL.test(c[1]) && /\/["'`]\s*\+$/.test(arg.slice(0, c.index).trimEnd())
+      && /^(?:$|\+\s*["'`][\/?#])/.test(arg.slice(close).trimStart());
+    if (!(sprintf || segment || (query >= 0 && c.index > query))) return true;
+    if (routesIn(sprintf ? splitArgs(inner).slice(1).join(',') : inner).length) return true;
+    re.lastIndex = close;
+  }
+  return false;
+}
 function argRoutes(bound, candidates) {
   for (const args of candidates) {
+    if (opaqueCall(args)) continue;
     const names = args.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '').match(/(?<![\w.])[A-Za-z_]\w*(?![\w.(])/g) ?? [];
-    const found = [args, ...names.filter(n => bound.has(n)).map(n => bound.get(n))].flatMap(routesIn);
+    const found = [args, ...names.filter(n => bound.has(n)).map(n => bound.get(n)).filter(v => !opaqueCall(v))].flatMap(routesIn);
     if (found.length) return found;
   }
   return [];
 }
+// Collection names with their visible span [name, from, to]: a const/let declaration to the end of its enclosing
+// block, so a collection in one test never hides a same-named request receiver in another; a bare assignment or var
+// (which may outlive its block) covers the whole file.
+function collections(masked) {
+  return [...masked.matchAll(COLLECTION)].map(c => {
+    if (!c[1]) return [c[2], 0, masked.length];
+    let depth = 0, i = c.index;
+    for (; i < masked.length && depth >= 0; i++) depth += masked[i] === '{' ? 1 : masked[i] === '}' ? -1 : 0;
+    return [c[2], c.index, i];
+  });
+}
 // Operation IDs with executable request evidence in one test source.
 export function evidence(ops, text) {
   const code = dropSkipped(stripComments(text)), masked = mask(code), ids = new Set();
-  const cols = new Set([...masked.matchAll(COLLECTION)].map(c => c[1]));
+  const cols = collections(masked);
   for (const m of masked.matchAll(CALL)) {
     const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
     const recv = /\b(\w+)\s*\.\s*\w+\s*\($/.exec(before), bare = !/\.\s*\w+\s*\($/.test(before);
-    if (NON_HTTP.test(before) || (recv && cols.has(recv[1]))) continue;
+    if (NON_HTTP.test(before) || (recv && cols.some(([n, from, to]) => n === recv[1] && from < m.index && m.index < to))) continue;
     if (!bare && METHODS.includes(m[1].toLowerCase()) && !CLIENT.test(recv?.[1] ?? '')) continue;
     const bound = bindings(code, masked, m.index);
     const req = request(m[1], callArgs(code, end), bare, bound);
@@ -306,8 +376,23 @@ const CONTROLS = [
   ["await fetch(new Request('/api/a/1', { method: 'DELETE' }));", ''],
   ["const m = 'DELETE';\nawait fetch(new Request('/api/a/1', { method: m }));", ''],
   ["await fetch(new Request('/api/a/1'), { method: 'DELETE' });", ''],
+  ["test('x', async () => { const u = '/api/a/export.csv'; const id = u => u; await fetch(u); });", 'exportA'],
+  ["const u = '/api/a/export.csv';\nconst id = u => { return u; };\nconst g = function (u) { return u; };\nawait fetch(u);", 'exportA'],
+  ["await fetch(stub('/api/a/1'));", ''],
+  ["let u = '/api/a/1' + stub();\nawait fetch(u);", ''],
+  ['do(h, http.MethodGet, "/api/a/" + strconv.Itoa(id), "", nil)', 'getA'],
+  ['do(h, http.MethodGet, fmt.Sprintf("/api/a/%d", id), "", nil)', 'getA'],
+  ["test('a', () => { const request = new Map(); request.get('/api/a/1'); });\ntest('b', async () => { await request.get('/api/a/export.csv'); });", 'exportA'],
   ["await request.get('/api/a/1');", 'getA'],
   ["await fetch('/api/a/1');", 'getA'],
+  ["const url = '/api/a/1';\nconst hit = (url) =>\n  request\n    .get(url);\nawait hit('/api/health');", ''],
+  ["const u = '/api/a/1';\nconst id = u => u\nawait fetch(u);", 'getA'],
+  ['do(h, http.MethodGet, "/api/a/1?x="+url.QueryEscape(v), "", nil)', 'getA'],
+  ['do(h, http.MethodDelete, "/api/a?x="+f("/api/b/1"), "", nil)', ''],
+  ["await fetch('/api/a/' + stub());", ''],
+  ['do(h, http.MethodGet, "/api/a/" + strconv.Itoa(id) + "x", "", nil)', ''],
+  ['do(h, http.MethodGet, "/api/b/" + strconv.Itoa(n("/api/a/1")), "", nil)', ''],
+  ["let request;\nbeforeEach(() => { request = new Map(); });\ntest('x', () => { request.get('/api/a/1'); });", ''],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
