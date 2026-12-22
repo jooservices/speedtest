@@ -239,7 +239,7 @@ test('AC4 overdue hint appears only beyond 600 seconds after the next check, usi
   assert.equal(rowView({ status: 'pending', nextAttemptAt: null }, { now: due + 601000 }).detail, 'Waiting to send');
   assert.equal(rowView({ status: 'pending', nextAttemptAt: due - 601000 }, { now: due }).detail, 'Waiting to send');
   assert.equal(rowView({ status: 'pending' }, { now: due + 601000 }).detail, 'Waiting to send');
-  assert.ok(!detail(NaN).includes(hint));
+  assert.ok(!detail(Number.NaN).includes(hint));
   assert.ok(!detail('later').includes(hint));
   assert.ok(!detail(undefined).includes(hint));
 

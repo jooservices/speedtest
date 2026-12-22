@@ -79,7 +79,7 @@
   // Supplementary hint only. The comparison time comes from the caller (this device's clock by default),
   // and the label says so. Exactly 600 s, a future time, an invalid timestamp or an unknown now show nothing.
   function overdueHint(value, now) {
-    var due = typeof value === 'string' ? Date.parse(value) : NaN;
+    var due = typeof value === 'string' ? Date.parse(value) : Number.NaN;
     if (!Number.isFinite(due) || typeof now !== 'number' || !Number.isFinite(now)) return '';
     return now - due > OVERDUE_MS ? ' · ' + tr('Overdue: next check passed over 10 minutes ago (device clock)') : '';
   }
