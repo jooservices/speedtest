@@ -10,7 +10,6 @@ import importlib.util
 import io
 import json
 import os
-import re
 import runpy
 import shutil
 import subprocess
@@ -141,12 +140,30 @@ def workflow_problems(text):
     return []
 
 
+def _jobs_block_lines(text):
+    in_jobs = False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if not line.startswith(' '):
+            in_jobs = line.rstrip() == 'jobs:'
+        elif in_jobs:
+            yield line
+
+
+def _job_level_name(line):
+    prefix = '    name:'
+    if not line.startswith(prefix):
+        return None
+    return line[len(prefix):].strip().strip('\'"') or None
+
+
 def workflow_names(paths):
     names = set()
     for path in paths:
-        text = path.read_text(encoding='utf-8')
-        for m in re.finditer(r'^\s*(?:-\s+)?name:\s*(.+?)\s*$', text, re.M):
-            names.add(m.group(1).strip('\'"'))
+        for line in _jobs_block_lines(path.read_text(encoding='utf-8')):
+            names.add(_job_level_name(line))
+    names.discard(None)
     return names
 
 
@@ -317,6 +334,35 @@ class DriftTest(HelperCase):
 
     def test_self_name_is_deploy_job(self):
         self.assertIn(self.h.SELF_NAME, workflow_names([DEPLOY_WF]))
+
+    def test_workflow_names_ignores_stale_non_job_labels(self):
+        fixture = (
+            'name: Old Job\n'
+            'env:\n'
+            '  OUTER:\n'
+            '    name: Old Job\n'
+            'jobs:\n'
+            '  # name: Old Job\n'
+            '  build:\n'
+            "    name: 'New Job'\n"
+            '    env:\n'
+            '      name: Old Job\n'
+            '    steps:\n'
+            '      - name: Old Job\n'
+            '  test:\n'
+            '    name: "Tests"\n'
+            'concurrency:\n'
+            '  group:\n'
+            '    name: Old Job\n'
+            '\n'
+            '\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'wf.yml'
+            path.write_text(fixture, encoding='utf-8')
+            names = workflow_names([path])
+        self.assertEqual(names, {'New Job', 'Tests'})
+        self.assertNotIn('Old Job', names)
 
 
 class PureFunctionTest(HelperCase):
