@@ -200,6 +200,45 @@ func TestResultHookChainOrderAndFailure(t *testing.T) {
 	}
 }
 
+type orderDB struct {
+	testDB
+	began bool
+}
+
+func (d *orderDB) Begin(context.Context) (pgx.Tx, error) {
+	d.began = true
+	return d.tx, d.beginErr
+}
+
+type lookupHook struct {
+	testHook
+	db       *orderDB
+	calls    int
+	before   bool
+	released int
+}
+
+func (h *lookupHook) LookupAddress(context.Context, QueryRower, string, string) (context.Context, func(), error) {
+	h.calls++
+	h.before = !h.db.began
+	return context.Background(), func() { h.released++ }, nil
+}
+
+func TestLookupAddressPrecedesBegin(t *testing.T) {
+	db := &orderDB{testDB: testDB{tx: &testTx{inserted: true}}}
+	hook := &lookupHook{db: db}
+	r, err := ParseResult([]byte(validResult))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = (&Postgres{Pool: db, Hook: ResultHookChain{hook}}).SaveResult(t.Context(), "node", r); err != nil {
+		t.Fatal(err)
+	}
+	if hook.calls != 1 || !hook.before || hook.called != 1 || hook.released != 1 {
+		t.Fatalf("lookup calls=%d before begin=%v hook=%d released=%d", hook.calls, hook.before, hook.called, hook.released)
+	}
+}
+
 func TestResultHookBatchPreparation(t *testing.T) {
 	hook := &batchTestHook{}
 	ctx, err := (ResultHookChain{hook}).PrepareResultBatch(context.Background(), "node", []Result{{Status: "ok"}})
