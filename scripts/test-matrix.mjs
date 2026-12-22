@@ -13,6 +13,8 @@
 // literal without top-level spread, computed or accessor keys, or a repeated method key, else the verb is unknown.
 // Residual: a bare helper whose unresolved target is followed by a path-shaped string body credits that path. A binding ends at its value; a plain literal reassignment
 // (x = '...') rebinds it, compound (+=), multi-name or non-literal assignment and parameter shadowing drop it.
+// Braces scope bindings: a block's own declarations and any write inside a nested function body end with that block;
+// other writes inside a block (an if/loop body may not run) drop the binding after the block.
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
 // that a helper is called, that a conditional skip is not taken, that a request is served, or its status.
 // A user-defined non-HTTP get/post/put/patch method remains a residual risk.
@@ -159,13 +161,32 @@ const SCOPE = /\n(?:func\b|(?:export\s+)?(?:async\s+)?function\b|test\s*\()/g;
 const BINDING = /(?:\b(?:const|let|var)\s+(\w+)\s*=|(?<![\w,.][ \t]*)(\w+)\s*(?::=|=(?![=>])))\s*((?=["'`])(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[^,;\n"'`])+)/dg;
 // Compound (+=), multi-name or non-literal reassignment and func/function/arrow parameters drop a binding.
 const REBIND = /(?<![\w.])(\w+)\s*(?:(?::=|=(?![=>]))(?!\s*["'`])|(?:\*\*|<<|>>>?|&\^|\?\?|&&|\|\||[-+*\/%&|^])=)|(?<![\w.])(\w+(?:\s*,\s*\w+)+)\s*:?=(?![=>])|\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(([^)]*)\)|\bfunction\b\s*\*?\s*\w*\s*\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
+// Stack of brace frames over the masked text; each frame saves the prior binding ([value] or null) of names it changes.
 function bindings(code, masked, at) {
   let from = 0;
   for (const m of masked.slice(0, at).matchAll(SCOPE)) from = m.index;
-  const text = masked.slice(from, at), out = new Map();
-  for (const m of [...text.matchAll(BINDING), ...text.matchAll(REBIND)].sort((a, b) => a.index - b.index)) {
-    if (m.indices) out.set(m[1] || m[2], code.slice(from + m.indices[3][0], from + m.indices[3][1]));
-    else for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) out.delete(n);
+  const text = masked.slice(from, at), out = new Map(), stack = [];
+  const touch = n => { const f = stack.at(-1); if (f && !f.saved.has(n)) f.saved.set(n, out.has(n) ? [out.get(n)] : null); };
+  const events = [...text.matchAll(BINDING), ...text.matchAll(REBIND), ...text.matchAll(/[{}]/g)].sort((a, b) => a.index - b.index);
+  for (const m of events) {
+    if (m[0] === '{') {
+      const head = text.slice(Math.max(...[';', '{', '}', '\n'].map(c => text.lastIndexOf(c, m.index - 1))) + 1, m.index);
+      stack.push({ fn: /=>\s*$|\bfunc(?:tion)?\b/.test(head), saved: new Map(), decl: new Set() });
+    } else if (m[0] === '}') {
+      const f = stack.pop();
+      for (const [n, prior] of f?.saved ?? []) {
+        if (f.fn || f.decl.has(n)) { if (prior) out.set(n, prior[0]); else out.delete(n); continue; }
+        // Ambiguous write: the enclosing frame inherits this frame's prior so it can still restore it.
+        const up = stack.at(-1);
+        if (up && !up.saved.has(n)) up.saved.set(n, prior);
+        out.delete(n);
+      }
+    } else if (m.indices) {
+      const n = m[1] || m[2];
+      touch(n);
+      if (m[1] || /^\w+\s*:=/.test(m[0])) stack.at(-1)?.decl.add(n);
+      out.set(n, code.slice(from + m.indices[3][0], from + m.indices[3][1]));
+    } else for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) { touch(n); out.delete(n); }
   }
   return out;
 }
@@ -250,6 +271,11 @@ const CONTROLS = [
   ['p := "/api/a/1"\nif p == "/api/a/export.csv" {\n\tdo(h, http.MethodGet, p, "", nil)\n}', 'getA'],
   ["let u = '/api/a/1';\nif (u === '/api/a/export.csv') await fetch(u);", 'getA'],
   ["let u = '/api/a/1';\nu = '/api/a/export.csv';\nconst hit = async u => fetch(u);", ''],
+  ["let u = '/api/a/1';\nconst later = () => { u = '/api/a/export.csv'; };\nawait fetch(u);", 'getA'],
+  ['u := "/api/a/1"\ndefer func() { u = "/api/a/export.csv" }()\ndo(h, http.MethodGet, u, "", nil)', 'getA'],
+  ['p := "/api/a/1"\nif ok {\n p := "/api/a/export.csv"\n _ = p\n}\ndo(h, http.MethodGet, p, "", nil)', 'getA'],
+  ["let u = '/api/a/1';\nif (ok) { u = '/api/a/export.csv'; }\nawait fetch(u);", ''],
+  ['p := "/api/a/1"\nif ok {\n\tp = "/api/a/export.csv"\n}\ndo(h, http.MethodGet, p, "", nil)', ''],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
