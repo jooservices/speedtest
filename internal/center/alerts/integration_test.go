@@ -30,6 +30,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/notify"
 	"github.com/jooservices/speedtest/internal/center/settings"
 	"github.com/jooservices/speedtest/internal/shared/config"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 const (
@@ -583,6 +584,157 @@ func TestRateLimitedResultsPreserveMeasurementAlertStateIntegration(t *testing.T
 		}
 	}
 	t.Log("PASS: normal recovery results still resolve active measurement alerts")
+}
+
+func TestManualRateLimitedResultEmitsOneFinishedEventIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	addNode(t, ctx, pool, testNodeID, "alert-manual-rate-limit", time.Now().UTC().Add(-time.Hour), 30)
+	store := integrationAlertStore(t, pool)
+	failRule := addRule(t, ctx, store, "manual-rate-fail", alerts.RuleInput{Name: "Failures", Metric: "failed", Op: ">=", Value: 1, ForTests: 2, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true})
+	agent := &agentapi.Postgres{Pool: pool, Hook: store}
+	base := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	failure := testResult("74000000-0000-4000-8000-000000000001", base, "failed", nil, 0)
+	failure.Engine = "ookla"
+	failure.FailureClass = "timeout"
+	saveAlertResult(t, ctx, agent, failure)
+	manual := testResult("74000000-0000-4000-8000-000000000002", base.Add(time.Minute), "failed", nil, 0)
+	manual.Engine = "ookla"
+	manual.FailureClass = "rate_limited"
+	manual.Manual = true
+	unsafeError := "speedtest: rate_limited token=secret-token https://user:pass@example.test/api"
+	manual.Error = &unsafeError
+	saveAlertResult(t, ctx, agent, manual)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, manual); err != nil || !duplicate {
+		t.Fatalf("duplicate manual save: duplicate=%t err=%v", duplicate, err)
+	}
+	scheduled := testResult("74000000-0000-4000-8000-000000000003", base.Add(2*time.Minute), "failed", nil, 0)
+	scheduled.Engine = "ookla"
+	scheduled.FailureClass = "rate_limited"
+	saveAlertResult(t, ctx, agent, scheduled)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, manual); err != nil || !duplicate {
+		t.Fatalf("late manual replay: duplicate=%t err=%v", duplicate, err)
+	}
+	second := testResult("74000000-0000-4000-8000-000000000004", base.Add(3*time.Minute), "failed", nil, 0)
+	second.Engine = "ookla"
+	second.FailureClass = "rate_limited"
+	second.Manual = true
+	saveAlertResult(t, ctx, agent, second)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, second); err != nil || !duplicate {
+		t.Fatalf("second manual replay: duplicate=%t err=%v", duplicate, err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1`, manual.ID) != 1 {
+		t.Fatal("manual rate-limited result did not produce exactly one test.manual_finished event")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE trigger_result_id=$1`, manual.ID) != 1 {
+		t.Fatal("manual rate-limited result produced extra events")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox o JOIN alert_events e ON e.id=o.event_id WHERE e.trigger_result_id=$1`, manual.ID) != 1 {
+		t.Fatal("manual rate-limited event was not queued through the transactional outbox exactly once")
+	}
+	var payload map[string]string
+	if err := pool.QueryRow(ctx, `SELECT payload FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1`, manual.ID).Scan(&payload); err != nil || payload["failure_reason"] != failureclass.ShortLabel("rate_limited") {
+		t.Fatalf("manual rate-limited payload = %#v %v", payload, err)
+	}
+	for _, id := range []string{manual.ID, second.ID} {
+		if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1 AND detail=$2 AND payload->>'failure_reason'=$2`, id, failureclass.ShortLabel("rate_limited")) != 1 {
+			t.Fatalf("manual rate-limited result %s did not produce exactly one event with the safe classified detail", id)
+		}
+		if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE trigger_result_id=$1`, id) != 1 {
+			t.Fatalf("manual rate-limited result %s produced extra events", id)
+		}
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE strpos(detail,'secret-token')>0`) != 0 {
+		t.Fatal("unsafe raw provider error leaked into the event detail")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE trigger_result_id=$1`, scheduled.ID) != 0 {
+		t.Fatal("scheduled rate-limited result produced an event")
+	}
+	if scalar(t, ctx, pool, `SELECT consecutive_count FROM alert_state WHERE rule_id=$1 AND node_id=$2`, failRule, testNodeID) != 1 {
+		t.Fatal("rate-limited results changed the consecutive failure count")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, failRule) != 0 {
+		t.Fatal("rate-limited results opened a failure alert")
+	}
+	t.Log("PASS: manual rate-limited result emits one test.manual_finished with provider reason; scheduled, duplicate and late replay leave streaks and events unchanged")
+}
+
+// AC3: a manual rate-limited test.manual_finished event follows the alert quiet-hours delivery contract: it is held
+// with zero send attempts while the window is in force, then delivered exactly once by the fake sender afterwards.
+func TestManualRateLimitedEventHeldByQuietHoursIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	night := time.Date(2026, 11, 3, 18, 0, 0, 0, time.UTC) // 01:00 in Ho Chi Minh City
+	addNode(t, ctx, pool, testNodeID, "alert-manual-quiet", night.Add(-time.Hour), 30)
+	attempts := 0
+	sender := integrationNotificationSender(func(_ context.Context, channel, _, _, _ string) error {
+		attempts++
+		if channel != "webhook" {
+			return fmt.Errorf("unexpected channel %q", channel)
+		}
+		return nil
+	})
+	store, worker := integrationAlertStores(t, pool, []string{"webhook"}, sender)
+	now := night
+	worker.Now = func() time.Time { return now }
+	if _, err := (&notify.EventStore{DB: pool}).UpdateEvent(ctx, "test.manual_finished", notify.EventPatch{Channels: []string{"webhook"}}); err != nil {
+		t.Fatal("route manual finished event to webhook", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO settings(key,value) VALUES ('notifyQuietStart','"22:00"'),('notifyQuietEnd','"07:00"'),('notifyQuietTimezone','"Asia/Ho_Chi_Minh"'),('notifyQuietCritical','true')
+		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`); err != nil {
+		t.Fatal("configure quiet hours", err)
+	}
+	agent := &agentapi.Postgres{Pool: pool, Hook: store}
+	manual := testResult("75000000-0000-4000-8000-000000000001", night, "failed", nil, 0)
+	manual.Engine = "ookla"
+	manual.FailureClass = "rate_limited"
+	manual.Manual = true
+	saveAlertResult(t, ctx, agent, manual)
+	var eventID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1`, manual.ID).Scan(&eventID); err != nil {
+		t.Fatalf("manual rate-limited event: %v", err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE id=$1 AND severity<>'crit'`, eventID) != 1 {
+		t.Fatal("manual finished event must be non-critical so the critical exemption does not apply")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox WHERE event_id=$1`, eventID) != 1 {
+		t.Fatal("manual rate-limited event was not queued for delivery")
+	}
+	if consumed, err := worker.Consume(ctx); err != nil || !consumed {
+		t.Fatalf("consume manual event = %t, %v", consumed, err)
+	}
+	var deliveryID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM notification_deliveries WHERE event_id=$1`, eventID).Scan(&deliveryID); err != nil {
+		t.Fatalf("manual event delivery: %v", err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries`) != 1 {
+		t.Fatal("manual event must create exactly one delivery")
+	}
+	for _, at := range []time.Time{night, night.Add(time.Minute)} {
+		now = at
+		if _, err := worker.Dispatch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := worker.Delivery(ctx, deliveryID); err != nil || d.Status != "pending" || d.Attempts != 0 || attempts != 0 {
+			t.Fatalf("manual event delivery held at %s: %+v err=%v sends=%d", at.Format(time.RFC3339), d, err, attempts)
+		}
+		if scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries WHERE id=$1 AND next_attempt_at=$2`, deliveryID, at.Add(time.Minute)) != 1 {
+			t.Fatalf("manual event delivery was not rescheduled by the quiet-hours hold at %s", at.Format(time.RFC3339))
+		}
+	}
+	now = night.Add(6*time.Hour + 30*time.Minute) // 07:30 local, window over
+	if _, err := worker.Dispatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := worker.Delivery(ctx, deliveryID); err != nil || d.Status != "sent" || d.Attempts != 1 || attempts != 1 {
+		t.Fatalf("manual event released after the window: %+v err=%v sends=%d", d, err, attempts)
+	}
+	now = now.Add(time.Minute)
+	if _, err := worker.Dispatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1 AND status='sent'`, eventID) != 1 {
+		t.Fatalf("released manual event must be delivered exactly once: sends=%d", attempts)
+	}
+	t.Log("PASS: manual rate-limited test.manual_finished is held with zero sends during quiet hours and delivered exactly once after the window")
 }
 
 func TestFailedMeasurementsDoNotRecoverQualityAlertsIntegration(t *testing.T) {
