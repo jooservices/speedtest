@@ -80,7 +80,7 @@
     }
     function saveSeen(r, build) { commitSeen(r, build).then(null, scheduleFailed); }
     function commitSeen(r, build) {
-      if (!r.seen) return Promise.reject({ status: 412 });
+      if (!r.seen) return Promise.reject(Object.assign(new Error(), { status: 412 }));
       var edit = build(r.seen);
       return ST.saveSchedule(r.n.id, edit.input, r.seen.reviewed).then(function () { U.toast(edit.message); });
     }
