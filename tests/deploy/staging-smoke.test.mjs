@@ -193,3 +193,57 @@ test('a signed-in session without a CSRF token fails the smoke', async () => {
   };
   await assert.rejects(smoke({ ...base, ...s }), /signed-in session: no CSRF token/);
 });
+
+// Adds a fixed latency to each command progress response and records every sleep.
+function timed(s, latencyMs) {
+  let lag = 0;
+  const sleeps = [];
+  return {
+    ...s,
+    sleeps,
+    now: () => s.now() + lag,
+    sleep: async (ms) => { sleeps.push(ms); await s.sleep(ms); },
+    fetchImpl: async (url, init) => {
+      const response = await s.fetchImpl(url, init);
+      if (new URL(url).pathname.includes('/commands/')) lag += latencyMs(s.polls());
+      return response;
+    },
+  };
+}
+
+test('AC1 a timeout that is not a finite positive number of milliseconds fails with a config diagnostic before any request', async () => {
+  for (const timeoutMs of [0, -0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const s = server();
+    await assert.rejects(smoke({ ...base, ...s, timeoutMs }), (error) =>
+      error instanceof SmokeError && error.message === 'config: timeoutMs must be a finite positive number of milliseconds');
+    assert.equal(s.seen.length, 0, `timeout ${timeoutMs} made no request`);
+  }
+});
+
+test('AC2 a pending command at zero latency ends exactly at a 10000 ms deadline after 4 polls', async () => {
+  const s = timed(server({ progress: () => ({ status: 'pending' }) }), () => 0);
+  await assert.rejects(smoke({ ...base, ...s, timeoutMs: 10_000 }), (error) =>
+    /command delivery was not acknowledged.*4 polls.*10000 ms/.test(error.message));
+  assert.equal(s.polls(), 4);
+  assert.equal(s.now(), startTime + 10_000);
+  assert.deepEqual(s.sleeps, [3000, 3000, 3000, 1000]);
+});
+
+test('AC2 a pending response that arrives after the deadline adds no sleep and no poll', async () => {
+  const s = timed(server({ progress: () => ({ status: 'pending' }) }), (poll) => (poll === 4 ? 1500 : 0));
+  await assert.rejects(smoke({ ...base, ...s, timeoutMs: 10_000 }), (error) =>
+    /command delivery was not acknowledged.*4 polls.*10500 ms/.test(error.message));
+  assert.equal(s.polls(), 4);
+  assert.equal(s.now(), startTime + 10_500);
+  assert.deepEqual(s.sleeps, [3000, 3000, 3000]);
+});
+
+test('AC3 a pending command polls exactly 100 times in 300000 ms at zero and 1 ms latency per pending response', async () => {
+  for (const latency of [0, 1]) {
+    const s = timed(server({ progress: () => ({ status: 'pending' }) }), () => latency);
+    await assert.rejects(smoke({ ...base, ...s, timeoutMs: 300_000 }), (error) =>
+      /command delivery was not acknowledged.*100 polls.*300000 ms/.test(error.message));
+    assert.equal(s.polls(), 100, `${latency} ms latency`);
+    assert.equal(s.now(), startTime + 300_000, `${latency} ms latency`);
+  }
+});
