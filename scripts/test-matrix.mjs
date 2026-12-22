@@ -11,8 +11,8 @@
 // route-free strings, empty literals), which after a skip must be route-shaped or bound to a route. When it does not
 // resolve, a route in a body or option argument proves nothing. fetch/api.request options must be one inline object
 // literal without top-level spread, computed or accessor keys, or a repeated method key, else the verb is unknown.
-// Residual: a bare helper whose unresolved target is followed by a path-shaped string body credits that path. A binding ends at its value and is dropped when rebound or
-// shadowed by a parameter.
+// Residual: a bare helper whose unresolved target is followed by a path-shaped string body credits that path. A binding ends at its value; a plain literal reassignment
+// (x = '...') rebinds it, compound (+=), multi-name or non-literal assignment and parameter shadowing drop it.
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
 // that a helper is called, that a conditional skip is not taken, that a request is served, or its status.
 // A user-defined non-HTTP get/post/put/patch method remains a residual risk.
@@ -156,9 +156,9 @@ export function resolveRoute(ops, route) {
   return top >= 0 && !tie ? best : null;
 }
 const SCOPE = /\n(?:func\b|(?:export\s+)?(?:async\s+)?function\b|test\s*\()/g;
-const BINDING = /(?:\b(?:const|let|var)\s+(\w+)\s*=|(?<![\w,.][ \t]*)(\w+)\s*:=)\s*((?=["'`])(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[^,;\n"'`])+)/dg;
-// Non-literal reassignment and func/function/arrow parameters drop a binding.
-const REBIND = /(?<![\w.])(\w+)\s*(?::=|=(?![=>]))(?!\s*["'`])|\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(([^)]*)\)|\bfunction\b\s*\*?\s*\w*\s*\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
+const BINDING = /(?:\b(?:const|let|var)\s+(\w+)\s*=|(?<![\w,.][ \t]*)(\w+)\s*(?::=|=(?![=>])))\s*((?=["'`])(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[^,;\n"'`])+)/dg;
+// Compound (+=), multi-name or non-literal reassignment and func/function/arrow parameters drop a binding.
+const REBIND = /(?<![\w.])(\w+)\s*(?:(?::=|=(?![=>]))(?!\s*["'`])|(?:\*\*|<<|>>>?|&\^|\?\?|&&|\|\||[-+*\/%&|^])=)|(?<![\w.])(\w+(?:\s*,\s*\w+)+)\s*:?=(?![=>])|\bfunc\s*(?:\([^)]*\)\s*)?\w*\s*\(([^)]*)\)|\bfunction\b\s*\*?\s*\w*\s*\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
 function bindings(code, masked, at) {
   let from = 0;
   for (const m of masked.slice(0, at).matchAll(SCOPE)) from = m.index;
@@ -241,6 +241,15 @@ const CONTROLS = [
   ['store.get(ctx, "/api/a/1")', ''],
   ["await fetch('/api/a/export.csv', { method: 'GET', method: 'POST' });", ''],
   ["await fetch('/api/a/export.csv', { ['method']: 'POST' });", ''],
+  ['p := "/api/a/1"\np = "/api/a/export.csv"\ndo(h, http.MethodGet, p, "", nil)', 'exportA'],
+  ['p := "/api/a"\np += "/1"\ndo(h, http.MethodPost, p, "", nil)', ''],
+  ["let u='/api/a/1'; u='/api/a/export.csv'; await fetch(u);", 'exportA'],
+  ["let u = '/api/a';\nu += '/1';\nawait fetch(u, { method: 'POST' });", ''],
+  ['p := "/api/a/1"\np, q = "/api/a/export.csv", ""\ndo(h, http.MethodGet, p, "", nil)', ''],
+  ['p := "/api/a/1"\np = base + "/api/a"\ndo(h, http.MethodGet, p, "", nil)', ''],
+  ['p := "/api/a/1"\nif p == "/api/a/export.csv" {\n\tdo(h, http.MethodGet, p, "", nil)\n}', 'getA'],
+  ["let u = '/api/a/1';\nif (u === '/api/a/export.csv') await fetch(u);", 'getA'],
+  ["let u = '/api/a/1';\nu = '/api/a/export.csv';\nconst hit = async u => fetch(u);", ''],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {

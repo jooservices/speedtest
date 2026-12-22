@@ -61,7 +61,7 @@ Operations: 106. Without a test: 0.
 | getHeatmap | GET | `/api/stats/heatmap` | `internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go` |
 | getDistribution | GET | `/api/stats/distribution` | `internal/center/server/ownerstats_integration_test.go` |
 | getUsage | GET | `/api/usage` | `internal/center/server/ownerusage_integration_test.go`<br>`internal/center/server/ownerusage_test.go` |
-| getUsageAdvice | GET | `/api/usage/advice` | `internal/center/server/ownerusage_integration_test.go` |
+| getUsageAdvice | GET | `/api/usage/advice` | `internal/center/server/ownerusage_integration_test.go`<br>`internal/center/server/ownerusage_test.go` |
 | getUsageBudgets | GET | `/api/usage/budgets` | `internal/center/server/ownerusage_integration_test.go`<br>`internal/center/server/ownerusage_test.go` |
 | replaceUsageBudget | PUT | `/api/usage/budgets/{scope}` | `internal/center/server/ownerusage_integration_test.go`<br>`internal/center/server/ownerusage_test.go` |
 | deleteUsageBudget | DELETE | `/api/usage/budgets/{scope}` | `internal/center/server/ownerusage_integration_test.go`<br>`internal/center/server/ownerusage_test.go` |
