@@ -126,9 +126,14 @@ def record_state(rec, sha):
     name, app = rec.get("name"), rec.get("app")
     if not isinstance(name, str) or not name.strip():
         return "malformed"
-    if rec.get("head_sha") != sha or not isinstance(app, dict) or app.get("slug") != PROVENANCE:
+    slug = app.get("slug") if isinstance(app, dict) else None
+    if rec.get("head_sha") != sha or not isinstance(slug, str) or not slug.strip():
         return "malformed"
     state = status_state(rec.get("status"), rec.get("conclusion"))
+    if slug != PROVENANCE:
+        # Other providers count for failure and pending only, never as a required or own check.
+        bare = name.strip()
+        return "malformed" if bare in REQUIRED or bare == SELF_NAME else state
     return "self" if name == SELF_NAME and state != "malformed" else state
 
 
