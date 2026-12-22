@@ -3605,15 +3605,13 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
         "413":
-          description: Selection request body exceeds the allowed size
+          $ref: "#/components/responses/TooLarge"
         "422":
           $ref: "#/components/responses/Validation"
         "429":
           $ref: "#/components/responses/RateLimited"
         "500":
           $ref: "#/components/responses/ServerError"
-        "501":
-          description: Selective acknowledgement is not available
       parameters:
         - $ref: "#/components/parameters/CSRF"
         - $ref: "#/components/parameters/Idempotency"

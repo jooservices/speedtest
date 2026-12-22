@@ -376,9 +376,8 @@ func (h *ownerAlerts) acknowledgeAll(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, r, http.MethodPost)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxNodeRequestBody+1))
-	if err != nil {
-		writeAPIProblem(w, r, http.StatusBadRequest, "Bad request", "The JSON request body is invalid.")
+	body, ok := readAckRequestBody(w, r)
+	if !ok {
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -404,38 +403,26 @@ func (h *ownerAlerts) acknowledgeAll(w http.ResponseWriter, r *http.Request) {
 	writeEnvelope(w, http.StatusAccepted, "Acknowledgement started", map[string]any{"id": id, "status": "succeeded", "error": nil})
 }
 
+// readAckRequestBody reads the acknowledgement body once and rejects bodies over the request size limit.
+func readAckRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxNodeRequestBody+1))
+	if err != nil {
+		writeAPIProblem(w, r, http.StatusBadRequest, "Bad request", "The JSON request body is invalid.")
+		return nil, false
+	}
+	if int64(len(body)) > maxNodeRequestBody {
+		writeAPIProblem(w, r, http.StatusRequestEntityTooLarge, "Request too large", "The request body exceeds the allowed size.")
+		return nil, false
+	}
+	return body, true
+}
+
 // eventFilterFrom validates the activity filters shared by the event list and selective acknowledgement. ongoing and
 // unacked are independent "true"/"false" filters; when either is set an omitted state means all, otherwise open.
 func eventFilterFrom(w http.ResponseWriter, r *http.Request, state, severity, node, isp, ongoing, unacked, asOf string) (alerts.EventFilter, bool) {
-	filter := alerts.EventFilter{State: state, Severity: severity, NodeID: strings.ToLower(node), ISPID: strings.ToLower(isp), Ongoing: ongoing, Unacked: unacked}
-	if filter.State == "" {
-		filter.State = "open"
-		if ongoing != "" || unacked != "" {
-			filter.State = "all"
-		}
-	}
-	if filter.State != "open" && filter.State != "all" {
-		invalid(w, r, "state must be open or all.")
-		return alerts.EventFilter{}, false
-	}
-	if filter.Severity != "" && filter.Severity != "info" && filter.Severity != "warn" && filter.Severity != "crit" {
-		invalid(w, r, "severity must be info, warn or crit.")
-		return alerts.EventFilter{}, false
-	}
-	if filter.NodeID != "" && !uuidPattern.MatchString(filter.NodeID) {
-		invalid(w, r, "node must be a valid node ID.")
-		return alerts.EventFilter{}, false
-	}
-	if filter.ISPID != "" && !uuidPattern.MatchString(filter.ISPID) {
-		invalid(w, r, "isp must be a valid ISP ID.")
-		return alerts.EventFilter{}, false
-	}
-	if (ongoing != "" && ongoing != "true" && ongoing != "false") || (unacked != "" && unacked != "true" && unacked != "false") {
-		invalid(w, r, "ongoing and unacked must be true or false.")
-		return alerts.EventFilter{}, false
-	}
-	if filter.State == "open" && unacked == "false" {
-		invalid(w, r, "state=open cannot be combined with unacked=false.")
+	filter := alerts.EventFilter{State: alertEventStateDefault(state, ongoing, unacked), Severity: severity, NodeID: strings.ToLower(node), ISPID: strings.ToLower(isp), Ongoing: ongoing, Unacked: unacked}
+	if detail := alertEventFilterProblem(filter); detail != "" {
+		invalid(w, r, detail)
 		return alerts.EventFilter{}, false
 	}
 	if asOf != "" {
@@ -447,6 +434,61 @@ func eventFilterFrom(w http.ResponseWriter, r *http.Request, state, severity, no
 		filter.AsOf = at.UTC()
 	}
 	return filter, true
+}
+
+// alertEventStateDefault keeps an explicit state; otherwise ongoing or unacked selects all and the historical default is open.
+func alertEventStateDefault(state, ongoing, unacked string) string {
+	if state != "" {
+		return state
+	}
+	if ongoing != "" || unacked != "" {
+		return "all"
+	}
+	return "open"
+}
+
+// alertEventFilterProblem returns the first validation detail for filter, or "" when it is valid.
+func alertEventFilterProblem(filter alerts.EventFilter) string {
+	if detail := alertEventScopeProblem(filter); detail != "" {
+		return detail
+	}
+	return alertEventFlagProblem(filter.State, filter.Ongoing, filter.Unacked)
+}
+
+// alertEventScopeProblem validates the state, severity, node and ISP filters in their historical order.
+func alertEventScopeProblem(filter alerts.EventFilter) string {
+	if filter.State != "open" && filter.State != "all" {
+		return "state must be open or all."
+	}
+	if !alertSeverityFilterValid(filter.Severity) {
+		return "severity must be info, warn or crit."
+	}
+	if filter.NodeID != "" && !uuidPattern.MatchString(filter.NodeID) {
+		return "node must be a valid node ID."
+	}
+	if filter.ISPID != "" && !uuidPattern.MatchString(filter.ISPID) {
+		return "isp must be a valid ISP ID."
+	}
+	return ""
+}
+
+func alertSeverityFilterValid(severity string) bool {
+	return severity == "" || severity == "info" || severity == "warn" || severity == "crit"
+}
+
+// alertEventFlagProblem validates the ongoing and unacked flags and their combination with state.
+func alertEventFlagProblem(state, ongoing, unacked string) string {
+	if !alertBoolFilterValid(ongoing) || !alertBoolFilterValid(unacked) {
+		return "ongoing and unacked must be true or false."
+	}
+	if state == "open" && unacked == "false" {
+		return "state=open cannot be combined with unacked=false."
+	}
+	return ""
+}
+
+func alertBoolFilterValid(value string) bool {
+	return value == "" || value == "true" || value == "false"
 }
 
 type ackSelectionWire struct {
@@ -464,47 +506,50 @@ type ackSelectionWire struct {
 func (h *ownerAlerts) acknowledgeSelected(w http.ResponseWriter, r *http.Request, wire ackSelectionWire) {
 	selective, ok := h.store.(OwnerAlertsSelectiveAck)
 	if !ok {
-		writeAPIProblem(w, r, http.StatusNotImplemented, "Not implemented", "Selective acknowledgement is not available.")
+		writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "Internal failure; safe detail only.")
 		return
 	}
-	ongoing := ""
-	if wire.Ongoing != nil {
-		ongoing = "false"
-		if *wire.Ongoing {
-			ongoing = "true"
-		}
-	}
-	filter, ok := eventFilterFrom(w, r, "all", wire.Severity, wire.Node, wire.ISP, ongoing, "true", wire.AsOf)
+	filter, ok := eventFilterFrom(w, r, "all", wire.Severity, wire.Node, wire.ISP, ackOngoingFilter(wire.Ongoing), "true", wire.AsOf)
 	if !ok {
 		return
 	}
 	if wire.Preview {
-		if wire.IDs != nil {
-			invalid(w, r, "A preview cannot include ids.")
-			return
-		}
-		scope, err := selective.PreviewAcknowledge(r.Context(), filter)
-		if err != nil {
-			writeAlertError(w, r, err)
-			return
-		}
-		writeEnvelope(w, http.StatusOK, "Success", scope)
+		previewSelectedAcknowledgement(w, r, selective, filter, wire.IDs)
 		return
 	}
-	if len(wire.IDs) < 1 || len(wire.IDs) > alerts.MaxAckIDs {
-		invalid(w, r, "ids must list 1 to 500 previewed event IDs.")
+	confirmSelectedAcknowledgement(w, r, selective, filter, wire.IDs)
+}
+
+// ackOngoingFilter maps the optional ongoing selection to the shared "true"/"false" filter value.
+func ackOngoingFilter(ongoing *bool) string {
+	if ongoing == nil {
+		return ""
+	}
+	if *ongoing {
+		return "true"
+	}
+	return "false"
+}
+
+// previewSelectedAcknowledgement returns the matching unacknowledged scope without changing anything.
+func previewSelectedAcknowledgement(w http.ResponseWriter, r *http.Request, selective OwnerAlertsSelectiveAck, filter alerts.EventFilter, ids []string) {
+	if ids != nil {
+		invalid(w, r, "A preview cannot include ids.")
 		return
 	}
-	ids := make([]string, 0, len(wire.IDs))
-	seen := make(map[string]bool, len(wire.IDs))
-	for _, id := range wire.IDs {
-		id = strings.ToLower(id)
-		if !uuidPattern.MatchString(id) || seen[id] {
-			invalid(w, r, "ids must be distinct event IDs.")
-			return
-		}
-		seen[id] = true
-		ids = append(ids, id)
+	scope, err := selective.PreviewAcknowledge(r.Context(), filter)
+	if err != nil {
+		writeAlertError(w, r, err)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, "Success", scope)
+}
+
+// confirmSelectedAcknowledgement acknowledges the validated, keyed IDs that still match filter.
+func confirmSelectedAcknowledgement(w http.ResponseWriter, r *http.Request, selective OwnerAlertsSelectiveAck, filter alerts.EventFilter, requested []string) {
+	ids, ok := normalizeAckIDs(w, r, requested)
+	if !ok {
+		return
 	}
 	if _, ok := idempotencyKey(w, r); !ok {
 		return
@@ -520,4 +565,24 @@ func (h *ownerAlerts) acknowledgeSelected(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Location", "/api/jobs/"+id)
 	writeEnvelope(w, http.StatusAccepted, "Acknowledgement started", map[string]any{"id": id, "status": "succeeded", "error": nil, "acknowledged": acknowledged, "requested": len(ids)})
+}
+
+// normalizeAckIDs lowercases 1 to alerts.MaxAckIDs confirmed IDs and rejects invalid or duplicate ones.
+func normalizeAckIDs(w http.ResponseWriter, r *http.Request, requested []string) ([]string, bool) {
+	if len(requested) < 1 || len(requested) > alerts.MaxAckIDs {
+		invalid(w, r, "ids must list 1 to 500 previewed event IDs.")
+		return nil, false
+	}
+	ids := make([]string, 0, len(requested))
+	seen := make(map[string]bool, len(requested))
+	for _, id := range requested {
+		id = strings.ToLower(id)
+		if !uuidPattern.MatchString(id) || seen[id] {
+			invalid(w, r, "ids must be distinct event IDs.")
+			return nil, false
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids, true
 }
