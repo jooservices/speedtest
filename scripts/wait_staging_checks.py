@@ -42,7 +42,7 @@ TRANSIENT_MARKERS = (
     "unexpected eof",
 )
 FATAL_RE = re.compile(r"\bhttp [0-9]{3}\b|auth|permission|credential|forbidden|denied|token")
-BUDGET_SECONDS = 1800.0  # the original 30 polling minutes; the 40 minute job leaves 10 for deployment
+BUDGET_SECONDS = 1140.0  # > slowest observed green CI set (1024s); 30 min job = 1140 + 60 checkouts + 600 deploy
 POLL_SECONDS = 30.0
 LAST_POLL_SECONDS = 10.0  # read window kept for a bounded last partial poll
 CALL_TIMEOUT_SECONDS = 60.0

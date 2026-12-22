@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'develop'
     runs-on: [self-hosted, staging]
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       # Go tests runs on every push to develop and starts this workflow; the other CI checks of the same commit must
       # have finished too, and none may have failed. The verifier comes from the trusted workflow commit, so the

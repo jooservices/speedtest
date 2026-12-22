@@ -920,12 +920,26 @@ class Ac3SafetyTest(HelperCase):
         self.assertTrue(0 < clock.sleeps[-1] <= 30.0)
         self.assertGreaterEqual(clock.t, self.h.BUDGET_SECONDS - self.h.POLL_SECONDS)
 
-    def test_budget_keeps_30_polling_minutes_and_deploy_time(self):
+    def test_budget_fits_observed_ci_inside_30_minute_job(self):
+        observed = (737, 1024, 841, 715, 901, 920, 917, 859, 717, 718)  # measured all-green sets, seconds
         text = DEPLOY_WF.read_text(encoding='utf-8')
         limits = [line.strip() for line in text.splitlines() if line.strip().startswith('timeout-minutes:')]
-        self.assertEqual(limits, ['timeout-minutes: 40'])
-        self.assertEqual(self.h.BUDGET_SECONDS, 30 * 60.0)
-        self.assertGreaterEqual(40 * 60.0 - self.h.BUDGET_SECONDS, 10 * 60.0)
+        self.assertEqual(limits, ['timeout-minutes: 30'])
+        self.assertEqual(self.h.BUDGET_SECONDS, 1140.0)
+        self.assertEqual(max(observed), 1024)
+        self.assertGreater(self.h.BUDGET_SECONDS, max(observed))
+        self.assertEqual(30 * 60.0 - self.h.BUDGET_SECONDS, 60.0 + 600.0)  # checkouts + deploy reserve
+
+    def test_hard_deadline_with_slow_reads(self):
+        clock = Clock()
+
+        def read(timeout):
+            clock.t += timeout
+            return PENDING
+        code = self.h.wait(read, SHA, clock=clock, sleep=clock.sleep)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(clock.t, 1140.0)
+        self.assertIn('class=deadline', self.out.getvalue())
 
     def test_does_not_skip_samples(self):
         results = [PENDING, ('transient', None), PENDING, GREEN]
