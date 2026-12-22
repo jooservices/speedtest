@@ -15,10 +15,20 @@ import (
 // ErrInvalid reports a month, engine or ISP the caller may correct.
 var ErrInvalid = errors.New("invalid report request")
 
-// Pool is the part of a pgx pool the report needs.
+// Pool is the part of a pgx pool the report needs. *pgxpool.Pool satisfies it. Build reads only inside one
+// BeginTx snapshot and never falls back to reads outside a transaction.
 type Pool interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
 }
+
+// querier is the snapshot transaction Build passes to every read.
+type querier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+// snapshot makes row totals and enrichment, plan periods included, one consistent read.
+var snapshot = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 
 // Row is one ISP on one node for the month.
 type Row struct {
@@ -43,6 +53,11 @@ type Row struct {
 	HeartbeatAlerts     *int     `json:"heartbeatAlerts"`
 	DowntimeMin         int      `json:"downtimeMinutes"` // Deprecated JSON alias. Zero also covers no samples.
 	IPChanges           int      `json:"ipChanges"`
+
+	// JOOST-252 plan history. These fields are additive. ISP and node metrics above are never split by period.
+	PlanPeriods    []PlanPeriod `json:"planPeriods"`
+	PlanCoverage   string       `json:"planCoverage"`
+	UnmatchedTests int          `json:"unmatchedPlanTests"`
 }
 
 // Report is the whole month.
@@ -55,6 +70,9 @@ type Report struct {
 	Generated time.Time `json:"generatedAt"`
 	Evidence  Evidence  `json:"evidence"`
 	Rows      []Row     `json:"rows"`
+
+	Timezone    string `json:"timezone"`
+	PlanHistory string `json:"planHistory"`
 }
 
 // Store reads the report from PostgreSQL.
@@ -161,7 +179,7 @@ const rowsSQL = `, slots AS (
 	UNION
 	SELECT isp_id, node_id FROM heartbeat
 )
-SELECT i.id::text, COALESCE(i.name, 'Unknown ISP'), COALESCE(i.asn, 0), n.id::text, n.name, p.name, p.advertised_down_mbps, p.advertised_up_mbps,
+SELECT i.id::text, COALESCE(i.name, 'Unknown ISP'), COALESCE(i.asn, 0), n.id::text, n.name,
 	COUNT(r.id)::int, COUNT(r.id) FILTER (WHERE r.status = 'failed')::int,
 	AVG(r.down_mbps) FILTER (WHERE r.status <> 'failed'),
 	percentile_cont(0.95) WITHIN GROUP (ORDER BY r.down_mbps) FILTER (WHERE r.status <> 'failed'),
@@ -172,11 +190,10 @@ SELECT i.id::text, COALESCE(i.name, 'Unknown ISP'), COALESCE(i.asn, 0), n.id::te
 	h.openings
 FROM report_groups g JOIN nodes n ON n.id = g.node_id
 LEFT JOIN isps i ON i.id = g.report_isp_id
-LEFT JOIN isp_plans p ON p.id = n.isp_plan_id AND p.isp_id = g.report_isp_id
 LEFT JOIN heartbeat h ON h.node_id=g.node_id AND h.isp_id IS NOT DISTINCT FROM g.report_isp_id
 LEFT JOIN intervals r ON r.node_id = g.node_id AND r.report_isp_id IS NOT DISTINCT FROM g.report_isp_id
 WHERE true %s
-GROUP BY i.id, n.id, p.id, h.openings
+GROUP BY i.id, n.id, h.openings
 ORDER BY lower(COALESCE(i.name, 'Unknown ISP')), COALESCE(i.asn, 0), lower(n.name)`
 
 const worstSQL = `SELECT COALESCE(report_isp_id::text, ''), node_id::text, hr FROM (
@@ -189,7 +206,169 @@ const worstSQL = `SELECT COALESCE(report_isp_id::text, ''), node_id::text, hr FR
 const changesSQL = `SELECT COALESCE(to_isp_id::text, ''), node_id::text, COUNT(*)::int FROM node_ip_history
 WHERE ts >= $1 AND ts < $2 AND from_ip IS NOT NULL %s GROUP BY to_isp_id, node_id`
 
+// periodSQL resolves the assignment and plan version effective at each sample's own timestamp.
+// It uses indexed LATERAL lookups on (id, valid_from DESC), so late results use the plan in force at sample time.
+// A plan is credited only when its ISP equals the active ISP at the sample.
+// Samples before history coverage, or with no covering row, stay unknown_history.
+// Gaps, heartbeats, empty slots, IP changes and worst hours stay row-level only, so periods never double-count them.
+// Periods are contiguous runs per node and engine ordered by (ts, id), so A->B->A yields separate runs.
+// Runs are computed before the optional ISP filter, so a filtered report keeps the same boundaries.
+// A run entered by an observed ISP switch starts no earlier than its own first sample, and a run left by one ends no later
+// than the next run's first sample. Assignment and plan version transitions keep their real effective timestamps.
+// An ISP switch between two samples sharing one timestamp has no representable half-open boundary, so the earlier
+// run's end and the later run's start are null (unknown). Ordering by (ts, id) still fixes ownership of each sample.
+// Both bounds stay inside the real assignment and plan validity. Unknown assignments keep null bounds.
+// A sample with an assignment but no plan version in force is bounded by the nearest preceding version end and the
+// nearest following version start. Those lookups are gated on a missing version, so matched rows never run them.
+// Unmatched periods keep explicit per-direction targets but drop plan-defaulted ones. The flags are preserved.
+// This SQL is the single place targets are suppressed; a missing provenance flag keeps the target.
+const periodSQL = `, sampled AS (
+	SELECT a.id AS sample_id, a.node_id, a.report_isp_id, a.ts, a.engine, a.status, a.down_mbps, a.up_mbps, a.server_id,
+		asg.id AS assignment_id, asg.isp_plan_id, asg.valid_from AS asg_from, asg.valid_to AS asg_to,
+		asg.expected_down_mbps, asg.expected_up_mbps, asg.expected_down_isp_default, asg.expected_up_isp_default,
+		pv.id AS version_id, pv.isp_id AS plan_isp_id, pv.name AS plan_name,
+		pv.advertised_down_mbps, pv.advertised_up_mbps, pv.valid_from AS pv_from, pv.valid_to AS pv_to, gap.gap_from, gap.gap_to
+	FROM attributed a
+	LEFT JOIN LATERAL (
+		SELECT x.* FROM node_plan_assignments x
+		WHERE x.node_id = a.node_id AND x.valid_from <= a.ts
+		ORDER BY x.valid_from DESC, x.id DESC LIMIT 1
+	) asg ON asg.valid_to IS NULL OR asg.valid_to > a.ts
+	LEFT JOIN LATERAL (
+		SELECT v.* FROM isp_plan_versions v
+		WHERE v.plan_id = asg.isp_plan_id AND v.valid_from <= a.ts
+		ORDER BY v.valid_from DESC, v.id DESC LIMIT 1
+	) pv ON pv.valid_to IS NULL OR pv.valid_to > a.ts
+	LEFT JOIN LATERAL (
+		SELECT (SELECT v.valid_to FROM isp_plan_versions v
+				WHERE v.plan_id = asg.isp_plan_id AND v.valid_from <= a.ts
+				ORDER BY v.valid_from DESC, v.id DESC LIMIT 1) AS gap_from,
+			(SELECT v.valid_from FROM isp_plan_versions v
+				WHERE v.plan_id = asg.isp_plan_id AND v.valid_from > a.ts
+				ORDER BY v.valid_from, v.id LIMIT 1) AS gap_to
+		WHERE asg.isp_plan_id IS NOT NULL AND pv.id IS NULL
+	) gap ON true
+), classified AS (
+	SELECT sampled.*, CASE
+		WHEN report_isp_id IS NULL THEN 'unknown_isp'
+		WHEN assignment_id IS NULL THEN 'unknown_history'
+		WHEN isp_plan_id IS NULL THEN 'no_plan'
+		WHEN version_id IS NULL THEN 'unknown_history'
+		WHEN plan_isp_id <> report_isp_id THEN 'isp_mismatch'
+		ELSE 'matched' END AS quality
+	FROM sampled
+), marked AS (
+	SELECT classified.*, LEAD(ts) OVER w AS next_ts,
+		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id THEN 1 ELSE 0 END AS isp_change,
+		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id
+			AND LAG(ts) OVER w = ts THEN 1 ELSE 0 END AS tie_change,
+		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND (LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id
+			OR LAG(quality) OVER w IS DISTINCT FROM quality OR LAG(assignment_id) OVER w IS DISTINCT FROM assignment_id
+			OR LAG(version_id) OVER w IS DISTINCT FROM version_id OR LAG(gap_from) OVER w IS DISTINCT FROM gap_from
+			OR LAG(gap_to) OVER w IS DISTINCT FROM gap_to) THEN 1 ELSE 0 END AS change
+	FROM classified
+	WINDOW w AS (PARTITION BY node_id, engine ORDER BY ts, sample_id)
+), runs AS (
+	SELECT marked.*, SUM(change) OVER w AS run, LEAD(isp_change) OVER w AS next_isp_change, LEAD(tie_change) OVER w AS next_tie_change
+	FROM marked
+	WINDOW w AS (PARTITION BY node_id, engine ORDER BY ts, sample_id ROWS UNBOUNDED PRECEDING)
+)
+SELECT COALESCE(report_isp_id::text, ''), node_id::text, quality, engine, assignment_id, version_id,
+	CASE WHEN assignment_id IS NOT NULL AND MAX(tie_change) = 0 THEN GREATEST(MIN(asg_from), MIN(pv_from), MIN(gap_from), $1::timestamptz,
+		MIN(ts) FILTER (WHERE isp_change = 1)) END,
+	CASE WHEN assignment_id IS NOT NULL AND COALESCE(MAX(next_tie_change), 0) = 0 THEN LEAST(MIN(asg_to), MIN(pv_to), MIN(gap_to), $2::timestamptz,
+		MIN(next_ts) FILTER (WHERE next_isp_change = 1)) END,
+	MIN(ts), MAX(ts),
+	CASE WHEN quality = 'matched' THEN MIN(plan_name) END,
+	CASE WHEN quality = 'matched' THEN MIN(advertised_down_mbps) END,
+	CASE WHEN quality = 'matched' THEN MIN(advertised_up_mbps) END,
+	MIN(expected_down_mbps) FILTER (WHERE quality = 'matched' OR expected_down_isp_default IS NOT TRUE),
+	MIN(expected_up_mbps) FILTER (WHERE quality = 'matched' OR expected_up_isp_default IS NOT TRUE), bool_and(expected_down_isp_default), bool_and(expected_up_isp_default),
+	COUNT(*)::int, COUNT(*) FILTER (WHERE status = 'failed')::int,
+	COUNT(down_mbps) FILTER (WHERE status <> 'failed')::int, COUNT(up_mbps) FILTER (WHERE status <> 'failed')::int,
+	COUNT(DISTINCT server_id)::int,
+	AVG(down_mbps) FILTER (WHERE status <> 'failed'),
+	percentile_cont(0.95) WITHIN GROUP (ORDER BY down_mbps) FILTER (WHERE status <> 'failed'),
+	AVG(up_mbps) FILTER (WHERE status <> 'failed'),
+	percentile_cont(0.95) WITHIN GROUP (ORDER BY up_mbps) FILTER (WHERE status <> 'failed'),
+	MAX(tie_change) = 1, COALESCE(MAX(next_tie_change), 0) = 1
+FROM runs
+WHERE true %s
+GROUP BY report_isp_id, node_id, engine, run, quality, assignment_id, version_id
+ORDER BY report_isp_id, node_id, MIN(ts), engine, run`
+
+// Plan qualities. Only QualityMatched carries plan values or plan percentages.
+const (
+	QualityMatched        = "matched"
+	QualityNoPlan         = "no_plan"
+	QualityISPMismatch    = "isp_mismatch"
+	QualityUnknownHistory = "unknown_history"
+	QualityUnknownISP     = "unknown_isp"
+)
+
+const planHistoryBasis = "versioned_at_sample_time"
+
+// PlanPeriod is one comparable effective period for an ISP and node.
+// It covers one contiguous run of samples on one node and engine with a single ISP, assignment snapshot and plan version,
+// each resolved at the sample's own timestamp. Effective bounds never overlap adjacent observed runs; a bound that
+// would fall on a same-instant ISP switch is null because no half-open boundary can separate those samples.
+// Plan values come from verified plan versions. Expected values are the node's separate targets at that time.
+type PlanPeriod struct {
+	Quality           string     `json:"quality"`
+	Engine            string     `json:"engine"`
+	AssignmentVersion *int64     `json:"assignmentVersion"`
+	PlanVersion       *int64     `json:"planVersion"`
+	EffectiveFrom     *time.Time `json:"effectiveFrom"`
+	EffectiveTo       *time.Time `json:"effectiveTo"`
+	FirstSample       time.Time  `json:"firstSampleAt"`
+	LastSample        time.Time  `json:"lastSampleAt"`
+
+	Plan                 *string  `json:"plan"`
+	PlanDown             *float64 `json:"planDownMbps"`
+	PlanUp               *float64 `json:"planUpMbps"`
+	ExpectedDown         *float64 `json:"expectedDownMbps"`
+	ExpectedUp           *float64 `json:"expectedUpMbps"`
+	ExpectedDownFromPlan *bool    `json:"expectedDownPlanDefault"`
+	ExpectedUpFromPlan   *bool    `json:"expectedUpPlanDefault"`
+
+	Tests       int      `json:"tests"`
+	Failures    int      `json:"failures"`
+	DownSamples int      `json:"downSamples"`
+	UpSamples   int      `json:"upSamples"`
+	Servers     int      `json:"distinctServers"`
+	AvgDown     *float64 `json:"avgDownMbps"`
+	P95Down     *float64 `json:"p95DownMbps"`
+	AvgUp       *float64 `json:"avgUpMbps"`
+	P95Up       *float64 `json:"p95UpMbps"`
+
+	// tieFrom and tieTo mark a bound left null by a same-instant ISP switch. Exports keep that side open
+	// instead of clamping it to the month. They are never serialized.
+	tieFrom, tieTo bool
+
+	PlanDownPct     *float64 `json:"planDownPercent"`
+	PlanUpPct       *float64 `json:"planUpPercent"`
+	ExpectedDownPct *float64 `json:"expectedDownPercent"`
+	ExpectedUpPct   *float64 `json:"expectedUpPercent"`
+}
+
 type metricKey struct{ isp, node string }
+
+// query is one request's window, engine scope and optional ISP filter.
+type query struct {
+	from, through time.Time
+	clause        string
+	args          []any
+	ispID         string
+}
+
+// ispFilter appends the optional ISP argument and returns the predicate on column.
+func (q query) ispFilter(column string) ([]any, string) {
+	if q.ispID == "" {
+		return q.args, ""
+	}
+	args := append(append([]any{}, q.args...), q.ispID)
+	return args, fmt.Sprintf("AND %s = $%d::uuid", column, len(args))
+}
 
 // Build assembles the report for month (YYYY-MM). ispID limits it to one ISP when not empty.
 func (s *Store) Build(ctx context.Context, month, engine, ispID string) (Report, error) {
@@ -200,39 +379,37 @@ func (s *Store) Build(ctx context.Context, month, engine, ispID string) (Report,
 	}
 	clause, extra := engineClause(engine)
 	evidence := measurementEvidence(now, to)
-	args := append([]any{from, evidence.Through}, extra...)
-	rowArgs, filter := args, ""
-	if ispID != "" {
-		rowArgs = append(append([]any{}, args...), ispID)
-		filter = fmt.Sprintf("AND g.report_isp_id = $%d::uuid", len(rowArgs))
-	}
-	out := Report{Month: month, From: from, To: to, Partial: to.After(now), Engine: engine, Generated: now, Evidence: evidence, Rows: []Row{}}
-	if err := s.scanRows(ctx, &out, fmt.Sprintf(attributedSQL, clause)+fmt.Sprintf(rowsSQL, evidence.CapMinutes, filter), rowArgs); err != nil {
-		return Report{}, err
-	}
-	if len(out.Rows) == 0 {
-		return out, nil
-	}
-	worst := map[metricKey][]int{}
-	if err := s.collect(ctx, fmt.Sprintf(attributedSQL, clause)+worstSQL, args, func(rows pgx.Rows) error {
-		var key metricKey
-		var hour int
-		if err := rows.Scan(&key.isp, &key.node, &hour); err != nil {
+	q := query{from: from, through: evidence.Through, clause: clause, args: append([]any{from, evidence.Through}, extra...), ispID: ispID}
+	out := Report{Month: month, From: from, To: to, Partial: to.After(now), Engine: engine, Generated: now, Evidence: evidence, Rows: []Row{},
+		Timezone: "UTC", PlanHistory: planHistoryBasis}
+	rowArgs, filter := q.ispFilter("g.report_isp_id")
+	rowSQL := fmt.Sprintf(attributedSQL, clause) + fmt.Sprintf(rowsSQL, evidence.CapMinutes, filter)
+	// One read-only snapshot covers row totals and enrichment, so a result committed meanwhile appears only in
+	// the next report. BeginTxFunc rolls back on any error and commits otherwise, also when there are no rows.
+	err = pgx.BeginTxFunc(ctx, s.DB, snapshot, func(tx pgx.Tx) error {
+		if err := scanRows(ctx, tx, &out, rowSQL, rowArgs); err != nil || len(out.Rows) == 0 {
 			return err
 		}
-		worst[key] = append(worst[key], hour)
-		return nil
-	}); err != nil {
+		return enrich(ctx, tx, &out, q)
+	})
+	if err != nil {
 		return Report{}, err
 	}
-	changes := map[metricKey]int{}
-	changeFilter, changeArgs := "", []any{from, evidence.Through}
-	if ispID != "" {
-		changeArgs = append(changeArgs, ispID)
-		changeFilter = fmt.Sprintf("AND to_isp_id = $%d::uuid", len(changeArgs))
+	return out, nil
+}
+
+func enrich(ctx context.Context, db querier, out *Report, q query) error {
+	worst, err := worstHours(ctx, db, q)
+	if err != nil {
+		return err
 	}
-	if err := s.collect(ctx, fmt.Sprintf(changesSQL, changeFilter), changeArgs, scanCount(changes)); err != nil {
-		return Report{}, err
+	changes, err := ipChanges(ctx, db, q)
+	if err != nil {
+		return err
+	}
+	periods, err := planPeriods(ctx, db, q)
+	if err != nil {
+		return err
 	}
 	for i := range out.Rows {
 		row := &out.Rows[i]
@@ -241,8 +418,110 @@ func (s *Store) Build(ctx context.Context, month, engine, ispID string) (Report,
 		if row.WorstHours == nil {
 			row.WorstHours = []int{}
 		}
+		row.applyPeriods(periods[key])
 	}
-	return out, nil
+	return nil
+}
+
+func worstHours(ctx context.Context, db querier, q query) (map[metricKey][]int, error) {
+	worst := map[metricKey][]int{}
+	return worst, collect(ctx, db, fmt.Sprintf(attributedSQL, q.clause)+worstSQL, q.args, func(rows pgx.Rows) error {
+		var key metricKey
+		var hour int
+		if err := rows.Scan(&key.isp, &key.node, &hour); err != nil {
+			return err
+		}
+		worst[key] = append(worst[key], hour)
+		return nil
+	})
+}
+
+func ipChanges(ctx context.Context, db querier, q query) (map[metricKey]int, error) {
+	changes := map[metricKey]int{}
+	args, filter := query{args: []any{q.from, q.through}, ispID: q.ispID}.ispFilter("to_isp_id")
+	return changes, collect(ctx, db, fmt.Sprintf(changesSQL, filter), args, scanCount(changes))
+}
+
+func planPeriods(ctx context.Context, db querier, q query) (map[metricKey][]PlanPeriod, error) {
+	periods := map[metricKey][]PlanPeriod{}
+	args, filter := q.ispFilter("report_isp_id")
+	sql := fmt.Sprintf(attributedSQL, q.clause) + fmt.Sprintf(periodSQL, filter)
+	return periods, collect(ctx, db, sql, args, func(rows pgx.Rows) error {
+		var key metricKey
+		p, err := scanPeriod(rows, &key)
+		if err != nil {
+			return err
+		}
+		periods[key] = append(periods[key], p)
+		return nil
+	})
+}
+
+func scanPeriod(rows pgx.Rows, key *metricKey) (PlanPeriod, error) {
+	var p PlanPeriod
+	if err := rows.Scan(&key.isp, &key.node, &p.Quality, &p.Engine, &p.AssignmentVersion, &p.PlanVersion,
+		&p.EffectiveFrom, &p.EffectiveTo, &p.FirstSample, &p.LastSample, &p.Plan, &p.PlanDown, &p.PlanUp,
+		&p.ExpectedDown, &p.ExpectedUp, &p.ExpectedDownFromPlan, &p.ExpectedUpFromPlan,
+		&p.Tests, &p.Failures, &p.DownSamples, &p.UpSamples, &p.Servers,
+		&p.AvgDown, &p.P95Down, &p.AvgUp, &p.P95Up, &p.tieFrom, &p.tieTo); err != nil {
+		return PlanPeriod{}, err
+	}
+	p.FirstSample, p.LastSample = p.FirstSample.UTC(), p.LastSample.UTC()
+	p.EffectiveFrom, p.EffectiveTo = utcTime(p.EffectiveFrom), utcTime(p.EffectiveTo)
+	if p.Quality != QualityMatched {
+		p.Plan, p.PlanDown, p.PlanUp = nil, nil, nil
+	}
+	p.PlanDownPct, p.PlanUpPct = percent(p.AvgDown, p.PlanDown), percent(p.AvgUp, p.PlanUp)
+	p.ExpectedDownPct, p.ExpectedUpPct = percent(p.AvgDown, p.ExpectedDown), percent(p.AvgUp, p.ExpectedUp)
+	return p, nil
+}
+
+// utcTime returns a UTC copy so pgx session-zone times serialize with a Z suffix. Nil stays nil.
+func utcTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+func percent(value, base *float64) *float64 {
+	if value == nil || base == nil || *base <= 0 {
+		return nil
+	}
+	pct := *value / *base * 100
+	return &pct
+}
+
+// applyPeriods attaches periods. The legacy plan fields are set only when one matched period covers every test.
+// They are never blended across periods and never taken from the current plan.
+func (r *Row) applyPeriods(periods []PlanPeriod) {
+	r.PlanPeriods = periods
+	if r.PlanPeriods == nil {
+		r.PlanPeriods = []PlanPeriod{}
+	}
+	for _, p := range r.PlanPeriods {
+		if p.Quality != QualityMatched {
+			r.UnmatchedTests += p.Tests
+		}
+	}
+	r.PlanCoverage = coverage(r.Tests, r.UnmatchedTests)
+	if len(periods) == 1 && periods[0].Quality == QualityMatched {
+		p := periods[0]
+		r.Plan, r.AdvertisedDown, r.AdvertisedUp, r.DeliveredPct = p.Plan, p.PlanDown, p.PlanUp, p.PlanDownPct
+	}
+}
+
+func coverage(tests, unmatched int) string {
+	switch {
+	case tests == 0:
+		return "no_samples"
+	case unmatched == 0:
+		return "complete"
+	case unmatched == tests:
+		return "none"
+	}
+	return "partial"
 }
 
 func stringValue(value *string) string {
@@ -264,8 +543,8 @@ func scanCount(into map[metricKey]int) func(pgx.Rows) error {
 	}
 }
 
-func (s *Store) collect(ctx context.Context, sql string, args []any, each func(pgx.Rows) error) error {
-	rows, err := s.DB.Query(ctx, sql, args...)
+func collect(ctx context.Context, db querier, sql string, args []any, each func(pgx.Rows) error) error {
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return err
 	}
@@ -278,19 +557,15 @@ func (s *Store) collect(ctx context.Context, sql string, args []any, each func(p
 	return rows.Err()
 }
 
-func (s *Store) scanRows(ctx context.Context, out *Report, sql string, args []any) error {
-	return s.collect(ctx, sql, args, func(rows pgx.Rows) error {
+func scanRows(ctx context.Context, db querier, out *Report, sql string, args []any) error {
+	return collect(ctx, db, sql, args, func(rows pgx.Rows) error {
 		var r Row
-		if err := rows.Scan(&r.ISPID, &r.ISP, &r.ASN, &r.NodeID, &r.Node, &r.Plan, &r.AdvertisedDown, &r.AdvertisedUp,
+		if err := rows.Scan(&r.ISPID, &r.ISP, &r.ASN, &r.NodeID, &r.Node,
 			&r.Tests, &r.Failures, &r.AvgDown, &r.P95Down, &r.AvgUp, &r.P95Up, &r.DowntimeMin, &r.EstimatedEmptySlots, &r.HeartbeatAlerts); err != nil {
 			return err
 		}
 		if r.Tests > 0 {
 			r.MeasurementGapMin = &r.DowntimeMin
-		}
-		if r.AdvertisedDown != nil && r.AvgDown != nil {
-			pct := *r.AvgDown / *r.AdvertisedDown * 100
-			r.DeliveredPct = &pct
 		}
 		out.Rows = append(out.Rows, r)
 		return nil

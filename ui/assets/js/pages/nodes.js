@@ -3,7 +3,21 @@
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt, S = ST.stats;
   var tr = ST.i18n.t;
-  var detailTab = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {}, engineScheduleEdited = {};
+  var detailTab = {}, planFocus = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {}, engineScheduleEdited = {};
+  /* One-shot request from the monthly report: open Settings and focus the ISP plan field once. Role checks still apply. */
+  ST.openNodePlan = function (id) { detailTab[id] = 'settings'; planFocus[id] = true; };
+  /* Plans load asynchronously. If the user has meanwhile focused another control, such as notes or a dialog,
+     neither scroll nor steal focus. Proceed only when nothing, the body, the route root main#view (which app.js
+     focuses during route transitions), or the plan field itself holds focus. */
+  function focusPlanField(field) {
+    var active = document.activeElement;
+    var viewRoot = document.getElementById('view');
+    if (active && active !== document.body && active !== document.documentElement && active !== viewRoot && !field.contains(active)) return;
+    var control = field.querySelector('select, input, button');
+    if (!control) return;
+    if (field.scrollIntoView) field.scrollIntoView({ block: 'center' });
+    control.focus();
+  }
   // An engine draft keeps the persisted schedules it started from. A save is rejected when they changed since then.
   // A draft without user edits is rebuilt when the persisted schedules change, so redraws never show a stale copy.
   function engineScheduleSnapshot(n) { return ST.engineScheduleSnapshot ? ST.engineScheduleSnapshot(n) : undefined; }
@@ -427,7 +441,8 @@
   ST.pages.nodeDetail = function (root, params) {
     var n = ST.node(params.id);
     if (!n) { root.appendChild(U.empty(tr('Node not found'), tr('This node does not exist or was removed.'), h('a', { class: 'btn', href: '#/nodes' }, tr('Back to nodes')))); return; }
-    var write = ST.can.write(), requested = detailTab[n.id] || 'overview';
+    var write = ST.can.write(), requested = detailTab[n.id] || 'overview', focusPlan = write && planFocus[n.id] === true;
+    delete planFocus[n.id];
     var tab = write || requested !== 'settings' ? requested : 'overview';
     var now = Date.now(), from = now - ST.ranges[ST.settings().range];
     var last = ST.latest(n.id);
@@ -491,7 +506,7 @@
       var serverOpts = [{ value: 'auto', label: tr('Choose the closest automatically') }].concat(ST.servers.map(function (s) { return { value: String(s.id), label: s.name + ' — ' + s.city }; }));
       var downInput = U.input(d.down, function (v) { d.down = v; d.downTouched = true; }, { type: 'number', min: 1 });
       var upInput = U.input(d.up, function (v) { d.up = v; d.upTouched = true; }, { type: 'number', min: 1 });
-      var planField = h('div');
+      var planField = h('div', { id: 'node-isp-plan' });
       function renderPlanField(plans) {
         var options = [{ value: '', label: tr('No ISP plan') }].concat(plans.map(function (p) { return { value: p.id, label: p.name + ' — ' + F.speed(p.advertisedDown) + ' / ' + F.speed(p.advertisedUp) }; }));
         U.clear(planField);
@@ -503,6 +518,7 @@
             if (!d.upTouched) { d.up = selectedPlan.advertisedUp; upInput.value = d.up; }
           }
         }, 'auto'), n.isp ? tr('Choose a plan for {name}. Advertised speeds fill expected speeds unless you override them.', { name: n.isp.name }) : tr('A plan can be assigned after this node reports an ISP.')));
+        if (focusPlan) focusPlanField(planField);
       }
       if (n.isp && n.isp.id && !ST.demo && ST.listISPPlans) {
         planField.appendChild(h('div', { role: 'status', class: 'hint' }, tr('Loading ISP plans…')));
