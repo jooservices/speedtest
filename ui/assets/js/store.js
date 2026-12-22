@@ -347,6 +347,27 @@
   ST.openEventCount = function () { return state.events.filter(function (e) { return !e.acked && e.severity !== 'info' && (!e.resolvedAt || Date.now() - e.resolvedAt < 3 * DAY); }).length; };
   ST.ack = function (id, on) { if (on === false) state.acked[id] = false; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
   ST.ackAll = function () { state.events.forEach(function (e) { state.acked[e.id] = 1; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
+  // Activity paging and selective acknowledgement over the whole history, as the center does: filters at one asOf instant.
+  function eventMatches(e, f) {
+    return (!f.asOf || e.ts <= Date.parse(f.asOf)) && (!f.severity || e.severity === f.severity) && (!f.node || e.nodeId === f.node) &&
+      (!f.isp || e.ispId === f.isp) && (f.ongoing == null || !e.resolvedAt === f.ongoing) && (f.unacked == null || !e.acked === f.unacked);
+  }
+  ST.listEvents = function (filter, page, size) {
+    var scope = Object.assign({}, filter, { asOf: filter.asOf || new Date().toISOString() });
+    var rows = state.events.filter(function (e) { return eventMatches(e, scope); });
+    return Promise.resolve({ items: rows.slice((page - 1) * size, page * size), total: rows.length, lastPage: Math.max(1, Math.ceil(rows.length / size)), asOf: scope.asOf });
+  };
+  ST.previewAck = function (filter) {
+    var scope = Object.assign({}, filter, { unacked: true, asOf: filter.asOf || new Date().toISOString() });
+    var ids = state.events.filter(function (e) { return eventMatches(e, scope); }).map(function (e) { return e.id; });
+    return Promise.resolve({ total: ids.length, ids: ids.slice(0, 500), truncated: ids.length > 500, asOf: scope.asOf });
+  };
+  ST.ackSelected = function (filter, ids) {
+    var scope = Object.assign({}, filter, { unacked: true }), acknowledged = 0;
+    state.events.forEach(function (e) { if (ids.indexOf(e.id) >= 0 && eventMatches(e, scope)) { state.acked[e.id] = 1; acknowledged++; } });
+    persist(); ST.recomputeEvents(); ST.emit('data');
+    return Promise.resolve({ acknowledged: acknowledged, requested: ids.length });
+  };
 
   /* ---------- Formatting ---------- */
   var F = /** @type {any} */ (ST.fmt = {});
@@ -656,6 +677,45 @@
       });
     };
     ST.ackAll = function () { return mutation('/api/alerts/acknowledgements', 'POST', undefined, { idempotencyKey: API.key() }); };
+    // Activity reads the whole history page by page at one asOf instant, independent of the dashboard range.
+    ST.listEvents = function (filter, page, size, options) {
+      var asOf = filter.asOf || new Date().toISOString();
+      var query = new URLSearchParams({ state: 'all', page: String(page), size: String(size), asOf: asOf });
+      if (filter.severity) query.set('severity', filter.severity);
+      if (filter.node) query.set('node', filter.node);
+      if (filter.isp) query.set('isp', filter.isp);
+      if (filter.ongoing != null) query.set('ongoing', String(filter.ongoing));
+      if (filter.unacked != null) query.set('unacked', String(filter.unacked));
+      return API.request('/api/alerts/events?' + query.toString(), options).then(function (response) {
+        var pagination = response.meta && response.meta.pagination;
+        if (!Array.isArray(response.data) || !pagination || pagination.current_page !== page || !Number.isInteger(pagination.total) || pagination.total < 0 ||
+            !Number.isInteger(pagination.last_page) || pagination.last_page < 1) {
+          throw new Error(tr('Invalid alert history pagination returned by the command center. Retry.'));
+        }
+        return { items: response.data.map(function (e) { return Object.assign({}, e, { ts: timestamp(e.ts), resolvedAt: timestamp(e.resolvedAt) }); }),
+          total: pagination.total, lastPage: pagination.last_page, asOf: asOf };
+      });
+    };
+    function ackSelection(filter, extra) {
+      var body = {};
+      if (filter.severity) body.severity = filter.severity;
+      if (filter.node) body.node = filter.node;
+      if (filter.isp) body.isp = filter.isp;
+      if (filter.ongoing != null) body.ongoing = filter.ongoing;
+      if (filter.asOf) body.asOf = filter.asOf;
+      return Object.assign(body, extra);
+    }
+    // A preview changes nothing; the confirmed IDs are sent with the same filter and the preview's asOf.
+    ST.previewAck = function (filter) {
+      return API.request('/api/alerts/acknowledgements', { method: 'POST', body: ackSelection(filter, { preview: true }) }).then(function (response) {
+        var data = response.data;
+        if (!data || !Number.isInteger(data.total) || !Array.isArray(data.ids)) throw new Error(tr('The command center returned an invalid response. Please retry.'));
+        return data;
+      });
+    };
+    ST.ackSelected = function (filter, ids) {
+      return mutation('/api/alerts/acknowledgements', 'POST', ackSelection(filter, { ids: ids }), { idempotencyKey: API.key() });
+    };
     ST.setSettings = function (patch) {
       return conditional('/api/settings', function (response) {
         return mutation('/api/settings', 'PUT', settingsInput(response, patch), { ifMatch: response.etag });

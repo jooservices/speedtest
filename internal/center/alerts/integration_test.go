@@ -152,6 +152,164 @@ func integrationAlertStore(t *testing.T, pool *pgxpool.Pool) *alerts.Store {
 	return store
 }
 
+type ackFixtureEvent struct {
+	id      string
+	ts      time.Time
+	ongoing bool
+	acked   bool
+}
+
+// insertAckFixture stores synthetic events for one node in a single statement; resolved events end a minute after ts.
+func insertAckFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID string, events []ackFixtureEvent) {
+	t.Helper()
+	ids := make([]string, len(events))
+	stamps := make([]time.Time, len(events))
+	ongoing := make([]bool, len(events))
+	acked := make([]bool, len(events))
+	for i, e := range events {
+		ids[i], stamps[i], ongoing[i], acked[i] = e.id, e.ts, e.ongoing, e.acked
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO alert_events(id,node_id,severity,ts,resolved_at,title,acked)
+		SELECT f.id,$1::uuid,'warn',f.ts,CASE WHEN f.ongoing THEN NULL ELSE f.ts+interval '1 minute' END,'JOOST-225 fixture',f.acked
+		FROM unnest($2::uuid[],$3::timestamptz[],$4::boolean[],$5::boolean[]) AS f(id,ts,ongoing,acked)`, nodeID, ids, stamps, ongoing, acked); err != nil {
+		t.Fatalf("insert alert activity fixture: %v", err)
+	}
+}
+
+// fixtureIDs returns the IDs whose state matches the API Ongoing and Unacked values, preserving the events order.
+func fixtureIDs(events []ackFixtureEvent, ongoing, unacked string) []string {
+	ids := make([]string, 0, len(events))
+	for _, e := range events {
+		if (ongoing == "" || fmt.Sprint(e.ongoing) == ongoing) && (unacked == "" || fmt.Sprint(!e.acked) == unacked) {
+			ids = append(ids, e.id)
+		}
+	}
+	return ids
+}
+
+func alertEventIDs(events []alerts.Event) []string {
+	ids := make([]string, len(events))
+	for i, e := range events {
+		ids[i] = e.ID
+	}
+	return ids
+}
+
+func ackedEventIDs(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID string) []string {
+	t.Helper()
+	var ids []string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(array_agg(id::text ORDER BY id),ARRAY[]::text[]) FROM alert_events WHERE node_id=$1 AND acked`, nodeID).Scan(&ids); err != nil {
+		t.Fatalf("read acknowledged fixture events: %v", err)
+	}
+	return ids
+}
+
+func TestAlertActivityPagingFiltersAndSelectiveAcknowledgementIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store := integrationAlertStore(t, pool)
+	const nodeID = "22500000-0000-4000-9000-000000000001"
+	const oldID = "22500000-0000-4000-8000-000000000121"
+	asOf := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, nodeID, "JOOST-225 activity fixture", asOf.AddDate(-3, 0, 0), 60)
+	fixture := make([]ackFixtureEvent, 0, 121)
+	for i := 0; i < 120; i++ {
+		// Three events share each ts, and each of the four ongoing/unacked state pairs gets 30 events.
+		fixture = append(fixture, ackFixtureEvent{id: fmt.Sprintf("22500000-0000-4000-8000-%012d", i+1),
+			ts: asOf.Add(-time.Duration(i/3) * time.Minute), ongoing: i%4 < 2, acked: i%2 == 1})
+	}
+	// An acknowledged incident still ongoing from long before any historical activity window.
+	fixture = append(fixture, ackFixtureEvent{id: oldID, ts: asOf.AddDate(-2, 0, 0), ongoing: true, acked: true})
+	insertAckFixture(t, ctx, pool, nodeID, fixture)
+	sort.Slice(fixture, func(i, j int) bool {
+		if !fixture[i].ts.Equal(fixture[j].ts) {
+			return fixture[i].ts.After(fixture[j].ts)
+		}
+		return fixture[i].id > fixture[j].id
+	})
+	want := fixtureIDs(fixture, "", "")
+
+	// An event that arrives mid-paging must not shift the AsOf-pinned pages.
+	late := ackFixtureEvent{id: "22500000-0000-4000-8000-000000000900", ts: asOf.Add(time.Minute), ongoing: true}
+	const size = 10
+	got := make([]string, 0, len(want))
+	for page := 1; page <= (len(want)+size-1)/size+1; page++ {
+		events, total, err := store.ListEvents(ctx, alerts.EventFilter{State: "all", NodeID: nodeID, AsOf: asOf}, page, size)
+		if err != nil || total != len(want) {
+			t.Fatalf("activity page %d: total=%d err=%v", page, total, err)
+		}
+		got = append(got, alertEventIDs(events)...)
+		if page == 1 {
+			insertAckFixture(t, ctx, pool, nodeID, []ackFixtureEvent{late})
+		}
+	}
+	if len(want) != 121 || !slices.Equal(got, want) || got[len(got)-1] != oldID {
+		t.Fatalf("pinned activity pages are not stable:\n got=%v\nwant=%v", got, want)
+	}
+
+	for _, tc := range []struct {
+		ongoing, unacked string
+		count            int
+	}{{"true", "true", 30}, {"true", "false", 31}, {"false", "true", 30}, {"false", "false", 30}, {"true", "", 61}, {"", "true", 60}} {
+		expected := fixtureIDs(fixture, tc.ongoing, tc.unacked)
+		events, total, err := store.ListEvents(ctx, alerts.EventFilter{State: "all", NodeID: nodeID, AsOf: asOf, Ongoing: tc.ongoing, Unacked: tc.unacked}, 1, 100)
+		if err != nil || total != tc.count || len(expected) != tc.count || !slices.Equal(alertEventIDs(events), expected) {
+			t.Fatalf("ongoing=%q unacked=%q: total=%d want=%d events=%d err=%v", tc.ongoing, tc.unacked, total, tc.count, len(events), err)
+		}
+	}
+
+	scope := alerts.EventFilter{State: "all", NodeID: nodeID, AsOf: asOf, Ongoing: "true"}
+	scoped := fixtureIDs(fixture, "true", "true")
+	before := ackedEventIDs(t, ctx, pool, nodeID)
+	preview, err := store.PreviewAcknowledge(ctx, scope)
+	if err != nil || preview.Total != len(scoped) || preview.Truncated || preview.AsOf != asOf.Format(time.RFC3339Nano) || !slices.Equal(preview.IDs, scoped) {
+		t.Fatalf("scoped preview: %+v err=%v", preview, err)
+	}
+	if !slices.Equal(ackedEventIDs(t, ctx, pool, nodeID), before) {
+		t.Fatal("a preview must not acknowledge anything")
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err = store.AcknowledgeSelected(cancelled, scope, preview.IDs); err == nil {
+		t.Fatal("a cancelled confirmation must fail")
+	}
+	if _, _, err = store.AcknowledgeSelected(ctx, scope, append(slices.Clone(preview.IDs), preview.IDs[0])); !errors.Is(err, alerts.ErrInvalid) {
+		t.Fatalf("duplicate confirmation IDs error = %v", err)
+	}
+	if !slices.Equal(ackedEventIDs(t, ctx, pool, nodeID), before) {
+		t.Fatal("a failed confirmation must not acknowledge anything")
+	}
+
+	// The preview goes stale: one previewed event is acknowledged individually, and the confirmation also names a
+	// resolved event and the late event, both outside the previewed scope.
+	first, etag, err := store.GetEvent(ctx, preview.IDs[0])
+	if err != nil {
+		t.Fatal("read previewed event:", err)
+	}
+	if _, _, err = store.Acknowledge(ctx, first.ID, true, etag); err != nil {
+		t.Fatal("acknowledge previewed event:", err)
+	}
+	outside := fixtureIDs(fixture, "false", "true")[0]
+	jobID, changed, err := store.AcknowledgeSelected(ctx, scope, append(slices.Clone(preview.IDs), outside, late.id))
+	if err != nil || jobID == "" || changed != len(preview.IDs)-1 {
+		t.Fatalf("stale confirmation: job=%q changed=%d err=%v", jobID, changed, err)
+	}
+	wantAcked := append(slices.Clone(before), preview.IDs...)
+	slices.Sort(wantAcked)
+	if got := ackedEventIDs(t, ctx, pool, nodeID); !slices.Equal(got, wantAcked) {
+		t.Fatalf("stale confirmation changed events outside its scope:\n got=%v\nwant=%v", got, wantAcked)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM maintenance_jobs WHERE id=$1 AND status='succeeded' AND kind='alerts-acknowledge-selected'`, jobID) != 1 {
+		t.Fatal("the selective acknowledgement must be recorded as a succeeded job")
+	}
+	if again, changed, err := store.AcknowledgeSelected(ctx, scope, preview.IDs); err != nil || again == jobID || changed != 0 {
+		t.Fatalf("repeating a confirmation must change nothing: job=%q changed=%d err=%v", again, changed, err)
+	}
+	if !slices.Equal(ackedEventIDs(t, ctx, pool, nodeID), wantAcked) {
+		t.Fatal("repeating a confirmation must not acknowledge anything else")
+	}
+}
+
 type allIntegrationChannelsReady struct{}
 
 func (allIntegrationChannelsReady) ConfiguredChannels(_ context.Context, _ pgx.Tx, channels []string) ([]string, error) {

@@ -14,7 +14,9 @@
   }
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
   var tr = ST.i18n.t;
-  var q = { tab: 'events', show: 'open', sev: 'all', ispId: '' };
+  var q = { tab: 'events', ongoing: '', unacked: 'true', sev: 'all', ispId: '', page: 1, asOf: null };
+  // Activity pages through the whole history at one asOf instant; a newer request discards older answers.
+  var PAGE = 25, listRun = 0, listController = null, openTotal = null, pagerFocus = null, bulkRun = 0, pagerTurn = false;
   var METRICS = [
     { value: 'down_pct', threshold: 50, get label() { return tr('Download (% of expected)'); }, unit: '%', ops: ['<'] },
     { value: 'up_pct', threshold: 50, get label() { return tr('Upload (% of expected)'); }, unit: '%', ops: ['<'] },
@@ -153,28 +155,117 @@
     U.modal({ title: isNew ? tr('New alert rule') : tr('Edit alert rule'), wide: true, body: body, actions: actions });
   }
 
+  // A changed filter is a new scope: start at its first page and take a new asOf instant.
+  function rescope(key, value) {
+    q[key] = value;
+    q.page = 1;
+    q.asOf = null;
+    ST.refresh();
+  }
+
+  function eventFilter() {
+    return { severity: q.sev === 'all' ? '' : q.sev, isp: q.ispId, ongoing: q.ongoing === '' ? null : q.ongoing === 'true',
+      unacked: q.unacked === '' ? null : q.unacked === 'true', asOf: q.asOf };
+  }
+
+  function scopeKey() { return JSON.stringify([q.sev, q.ispId, q.ongoing, q.unacked]); }
+
+  function loadEvents(card, draw) {
+    var run = ++listRun, filter = eventFilter(), traversing = pagerTurn;
+    // Only a pager step keeps the shown asOf; any other load reads up to now, so later alerts appear.
+    pagerTurn = false;
+    if (!traversing) filter.asOf = null;
+    if (listController) listController.abort();
+    listController = new AbortController();
+    var options = { signal: listController.signal };
+    var unacked = Object.assign({}, filter, { severity: '', isp: '', ongoing: null, unacked: true });
+    Promise.all([ST.listEvents(filter, q.page, PAGE, options), ST.listEvents(unacked, 1, 1, options)]).then(function (pages) {
+      if (run !== listRun || !card.isConnected) return;
+      var list = pages[0];
+      q.asOf = list.asOf;
+      if (q.page > list.lastPage || openTotal !== pages[1].total) {
+        q.page = Math.min(q.page, list.lastPage);
+        openTotal = pages[1].total;
+        pagerTurn = traversing;
+        ST.refresh();
+        return;
+      }
+      card.removeAttribute('aria-busy');
+      U.clear(card);
+      draw(list);
+      if (pagerFocus) { var target = document.getElementById(pagerFocus); pagerFocus = null; if (target) target.focus(); }
+    }, function (error) {
+      if (run !== listRun || !card.isConnected || (error && error.name === 'AbortError')) return;
+      card.removeAttribute('aria-busy');
+      U.clear(card);
+      card.appendChild(U.callout(friendly(error), 'crit', 'alert'));
+    });
+  }
+
+  function pager(list) {
+    function step(id, label, page, off) {
+      var button = U.btn(label, { id: id, size: 'sm', onClick: function () {
+        if (off) return;
+        pagerFocus = id;
+        pagerTurn = true;
+        q.page = page;
+        ST.refresh();
+      } });
+      // Stay focusable at either end so keyboard focus is not lost on the first or last page.
+      button.setAttribute('aria-disabled', String(off));
+      return button;
+    }
+    return h('nav', { class: 'row wrap', style: 'gap:8px;padding-top:10px;align-items:center', 'aria-label': tr('Alert pages') },
+      step('alerts-prev', tr('Previous page'), q.page - 1, q.page <= 1),
+      h('span', { class: 'muted', role: 'status' }, tr('Page {page} of {pages} · {count} alerts', { page: q.page, pages: list.lastPage, count: list.total })),
+      step('alerts-next', tr('Next page'), q.page + 1, q.page >= list.lastPage));
+  }
+
+  // Bulk acknowledgement: preview what matches the current filters, confirm that exact list, then send only those IDs.
+  function ackMatching() {
+    var run = ++bulkRun, scope = scopeKey(), filter = eventFilter();
+    settle(ST.previewAck(filter), function (preview) {
+      if (run !== bulkRun) return;
+      if (scope !== scopeKey()) { ackMatching(); return; }
+      if (!preview.total || !preview.ids.length) { U.toast(tr('No unacknowledged alerts match these filters.')); return; }
+      var text = preview.truncated
+        ? tr('{total} unacknowledged alerts match these filters. The first {count} are acknowledged now; repeat to acknowledge the rest.', { total: preview.total, count: preview.ids.length })
+        : tr('{count} unacknowledged alerts match these filters and will be acknowledged.', { count: preview.ids.length });
+      U.confirm({ title: tr('Acknowledge matching alerts?'), text: text, confirm: tr('Acknowledge {count}', { count: preview.ids.length }) }).then(function (ok) {
+        if (!ok || run !== bulkRun) return;
+        // The filters changed while the dialog was open: preview the new scope and ask again.
+        if (scope !== scopeKey()) { ackMatching(); return; }
+        settle(ST.ackSelected(Object.assign({}, filter, { asOf: preview.asOf }), preview.ids), function (job) {
+          var done = job && job.acknowledged != null ? job.acknowledged : preview.ids.length;
+          U.toast(done === preview.ids.length ? tr('{count} alerts acknowledged', { count: done }) : tr('{count} of {total} alerts acknowledged. The others changed elsewhere.', { count: done, total: preview.ids.length }));
+        });
+      });
+    });
+  }
+
   ST.pages.alerts = function (root) {
     var write = ST.can.write();
     var events = ST.events(), rules = ST.rules(), open = events.filter(function (e) { return !e.acked; });
-    var head = null;
-    if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !open.length, onClick: function () { settle(ST.ackAll(), function () { U.toast(tr('All alerts acknowledged')); }); } })];
+    var head = null, openCount = openTotal == null ? open.length : openTotal;
+    if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !openCount || q.unacked === 'false', onClick: ackMatching })];
     root.appendChild(U.pageHead(tr('Alerts'), tr('Get told when a connection slows down, drops, or changes address.'), head));
-    root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: open.length }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; ST.refresh(); }));
+    root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: openCount }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; q.asOf = null; ST.refresh(); }));
 
     if (q.tab === 'events') {
       var filt = h('div', { class: 'row wrap mb' },
-        U.seg([{ value: 'open', label: tr('Open') }, { value: 'all', label: tr('All') }], q.show, function (v) { q.show = v; ST.refresh(); }),
-        U.select([{ value: 'all', label: tr('Any importance') }].concat(SEV), q.sev, function (v) { q.sev = v; ST.refresh(); }, 'auto'),
+        U.select([{ value: 'all', label: tr('Any importance') }].concat(SEV), q.sev, function (v) { rescope('sev', v); }, 'auto'),
+        h('div', { style: 'min-width:170px' }, U.field(tr('Ongoing'), U.select([{ value: '', label: tr('Ongoing or ended') }, { value: 'true', label: tr('Only ongoing') }, { value: 'false', label: tr('Only ended') }], q.ongoing, function (v) { rescope('ongoing', v); }, 'auto'))),
+        h('div', { style: 'min-width:190px' }, U.field(tr('Acknowledgement'), U.select([{ value: '', label: tr('Acknowledged or not') }, { value: 'true', label: tr('Only unacknowledged') }, { value: 'false', label: tr('Only acknowledged') }], q.unacked, function (v) { rescope('unacked', v); }, 'auto'))),
         h('div', { style: 'min-width:190px' }, U.field(tr('ISP'), U.select([{ value: '', label: tr('Any ISP') }].concat(ST.ispOptions()), q.ispId, function (v) {
-          q.ispId = v;
-          ST.refresh();
+          rescope('ispId', v);
         }, 'auto'))));
       filt.querySelector('select').setAttribute('aria-label', tr('Filter by importance'));
       root.appendChild(filt);
-      var list = events.filter(function (e) { return (!q.ispId || e.ispId === q.ispId) && (q.show === 'all' || !e.acked) && (q.sev === 'all' || e.severity === q.sev); });
-      var card = h('div', { class: 'card card-pad' });
-      if (!list.length) card.appendChild(U.empty(q.show === 'open' ? tr('All clear') : tr('No alerts'), q.show === 'open' ? tr('No open alerts. Switch to “All” to see past ones.') : tr('Nothing has triggered a rule in this period.')));
-      list.slice(0, 60).forEach(function (e) {
+      var card = h('div', { class: 'card card-pad', 'aria-busy': 'true' }, h('p', { class: 'muted' }, tr('Loading alerts…')));
+      loadEvents(card, function (list) {
+      var unackedOnly = q.unacked === 'true';
+      if (!list.items.length) card.appendChild(U.empty(unackedOnly ? tr('All clear') : tr('No alerts'), unackedOnly ? tr('No unacknowledged alerts match. Choose “Acknowledged or not” to see past ones.') : tr('No alerts match these filters.')));
+      list.items.forEach(function (e) {
         var si = ST.sevInfo(e.severity), n = ST.node(e.nodeId);
         card.appendChild(h('div', { class: 'list-row' },
           h('div', { class: 'ev-ico ' + si.cls }, U.icon(si.icon, 15)),
@@ -184,7 +275,8 @@
             h('div', { class: 'text-2' }, e.detail)),
           write ? (e.acked ? U.btn(tr('Reopen'), { size: 'sm', onClick: function () { settle(ST.ack(e.id, false), function () {}); } }) : U.btn(tr('Acknowledge'), { size: 'sm', icon: 'check', onClick: function () { settle(ST.ack(e.id), function () { U.toast(tr('Alert acknowledged')); }); } })) : null));
       });
-      if (list.length > 60) card.appendChild(h('p', { class: 'hint', style: 'padding-top:10px' }, tr('Showing the 60 most recent of {count}.', { count: list.length })));
+      if (list.total) card.appendChild(pager(list));
+      });
       root.appendChild(card);
     } else {
       var rc = h('div', { class: 'card card-pad alert-rules' });

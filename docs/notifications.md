@@ -7,6 +7,29 @@ Alertmanager, Loki and Grafana are not notification transports
 catalog in `internal/center/catalog` is the source for event keys, defaults,
 channels, thresholds and channel templates. PostgreSQL stores owner overrides.
 
+## Acknowledging alerts in Activity
+
+Alerts → Activity opens with Acknowledgement set to Only unacknowledged, so an
+incident that was acknowledged earlier and is still ongoing is hidden. To find
+it, set Ongoing to Only ongoing and Acknowledgement to Only acknowledged.
+Choose Acknowledged or not to see every alert, and keep Any importance and
+Any ISP to avoid narrowing the list further. Use Previous page and Next page to
+move through the results. The line between them shows the page, the number of
+pages and how many alerts match. Rows keep their current Ongoing or Resolved
+status, which can still change after an alert is acknowledged.
+
+To acknowledge everything that matches the current filters, the owner selects
+Acknowledge all. Speedtest first shows Acknowledge matching alerts? with the
+number of unacknowledged alerts found. Cancel closes the dialog without changes.
+The confirm button, for example Acknowledge 12, acknowledges only the alerts
+counted in that dialog, not alerts that start matching later. If more alerts
+match than one confirmation covers, the first batch is acknowledged and
+Acknowledge all can be repeated for the rest. Confirmed alerts are marked
+acknowledged. This action sends no notifications through any channel. Acknowledge
+all is unavailable when no alerts are unacknowledged or when Acknowledgement is
+set to Only acknowledged. Viewers can use the filters and pages but do not see
+Acknowledge all, Acknowledge or Reopen.
+
 ## Event catalog and settings
 
 Settings → Notifications lists each event and lets the owner set its global

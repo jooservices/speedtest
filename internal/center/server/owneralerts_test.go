@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jooservices/speedtest/internal/center/alerts"
 )
@@ -21,6 +22,7 @@ type fakeOwnerAlerts struct {
 	filter     alerts.EventFilter
 	page, size int
 	acked      bool
+	ids        []string
 	calls      []string
 }
 
@@ -69,6 +71,23 @@ func (f *fakeOwnerAlerts) AcknowledgeAll(context.Context) (string, error) {
 	f.calls = append(f.calls, "ack-all")
 	return commandID, f.err
 }
+
+func (f *fakeOwnerAlerts) PreviewAcknowledge(_ context.Context, filter alerts.EventFilter) (alerts.AckPreview, error) {
+	f.calls = append(f.calls, "ack-preview")
+	f.filter = filter
+	return alerts.AckPreview{Total: 1, IDs: []string{nodeID}, AsOf: "2026-01-02T03:04:05Z"}, f.err
+}
+
+func (f *fakeOwnerAlerts) AcknowledgeSelected(_ context.Context, filter alerts.EventFilter, ids []string) (string, int, error) {
+	f.calls = append(f.calls, "ack-selected")
+	f.filter, f.ids = filter, ids
+	return commandID, len(ids), f.err
+}
+
+var (
+	_ OwnerAlertsSelectiveAck = (*fakeOwnerAlerts)(nil)
+	_ OwnerAlertsSelectiveAck = (*alerts.Store)(nil)
+)
 
 const alertRuleJSON = `{"name":"Slow download","metric":"down_pct","op":"<","value":80,"forTests":3,"nodes":"all","severity":"warn","channels":["email"],"enabled":true}`
 
@@ -313,5 +332,99 @@ func TestAC3OwnerRuleReplaceWithoutEngineKeepsPin(t *testing.T) {
 	}
 	if rec := do(h, http.MethodPost, "/api/alerts/rules", alertRuleJSON, ownerWriteWith(map[string]string{"Idempotency-Key": "alert-create-ac3"})); rec.Code != http.StatusCreated || store.input.KeepEngine {
 		t.Fatalf("create = %d keep=%t", rec.Code, store.input.KeepEngine)
+	}
+}
+
+// Ongoing and unacked are independent, the historical open default is kept and asOf bounds stable pages.
+func TestOwnerAlertEventsIndependentStateFilters(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	for _, tc := range []struct {
+		query string
+		want  alerts.EventFilter
+	}{
+		{"", alerts.EventFilter{State: "open"}},
+		{"?state=all", alerts.EventFilter{State: "all"}},
+		{"?ongoing=true", alerts.EventFilter{State: "all", Ongoing: "true"}},
+		{"?state=open&ongoing=true", alerts.EventFilter{State: "open", Ongoing: "true"}},
+		{"?ongoing=true&unacked=true", alerts.EventFilter{State: "all", Ongoing: "true", Unacked: "true"}},
+		{"?ongoing=true&unacked=false", alerts.EventFilter{State: "all", Ongoing: "true", Unacked: "false"}},
+		{"?ongoing=false&unacked=true", alerts.EventFilter{State: "all", Ongoing: "false", Unacked: "true"}},
+		{"?ongoing=false&unacked=false", alerts.EventFilter{State: "all", Ongoing: "false", Unacked: "false"}},
+	} {
+		rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events"+tc.query, "", ownerRead)
+		if rec.Code != http.StatusOK || store.filter != tc.want {
+			t.Errorf("events%s = %d filter=%+v, want %+v", tc.query, rec.Code, store.filter, tc.want)
+		}
+	}
+	rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events?unacked=true&asOf=2026-01-02T03:04:05Z&page=2&size=25", "", ownerRead)
+	if rec.Code != http.StatusOK || !store.filter.AsOf.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) || store.page != 2 || store.size != 25 {
+		t.Fatalf("bounded page = %d filter=%+v page=%d size=%d", rec.Code, store.filter, store.page, store.size)
+	}
+	for _, query := range []string{"?ongoing=yes", "?unacked=1", "?state=open&unacked=false", "?asOf=yesterday"} {
+		if rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events"+query, "", ownerRead); rec.Code != http.StatusUnprocessableEntity {
+			t.Errorf("invalid filter %s = %d", query, rec.Code)
+		}
+	}
+}
+
+// Preview shows the unacknowledged matching scope; only a keyed owner confirmation of valid IDs reaches the write.
+func TestOwnerAlertsSelectiveAcknowledgement(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	path := "/api/alerts/acknowledgements"
+	preview := do(alertsHandlerFor(store), http.MethodPost, path, `{"preview":true,"ongoing":true,"severity":"crit"}`, ownerWriteWith(nil))
+	if preview.Code != http.StatusOK || !strings.Contains(preview.Body.String(), `"ids":["`+nodeID+`"]`) ||
+		store.filter != (alerts.EventFilter{State: "all", Severity: "crit", Ongoing: "true", Unacked: "true"}) {
+		t.Fatalf("preview = %d %s filter=%+v", preview.Code, preview.Body.String(), store.filter)
+	}
+	confirm := `{"ids":["` + nodeID + `"],"ongoing":true,"severity":"crit","asOf":"2026-01-02T03:04:05Z"}`
+	rec := do(alertsHandlerFor(store), http.MethodPost, path, confirm, ownerWriteWith(map[string]string{"Idempotency-Key": "ack-selected-1"}))
+	if rec.Code != http.StatusAccepted || rec.Header().Get("Location") != "/api/jobs/"+commandID || len(store.ids) != 1 || store.ids[0] != nodeID ||
+		store.filter.Unacked != "true" || store.filter.AsOf.IsZero() || !strings.Contains(rec.Body.String(), `"acknowledged":1`) {
+		t.Fatalf("confirm = %d %s filter=%+v ids=%v", rec.Code, rec.Body.String(), store.filter, store.ids)
+	}
+	if strings.Join(store.calls, ",") != "ack-preview,ack-selected" {
+		t.Fatalf("calls = %v", store.calls)
+	}
+	cancelled := func(r *http.Request) {
+		ownerWrite(r)
+		r.Header.Set("Idempotency-Key", "ack-cancelled")
+		ctx, cancel := context.WithCancel(r.Context())
+		cancel()
+		*r = *r.WithContext(ctx)
+	}
+	key := ownerWriteWith(map[string]string{"Idempotency-Key": "ack-selected-2"})
+	for _, tc := range []struct {
+		name, body string
+		auth       func(*http.Request)
+	}{
+		{"anonymous", confirm, nil},
+		{"viewer", confirm, ownerRead},
+		{"viewer preview", `{"preview":true}`, ownerRead},
+		{"no idempotency key", confirm, ownerWriteWith(nil)},
+		{"filter without ids", `{"ongoing":true}`, key},
+		{"not a preview", `{"preview":false}`, key},
+		{"preview with ids", `{"preview":true,"ids":["` + nodeID + `"]}`, key},
+		{"invalid id", `{"ids":["bad"]}`, key},
+		{"duplicate ids", `{"ids":["` + nodeID + `","` + nodeID + `"]}`, key},
+		{"unknown field", `{"ids":["` + nodeID + `"],"acked":true}`, key},
+		{"invalid filter", `{"ids":["` + nodeID + `"],"severity":"urgent"}`, key},
+		{"null body", `null`, key},
+		{"padded null body", " null\n", key},
+		{"empty ids confirmation", `{"ids":[]}`, key},
+		{"null ids confirmation", `{"ids":null}`, key},
+		{"cancelled", confirm, cancelled},
+	} {
+		store.calls = nil
+		if rec := do(alertsHandlerFor(store), http.MethodPost, path, tc.body, tc.auth); rec.Code < 400 || len(store.calls) != 0 {
+			t.Errorf("%s = %d calls=%v", tc.name, rec.Code, store.calls)
+		}
+	}
+	store.err = errors.New("private db error")
+	if rec := do(alertsHandlerFor(store), http.MethodPost, path, confirm, key); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "private db error") {
+		t.Fatalf("store failure = %d %s", rec.Code, rec.Body.String())
+	}
+	store.err, store.calls = nil, nil
+	if rec := do(alertsHandlerFor(store), http.MethodPost, path, `{}`, ownerWriteWith(map[string]string{"Idempotency-Key": "ack-all-legacy"})); rec.Code != http.StatusAccepted || strings.Join(store.calls, ",") != "ack-all" {
+		t.Fatalf("legacy acknowledge all = %d calls=%v", rec.Code, store.calls)
 	}
 }

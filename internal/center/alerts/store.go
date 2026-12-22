@@ -268,21 +268,12 @@ func ruleNodeIDs(in RuleInput) []string {
 
 // ListEvents returns a newest-first page matching the event activity filters.
 func (s *Store) ListEvents(ctx context.Context, filter EventFilter, page, size int) ([]Event, int, error) {
-	var node, isp any
-	if filter.NodeID != "" {
-		node = filter.NodeID
-	}
-	if filter.ISPID != "" {
-		isp = filter.ISPID
-	}
-	args := []any{filter.State == "open", filter.Severity, node, isp}
-	where := `($1::boolean=false OR e.acked=false) AND ($2::text='' OR e.severity=$2) AND ($3::uuid IS NULL OR e.node_id=$3)
-		AND ($4::uuid IS NULL OR e.isp_id=$4::uuid)`
+	where, args := eventWhere(filter)
 	var total int
 	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $5 OFFSET $6`, append(args, size, (page-1)*size)...)
+	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $8 OFFSET $9`, append(args, size, (page-1)*size)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -365,4 +356,107 @@ func (s *Store) AcknowledgeAll(ctx context.Context) (string, error) {
 		return "", execErr
 	}
 	return id, tx.Commit(ctx)
+}
+
+// eventWhere builds the shared activity filter over alias e with placeholders $1-$7. It has no lower ts bound, so
+// ongoing events stay visible however old they are, and Ongoing and Unacked are independent of each other.
+func eventWhere(filter EventFilter) (string, []any) {
+	var node, isp, asOf any
+	if filter.NodeID != "" {
+		node = filter.NodeID
+	}
+	if filter.ISPID != "" {
+		isp = filter.ISPID
+	}
+	if !filter.AsOf.IsZero() {
+		asOf = filter.AsOf.UTC()
+	}
+	args := []any{filter.State == "open", filter.Severity, node, isp, filter.Ongoing, filter.Unacked, asOf}
+	where := `($1::boolean=false OR e.acked=false) AND ($2::text='' OR e.severity=$2) AND ($3::uuid IS NULL OR e.node_id=$3)
+		AND ($4::uuid IS NULL OR e.isp_id=$4::uuid) AND ($5::text='' OR (e.resolved_at IS NULL)=($5::text='true'))
+		AND ($6::text='' OR e.acked=($6::text='false')) AND ($7::timestamptz IS NULL OR e.ts<=$7::timestamptz)`
+	return where, args
+}
+
+// PreviewAcknowledge returns the unacknowledged events matching filter, newest first and bounded by MaxAckIDs.
+// An unset AsOf is pinned to now and returned, so a confirmation can repeat exactly this scope. It never writes.
+func (s *Store) PreviewAcknowledge(ctx context.Context, filter EventFilter) (AckPreview, error) {
+	if filter.AsOf.IsZero() {
+		filter.AsOf = s.now()
+	}
+	filter.Unacked = "true"
+	where, args := eventWhere(filter)
+	preview := AckPreview{IDs: make([]string, 0), AsOf: filter.AsOf.UTC().Format(time.RFC3339Nano)}
+	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&preview.Total); err != nil {
+		return AckPreview{}, err
+	}
+	rows, err := s.DB.Query(ctx, `SELECT e.id::text FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $8`, append(args, MaxAckIDs)...)
+	if err != nil {
+		return AckPreview{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return AckPreview{}, err
+		}
+		preview.IDs = append(preview.IDs, id)
+	}
+	if err = rows.Err(); err != nil {
+		return AckPreview{}, err
+	}
+	preview.Truncated = preview.Total > len(preview.IDs)
+	return preview, nil
+}
+
+// AcknowledgeSelected acknowledges only the listed events that are still unacknowledged and still match filter, and
+// records the work as a job. Nothing changes unless the whole transaction commits, so a failed or cancelled request
+// leaves every event untouched. It returns the job ID and the number of events acknowledged.
+func (s *Store) AcknowledgeSelected(ctx context.Context, filter EventFilter, ids []string) (string, int, error) {
+	clean, err := normalizeEventIDs(ids)
+	if err != nil {
+		return "", 0, err
+	}
+	filter.Unacked = "true"
+	where, args := eventWhere(filter)
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	id, err := jobs.Start(ctx, tx, "alerts-acknowledge-selected")
+	if err != nil {
+		return "", 0, err
+	}
+	tag, execErr := tx.Exec(ctx, `UPDATE alert_events e SET acked = true WHERE e.id=ANY($8::uuid[]) AND `+where, append(args, clean)...)
+	if err = jobs.Finish(ctx, tx, id, execErr); err != nil {
+		return "", 0, err
+	}
+	if execErr != nil {
+		return "", 0, execErr
+	}
+	if err = ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return "", 0, err
+	}
+	return id, int(tag.RowsAffected()), nil
+}
+
+func normalizeEventIDs(ids []string) ([]string, error) {
+	if len(ids) < 1 || len(ids) > MaxAckIDs {
+		return nil, ErrInvalid
+	}
+	clean := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if !uuidPattern.MatchString(id) || seen[id] {
+			return nil, ErrInvalid
+		}
+		seen[id] = true
+		clean = append(clean, id)
+	}
+	return clean, nil
 }

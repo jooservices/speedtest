@@ -91,7 +91,7 @@ export function alertsSuite(T) {
       await firstOpenAlert.click();
       await T.toast('Alert acknowledged').waitFor();
       await T.eventually(async () => await openCount() === before - 1, 'the alert acknowledgement is stored');
-      await page.getByRole('tab', { name: 'All', exact: true }).click();
+      await T.choose(T.selectWith('Acknowledged or not'), '');
       await T.settled();
       const alertRow = page.locator('.list-row').filter({ hasText: alertTitle }).first();
       await T.press('Reopen', alertRow);
@@ -100,9 +100,61 @@ export function alertsSuite(T) {
       await T.choose(T.selectWith('Any importance'), 'crit');
       await T.expectNoLoadError();
       await T.choose(T.selectWith('Any importance'), 'all');
-      await page.getByRole('tab', { name: 'Open' }).click();
-      await T.press('Acknowledge all');
-      await T.toast('All alerts acknowledged').waitFor();
+      const scoped = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.find(event => event.title === alertTitle);
+      assert.ok(scoped, 'the reopened alert is unacknowledged again');
+      const ackState = () => new Map(T.db("select coalesce(string_agg(id::text || '=' || acked::text, ',' order by id), '') from alert_events").split(',').filter(Boolean).map(pair => pair.split('=')));
+      const acknowledgements = kind => page.waitForResponse(response => {
+        const request = response.request();
+        if (request.method() !== 'POST' || new URL(response.url()).pathname !== '/api/alerts/acknowledgements') return false;
+        const body = request.postDataJSON();
+        return kind === 'preview' ? body?.preview === true : Array.isArray(body?.ids);
+      });
+      const matching = async (severity, asOf) => {
+        const { body } = await T.api(`/api/alerts/events?state=all&size=100&unacked=true&asOf=${encodeURIComponent(asOf)}` + (severity ? `&severity=${severity}` : ''));
+        assert.equal(body.meta.pagination.total, body.data.length, 'the scope fits one page of 100');
+        return body.data.map(event => event.id.toLowerCase()).sort();
+      };
+      const previewScope = async severity => {
+        const [response] = await Promise.all([acknowledgements('preview'), T.press('Acknowledge all')]);
+        const preview = (await response.json()).data;
+        assert.equal(preview.truncated, false);
+        assert.equal(preview.total, preview.ids.length);
+        assert.deepEqual(preview.ids.map(id => id.toLowerCase()).sort(), await matching(severity, preview.asOf));
+        const confirm = T.dialog('Acknowledge matching alerts?');
+        await T.see(`${preview.ids.length} unacknowledged alerts match these filters and will be acknowledged.`, confirm);
+        return { preview, confirm };
+      };
+      const confirmScope = async (severity, { preview, confirm }) => {
+        const previous = ackState();
+        const [response] = await Promise.all([acknowledgements('confirm'), T.press(`Acknowledge ${preview.ids.length}`, confirm)]);
+        const sent = response.request().postDataJSON();
+        assert.deepEqual(sent.ids, preview.ids);
+        assert.equal(sent.asOf, preview.asOf);
+        assert.equal(sent.severity, severity);
+        assert.equal(response.status(), 202);
+        assert.equal((await response.json()).data.acknowledged, preview.ids.length);
+        await T.toast(`${preview.ids.length} alerts acknowledged`).waitFor();
+        const ids = new Set(preview.ids.map(id => id.toLowerCase()));
+        for (const id of ids) assert.equal(previous.get(id), 'false');
+        const expected = [...previous].map(([id, acked]) => [id, ids.has(id) ? 'true' : acked]);
+        await T.eventually(async () => JSON.stringify([...ackState()]) === JSON.stringify(expected), 'only the previewed alerts are acknowledged');
+      };
+      await T.choose(T.selectWith('Acknowledged or not'), 'true');
+      await T.choose(T.selectWith('Any importance'), scoped.severity);
+      await T.expectNoLoadError();
+      const outside = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.filter(event => event.severity !== scoped.severity);
+      assert.ok(outside.length >= 1, 'the fixture keeps unacknowledged alerts outside the scoped importance');
+      const unchanged = ackState();
+      const cancelled = await previewScope(scoped.severity);
+      assert.ok(cancelled.preview.ids.map(id => id.toLowerCase()).includes(scoped.id.toLowerCase()));
+      await T.press('Cancel', cancelled.confirm);
+      await cancelled.confirm.waitFor({ state: 'hidden' });
+      await T.settled();
+      assert.deepEqual([...ackState()], [...unchanged]);
+      await confirmScope(scoped.severity, await previewScope(scoped.severity));
+      await T.choose(T.selectWith('Any importance'), 'all');
+      await T.settled();
+      await confirmScope(undefined, await previewScope(undefined));
       assert.equal(T.db('select count(*) from alert_events where not acked'), '0');
     },
   };

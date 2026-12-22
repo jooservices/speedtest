@@ -3413,7 +3413,8 @@ paths:
           in: query
           required: false
           description: open means unacknowledged (includes resolved events), matching preview Activity; all
-            includes acknowledged.
+            includes acknowledged. When omitted, defaults to open unless ongoing or unacked is set, then all.
+            state=open combined with unacked=false is rejected with 422.
           schema:
             type: string
             enum:
@@ -3428,6 +3429,34 @@ paths:
             $ref: "#/components/schemas/Severity"
         - $ref: "#/components/parameters/Node"
         - $ref: "#/components/parameters/ISPId"
+        - name: ongoing
+          in: query
+          required: false
+          description: Independent filter; true selects unresolved events, false selects resolved events, omitted
+            matches both.
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+        - name: unacked
+          in: query
+          required: false
+          description: Independent filter; true selects unacknowledged events, false selects acknowledged events,
+            omitted matches both.
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+        - name: asOf
+          in: query
+          required: false
+          description: RFC 3339 snapshot bound on ts so offset pages over a fixed set stay stable while new events
+            arrive.
+          schema:
+            type: string
+            format: date-time
   /api/alerts/events/{id}:
     get:
       operationId: getEvent
@@ -3542,12 +3571,24 @@ paths:
         - Alerts
       summary: Acknowledge current unacknowledged alerts
       description: Snapshot bulk acknowledgement; newly arriving events are unaffected. Poll /api/jobs/{id}.
+        Requires an owner session or owner bearer. An omitted body or {} keeps the historical acknowledge-all
+        request; any other body is a selective preview (200, no changes, no Idempotency-Key needed) or a
+        confirmation of previewed ids (202, Idempotency-Key required).
       security:
         - SessionCookie: []
         - OwnerBearer: []
       responses:
+        "200":
+          description: Selective preview; nothing is acknowledged
+          content:
+            application/json:
+              schema:
+                type: object
+                description: Success envelope whose data is the unacknowledged scope newest first with total, ids
+                  (at most 500), truncated and asOf, the snapshot to send back on confirmation.
         "202":
-          description: Accepted; poll Location
+          description: Accepted; poll Location. Selective confirmations also return acknowledged and requested
+            counts; only confirmed ids that still match the filter are acknowledged.
           content:
             application/json:
               schema:
@@ -3563,15 +3604,51 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "409":
           $ref: "#/components/responses/Conflict"
+        "413":
+          description: Selection request body exceeds the allowed size
         "422":
           $ref: "#/components/responses/Validation"
         "429":
           $ref: "#/components/responses/RateLimited"
         "500":
           $ref: "#/components/responses/ServerError"
+        "501":
+          description: Selective acknowledgement is not available
       parameters:
         - $ref: "#/components/parameters/CSRF"
         - $ref: "#/components/parameters/Idempotency"
+      requestBody:
+        required: false
+        description: Omit or send {} to acknowledge every currently unacknowledged event. Any other object selects
+          unacknowledged events only; preview true returns the scope and must not include ids, otherwise ids
+          confirms 1 to 500 distinct previewed event IDs.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                preview:
+                  type: boolean
+                  default: false
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  uniqueItems: true
+                  items:
+                    $ref: "#/components/schemas/ID"
+                severity:
+                  $ref: "#/components/schemas/Severity"
+                node:
+                  $ref: "#/components/schemas/ID"
+                isp:
+                  $ref: "#/components/schemas/ID"
+                ongoing:
+                  type: boolean
+                asOf:
+                  type: string
+                  format: date-time
   /api/notifications/test/{channel}:
     post:
       operationId: testNotification

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jooservices/speedtest/internal/center/alerts"
 )
@@ -23,6 +24,13 @@ type OwnerAlertsStore interface {
 	GetEvent(context.Context, string) (alerts.Event, string, error)
 	Acknowledge(context.Context, string, bool, string) (alerts.Event, string, error)
 	AcknowledgeAll(context.Context) (string, error)
+}
+
+// OwnerAlertsSelectiveAck is optionally implemented by an OwnerAlertsStore to preview and confirm acknowledging a
+// filtered scope. It is separate so existing OwnerAlertsStore implementations keep compiling unchanged.
+type OwnerAlertsSelectiveAck interface {
+	PreviewAcknowledge(context.Context, alerts.EventFilter) (alerts.AckPreview, error)
+	AcknowledgeSelected(context.Context, alerts.EventFilter, []string) (string, int, error)
 }
 
 type ownerAlerts struct {
@@ -224,24 +232,8 @@ func (h *ownerAlerts) eventCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	filter := alerts.EventFilter{State: q.Get("state"), Severity: q.Get("severity"), NodeID: strings.ToLower(q.Get("node")), ISPID: strings.ToLower(q.Get("isp"))}
-	if filter.State == "" {
-		filter.State = "open"
-	}
-	if filter.State != "open" && filter.State != "all" {
-		invalid(w, r, "state must be open or all.")
-		return
-	}
-	if filter.Severity != "" && filter.Severity != "info" && filter.Severity != "warn" && filter.Severity != "crit" {
-		invalid(w, r, "severity must be info, warn or crit.")
-		return
-	}
-	if filter.NodeID != "" && !uuidPattern.MatchString(filter.NodeID) {
-		invalid(w, r, "node must be a valid node ID.")
-		return
-	}
-	if filter.ISPID != "" && !uuidPattern.MatchString(filter.ISPID) {
-		invalid(w, r, "isp must be a valid ISP ID.")
+	filter, ok := eventFilterFrom(w, r, q.Get("state"), q.Get("severity"), q.Get("node"), q.Get("isp"), q.Get("ongoing"), q.Get("unacked"), q.Get("asOf"))
+	if !ok {
 		return
 	}
 	items, total, err := h.store.ListEvents(r.Context(), filter, page, size)
@@ -384,6 +376,22 @@ func (h *ownerAlerts) acknowledgeAll(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, r, http.MethodPost)
 		return
 	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxNodeRequestBody+1))
+	if err != nil {
+		writeAPIProblem(w, r, http.StatusBadRequest, "Bad request", "The JSON request body is invalid.")
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	// An empty body or {} keeps the historical acknowledge-everything request; any other body is a selection.
+	var fields map[string]json.RawMessage
+	if len(bytes.TrimSpace(body)) != 0 && (json.Unmarshal(body, &fields) != nil || fields == nil || len(fields) != 0) {
+		var wire ackSelectionWire
+		if !decodeExactJSON(w, r, &wire, "preview", "ids", "severity", "node", "isp", "ongoing", "asOf") {
+			return
+		}
+		h.acknowledgeSelected(w, r, wire)
+		return
+	}
 	if _, ok := idempotencyKey(w, r); !ok {
 		return
 	}
@@ -394,4 +402,122 @@ func (h *ownerAlerts) acknowledgeAll(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Location", "/api/jobs/"+id)
 	writeEnvelope(w, http.StatusAccepted, "Acknowledgement started", map[string]any{"id": id, "status": "succeeded", "error": nil})
+}
+
+// eventFilterFrom validates the activity filters shared by the event list and selective acknowledgement. ongoing and
+// unacked are independent "true"/"false" filters; when either is set an omitted state means all, otherwise open.
+func eventFilterFrom(w http.ResponseWriter, r *http.Request, state, severity, node, isp, ongoing, unacked, asOf string) (alerts.EventFilter, bool) {
+	filter := alerts.EventFilter{State: state, Severity: severity, NodeID: strings.ToLower(node), ISPID: strings.ToLower(isp), Ongoing: ongoing, Unacked: unacked}
+	if filter.State == "" {
+		filter.State = "open"
+		if ongoing != "" || unacked != "" {
+			filter.State = "all"
+		}
+	}
+	if filter.State != "open" && filter.State != "all" {
+		invalid(w, r, "state must be open or all.")
+		return alerts.EventFilter{}, false
+	}
+	if filter.Severity != "" && filter.Severity != "info" && filter.Severity != "warn" && filter.Severity != "crit" {
+		invalid(w, r, "severity must be info, warn or crit.")
+		return alerts.EventFilter{}, false
+	}
+	if filter.NodeID != "" && !uuidPattern.MatchString(filter.NodeID) {
+		invalid(w, r, "node must be a valid node ID.")
+		return alerts.EventFilter{}, false
+	}
+	if filter.ISPID != "" && !uuidPattern.MatchString(filter.ISPID) {
+		invalid(w, r, "isp must be a valid ISP ID.")
+		return alerts.EventFilter{}, false
+	}
+	if (ongoing != "" && ongoing != "true" && ongoing != "false") || (unacked != "" && unacked != "true" && unacked != "false") {
+		invalid(w, r, "ongoing and unacked must be true or false.")
+		return alerts.EventFilter{}, false
+	}
+	if filter.State == "open" && unacked == "false" {
+		invalid(w, r, "state=open cannot be combined with unacked=false.")
+		return alerts.EventFilter{}, false
+	}
+	if asOf != "" {
+		at, err := time.Parse(time.RFC3339Nano, asOf)
+		if err != nil {
+			invalid(w, r, "asOf must be an RFC 3339 timestamp.")
+			return alerts.EventFilter{}, false
+		}
+		filter.AsOf = at.UTC()
+	}
+	return filter, true
+}
+
+type ackSelectionWire struct {
+	Preview  bool     `json:"preview"`
+	IDs      []string `json:"ids"`
+	Severity string   `json:"severity"`
+	Node     string   `json:"node"`
+	ISP      string   `json:"isp"`
+	Ongoing  *bool    `json:"ongoing"`
+	AsOf     string   `json:"asOf"`
+}
+
+// acknowledgeSelected previews the unacknowledged events matching a filter without changing anything, or acknowledges
+// only the confirmed IDs that still match. Invalid, unkeyed or cancelled requests never reach the store write.
+func (h *ownerAlerts) acknowledgeSelected(w http.ResponseWriter, r *http.Request, wire ackSelectionWire) {
+	selective, ok := h.store.(OwnerAlertsSelectiveAck)
+	if !ok {
+		writeAPIProblem(w, r, http.StatusNotImplemented, "Not implemented", "Selective acknowledgement is not available.")
+		return
+	}
+	ongoing := ""
+	if wire.Ongoing != nil {
+		ongoing = "false"
+		if *wire.Ongoing {
+			ongoing = "true"
+		}
+	}
+	filter, ok := eventFilterFrom(w, r, "all", wire.Severity, wire.Node, wire.ISP, ongoing, "true", wire.AsOf)
+	if !ok {
+		return
+	}
+	if wire.Preview {
+		if wire.IDs != nil {
+			invalid(w, r, "A preview cannot include ids.")
+			return
+		}
+		scope, err := selective.PreviewAcknowledge(r.Context(), filter)
+		if err != nil {
+			writeAlertError(w, r, err)
+			return
+		}
+		writeEnvelope(w, http.StatusOK, "Success", scope)
+		return
+	}
+	if len(wire.IDs) < 1 || len(wire.IDs) > alerts.MaxAckIDs {
+		invalid(w, r, "ids must list 1 to 500 previewed event IDs.")
+		return
+	}
+	ids := make([]string, 0, len(wire.IDs))
+	seen := make(map[string]bool, len(wire.IDs))
+	for _, id := range wire.IDs {
+		id = strings.ToLower(id)
+		if !uuidPattern.MatchString(id) || seen[id] {
+			invalid(w, r, "ids must be distinct event IDs.")
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if _, ok := idempotencyKey(w, r); !ok {
+		return
+	}
+	if err := r.Context().Err(); err != nil {
+		writeAlertError(w, r, err)
+		return
+	}
+	id, acknowledged, err := selective.AcknowledgeSelected(r.Context(), filter, ids)
+	if err != nil {
+		writeAlertError(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/api/jobs/"+id)
+	writeEnvelope(w, http.StatusAccepted, "Acknowledgement started", map[string]any{"id": id, "status": "succeeded", "error": nil, "acknowledged": acknowledged, "requested": len(ids)})
 }
