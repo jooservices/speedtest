@@ -188,8 +188,10 @@ func checkStatisticsLatency(t *testing.T, name string, totalSamples int, run fun
 		t.Logf("PERF %s: median %.2f ms, slowest %.2f ms of %d runs on %d results; samples=%v",
 			name, float64(median)/float64(time.Millisecond), float64(slowest)/float64(time.Millisecond), len(samples), totalSamples, samples)
 	}
+	// Budget misses are reported with t.Error, not t.Fatal, so the remaining
+	// timings in the schedule still run and a single run reports every slow query.
 	if failure := latencyBudgetFailure(name, median, slowest); failure != "" {
-		t.Fatal(failure)
+		t.Error(failure)
 	}
 }
 
