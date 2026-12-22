@@ -132,15 +132,30 @@ async function restartAgentAndWait(T, agent, name, scenario = 'rate_limited') {
   await T.eventually(() => T.db(`SELECT (last_seen_at > '${since}'::timestamptz)::int FROM nodes WHERE name='${name}'`) === '1', 'the restarted rate-limited agent checked in');
 }
 
-async function verifyRateLimitedAgent(T, agent, name) {
-  const { assert } = T;
+async function setWebhookEnabled(T, enabled) {
+  await T.open('#/settings', 'Settings');
+  await T.tab('Notifications');
+  await T.page.getByLabel('Enable Webhook').setChecked(enabled, { force: true });
+  await T.settled();
+}
+
+export async function verifyRateLimitedAgent(T, agent, name, receiver) {
+  const { assert, page } = T;
   const alertsBefore = Number(T.db(`SELECT count(*) FROM alert_events e JOIN alert_rules r ON r.id=e.rule_id JOIN nodes n ON n.id=e.node_id WHERE n.name='${name}' AND r.metric='failed'`));
   T.db("UPDATE alert_rules SET for_tests=1 WHERE metric='failed'");
+  let webhookDisabled = false, failure;
   try {
+    webhookDisabled = true;
+    await setWebhookEnabled(T, false);
+    const receivedBefore = receiver.bodies.length;
     await restartAgentAndWait(T, agent, name);
     await runManual(T, name, /Failed: speedtest: rate_limited/);
     const stored = T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.failure_class='rate_limited' AND r.manual`);
     assert.equal(stored, '1', 'the real Ookla error is spooled, ingested and classified');
+    const limitedID = T.db(`SELECT r.id::text FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.failure_class='rate_limited' AND r.manual`);
+    const manualEventsSql = `SELECT count(*) FROM alert_events WHERE trigger_result_id='${limitedID}' AND event_key='test.manual_finished'`;
+    await T.eventually(() => T.db(manualEventsSql) === '1', 'the rate-limited manual run creates one finished-test event');
+    assert.equal(T.db(`SELECT detail||'|'||(payload->>'failure_reason') FROM alert_events WHERE trigger_result_id='${limitedID}' AND event_key='test.manual_finished'`), 'Rate limited|Rate limited', 'the owner history explains the rate limit in detail and payload');
     const alerts = Number(T.db(`SELECT count(*) FROM alert_events e JOIN nodes n ON n.id=e.node_id JOIN alert_rules r ON r.id=e.rule_id WHERE n.name='${name}' AND r.metric='failed'`));
     assert.equal(alerts, alertsBefore, 'rate-limited ingestion does not trigger a new failure alert');
     await restartAgentAndWait(T, agent, name);
@@ -152,12 +167,32 @@ async function verifyRateLimitedAgent(T, agent, name) {
     // The deadline is 90 s +/- 20% jitter after the first rate-limited result (72-108 s); the steps above take up to about 60 s on a busy
     // machine, so wait until the latest possible deadline has passed. (The old 30 s window was shorter than the steps on a loaded machine.)
     await new Promise(resolve => setTimeout(resolve, 62_000));
+    assert.equal(T.db(manualEventsSql), '1', 'exactly one finished-test event exists for the rate-limited result');
+    assert.equal(T.db(`SELECT coalesce(string_agg(d.channel||':'||d.status,','),'none') FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id WHERE e.trigger_result_id='${limitedID}' AND e.event_key='test.manual_finished'`), 'webhook:pending', 'the disabled webhook keeps exactly one pending manual delivery and sends nothing');
+    assert.equal(receiver.bodies.length, receivedBefore, 'the local webhook receiver gets no attempts while the webhook is disabled');
+    await setWebhookEnabled(T, true);
+    webhookDisabled = false;
+    assert.equal(T.db(`SELECT array_to_string(channels,',') FROM notification_event_settings WHERE event_key='test.manual_finished'`), 'webhook', 'the selected manual channel is kept');
     await agent.restart({ scenario: 'success' });
     await runManual(T, name, /Mbps ↓|Gbps ↓|kbps ↓/);
     assert.equal(Number(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.status='ok' AND r.manual`)), successfulManuals + 1, 'the real agent resumes successful measurements after the deadline');
-  } finally {
-    T.db("UPDATE alert_rules SET for_tests=2 WHERE metric='failed'");
+  } catch (error) {
+    failure = { error };
+    try { await T.evidence?.captureFailure(page); } catch { /* keep the original failure */ }
   }
+  // Attempt both restores whatever happened; a cleanup error never replaces the first failure.
+  // Only fixed step names are reported: T.db error text may contain credentials.
+  const failedCleanups = [];
+  try { T.db("UPDATE alert_rules SET for_tests=2 WHERE metric='failed'"); } catch { failedCleanups.push('alert-rule restore'); }
+  if (webhookDisabled) {
+    const restore = () => setWebhookEnabled(T, true);
+    try { await (T.evidence ? T.evidence.cleanup(restore) : restore()); } catch { failedCleanups.push('webhook restore'); }
+  }
+  if (failure) {
+    for (const step of failedCleanups) console.error(`verifyRateLimitedAgent cleanup failed: ${step}`);
+    throw failure.error;
+  }
+  if (failedCleanups.length) throw new Error(`verifyRateLimitedAgent cleanup failed: ${failedCleanups.join(', ')}`);
 }
 
 export function nodesSuite(T, ctx) {
@@ -597,7 +632,7 @@ export function nodesSuite(T, ctx) {
       assert.ok(recovered.duration, 'the test recovery includes the failed streak duration');
       await T.eventually(() => receiver.bodies.slice(recoveryBefore).some(message => /Tests recovered/.test(message.text || '')), 'test recovery notification reaches the webhook', 75000);
 
-      await verifyRateLimitedAgent(T, agent, 'E2E-1');
+      await verifyRateLimitedAgent(T, agent, 'E2E-1', receiver);
       await agent.stop();
       T.db(`UPDATE engine_schedules SET interval_minutes=5 WHERE node_id='${nodeID}' AND engine='ookla';
         UPDATE schedules SET interval_minutes=5 WHERE node_id='${nodeID}';
