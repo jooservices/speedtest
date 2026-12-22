@@ -69,7 +69,7 @@
 
   // A series as a percentage of the denominator it is labelled with; null when either input is missing.
   function seriesPct(value, denominator) {
-    return Number.isFinite(value) && Number.isFinite(denominator) && denominator > 0 ? value / denominator * 100 : null;
+    return Number.isFinite(value) && Number.isFinite(denominator) && denominator > 0 ? value * 100 / denominator : null;
   }
 
   // true: an enabled floor for this node and engine is crossed (equality follows its operator); false: none is;

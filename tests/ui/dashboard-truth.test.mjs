@@ -278,6 +278,32 @@ test('AC1 remote mode says Below your plan only for a billed plan of the measure
   assert.deepEqual(errors, []);
 });
 
+test('AC1 percentages at an exact floor follow the operator for download and upload', async t => {
+  const now = Date.now(), up500 = n => Object.assign(n, { expectedUp: 500 });
+  const state = demoState([
+    up500(node('at-floor', 'At floor', 500)), up500(node('under-floor', 'Under floor', 500)), up500(node('over-floor', 'Over floor', 500))
+  ], [
+    result('res-at', 'at-floor', now - 60000, 'ok', 290, 290),
+    result('res-under', 'under-floor', now - 60000, 'ok', 289.999, 289.999),
+    result('res-over', 'over-floor', now - 60000, 'ok', 290.001, 290.001)
+  ], 58);
+  const base = { op: '<', value: 58, forTests: 3, nodes: 'all', severity: 'warn', channels: ['email'], enabled: true };
+  state.rules = [{ ...base, id: 'd58', name: 'Down 58', metric: 'down_pct' }, { ...base, id: 'u58', name: 'Up 58', metric: 'up_pct' }];
+  const page = await openDemo(t, state, '#/');
+
+  const at = await chipOf(page, 'At floor');
+  assert.equal(at.speed, null, 'exactly 58 percent does not cross < 58');
+  assert.equal(at.text, 'Online');
+  assert.match((await page.locator('article.node-card').filter({ hasText: 'At floor' }).innerText()).replace(/\s+/g, ' '), /Download 58% of expected · Upload 58% of expected/);
+  assert.equal((await chipOf(page, 'Under floor')).speed, 'Download below expected speed | Upload below expected speed', 'just below 58 crosses < 58');
+  assert.equal((await chipOf(page, 'Over floor')).speed, null, 'just above 58 does not cross');
+
+  await page.evaluate(() => { for (const id of ['d58', 'u58']) ST.saveRule(Object.assign({}, ST.rules().find(r => r.id === id), { op: '<=' })); });
+  await speedChip(page, 'At floor', 'Upload below expected speed').waitFor();
+  assert.equal((await chipOf(page, 'At floor')).speed, 'Download below expected speed | Upload below expected speed', 'exactly 58 percent crosses <= 58');
+  assert.equal((await chipOf(page, 'Over floor')).speed, null, 'just above 58 does not cross <= 58');
+});
+
 test('AC2 a failed latest test names the age of the speeds and the failure', async t => {
   const now = Date.now();
   const page = await openDemo(t, demoState([
