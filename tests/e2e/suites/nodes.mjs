@@ -221,7 +221,16 @@ export function nodesSuite(T, ctx) {
     assert.equal(await page.getByRole('spinbutton', { name: 'Ookla interval', exact: true }).inputValue(), '5', 'Settings shows the persisted Ookla interval, not a stale pristine draft');
     const enabled = page.getByRole('checkbox', { name: 'LibreSpeed enabled' });
     if (!(await enabled.isChecked())) await enabled.click();
+    const libreEnabledSql = "select s.enabled from engine_schedules s join nodes n on n.id=s.node_id where n.name='E2E-1' and s.engine='librespeed'";
+    const libreEnabledBefore = T.db(libreEnabledSql);
+    const review = T.dialog('Review schedule change for E2E-1');
     await T.press('Save engine schedules');
+    await review.waitFor();
+    await review.getByText('Tests per continuous day', { exact: true }).first().waitFor();
+    assert.equal(T.db(libreEnabledSql), libreEnabledBefore, 'reviewing the schedule change writes nothing before confirmation');
+    assert.equal(T.db(ooklaIntervalSql), '5', 'reviewing the schedule change keeps the persisted Ookla interval at 5 minutes');
+    await T.press('Confirm schedule change', review);
+    await review.waitFor({ state: 'detached' });
     await T.toast('Engine schedules saved').waitFor();
     await T.settled();
     await libreRows.nth(1).waitFor();
