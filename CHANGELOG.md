@@ -9,11 +9,14 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-249: Interval and enable changes now open a review before saving. The review shows daily tests, the measured 30-day traffic estimate and difference, and the shared budget check. Unknown evidence is labelled; see [docs/operations.md](docs/operations.md).
 - JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-278: show the five Statistics alert timings for each filter group with the revision and run attempt, preserving threshold failures.
+- JOOST-211: `make lint-repo`, run by `make lint` and by the CI lint job, lints the default build and the `integration` build with the same configuration, then runs fixture checks proving that tagged tests get `funlen`, that only `gocyclo` is relaxed for integration flows and that docs/quality.md matches the configuration. Two unchecked errors and a formatting defect in integration-tagged tests are fixed; no product change.
 - JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
 - JOOST-196: distinguish current speeds from older results on the dashboard. Show paused and offline states and label speed comparisons by verified plan or expected speed.
 - JOOST-251: monthly ISP reports label failed-test intervals as measurement gaps and show availability as unknown. Estimated empty schedule slots and recorded heartbeat alerts are counted separately. JSON keeps `downtimeMinutes` and CSV keeps `downtime_minutes` in column 16 as deprecated aliases. Read `measurementGapMinutes` or `measurement_gap_minutes` to distinguish a missing sample from zero.
@@ -46,6 +49,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-215: new informational alerts are acknowledged and resolved at their event time. They stay visible in Activity and continue to use their configured notification channels.
 - JOOST-269: follow the exact staging smoke command to its successful measurement and report provider rate limits and command failures without waiting for the full deadline.
 - JOOST-281: preserve a supplied server ID when replaying a result after a lost acknowledgement. The same submission no longer goes to quarantine when only `server.id` is present. A changed ID still returns 409. Server-mismatch alerts compare the reported server, submitted or catalog-enriched, with Center's configured pin read under the ingestion lock; the reported selection snapshot is kept for result reads only.
+- JOOST-223: when `test.manual_finished` is enabled, a provider-limited manual test emits one such event that shows its classified reason, respects the configured channels and quiet hours and does not affect failure or recovery streaks.
 - JOOST-205: use one failure vocabulary for agent fallback and stored results. A pinned-server deadline can trigger one automatic retry, and the final attempt determines the stored result class. Licence refusals stay in the existing `other` filter.
 - JOOST-279: check all six failure labels on Results after the filtered response and table render complete.
 - JOOST-277: Fix a flaky test for no retry after caller expiry, with no user behavior change.

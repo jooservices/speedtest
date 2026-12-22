@@ -72,7 +72,11 @@ Success and quality messages include the measured download, upload, ping, jitter
 and loss, each configured limit, and whether the measurement is within that
 limit. A failed-test message includes its classified failure reason. Recovery
 messages include the alert onset in the owner's time zone and the elapsed time.
-The node-online event reports the offline duration.
+The node-online event reports the offline duration. When `test.manual_finished`
+is enabled, a provider-limited manual test emits one `test.manual_finished`
+event that shows its classified reason. Delivery respects the configured
+channels and quiet hours, and the test does not affect failure or recovery
+streaks.
 
 Bandwidth budget events use the event's `monthly_gb` threshold and its `percent` threshold (the share of the budget that raises the event; default 80 for the first event and 100 for the second, so any share can be chosen). Set a positive
 value in Settings to enable each budget calculation; a zero or missing budget

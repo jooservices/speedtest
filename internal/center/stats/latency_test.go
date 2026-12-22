@@ -12,7 +12,7 @@ import (
 // statisticsLatency keeps the complete store-call cost, including row decoding.
 // Query errors stop measurement immediately; they are never retried.
 func statisticsLatency(run func() error, now func() time.Time) (time.Duration, time.Duration, []time.Duration, error) {
-	const attempts = 5
+	const attempts = latencyAttempts
 	samples := make([]time.Duration, 0, attempts)
 	for range attempts {
 		started := now()

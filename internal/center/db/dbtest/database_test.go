@@ -39,7 +39,7 @@ func TestRejectDestructiveOperationsOutsideLocalAndTest(t *testing.T) {
 	if err != nil {
 		t.Fatal("cannot construct lazy pool")
 	}
-		pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal("cannot construct lazy pool")
 	}
