@@ -79,9 +79,56 @@ func writeEngineSchedules(ctx context.Context, tx pgx.Tx, id, primary string, en
 			}
 		}
 	}
-	_, err := tx.Exec(ctx, `UPDATE schedules s SET interval_minutes=e.interval_minutes,offset_minutes=e.offset_minutes,
- enabled=e.enabled,revision=s.revision+1,updated_at=now() FROM engine_schedules e
- WHERE e.node_id=s.node_id AND s.node_id=$1 AND e.engine=$2`, id, primary)
+	return syncMirrors(ctx, tx, &id)
+}
+
+// advanceCanonicalSQL moves a primary engine schedule past its legacy mirror
+// when the mirror revision is ahead, or is equal while the tuple differs.
+// Both rows then share one canonical revision that never moves backwards, and
+// an equal revision always means an equal tuple.
+const advanceCanonicalSQL = `UPDATE engine_schedules e SET revision=s.revision+1
+ FROM nodes n, schedules s
+ WHERE n.id=e.node_id AND n.primary_engine=e.engine AND s.node_id=e.node_id AND e.node_id=COALESCE($1,e.node_id)
+ AND (e.revision<s.revision OR (e.revision=s.revision AND
+ (e.interval_minutes,e.offset_minutes,e.enabled) IS DISTINCT FROM (s.interval_minutes,s.offset_minutes,s.enabled)))`
+
+// upsertMirrorSQL copies the complete primary tuple and its revision into the
+// legacy mirror. It creates a missing mirror and skips rows that are unchanged.
+const upsertMirrorSQL = `INSERT INTO schedules AS s(node_id,interval_minutes,offset_minutes,enabled,revision,updated_at)
+ SELECT e.node_id,e.interval_minutes,e.offset_minutes,e.enabled,e.revision,now()
+ FROM engine_schedules e JOIN nodes n ON n.id=e.node_id AND n.primary_engine=e.engine
+ WHERE e.node_id=COALESCE($1,e.node_id)
+ ON CONFLICT(node_id) DO UPDATE SET interval_minutes=EXCLUDED.interval_minutes,offset_minutes=EXCLUDED.offset_minutes,
+ enabled=EXCLUDED.enabled,revision=EXCLUDED.revision,updated_at=now()
+ WHERE (s.interval_minutes,s.offset_minutes,s.enabled,s.revision)
+ IS DISTINCT FROM (EXCLUDED.interval_minutes,EXCLUDED.offset_minutes,EXCLUDED.enabled,EXCLUDED.revision)`
+
+// syncMirrors aligns the legacy schedules mirror with each primary engine
+// schedule, so the mirror guard always sees a matching tuple. A nil node syncs
+// every node. Explicit edits already advance every written engine row, so the
+// ETag moves without forcing the canonical revision.
+func syncMirrors(ctx context.Context, tx pgx.Tx, node *string) error {
+	if _, err := tx.Exec(ctx, advanceCanonicalSQL, node); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, upsertMirrorSQL, node)
+	return err
+}
+
+// advanceFleetSQL advances every engine schedule revision. A primary row also
+// moves past its legacy mirror, so its new revision exceeds both old values.
+const advanceFleetSQL = `UPDATE engine_schedules e SET revision=GREATEST(e.revision,COALESCE(
+ (SELECT s.revision FROM schedules s JOIN nodes n ON n.id=s.node_id WHERE s.node_id=e.node_id AND n.primary_engine=e.engine),0))+1`
+
+// advanceFleet moves the configuration revision of every engine schedule and
+// mirror in one pass each. After advanceFleetSQL no primary revision is at or
+// below its mirror, so the advance step of syncMirrors would match no row and
+// only the mirror copy is run. Both revisions strictly increase and end equal.
+func advanceFleet(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, advanceFleetSQL); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, upsertMirrorSQL, nil)
 	return err
 }
 

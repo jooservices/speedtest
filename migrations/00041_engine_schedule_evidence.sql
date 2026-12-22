@@ -7,6 +7,14 @@
 ALTER TABLE engine_schedules ADD COLUMN valid_since timestamptz;
 ALTER TABLE engine_schedules ALTER COLUMN valid_since SET DEFAULT now();
 
+-- Recreate any legacy mirror that was already missing before this migration, using the primary
+-- engine schedule. An older binary that updates schedules then matches a row instead of zero rows.
+-- Existing mirrors are left untouched, and no table lock is needed.
+INSERT INTO schedules (node_id, interval_minutes, offset_minutes, enabled, revision)
+SELECT e.node_id, e.interval_minutes, e.offset_minutes, e.enabled, e.revision
+FROM nodes n JOIN engine_schedules e ON e.node_id = n.id AND e.engine = n.primary_engine
+ON CONFLICT (node_id) DO NOTHING;
+
 -- +goose StatementBegin
 CREATE FUNCTION engine_schedules_stamp_valid_since() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -52,6 +60,8 @@ CREATE TRIGGER schedules_primary_mirror_guard
 -- +goose StatementBegin
 DO $$
 BEGIN
+    -- The lock is held until the migration transaction commits. No node can switch primary after this check.
+    LOCK TABLE nodes IN SHARE MODE;
     IF EXISTS (SELECT 1 FROM nodes WHERE primary_engine <> 'ookla') THEN
         RAISE EXCEPTION 'migration 41 rollback requires every node to use the ookla primary engine'
             USING ERRCODE = 'object_not_in_prerequisite_state';
@@ -59,6 +69,11 @@ BEGIN
 END
 $$;
 -- +goose StatementEnd
+-- Every primary is now ookla. Recreate missing mirrors so the older binary never updates zero rows.
+INSERT INTO schedules (node_id, interval_minutes, offset_minutes, enabled, revision)
+SELECT e.node_id, e.interval_minutes, e.offset_minutes, e.enabled, e.revision
+FROM engine_schedules e WHERE e.engine = 'ookla'
+ON CONFLICT (node_id) DO NOTHING;
 DROP TRIGGER schedules_primary_mirror_guard ON schedules;
 DROP FUNCTION schedules_require_primary_mirror();
 DROP TRIGGER engine_schedules_valid_since ON engine_schedules;

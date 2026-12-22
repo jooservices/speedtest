@@ -459,6 +459,50 @@ test('a same-primary engine save keeps the saved schedule when the schedule list
   assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120, 'a basic save keeps the cached list when the refresh fails');
 });
 
+test('schedule saves keep the cached node pause state when the schedule list refreshes', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id, rules = ST.scheduleInfo().rules;
+  ST.node(id).primaryEngine = 'librespeed';
+  ST.node(id).enabled = false;
+  const row = (interval, enabled) => ({ nodeId: id, engine: 'librespeed', config: { interval, offset: 0, enabled } });
+  let live = [row(60, true)];
+  const request = ST.api.request;
+  ST.api.request = async (p, options = {}) => {
+    if (p === '/api/schedules') return { data: { rules, nodes: live, clashes: [] }, etag: '"list"' };
+    if (p !== path) return request(p, options);
+    if (options.method) live = options.body.engines ? options.body.engines.map(e => row(e.interval, e.enabled)) : [row(options.body.interval, options.body.enabled)];
+    return { data: { ...live[0], engines: live }, etag: '"v1"' };
+  };
+  await ST.saveEngineSchedules(id, [{ engine: 'librespeed', interval: 120, offset: 0, enabled: true }]);
+  assert.equal(ST.node(id).interval, 120, 'the same-primary engine save updates the interval');
+  assert.equal(ST.node(id).enabled, false, 'the same-primary engine save keeps the node paused');
+  await ST.saveSchedule(id, { interval: 90, offset: 0, enabled: true });
+  assert.equal(ST.node(id).interval, 90, 'the basic save updates the interval');
+  assert.equal(ST.node(id).enabled, false, 'the basic save keeps the node paused');
+});
+
+test('an engine save keeps the cached node pause state when the schedule list refresh fails', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id;
+  ST.node(id).primaryEngine = 'librespeed';
+  ST.node(id).enabled = false;
+  const view = interval => ({ nodeId: id, engine: 'librespeed', config: { interval, offset: 0, enabled: true }, nextRun: null, upcoming: [], bytesPerDay: 0, bytesPerMonth: 0 });
+  let live = [view(60)];
+  const request = ST.api.request;
+  ST.api.request = async (p, options = {}) => {
+    if (p === '/api/schedules') throw Object.assign(new Error('list failed'), { status: 503 });
+    if (p !== path) return request(p, options);
+    if (options.method) live = options.body.engines.map(e => view(e.interval));
+    return { data: { ...live[0], engines: live }, etag: '"v1"' };
+  };
+  await ST.saveEngineSchedules(id, [{ engine: 'librespeed', interval: 120, offset: 0, enabled: true }]);
+  assert.equal(ST.remote.status, 'error', 'the failed refresh is reported');
+  assert.equal(ST.node(id).interval, 120, 'the node takes the interval from the successful PUT');
+  assert.equal(ST.node(id).enabled, false, 'the node stays paused');
+});
+
 test('remote server catalogs poll discovery, preserve errors, and pin with the catalog ETag', async t => {
   const { ST, context, data, control } = await setup(t);
   await ST.load();

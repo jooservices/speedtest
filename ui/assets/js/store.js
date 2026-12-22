@@ -755,11 +755,12 @@
         var row = schedules.nodes.filter(function (x) { return x.nodeId === id && (x.engine || 'ookla') === primary; })[0];
         return row && row.config ? scheduleFields(row.config) : fields;
       }
-      ['interval', 'offset', 'enabled'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(input, key)) fields[key] = input[key]; });
+      ['interval', 'offset'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(input, key)) fields[key] = input[key]; });
       return fields;
     }
+    // Only timing fields reach the cached node; node.enabled is its pause state and no schedule save may change it.
     function scheduleFields(config) {
-      return { interval: config.interval, offset: config.offset || 0, enabled: config.enabled };
+      return { interval: config.interval, offset: config.offset || 0 };
     }
     // Without a refreshed list, an engine save keeps the engine rows and primary config returned by the successful PUT.
     function keepSavedEngines(id, input, saved) {

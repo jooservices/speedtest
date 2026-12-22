@@ -25,7 +25,9 @@ INSERT INTO results(id,node_id,engine,ts,status,threads,error) VALUES ('00000000
   AND (engine,interval_minutes,offset_minutes,enabled,revision) IN (('ookla',60,0,true,1),('librespeed',30,5,true,2)))=2
  AND EXISTS(SELECT 1 FROM results WHERE id='00000000-0000-4000-8000-000000004102' AND engine='librespeed')
  AND EXISTS(SELECT 1 FROM schedules WHERE node_id='00000000-0000-4000-8000-000000004101' AND (interval_minutes,offset_minutes,enabled)=(30,5,true))`
-	m41SetPrimary = `UPDATE nodes SET primary_engine=$1 WHERE id='00000000-0000-4000-8000-000000004101'`
+	m41SetPrimary   = `UPDATE nodes SET primary_engine=$1 WHERE id='00000000-0000-4000-8000-000000004101'`
+	m41DeleteMirror = `DELETE FROM schedules WHERE node_id='00000000-0000-4000-8000-000000004101'`
+	m41Mirror       = `SELECT EXISTS(SELECT 1 FROM schedules WHERE node_id='00000000-0000-4000-8000-000000004101' AND interval_minutes=$1 AND offset_minutes=$2 AND enabled AND revision=$3)`
 )
 
 func TestEngineEvidenceMigrationRollbackIntegration(t *testing.T) {
@@ -65,6 +67,36 @@ func TestEngineEvidenceMigrationRollbackIntegration(t *testing.T) {
 		t.Fatal("reinstalled guard accepted a non-primary schedule mirror")
 	}
 	t.Log("PASS: rollback blocked with librespeed primary; ookla primary rolls back to 40 and up again; evidence stays unknown; guard reinstalled; data preserved")
+}
+
+func TestEngineEvidenceMigrationMirrorRepairIntegration(t *testing.T) {
+	pool, ctx := testPool(t)
+	dbtest.Reset(t, pool)
+	t.Cleanup(func() { dbtest.Reset(t, pool) })
+	dbtest.MigrateUp(t, pool)
+	m41DownTo(t, ctx, pool, 40)
+	m41AssertVersion(t, ctx, pool, 40)
+	exec(t, ctx, pool, m41Fixture)
+	exec(t, ctx, pool, m41DeleteMirror)
+	dbtest.MigrateUp(t, pool)
+	m41AssertMirror(t, ctx, pool, 30, 5, 2)
+
+	m41DownTo(t, ctx, pool, 41)
+	m41SetPrimaryEngine(t, ctx, pool, "ookla")
+	exec(t, ctx, pool, m41DeleteMirror)
+	if err := db.Migrate(ctx, pool, "down"); err != nil {
+		t.Fatal(err)
+	}
+	m41AssertVersion(t, ctx, pool, 40)
+	m41AssertMirror(t, ctx, pool, 60, 0, 1)
+}
+
+func m41AssertMirror(t *testing.T, ctx context.Context, p *pgxpool.Pool, interval, offset, revision int) {
+	t.Helper()
+	var ok bool
+	if err := p.QueryRow(ctx, m41Mirror, interval, offset, revision).Scan(&ok); err != nil || !ok {
+		t.Fatal("schedule mirror not repaired from primary engine schedule", err, interval, offset, revision)
+	}
 }
 
 func m41DownTo(t *testing.T, ctx context.Context, p *pgxpool.Pool, target int64) {

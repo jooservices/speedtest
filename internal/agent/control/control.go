@@ -403,13 +403,13 @@ func (c *Controller) updateConfig(ctx context.Context) CommandAck {
 }
 
 func (c *Controller) acceptConfig(cfg AgentConfig, sch sched.Schedule, etag string) error {
-	// Snapshot before applying so a CLI change during apply differs on the next 304.
-	var installed []string
-	if c.Engines != nil {
-		installed = c.Engines()
-	}
+	// Snapshot before applying so a CLI change during apply differs on the next 304,
+	// and filter with that same snapshot so the cached set matches what was applied.
+	installed := c.engineSnapshot()
 	if c.ApplyConfig != nil {
-		if err := c.ApplyConfig(cfg, sch); err != nil {
+		applied := cfg
+		applied.installed = installed
+		if err := c.ApplyConfig(applied, sch); err != nil {
 			if errors.Is(err, ErrEngineUnavailable) {
 				if !c.engineBlocked {
 					c.Logger.Error("Engine unavailable. Install its CLI or enable an installed engine under Node settings and save engine schedules.")
@@ -424,6 +424,18 @@ func (c *Controller) acceptConfig(cfg AgentConfig, sch sched.Schedule, etag stri
 	c.installed = installed
 	c.lastConfig, c.haveConfig, c.etag, c.engineBlocked = cfg, true, etag, false
 	return nil
+}
+
+// engineSnapshot probes installed engines once. Nil means no probe is wired;
+// a wired probe that finds nothing yields an empty, non-nil snapshot.
+func (c *Controller) engineSnapshot() []string {
+	if c.Engines == nil {
+		return nil
+	}
+	if installed := c.Engines(); installed != nil {
+		return installed
+	}
+	return []string{}
 }
 
 // schedule converts the center configuration into the local schedule, honoring

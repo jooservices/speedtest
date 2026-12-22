@@ -549,6 +549,8 @@ func terminal(ack control.CommandAck) bool {
 // journaledCommand reports an accepted command's durable state without
 // scheduling work. Uncommitted work from before a restart is reported at its
 // journaled progress until a trusted configuration lets a redelivery retry it.
+// While the primary engine is held, such unowned work is failed durably so it
+// cannot occupy the manual slot forever.
 func (l *Loop) journaledCommand(id string) (control.CommandAck, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -562,7 +564,22 @@ func (l *Loop) journaledCommand(id string) (control.CommandAck, bool) {
 	if err != nil {
 		return waitingCommandAck(0), true
 	}
+	if restored && l.engineHeld {
+		return l.failRestoredLocked(id, state), true
+	}
 	return state.Ack, restored
+}
+
+// failRestoredLocked journals a terminal engine-unavailable failure for
+// uncommitted work no worker in this process owns. The failure is reported at
+// 100%, so progress never regresses; if the journal write fails the journaled
+// progress is reported unchanged. l.mu must be held.
+func (l *Loop) failRestoredLocked(id string, state commandState) control.CommandAck {
+	l.holdMeasurement(id)
+	if owned, ok := l.commands[id]; ok {
+		return owned.Ack
+	}
+	return state.Ack
 }
 
 // uncommitted reports journaled work that never stored a result.
@@ -712,7 +729,7 @@ func (l *Loop) applyConfig(remote control.AgentConfig, schedule sched.Schedule) 
 	if _, err := netpath.Resolve(cfg.binding); err != nil {
 		return fmt.Errorf("invalid binding: %w", err)
 	}
-	inputs, err := l.runnableSchedules(cfg.name, remote.Schedules)
+	inputs, err := l.runnableSchedules(cfg.name, remote.Schedules, remote.InstalledEngines())
 	if err != nil {
 		return err
 	}
@@ -748,7 +765,8 @@ func (l *Loop) restoreCommands() error {
 		if uncommitted(state) {
 			// The worker that accepted this command is gone. Keep the journal
 			// entry unclaimed so a redelivery reports its progress and retries
-			// it once a trusted configuration is accepted.
+			// it once a trusted configuration is accepted, or fails it durably
+			// while the primary engine is held.
 			continue
 		}
 		l.commands[id] = state
@@ -766,12 +784,21 @@ func installedEngines() []string {
 	return names
 }
 
+// engineSnapshot prefers the controller's captured snapshot so filtering and the
+// 304 cache agree; direct callers without one probe once here.
+func engineSnapshot(captured []string) []string {
+	if captured != nil {
+		return captured
+	}
+	return installedEngines()
+}
+
 // The primary also handles manual tests, even when its timer is disabled.
-func (l *Loop) runnableSchedules(primary string, inputs []control.ScheduleInput) ([]control.ScheduleInput, error) {
+func (l *Loop) runnableSchedules(primary string, inputs []control.ScheduleInput, captured []string) ([]control.ScheduleInput, error) {
 	if !enginecap.Fleet(primary) {
 		return nil, errors.New("unsupported fleet engine")
 	}
-	installed := installedEngines()
+	installed := engineSnapshot(captured)
 	if !slices.Contains(installed, primary) {
 		// Never substitute the previous provider for a missing primary.
 		l.engineConfigs = nil

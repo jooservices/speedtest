@@ -306,20 +306,41 @@ backfill, down schema and preservation of the legacy pin on the disposable workt
 
 ## Version 41 rollback
 
-Version 41 down refuses (SQLSTATE 55000) while any node has a non-Ookla primary
-engine. Without the guard, an older center would update the schedule mirror and only
-the Ookla engine row, and report success even when no Ookla row exists. The refusal
-is transactional: data and the migration version stay unchanged.
+Version 41 down refuses with SQLSTATE 55000 while any node has a non-Ookla primary
+engine. It holds a share lock on `nodes` until the migration transaction commits, so
+no node can switch primary after the check. A refusal rolls back, and data and the
+migration version stay unchanged. Without the guard, an older center would update
+only the mirror and the Ookla engine row of a non-Ookla primary node.
 
-Safe preconditions:
+Up and down both recreate a missing `schedules` mirror and leave existing mirrors
+untouched. Up copies the primary engine schedule and down copies the Ookla row. The
+current center also recreates a missing mirror whenever it writes or replaces an
+engine schedule, so a missing mirror can always be repaired.
 
-1. With the current center, switch every non-Ookla primary node to Ookla and set
-   its Ookla schedule. The owner API writes the engine rows and then the mirror.
-2. Optionally switch to the previous center binary. The guard still protects
-   writes until down runs.
-3. Verify the non-live target and run `make migrate-down`.
+### Procedure
+
+1. Confirm that version 41 is the latest applied migration. Run the down target
+   only in that case. Otherwise roll back later versions first by their own steps.
+2. Record every primary engine, every per-engine server pin and every engine
+   schedule, including LibreSpeed schedules.
+3. For each non-Ookla primary node, confirm that its latest heartbeat reports Ookla
+   as installed. Then switch it to Ookla with the current center and set its Ookla
+   schedule. A replacement that omits LibreSpeed deletes the LibreSpeed schedule.
+4. Stop the current center binary and every other writer of nodes and schedules.
+   Keep all writers stopped from the final checks until down completes.
+5. Check again that every primary is Ookla and that version 41 is still latest.
+   Then run the make migrate-down target against the verified non-live target.
+6. Start the previous compatible center only after down succeeds.
+
+A binary-only rollback is unsupported. Never run an older center against version 41
+without first running down as described above.
+
+After upgrading again, restore the recorded primaries, pins and LibreSpeed schedules
+through the current center.
 
 Down drops both triggers, both functions and `valid_since`. Reapplying version 41
 leaves `valid_since` NULL for every existing row. Ookla-secondary empty-slot
-estimates therefore stay null until each schedule next changes. Ookla-primary
-reports are unaffected.
+estimates are therefore lost for every sample taken before the rollback. A later
+schedule change stamps only the time of that change, so it never restores estimates
+for earlier samples. Ookla-primary estimates use the legacy mirror instead of
+`valid_since`.

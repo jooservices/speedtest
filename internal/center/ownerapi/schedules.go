@@ -324,8 +324,17 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key string, value any) error 
 	return err
 }
 
-// applyStagger rewrites the offsets of every node and reports how many changed.
+// applyStagger respreads the offsets of every engine and aligns the legacy mirrors.
 func applyStagger(ctx context.Context, tx pgx.Tx, rows []scheduleRow) error {
+	if err := staggerOffsets(ctx, tx, rows); err != nil {
+		return err
+	}
+	return syncMirrors(ctx, tx, nil)
+}
+
+// staggerOffsets respreads the offsets of each engine's nodes. Only rows whose
+// offset changes are written, so a repeated stagger is a no-op.
+func staggerOffsets(ctx context.Context, tx pgx.Tx, rows []scheduleRow) error {
 	groups := map[string][]scheduleRow{}
 	for _, r := range rows {
 		groups[r.Engine] = append(groups[r.Engine], r)
@@ -350,9 +359,6 @@ func staggerEngine(ctx context.Context, tx pgx.Tx, rows []scheduleRow, engine st
 	sort.Strings(ids)
 	for _, id := range ids {
 		if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET offset_minutes=$2, revision=revision+1 WHERE node_id=$1 AND engine=$3 AND offset_minutes <> $2`, id, offsets[id], engine); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE schedules SET offset_minutes=$2, revision=revision+1, updated_at=now() WHERE node_id=$1 AND offset_minutes <> $2 AND EXISTS(SELECT 1 FROM nodes WHERE id=$1 AND primary_engine=$3)`, id, offsets[id], engine); err != nil {
 			return err
 		}
 	}
@@ -390,14 +396,11 @@ func (s *Store) ReplaceRules(ctx context.Context, in ScheduleRules, ifMatch stri
 		}
 	}
 	if in.Stagger {
-		if err := applyStagger(ctx, tx, rows); err != nil {
+		if err := staggerOffsets(ctx, tx, rows); err != nil {
 			return nil, "", err
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET revision=revision+1`); err != nil {
-		return nil, "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE schedules SET revision=revision+1, updated_at=now()`); err != nil {
+	if err := advanceFleet(ctx, tx); err != nil {
 		return nil, "", err
 	}
 	data, newTag, _, _, err := s.collection(ctx, tx, false)

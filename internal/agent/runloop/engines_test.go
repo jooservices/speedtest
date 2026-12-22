@@ -794,6 +794,44 @@ func TestAC4ConfigSnapshotsEnginesBeforeApply(t *testing.T) {
 	}
 }
 
+func TestAC4ApplyFiltersWithControllerEngineSnapshot(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", binary)
+	center := testutil.NewCenter()
+	defer center.Close()
+	proxy := fixedConfigProxy(center.Server.Config.Handler)
+	defer proxy.Close()
+	loop, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	applies := 0
+	// Present at the controller snapshot, absent during apply, present again before the next poll.
+	loop.Controller.ApplyConfig = func(remote control.AgentConfig, sch sched.Schedule) error {
+		applies++
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", missing)
+		err := loop.applyConfig(remote, sch)
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", binary)
+		return err
+	}
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if len(loop.engineConfigs) != 2 {
+		t.Fatalf("apply filtered with a second probe: got %d runnable engines, expected 2", len(loop.engineConfigs))
+	}
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if applies != 1 {
+		t.Fatalf("unchanged 304 with unchanged engines reapplied %d times", applies)
+	}
+	if len(loop.engineConfigs) != 2 {
+		t.Fatalf("304 left secondary missing: got %d runnable engines, expected 2", len(loop.engineConfigs))
+	}
+}
+
 func fixedConfigProxy(next http.Handler) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/agent/config" {
@@ -933,28 +971,108 @@ func TestAC4RedeliveryAfterRestartUsesJournal(t *testing.T) {
 	defer func() { _ = loop.Close() }()
 	loop.Controller.Once(t.Context())
 	verifyJournaledAcks(t, center.Acks())
+	verifyHeldFailure(t, loop, "started")
+	loop.Controller.Once(t.Context())
+	verifyStableAcks(t, center.Acks(), "started")
 	if len(center.Results()) > 0 || loop.Scheduler.Schedule().Enabled {
 		t.Fatal("redelivery started work without a trusted schedule")
 	}
 	t.Setenv("SPEEDTEST_OOKLA_BINARY", binary)
 	loop.Controller.Once(t.Context())
 	verifyCenterTimer(t, loop)
-	verifyRetriedAfterRepair(t, loop)
+	verifyRepairKeepsOutcomes(t, loop)
 	verifyMonotonicAcks(t, center.Acks(), "started", 20)
+	verifyStableAcks(t, center.Acks(), "started")
 }
 
-// verifyRetriedAfterRepair checks that a trusted configuration claims the
-// uncommitted command at no lower progress and keeps the committed outcome.
-func verifyRetriedAfterRepair(t *testing.T, loop *Loop) {
+// verifyRepairKeepsOutcomes checks that repair neither reopens the durable
+// held failure nor re-runs the committed result, while a fresh command is
+// still accepted and claimed.
+func verifyRepairKeepsOutcomes(t *testing.T, loop *Loop) {
 	t.Helper()
-	first := loop.command(t.Context(), control.Command{ID: "started", Type: "run_now"})
-	again, claimed := loop.journaledCommand("started")
-	if !claimed || first.Status == "failed" || first.Pct < 20 || again.Pct < first.Pct {
-		t.Fatalf("uncommitted run not retried after repair: first=%+v again=%+v", first, again)
+	failed, _ := loop.journaledCommand("started")
+	again := loop.command(t.Context(), control.Command{ID: "started", Type: "run_now"})
+	if again.Status != "failed" || again.Pct != failed.Pct || again.Phase != failed.Phase || !mentions(again.Error, "engine") {
+		t.Fatalf("durable held failure reopened after repair: %+v", again)
 	}
 	done := loop.command(t.Context(), control.Command{ID: "done", Type: "run_now"})
 	if done.Status != "succeeded" || done.Pct != 100 {
 		t.Fatalf("committed result was re-run: %+v", done)
+	}
+	fresh := loop.command(t.Context(), control.Command{ID: "fresh", Type: "run_now"})
+	if _, claimed := loop.journaledCommand("fresh"); !claimed || fresh.Status != "running" {
+		t.Fatalf("fresh command not accepted after repair: %+v", fresh)
+	}
+}
+
+// verifyStableAcks checks that every acknowledgement for id repeats the first
+// one, as the center requires for terminal commands.
+func verifyStableAcks(t *testing.T, records []testutil.AckRecord, id string) {
+	t.Helper()
+	first := -1
+	for i, record := range records {
+		if record.CommandID != id {
+			continue
+		}
+		if first < 0 {
+			first = i
+			continue
+		}
+		if !sameRecordAck(records[first], record) {
+			t.Fatalf("ack for %q changed after it was terminal", id)
+		}
+	}
+	if first < 0 {
+		t.Fatalf("no ack for %q", id)
+	}
+}
+
+func sameRecordAck(a, b testutil.AckRecord) bool {
+	return a.Ack.Status == b.Ack.Status && a.Ack.Phase == b.Ack.Phase && a.Ack.Pct == b.Ack.Pct && sameDetail(a.Ack.Error, b.Ack.Error)
+}
+
+func sameDetail(a, b *string) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+func TestAC4HeldRedeliveryFailsOnlyUnownedWork(t *testing.T) {
+	cfg := bootstrap(t)
+	center := testutil.NewCenter()
+	defer center.Close()
+	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	data, _ := json.Marshal(commandState{Ack: control.CommandAck{Status: "running", Phase: "testing", Pct: 20}})
+	if err := loop.spool.SaveCommand("orphan", data); err != nil {
+		t.Fatal(err)
+	}
+	queueCommand(loop, "live")
+	if ack, known := loop.journaledCommand("orphan"); !known || ack.Status != "running" || ack.Pct != 20 {
+		t.Fatalf("unheld restored command changed: %+v", ack)
+	}
+	loop.mu.Lock()
+	loop.engineHeld = true
+	loop.mu.Unlock()
+	if ack, owned := loop.journaledCommand("live"); !owned || ack.Status != "running" {
+		t.Fatalf("held redelivery raced an in-flight worker: %+v", ack)
+	}
+	first, _ := loop.journaledCommand("orphan")
+	again, _ := loop.journaledCommand("orphan")
+	verifyStableHeldFailure(t, first, again, 20)
+	verifyHeldFailure(t, loop, "orphan")
+	if rows, _ := loop.spool.Peek(1); len(rows) != 0 {
+		t.Fatal("held redelivery ran a provider")
+	}
+}
+
+// verifyStableHeldFailure checks that a held orphan failed without dropping
+// below floor and that a repeated redelivery returns the same acknowledgement.
+func verifyStableHeldFailure(t *testing.T, first, again control.CommandAck, floor float64) {
+	t.Helper()
+	if first.Status != "failed" || first.Pct < floor || again.Phase != first.Phase || again.Pct != first.Pct || !sameDetail(again.Error, first.Error) {
+		t.Fatalf("held orphan not failed stably: first=%+v again=%+v", first, again)
 	}
 }
 
@@ -983,7 +1101,7 @@ func verifyJournaledAcks(t *testing.T, records []testutil.AckRecord) {
 	t.Helper()
 	want := map[string]journaledAck{
 		"done":    {status: "succeeded", pct: 100},
-		"started": {status: "running", pct: 20},
+		"started": {status: "failed", pct: 100},
 	}
 	seen := map[string]int{}
 	for _, record := range records {
