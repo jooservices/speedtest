@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
@@ -91,7 +92,7 @@ type Result struct {
 // Validate checks that r satisfies the wire schema constraints, so an invalid
 // result is rejected here rather than quarantined by the center after transport.
 func (r Result) Validate() error {
-	if r.Engine != "" && r.Engine != "ookla" && r.Engine != "librespeed" {
+	if r.Engine != "" && !enginecap.Fleet(r.Engine) {
 		return errors.New("unsupported engine")
 	}
 	if !isUUID(r.ID) {

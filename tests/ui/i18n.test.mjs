@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import axe from 'axe-core';
 import { runtime } from './runtime.mjs';
 import { envelope, startServer } from '../ui-fixtures/server.mjs';
 import { fileURLToPath } from 'node:url';
@@ -138,6 +139,117 @@ test('JOOST-212 Settings tabs show the fade only at an overflowing edge', async 
       assert.equal(wide.endFade, 'none', `${language}/${theme} hides the fade when every tab fits`);
       assert.equal(wide.startFade, 'none');
     }
+  }
+});
+
+test('AC1 AC2 AC3 Settings tabs and theme remain selected through native activation and redraw in English and Vietnamese', async t => {
+  const locales = {
+    en: {
+      tabs: ['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'],
+      theme: ['Dark', 'Light'], speed: 'Speed test program',
+    },
+    vi: {
+      tabs: ['Chung', 'Kiểm tra tốc độ', 'Vị trí', 'Thông báo', 'Dữ liệu', 'Băng thông', 'Truy cập', 'Nhật ký hoạt động', 'Lịch sử gửi'],
+      theme: ['Tối', 'Sáng'], speed: 'Chương trình kiểm tra tốc độ',
+    },
+  };
+  for (const [language, labels] of Object.entries(locales)) {
+    await t.test(language, async sub => {
+      const server = await startServer();
+      sub.after(server.close);
+      server.data.settings.language = language;
+      const page = await openBrowserPage(sub, { serviceWorkers: 'block' });
+      await page.context().route('**/*', route =>
+        new URL(route.request().url()).origin === server.origin ? route.continue() : route.abort('blockedbyclient'));
+      await page.context().addInitScript({ content: axe.source });
+      const errors = [];
+      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+      page.on('pageerror', error => errors.push(error.message));
+      const tabs = page.locator('#view .tabs');
+      const theme = page.locator('#view .seg');
+      const ready = () => page.waitForFunction(code =>
+        window.ST?.remote.status === 'ready' && document.documentElement.lang === code, language);
+
+      async function checkSelection(group, expectedLabels, selected) {
+        const buttons = group.getByRole('tab');
+        await buttons.last().waitFor();
+        assert.deepEqual(await buttons.allTextContents(), expectedLabels);
+        assert.deepEqual(await buttons.evaluateAll(elements => elements.map(button => ({
+          selected: button.getAttribute('aria-selected'), active: button.classList.contains('on'),
+        }))), expectedLabels.map((_, index) => ({ selected: String(index === selected), active: index === selected })));
+        assert.equal(await group.getByRole('tab', { selected: true }).count(), 1);
+      }
+
+      async function checkAccessibility() {
+        const violations = await page.evaluate(async () => {
+          const result = await window.axe.run(document.querySelector('#view'), {
+            runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+          });
+          return result.violations.map(violation => violation.id);
+        });
+        assert.deepEqual(violations, []);
+      }
+
+      async function changeTheme(button, action, value) {
+        const previous = await button.elementHandle();
+        await action();
+        await page.waitForFunction(({ element, theme }) =>
+          !element.isConnected && window.ST.settings().theme === theme, { element: previous, theme: value });
+        assert.equal(server.data.settings.theme, value);
+      }
+
+      await page.goto(`${server.origin}/#/settings`);
+      await ready();
+      await checkSelection(tabs, labels.tabs, 0);
+      await checkSelection(theme, labels.theme, 0);
+      await checkAccessibility();
+
+      const speed = tabs.getByRole('tab', { name: labels.tabs[1], exact: true });
+      await speed.focus();
+      assert.equal(await speed.evaluate(button => document.activeElement === button), true);
+      await speed.press('Enter');
+      await page.getByText(labels.speed, { exact: true }).waitFor();
+      await checkSelection(tabs, labels.tabs, 1);
+      await checkAccessibility();
+
+      await tabs.getByRole('tab', { name: labels.tabs[0], exact: true }).click();
+      await checkSelection(tabs, labels.tabs, 0);
+      const light = theme.getByRole('tab', { name: labels.theme[1], exact: true });
+      await light.focus();
+      assert.equal(await light.evaluate(button => document.activeElement === button), true);
+      await changeTheme(light, () => light.press('Space'), 'light');
+      await checkSelection(theme, labels.theme, 1);
+      const dark = theme.getByRole('tab', { name: labels.theme[0], exact: true });
+      await changeTheme(dark, () => dark.click(), 'dark');
+      await checkSelection(theme, labels.theme, 0);
+
+      const rejectedLight = theme.getByRole('tab', { name: labels.theme[1], exact: true });
+      const rejectedButton = await rejectedLight.elementHandle();
+      await page.evaluate(() => {
+        const write = window.ST.setSettings;
+        window.ST.setSettings = patch => {
+          if (JSON.stringify(patch) !== '{"theme":"light"}') return write(patch);
+          window.ST.setSettings = write;
+          window.themeWriteRejected = true;
+          return Promise.reject(Object.assign(new Error('Settings write rejected'), { status: 500 }));
+        };
+      });
+      await rejectedLight.click();
+      await page.waitForFunction(() => window.themeWriteRejected === true);
+      await page.getByText('Settings write rejected', { exact: true }).waitFor();
+      await page.evaluate(() => { delete window.themeWriteRejected; });
+      assert.equal(await rejectedButton.evaluate(element => element.isConnected), true);
+      await checkSelection(theme, labels.theme, 0);
+      assert.equal(await page.evaluate(() => window.ST.settings().theme), 'dark');
+      assert.equal(server.data.settings.theme, 'dark');
+
+      await page.reload();
+      await ready();
+      await checkSelection(tabs, labels.tabs, 0);
+      await checkSelection(theme, labels.theme, 0);
+      await checkAccessibility();
+      assert.deepEqual(errors, []);
+    });
   }
 });
 

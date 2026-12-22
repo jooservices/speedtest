@@ -13,7 +13,11 @@ INTERVAL="${STAGING_INTERVAL_MINUTES:-60}"
 case "$INTERVAL" in ''|0*|*[!0-9]*) die "STAGING_INTERVAL_MINUTES must be an integer" ;; esac
 if [ "$INTERVAL" -lt 5 ] || [ "$INTERVAL" -gt 1440 ]; then die "STAGING_INTERVAL_MINUTES must be 5..1440"; fi
 ENGINE="${STAGING_ENGINE:-ookla}"
-case "$ENGINE" in ookla|librespeed) ;; *) die "STAGING_ENGINE must be ookla or librespeed" ;; esac
+case "$ENGINE" in
+  ookla) binary="${SPEEDTEST_OOKLA_BINARY:-speedtest}" ;;
+  librespeed) binary="${SPEEDTEST_LIBRESPEED_BINARY:-librespeed-cli}" ;;
+  *) die "STAGING_ENGINE must be ookla or librespeed" ;;
+esac
 # name:startMinuteOffset ...; the default spreads the three nodes evenly inside the interval (valid down to 5 minutes).
 NODES="${STAGING_NODES:-VM1:0 VM2:$((INTERVAL / 3)) VM3:$((INTERVAL * 2 / 3))}"
 EXPECTED_DOWN="${STAGING_EXPECTED_DOWN_MBPS:-500}"
@@ -23,6 +27,9 @@ BIND="${STAGING_BIND:-0.0.0.0}"
 export APP_ENV="${APP_ENV:-local}" SPEEDTEST_HTTP_ADDR="${BIND}:${PORT}"
 
 for spec in $NODES; do
+  if [ ! -f "$STATE/agents/${spec%%:*}/enrolled" ] && ! type -P "$binary" >/dev/null; then
+    die "Missing $ENGINE executable. Install its CLI or configure the engine binary before creating nodes."
+  fi
   off="${spec##*:}"
   case "$off" in ''|*[!0-9]*) die "node ${spec%%:*}: offset must be a whole number of minutes" ;; esac
   if [ "$off" -ge "$INTERVAL" ]; then die "node ${spec%%:*}: offset ${off} must be below the ${INTERVAL}-minute interval"; fi
@@ -90,9 +97,9 @@ for spec in $NODES; do
     if [ -z "$token" ] || [ -z "$node_id" ]; then die "node ${name} was not created: $(printf '%s' "$created" | head -c 300)"; fi
     SPEEDTEST_AGENT_CONFIG="$dir/config.yaml" SPEEDTEST_AGENT_CREDENTIAL="$dir/credential" \
       speedtest-agent enroll --center "$CENTER" --token "$token" --name "$name" --host "docker-staging"
-    psql_run -c "UPDATE schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1 WHERE node_id='${node_id}'" \
-             -c "UPDATE engine_schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1 WHERE node_id='${node_id}' AND engine='${ENGINE}'" \
-             -c "UPDATE nodes SET config_revision=config_revision+1 WHERE id='${node_id}'"
+    psql_run --single-transaction -c "UPDATE schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1 WHERE node_id='${node_id}'" \
+             -c "UPDATE engine_schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1, engine='${ENGINE}' WHERE node_id='${node_id}' AND engine='ookla'" \
+             -c "UPDATE nodes SET config_revision=config_revision+1, primary_engine='${ENGINE}', installed_engines=ARRAY['${ENGINE}'] WHERE id='${node_id}'"
     printf 'name: %s\nengine: %s\ninterval: %sm\nexpected_download_mbps: %s\nexpected_upload_mbps: %s\n' "$name" "$ENGINE" "$INTERVAL" "$EXPECTED_DOWN" "$EXPECTED_UP" > "$dir/config.yaml"
     touch "$dir/enrolled"
   fi
