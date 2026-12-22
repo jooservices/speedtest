@@ -21,24 +21,56 @@ import (
 )
 
 type fakePool struct {
-	main, worst, changes [][]any
-	err                  error
-	failOn               string
-	args                 [][]any
+	main, worst, changes, periods [][]any
+	err                           error
+	failOn, failQuery             string
+	args, periodArgs              [][]any
 }
 
+// Query routes each report query to its fixture rows. Plan period arguments are kept apart from args,
+// so assertions on the last metric query keep pointing at the changes query.
 func (f *fakePool) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
-	f.args = append(f.args, args)
+	kind := fakeQueryKind(sql)
+	if kind == "periods" {
+		f.periodArgs = append(f.periodArgs, args)
+	} else {
+		f.args = append(f.args, args)
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
-	switch {
-	case strings.Contains(sql, "row_number()"):
-		return &rows{data: f.worst, err: f.rowErr("worst")}, nil
-	case strings.Contains(sql, "FROM node_ip_history\nWHERE"):
-		return &rows{data: f.changes, err: f.rowErr("changes")}, nil
+	if f.failQuery == kind {
+		return nil, errors.New("query failed")
 	}
-	return &rows{data: f.main, err: f.rowErr("main")}, nil
+	return &rows{data: f.data(kind), err: f.rowErr(kind)}, nil
+}
+
+func fakeQueryKind(sql string) string {
+	switch {
+	case strings.Contains(sql, "FROM classified"):
+		return "periods"
+	case strings.Contains(sql, "row_number()"):
+		return "worst"
+	case strings.Contains(sql, "FROM node_ip_history\nWHERE"):
+		return "changes"
+	}
+	return "main"
+}
+
+// data returns the fixture rows for kind. Without explicit periods, mainRow plan columns supply them.
+func (f *fakePool) data(kind string) [][]any {
+	switch kind {
+	case "worst":
+		return f.worst
+	case "changes":
+		return f.changes
+	case "periods":
+		if f.periods == nil {
+			return fakeLegacyPeriods(f.main)
+		}
+		return f.periods
+	}
+	return f.main
 }
 
 func (f *fakePool) rowErr(name string) error {
@@ -69,43 +101,115 @@ func (r *rows) Scan(dest ...any) error {
 		return errors.New("scan failed")
 	}
 	for i, d := range dest {
-		switch p := d.(type) {
-		case *string:
-			*p = row[i].(string)
-		case *int:
-			*p = row[i].(int)
-		case *int64:
-			*p = row[i].(int64)
-		case **int:
-			if row[i] != nil {
-				v := row[i].(int)
-				*p = &v
-			}
-		case **string:
-			if row[i] != nil {
-				if v, ok := row[i].(*string); ok {
-					*p = v
-				} else {
-					v := row[i].(string)
-					*p = &v
-				}
-			}
-		case **float64:
-			if row[i] != nil {
-				v := row[i].(float64)
-				*p = &v
-			}
-		default:
-			return fmt.Errorf("unsupported %T", d)
+		if err := fakeAssign(d, row[i]); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// fakeAssign copies one fixture value the way pgx would. A nil value leaves pointer targets nil.
+func fakeAssign(dest, value any) error {
+	switch p := dest.(type) {
+	case *string:
+		*p = value.(string)
+	case *int:
+		*p = value.(int)
+	case *int64:
+		*p = value.(int64)
+	case *time.Time:
+		*p = value.(time.Time)
+	case **string:
+		fakeSetString(p, value)
+	default:
+		return fakeAssignPointer(dest, value)
+	}
+	return nil
+}
+
+func fakeAssignPointer(dest, value any) error {
+	switch p := dest.(type) {
+	case **int:
+		fakeSetPtr(p, value)
+	case **int64:
+		fakeSetPtr(p, value)
+	case **float64:
+		fakeSetPtr(p, value)
+	case **bool:
+		fakeSetPtr(p, value)
+	case **time.Time:
+		fakeSetPtr(p, value)
+	default:
+		return fmt.Errorf("unsupported %T", dest)
+	}
+	return nil
+}
+
+func fakeSetPtr[T any](p **T, value any) {
+	if value != nil {
+		v := value.(T)
+		*p = &v
+	}
+}
+
+// fakeSetString accepts a string or a *string fixture, since mainRow passes plans by pointer.
+func fakeSetString(p **string, value any) {
+	switch v := value.(type) {
+	case nil:
+	case *string:
+		*p = v
+	default:
+		s := v.(string)
+		*p = &s
+	}
+}
+
 var now = time.Date(2026, 11, 2, 3, 0, 0, 0, time.UTC)
 
+// mainRow is one scanned report row. The plan and advertised speed after the scanned columns feed
+// fakeLegacyPeriods, so these fixtures still describe one plan interval per row.
 func mainRow(isp, node string, plan *string, adv, avg any) []any {
-	return []any{"i-1", isp, int64(7552), node, node + "-name", plan, adv, adv, 100, 5, avg, avg, avg, avg, 25, nil, nil}
+	return []any{"i-1", isp, int64(7552), node, node + "-name", 100, 5, avg, avg, avg, avg, 25, nil, nil, plan, adv}
+}
+
+// fakePeriod is one plan period row in the column order of periodSQL.
+type fakePeriod struct {
+	isp, node, quality         string
+	version, from, to          any
+	plan, planDown, planUp     any
+	expDown, expUp, expDefault any
+	tests, failures            int
+	avgDown, avgUp             any
+}
+
+func (p fakePeriod) row() []any {
+	first := time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC)
+	ok := p.tests - p.failures
+	return []any{p.isp, p.node, p.quality, "ookla", p.version, p.version, p.from, p.to, first, first.Add(time.Hour),
+		p.plan, p.planDown, p.planUp, p.expDown, p.expUp, p.expDefault, p.expDefault,
+		p.tests, p.failures, ok, ok, 1, p.avgDown, p.avgDown, p.avgUp, p.avgUp}
+}
+
+// fakeLegacyPeriods derives one matched period per mainRow with a plan, and a no_plan period otherwise.
+func fakeLegacyPeriods(main [][]any) [][]any {
+	var out [][]any
+	for _, m := range main {
+		if len(m) < 16 {
+			continue
+		}
+		quality := QualityMatched
+		if plan, _ := m[14].(*string); plan == nil {
+			quality = QualityNoPlan
+		}
+		p := fakePeriod{isp: m[0].(string), node: m[3].(string), quality: quality, plan: m[14], planDown: m[15], planUp: m[15],
+			tests: m[5].(int), failures: m[6].(int), avgDown: m[7], avgUp: m[9]}
+		out = append(out, p.row())
+	}
+	return out
+}
+
+func fakePctIs(got *float64, want float64) bool {
+	return got != nil && *got == want
 }
 
 func TestWindowAndPreviousMonth(t *testing.T) {
@@ -180,6 +284,113 @@ func TestBuildPartialEmptyAndErrors(t *testing.T) {
 	}
 	if (&Store{DB: &fakePool{}}).now().IsZero() {
 		t.Fatal("default clock")
+	}
+}
+
+func TestBuildKeepsPlanPeriodsSeparate(t *testing.T) {
+	plan := "Fast 100"
+	from := time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC)
+	matched := fakePeriod{isp: "i-1", node: "n1", quality: QualityMatched, version: int64(7), from: from, to: from.AddDate(0, 0, 10),
+		plan: &plan, planDown: 100.0, planUp: 50.0, expDown: 80.0, expUp: 50.0, expDefault: false, tests: 94, failures: 4, avgDown: 80.0, avgUp: 25.0}
+	unknown := fakePeriod{isp: "i-1", node: "n1", quality: QualityUnknownHistory, expDown: 80.0, expUp: 50.0, tests: 6, avgDown: 40.0, avgUp: 25.0}
+	f := &fakePool{main: [][]any{mainRow("Viettel", "n1", nil, nil, 70.0)}, periods: [][]any{unknown.row(), matched.row()}}
+	r, err := (&Store{DB: f, Now: func() time.Time { return now }}).Build(context.Background(), "2026-10", "", "")
+	if err != nil || len(r.Rows) != 1 {
+		t.Fatalf("%v %#v", err, r)
+	}
+	checkBlendedLegacy(t, r.Rows[0])
+	checkMatchedPeriod(t, r.Rows[0].PlanPeriods[1], from)
+	if p := r.Rows[0].PlanPeriods[0]; p.Plan != nil || p.PlanDownPct != nil || p.PlanUpPct != nil || !fakePctIs(p.ExpectedDownPct, 50) {
+		t.Fatalf("unmatched period must not use the expected target as a plan: %#v", p)
+	}
+}
+
+// checkBlendedLegacy asserts that several periods leave the single-plan legacy fields empty.
+func checkBlendedLegacy(t *testing.T, row Row) {
+	t.Helper()
+	if row.Plan != nil || row.AdvertisedDown != nil || row.AdvertisedUp != nil || row.DeliveredPct != nil {
+		t.Fatalf("legacy plan fields blended across periods: %#v", row)
+	}
+	if row.PlanCoverage != "partial" || row.UnmatchedTests != 6 || len(row.PlanPeriods) != 2 {
+		t.Fatalf("coverage: %#v", row)
+	}
+}
+
+func checkPeriodIdentity(t *testing.T, p PlanPeriod, from time.Time) {
+	t.Helper()
+	if p.Quality != QualityMatched || p.AssignmentVersion == nil || *p.AssignmentVersion != 7 || p.EffectiveFrom == nil || !p.EffectiveFrom.Equal(from) {
+		t.Fatalf("matched period identity: %#v", p)
+	}
+	if p.ExpectedDownFromPlan == nil || *p.ExpectedDownFromPlan || p.DownSamples != 90 {
+		t.Fatalf("matched period counts: %#v", p)
+	}
+}
+
+func checkMatchedPeriod(t *testing.T, p PlanPeriod, from time.Time) {
+	t.Helper()
+	checkPeriodIdentity(t, p, from)
+	if !fakePctIs(p.PlanDownPct, 80) || !fakePctIs(p.PlanUpPct, 50) || !fakePctIs(p.ExpectedDownPct, 100) || !fakePctIs(p.ExpectedUpPct, 50) {
+		t.Fatalf("matched period percentages: %#v", p)
+	}
+}
+
+func TestApplyPeriodsSingleMatchedFillsLegacyFields(t *testing.T) {
+	plan, down, up, pct := "Fast 100", 100.0, 50.0, 80.0
+	row := Row{Tests: 3}
+	row.applyPeriods([]PlanPeriod{{Quality: QualityMatched, Tests: 3, Plan: &plan, PlanDown: &down, PlanUp: &up, PlanDownPct: &pct}})
+	if row.Plan != &plan || row.AdvertisedDown != &down || row.AdvertisedUp != &up || row.DeliveredPct != &pct {
+		t.Fatalf("single matched interval must fill legacy fields: %#v", row)
+	}
+	if row.PlanCoverage != "complete" || row.UnmatchedTests != 0 || len(row.PlanPeriods) != 1 {
+		t.Fatalf("coverage: %#v", row)
+	}
+}
+
+func TestApplyPeriodsCoverage(t *testing.T) {
+	plan := "Fast 100"
+	cases := []struct {
+		tests, unmatched int
+		periods          []PlanPeriod
+		want             string
+	}{
+		{0, 0, nil, "no_samples"},
+		{2, 2, []PlanPeriod{{Quality: QualityISPMismatch, Tests: 2}}, "none"},
+		{5, 0, []PlanPeriod{{Quality: QualityMatched, Tests: 3, Plan: &plan}, {Quality: QualityMatched, Tests: 2, Plan: &plan}}, "complete"},
+		{5, 2, []PlanPeriod{{Quality: QualityMatched, Tests: 3, Plan: &plan}, {Quality: QualityNoPlan, Tests: 2}}, "partial"},
+	}
+	for _, c := range cases {
+		row := Row{Tests: c.tests}
+		row.applyPeriods(c.periods)
+		if row.PlanCoverage != c.want || row.UnmatchedTests != c.unmatched || row.PlanPeriods == nil || row.Plan != nil {
+			t.Fatalf("%s: %#v", c.want, row)
+		}
+	}
+}
+
+func TestBuildReportsPlanPeriodErrors(t *testing.T) {
+	plan := "p"
+	cases := map[string]func(*fakePool){
+		"query": func(f *fakePool) { f.failQuery = "periods" },
+		"rows":  func(f *fakePool) { f.failOn = "periods" },
+		"scan":  func(f *fakePool) { f.periods = [][]any{{"short"}} },
+	}
+	for name, mutate := range cases {
+		f := &fakePool{main: [][]any{mainRow("A", "n1", &plan, 100.0, 90.0)}, worst: [][]any{{"i-1", "n1", 1}}, changes: [][]any{{"i-1", "n1", 1}}}
+		mutate(f)
+		if _, err := (&Store{DB: f, Now: func() time.Time { return now }}).Build(context.Background(), "2026-10", "", ""); err == nil {
+			t.Fatalf("%s: plan period error swallowed", name)
+		}
+	}
+}
+
+func TestBuildScopesPlanPeriodsToISP(t *testing.T) {
+	plan := "p"
+	f := &fakePool{main: [][]any{mainRow("A", "n1", &plan, 100.0, 90.0)}}
+	if _, err := (&Store{DB: f, Now: func() time.Time { return now }}).Build(context.Background(), "2026-10", "", "isp-9"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.periodArgs) != 1 || len(f.periodArgs[0]) < 3 || f.periodArgs[0][len(f.periodArgs[0])-1] != "isp-9" {
+		t.Fatalf("period args %v", f.periodArgs)
 	}
 }
 

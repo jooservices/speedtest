@@ -1827,6 +1827,15 @@ paths:
         When no IP-history event exists, the result can inherit an earlier ISP-linked result. IP changes belong to the
         destination ISP; an unresolved destination uses `Unknown ISP` and can create a row with zero tests. Omitting
         `month` uses the previous month.
+        JOOST-252 adds fields without changing existing ones: report `timezone` and `planHistory`, and per row `planPeriods`,
+        `planCoverage` and `unmatchedPlanTests` (see MonthlyReportRow and MonthlyReportPlanPeriod). ISP and node
+        metrics are never split by period. The legacy plan fields and `deliveredPercent` are set only when one `matched` period
+        covers every test. Periods are dated snapshots. Linking a plan later does not rewrite older samples, and samples before
+        history coverage stay `unknown_history`. `format=evidence.csv` is a redacted allowlist export intended for sharing.
+        `format=periods.csv` adds owner-only identifying columns and is private. JSON, CSV and PDF name ISPs and nodes and are
+        private too. Both period CSVs list one `group` record per row followed by its `period` records, so filter by `scope`
+        before adding counts. Export times are UTC. Plan and expected percentages are measurement comparisons, not a network
+        guarantee.
       security:
         - SessionCookie: []
       parameters:
@@ -1840,9 +1849,10 @@ paths:
         - name: format
           in: query
           required: false
+          description: "json (default envelope), csv or pdf. Downloads also accept periods.csv (private) and evidence.csv (redacted, shareable). Every download is an attachment."
           schema:
             type: string
-            enum: [json, csv, pdf]
+            enum: [json, csv, pdf, periods.csv, evidence.csv]
             default: json
         - name: isp
           in: query
@@ -1862,6 +1872,7 @@ paths:
             text/csv:
               schema:
                 type: string
+                description: "UTF-8 CSV attachment for format=csv, periods.csv or evidence.csv."
             application/pdf:
               schema:
                 type: string
@@ -9397,7 +9408,11 @@ components:
         - advertisedUp
     MonthlyReportRow:
       type: object
-      required: [ispId, isp, asn, nodeId, node, plan, advertisedDownMbps, advertisedUpMbps, tests, failures, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, deliveredPercent, worstHoursUtc, downtimeMinutes, measurementGapMinutes, estimatedEmptySlots, heartbeatAlerts, ipChanges]
+      description: >-
+        One ISP and node. ISP and node metrics are never split by period. The legacy plan, advertisedDownMbps,
+        advertisedUpMbps and deliveredPercent come only from a single matched period that covers every test and are null
+        otherwise. They are never blended across periods and never taken from the current plan.
+      required: [ispId, isp, asn, nodeId, node, plan, advertisedDownMbps, advertisedUpMbps, tests, failures, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, deliveredPercent, worstHoursUtc, downtimeMinutes, measurementGapMinutes, estimatedEmptySlots, heartbeatAlerts, ipChanges, planPeriods, planCoverage, unmatchedPlanTests]
       properties:
         ispId: {type: [string, "null"], format: uuid, description: Null when no ISP can be attributed at the measurement time.}
         isp: {type: string, description: Unknown ISP when no attribution is available.}
@@ -9420,9 +9435,22 @@ components:
         estimatedEmptySlots: {type: [integer, "null"], minimum: 0, description: Empty slots between scheduled samples on a known enabled grid. Null without a comparable pair.}
         heartbeatAlerts: {type: [integer, "null"], minimum: 1, description: Distinct recorded node.offline opening times across engines. Null without records.}
         ipChanges: {type: integer, description: Actual transitions only; attributed to the destination ISP.}
+        planPeriods:
+          type: array
+          description: "JOOST-252 dated plan snapshots of this row. Always an array, empty when there are no periods."
+          items:
+            $ref: "#/components/schemas/MonthlyReportPlanPeriod"
+        planCoverage:
+          type: string
+          enum: [complete, partial, none, no_samples]
+          description: "no_samples without tests, complete when no test is unmatched, none when every test is unmatched, otherwise partial."
+        unmatchedPlanTests:
+          type: integer
+          minimum: 0
+          description: "Tests in periods whose quality is not matched."
     MonthlyReport:
       type: object
-      required: [month, from, to, partial, engine, generatedAt, evidence, rows]
+      required: [month, from, to, partial, engine, generatedAt, evidence, rows, timezone, planHistory]
       properties:
         month: {type: string}
         from: {type: string, format: date-time}
@@ -9430,6 +9458,8 @@ components:
         partial: {type: boolean, description: True while the month is not over.}
         engine: {type: string}
         generatedAt: {type: string, format: date-time}
+        timezone: {type: string, description: "Report time zone. Every export renders times in UTC."}
+        planHistory: {type: string, enum: [versioned_at_sample_time], description: "Additive JOOST-252 plan-history basis. Assignments and plan versions are resolved at each sample's own timestamp."}
         evidence:
           type: object
           required: [through, source, scope, measurementIsp, heartbeatScope, heartbeatIsp, capMinutes, rounding, availability, confirmedOutageIntervals]
@@ -9448,6 +9478,45 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MonthlyReportRow"
+    MonthlyReportPlanPeriod:
+      type: object
+      description: >-
+        One dated plan snapshot of a row. Plan values come from verified plan versions and are null unless quality is
+        matched. Expected values are the node's separate targets at that time, not plan values. Speeds are Mbps and
+        percentages are percent.
+      required: [quality, engine, assignmentVersion, planVersion, effectiveFrom, effectiveTo, firstSampleAt, lastSampleAt, plan, planDownMbps, planUpMbps, expectedDownMbps, expectedUpMbps, expectedDownPlanDefault, expectedUpPlanDefault, tests, failures, downSamples, upSamples, distinctServers, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, planDownPercent, planUpPercent, expectedDownPercent, expectedUpPercent]
+      properties:
+        quality:
+          type: string
+          enum: [matched, no_plan, isp_mismatch, unknown_history, unknown_isp]
+          description: "Only matched carries plan values and plan percentages. unknown_history means no covering assignment or plan version, including samples before history coverage."
+        engine: {type: string}
+        assignmentVersion: {type: [integer, "null"], format: int64}
+        planVersion: {type: [integer, "null"], format: int64}
+        effectiveFrom: {anyOf: [{$ref: "#/components/schemas/Timestamp"}, {type: "null"}]}
+        effectiveTo: {anyOf: [{$ref: "#/components/schemas/Timestamp"}, {type: "null"}]}
+        firstSampleAt: {$ref: "#/components/schemas/Timestamp"}
+        lastSampleAt: {$ref: "#/components/schemas/Timestamp"}
+        plan: {type: [string, "null"]}
+        planDownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        planUpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        expectedDownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        expectedUpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        expectedDownPlanDefault: {type: [boolean, "null"], description: "True for a plan default, false for a personal node target."}
+        expectedUpPlanDefault: {type: [boolean, "null"], description: "True for a plan default, false for a personal node target."}
+        tests: {type: integer, minimum: 0}
+        failures: {type: integer, minimum: 0, description: "Failed tests, included in tests."}
+        downSamples: {type: integer, minimum: 0}
+        upSamples: {type: integer, minimum: 0}
+        distinctServers: {type: integer, minimum: 0}
+        avgDownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        p95DownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        avgUpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        p95UpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        planDownPercent: {type: [number, "null"]}
+        planUpPercent: {type: [number, "null"]}
+        expectedDownPercent: {type: [number, "null"]}
+        expectedUpPercent: {type: [number, "null"]}
     getMonthlyReportResponse:
       allOf:
         - $ref: "#/components/schemas/Success"
