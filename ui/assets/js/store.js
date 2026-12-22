@@ -495,7 +495,7 @@
     state.settings.notify = { email: { on: false, to: '' }, telegram: { on: false, to: '' },
       slack: { on: false, to: '' }, webhook: { on: false, to: '' } };
     ST.servers = [];
-    var geos = {}, addresses = [], changes = [], schedules = { rules: {}, nodes: [], clashes: [] }, controller, revision = 0;
+    var geos = {}, addresses = [], changes = [], schedules = { rules: {}, nodes: [], clashes: [] }, controller, revision = 0, ispPlans = {};
     var API = ST.api;
     ST.remote = { status: 'idle', error: null };
     ST.geo = function (ip) { return geos[ip] || null; };
@@ -551,6 +551,8 @@
           API.request('/api/schedules', options)
         ]);
         if (current !== revision) return;
+        var plans = await loadPlans(snapshot[0], options);
+        if (current !== revision) return;
         geos = {}; ST.servers = [];
         var loadedSettings = Object.assign({}, state.settings, settings.data, { geoKey: '', enrollToken: '' });
         loadedSettings.language = state.settings.language;
@@ -560,6 +562,7 @@
           return Object.assign({}, n, { agent: String(n.agent || '').replace(/^speedtest-agent\//, ''), createdAt: timestamp(n.createdAt), lastSeen: timestamp(n.lastSeen),
             latest: n.latest && result(n.latest), latestGood: n.latestGood && result(n.latestGood) });
         });
+        ispPlans = plans;
         state.results = snapshot[1].map(result).sort(function (a, b) { return a.ts - b.ts; });
         state.results.forEach(remember);
         state.rules = snapshot[2];
@@ -627,9 +630,24 @@
     ST.updateNode = function (id, patch) {
       return editable('/api/nodes/' + encodeURIComponent(id), 'PATCH', patch, 'application/merge-patch+json');
     };
-    ST.listISPPlans = function (id) {
+    ST.listISPPlans = function (id, options) {
       if (!id) return Promise.resolve([]);
-      return API.request('/api/isps/' + encodeURIComponent(id) + '/plans').then(function (r) { return r.data; });
+      return API.request('/api/isps/' + encodeURIComponent(id) + '/plans', options).then(function (r) { return r.data; });
+    };
+    // Plans of each active ISP with an assigned plan, read once per snapshot. A failed read leaves that ISP without plans.
+    function loadPlans(nodes, options) {
+      var ids = {};
+      nodes.forEach(function (n) { if (n.ispPlanId != null && n.isp && n.isp.id) ids[n.isp.id] = 1; });
+      return Promise.all(Object.keys(ids).map(function (id) {
+        return ST.listISPPlans(id, options).then(function (plans) { return [id, plans]; }, function () { return [id, null]; });
+      })).then(function (pairs) {
+        var out = {}; pairs.forEach(function (p) { if (Array.isArray(p[1])) out[p[0]] = p[1]; }); return out;
+      });
+    }
+    // The billed plan only when the node's assigned plan is listed for its active ISP in this snapshot.
+    ST.nodePlan = function (n) {
+      var ispId = n && n.ispPlanId != null && n.isp && n.isp.id, plans = ispId ? ispPlans[ispId] : null;
+      return (plans || []).filter(function (p) { return p.id === n.ispPlanId && (p.ispId == null || p.ispId === ispId); })[0] || null;
     };
     ST.addNode = function (node) { return mutation('/api/nodes', 'POST', node, { idempotencyKey: API.key() }); };
     ST.removeNode = function (id) {

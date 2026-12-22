@@ -39,8 +39,8 @@ func (db *concurrentDashboardDB) Query(ctx context.Context, query string, args .
 
 type dashboardNodeSource struct{ id string }
 
-func (n dashboardNodeSource) List(context.Context, int, int) ([]map[string]any, int, error) {
-	return []map[string]any{{"id": n.id, "name": "Concurrent dashboard"}}, 1, nil
+func (n dashboardNodeSource) ListNodeViews(context.Context, int, int) ([]NodeView, int, error) {
+	return []NodeView{{ID: n.id, Node: map[string]any{"id": n.id, "name": "Concurrent dashboard"}}}, 1, nil
 }
 
 type summaryOnlyStats struct{ store *stats.Store }

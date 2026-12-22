@@ -364,8 +364,8 @@ export function nodesSuite(T, ctx) {
         await row.waitFor();
         await T.expectCount(page.getByRole('columnheader', { name: /^Upload / }), 1, 'the list has one upload column');
         assert.equal((await row.locator('td').nth(2).innerText()).trim(), '400 Mbps / 75 Mbps', 'the row shows the distinct expected download and upload values');
-        assert.equal((await row.locator('td').nth(3).innerText()).trim(), '120 Mbps (30%)', 'download is 120/400 Mbps = 30%');
-        assert.equal((await row.locator('td').nth(4).innerText()).trim(), '30 Mbps (40%)', 'upload is 30/75 Mbps = 40%');
+        assert.equal((await row.locator('td').nth(3).innerText()).trim(), '120 Mbps (30% of expected)', 'download is 120/400 Mbps = 30%');
+        assert.equal((await row.locator('td').nth(4).innerText()).trim(), '30 Mbps (40% of expected)', 'upload is 30/75 Mbps = 40%');
         await T.expectNoLoadError();
       } catch (error) {
         await T.evidence?.captureFailure(page);

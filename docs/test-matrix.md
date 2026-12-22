@@ -6,8 +6,8 @@ Operations: 108. Without a test: 0.
 
 | Operation | Method | Path | Tests |
 |---|---|---|---|
-| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+13 more |
-| login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>+6 more |
+| getSession | GET | `/api/auth/me` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notification_http_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>+15 more |
+| login | POST | `/api/auth/login` | `cmd/center/notification_http_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>+7 more |
 | logout | POST | `/api/auth/logout` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go` |
 | changePassword | POST | `/api/auth/password` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
 | getTwoFactorStatus | GET | `/api/auth/2fa` | `internal/center/server/auth_twofactor_test.go`<br>`tests/e2e/suites/auth.mjs` |
@@ -20,13 +20,13 @@ Operations: 108. Without a test: 0.
 | listViewers | GET | `/api/viewers` | `internal/center/apicontract/contract_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>+2 more |
 | createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewer_access_test.go`<br>`internal/center/server/viewers_test.go`<br>+1 more |
 | removeViewer | DELETE | `/api/viewers/{id}` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/viewers_test.go`<br>`tests/ui/session.test.mjs` |
-| listNodes | GET | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+25 more |
+| listNodes | GET | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+27 more |
 | createNode | POST | `/api/nodes` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+18 more |
 | createEnrollmentToken | POST | `/api/agent/tokens` | `internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go` |
 | enroll | POST | `/api/agent/enroll` | `cmd/center/main_integration_test.go`<br>`internal/agent/enroll/enroll_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+4 more |
 | getNode | GET | `/api/nodes/{id}` | `internal/center/apicontract/contract_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+15 more |
 | updateNode | PATCH | `/api/nodes/{id}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/audit_test.go`<br>`internal/center/server/nodes_test.go`<br>+3 more |
-| deleteNode | DELETE | `/api/nodes/{id}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/installer_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>+3 more |
+| deleteNode | DELETE | `/api/nodes/{id}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/installer_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>+4 more |
 | runNode | POST | `/api/nodes/{id}/run` | `internal/center/audit/audit_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownernodes_integration_test.go`<br>+4 more |
 | getNodeServerCatalog | GET | `/api/nodes/{id}/servers` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/httpx_test.go`<br>`internal/center/server/ownerservers_test.go` |
 | refreshNodeServerCatalog | POST | `/api/nodes/{id}/servers` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerservers_test.go` |
@@ -41,7 +41,7 @@ Operations: 108. Without a test: 0.
 | pollCommands | GET | `/api/agent/commands` | `internal/agent/control/update_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/failure_test.go`<br>`internal/center/agentapi/http_test.go`<br>+3 more |
 | ackCommand | POST | `/api/agent/commands/{id}/ack` | `internal/agent/control/control_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>+1 more |
 | getAgentIP | GET | `/api/agent/ip` | `internal/agent/netpath/netpath_test.go`<br>`internal/agent/runloop/runloop_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>+1 more |
-| listResults | GET | `/api/results` | `internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/fleet_integration_test.go`<br>`internal/center/server/ownerresults_integration_test.go`<br>+11 more |
+| listResults | GET | `/api/results` | `internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/fleet_integration_test.go`<br>`internal/center/server/ownerresults_integration_test.go`<br>+12 more |
 | getResult | GET | `/api/results/{id}` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go`<br>`tests/e2e/results-response.test.mjs`<br>`tests/e2e/suites/results.mjs`<br>+1 more |
 | exportFilteredCSV | GET | `/api/results/export.csv` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go`<br>`tests/e2e/results-response.test.mjs`<br>`tests/e2e/suites/results.mjs`<br>+1 more |
 | exportAllCSV | GET | `/api/export/results.csv` | `internal/center/server/httpx_test.go`<br>`internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
@@ -49,9 +49,9 @@ Operations: 108. Without a test: 0.
 | getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/report/report_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerreport_test.go`<br>`tests/e2e/suites/isps.mjs`<br>+2 more |
 | listISPs | GET | `/api/isps` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/i18n.mjs`<br>`tests/e2e/suites/isps.mjs`<br>+5 more |
 | compareISPs | GET | `/api/isps/compare` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui-fixtures/server.mjs` |
-| getISP | GET | `/api/isps/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>+3 more |
+| getISP | GET | `/api/isps/{id}` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/e2e/suites/settings.mjs`<br>+4 more |
 | getISPTrend | GET | `/api/isps/{id}/trend` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs`<br>`tests/ui/smoke.mjs` |
-| listISPPlans | GET | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs`<br>`tests/ui/store.test.mjs` |
+| listISPPlans | GET | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs`<br>`tests/ui/dashboard-truth.test.mjs`<br>`tests/ui/store.test.mjs` |
 | createISPPlan | POST | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs`<br>`tests/ui/store.test.mjs` |
 | updateISPPlan | PUT | `/api/isps/{id}/plans/{planId}` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs` |
 | deleteISPPlan | DELETE | `/api/isps/{id}/plans/{planId}` | `internal/center/server/ownerisp_test.go` |
@@ -73,7 +73,7 @@ Operations: 108. Without a test: 0.
 | replaceSchedule | PUT | `/api/schedules/{node}` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/fleet_integration_test.go`<br>+5 more |
 | replaceScheduleRules | PUT | `/api/schedules/rules` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>+2 more |
 | staggerSchedules | POST | `/api/schedules/stagger` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownerschedules_integration_test.go`<br>`internal/center/server/ownerschedules_test.go`<br>`tests/ui/store.test.mjs`<br>+1 more |
-| listRules | GET | `/api/alerts/rules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/e2e/steps/alert-rules.mjs`<br>+3 more |
+| listRules | GET | `/api/alerts/rules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/e2e/steps/alert-rules.mjs`<br>+4 more |
 | createRule | POST | `/api/alerts/rules` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/ui-fixtures/server.mjs` |
 | getRule | GET | `/api/alerts/rules/{id}` | `internal/center/server/owneralerts_test.go`<br>`tests/ui/alert-rule-save.test.mjs` |
 | replaceRule | PUT | `/api/alerts/rules/{id}` | `internal/center/server/owneralerts_test.go`<br>`tests/ui/alert-rule-save.test.mjs` |
@@ -85,9 +85,9 @@ Operations: 108. Without a test: 0.
 | ackAllEvents | POST | `/api/alerts/acknowledgements` | `internal/center/audit/audit_test.go`<br>`internal/center/server/owneralerts_test.go`<br>`tests/e2e/suites/alerts.mjs`<br>`tests/ui/store.test.mjs`<br>+1 more |
 | previewAckEvents | POST | `/api/alerts/acknowledgements/preview` | `internal/center/audit/audit_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |
 | ackSelectedEvents | POST | `/api/alerts/acknowledgements/selection` | `internal/center/audit/audit_test.go`<br>`tests/ui-fixtures/server.mjs` |
-| testNotification | POST | `/api/notifications/test/{channel}` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/e2e/suites/settings.mjs` |
-| listDeliveries | GET | `/api/notifications/deliveries` | `cmd/center/notifications_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownernotifications_integration_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>+4 more |
-| getDelivery | GET | `/api/notifications/deliveries/{id}` | `internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
+| testNotification | POST | `/api/notifications/test/{channel}` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>+1 more |
+| listDeliveries | GET | `/api/notifications/deliveries` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownernotifications_integration_test.go`<br>+6 more |
+| getDelivery | GET | `/api/notifications/deliveries/{id}` | `cmd/center/notification_http_diagnostics_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
 | listNotificationEvents | GET | `/api/notifications/events` | `internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |
 | getNotificationEvent | GET | `/api/notifications/events/{key}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`internal/center/telemetry/telemetry_test.go`<br>`tests/ui/store.test.mjs` |
 | updateNotificationEvent | PATCH | `/api/notifications/events/{key}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
@@ -98,8 +98,8 @@ Operations: 108. Without a test: 0.
 | putNotificationTemplate | PUT | `/api/notifications/templates/{key}/{channel}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
 | previewNotificationTemplate | POST | `/api/notifications/templates/{key}/{channel}/previews` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`internal/center/telemetry/telemetry_test.go`<br>`tests/ui/store.test.mjs` |
 | resetNotificationTemplate | POST | `/api/notifications/templates/{key}/{channel}/resets` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`internal/center/telemetry/telemetry_test.go`<br>`tests/ui/store.test.mjs` |
-| getSettings | GET | `/api/settings` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_failures_test.go`<br>+13 more |
-| replaceSettings | PUT | `/api/settings` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_failures_test.go`<br>+10 more |
+| getSettings | GET | `/api/settings` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notification_http_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>+16 more |
+| replaceSettings | PUT | `/api/settings` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_failures_test.go`<br>+11 more |
 | patchSettings | PATCH | `/api/settings` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_integration_test.go`<br>`internal/center/server/settings_test.go`<br>+2 more |
 | rotateEnrollmentKey | POST | `/api/settings/enrolment-key` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go`<br>+4 more |
 | listIPChanges | GET | `/api/ip/history` | `internal/center/server/ownerip_integration_test.go`<br>`internal/center/server/ownerip_test.go`<br>`tests/ui/contract.test.mjs`<br>`tests/ui/i18n.test.mjs`<br>+2 more |

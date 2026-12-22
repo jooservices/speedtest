@@ -62,7 +62,7 @@ migrate-down:
 ## test-integration runs the functional database tests with race detection.
 test-integration:
 	python3 scripts/geo-test-fixtures.py
-	$(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_PATTERN)' ./...
+	python3 scripts/integration-report.py $(GO) test -race -p 1 -tags integration -count=1 -skip '$(PERF_PATTERN)' ./...
 
 .PHONY: test-perf-latency
 ## test-perf-latency measures statistics queries and ingestion, one package at a time.

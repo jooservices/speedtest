@@ -65,6 +65,9 @@ class CiStageTests(unittest.TestCase):
         recipe = makefile.split("test-integration:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn(command, recipe)
         self.assertEqual(makefile.count(command), 1)
+        wrapped = "python3 scripts/integration-report.py " + command
+        self.assertTrue(any(line.strip() == wrapped for line in recipe.splitlines()),
+                        "the integration report wrapper must front the exact Go command")
         # The measurement the integration command skips must be run by something, in its own serial
         # stage, and both sides must read its name from one variable so they cannot drift apart.
         perf = next(s for s in stages if s["name"] == "perf-latency")
