@@ -132,12 +132,39 @@ class ApiMatrixTest(unittest.TestCase):
             ('v_test.go', f'package v\nfunc TestV(t *testing.T) {{ do(h, tc.method, "{d}", `["GET","PUT"]`, nil) }}\n'),
             ('tests/k.mjs', f"test('x', {{ skip: true }}, async () => {{ await fetch('{e}'); }});\n"),
             ('y_test.go', f'package y\nfunc TestX(t *testing.T) {{\n\tt.Skip("later")\n\t_ = httptest.NewRequest("GET", "{e}", nil)\n}}\n'),
+            ('u_test.go', f'package u\nfunc TestU(t *testing.T) {{\n\tu := srv.URL\n\tdo(h, http.MethodGet, u, `{{"next":"{e}"}}`, nil)\n}}\n'),
+            ('tests/t.mjs', f"await get(target, {{ next: '{d}' }});\n"),
+            ('tests/o.mjs', f"const opts = {{ method: 'DELETE' }};\nawait fetch('{d}', opts);\n"),
+            ('tests/r.mjs', f"await fetch('{e}', {{ ...init }});\n"),
+            ('tests/dk.mjs', f"await fetch('{e}', {{ method: 'GET', method: 'POST' }});\n"),
+            ('tests/ck.mjs', f"await fetch('{e}', {{ ['method']: 'POST' }});\n"),
+            ('g_test.go', f'package g\nfunc TestG(t *testing.T) {{ _ = store.Get(ctx, "{d}") }}\n'),
+            ('j_test.go', f'package j\nfunc TestJ(t *testing.T) {{ dashboardGet(handler, target, `{{"next":"{d}"}}`) }}\n'),
+            ('tests/sp.mjs', f"await get(t, opts, {{ ...body, next: '{e}' }});\n"),
         ]
         for rel, src in repros:
             with self.subTest(rel), tempfile.TemporaryDirectory() as tmp:
                 proc = run(tree(tmp, spec, {rel: src}), '--missing')
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual(counts(proc), (2, 2), proc.stdout)
+
+    def test_AC2_helper_route_position_with_and_without_harness_args(self):
+        e, d = self.export_url, self.detail_url
+        spec = json.dumps({'openapi': '3.0.0', 'paths': {
+            self.export['path']: {'get': {'operationId': 'exportFilteredCSV'}},
+            self.detail['path']: {'get': {'operationId': 'getResult'}}}})
+        files = {
+            'w_test.go': (f'package w\nfunc TestW(t *testing.T) {{\n\tsession := login(t)\n'
+                          f'\trec := dashboardGet(handler, session, "{d}?range=24h")\n'
+                          f'\tif rec := dashboardGet(handler, "", srv.URL+"{e}"); rec.Code != 401 {{\n\t}}\n}}\n'),
+            'tests/n.mjs': f"test('n', async () => {{ await get('{e}'); }});\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = tree(tmp, spec, files)
+            self.assertEqual(run(root, '--write').returncode, 0)
+            table = rows(root)
+            self.assertEqual(table['getResult'], ['w_test.go'])
+            self.assertEqual(table['exportFilteredCSV'], ['tests/n.mjs', 'w_test.go'])
 
     def test_AC3_real_tree_regenerates_and_detects_stale(self):
         with tempfile.TemporaryDirectory() as tmp:

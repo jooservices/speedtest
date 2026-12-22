@@ -6,7 +6,13 @@
 // method + operationId. A bare identifier argument stands for its nearest string binding (x := "...", const x = '...')
 // in the same top-level func/function/test; range variables, fields and parameters are never resolved.
 // Comments, string contents, response matchers and unused fixture URLs prove nothing. Only the route-position argument
-// counts, with its query cut. A binding ends at its value and is dropped when rebound or shadowed by a parameter.
+// counts, with its query cut: the one right after a literal verb; for fetch/api.request and receiver calls the first;
+// for bare verb-named helpers the first after leading harness arguments (unbound identifiers, identifiers bound to
+// route-free strings, empty literals), which after a skip must be route-shaped or bound to a route. When it does not
+// resolve, a route in a body or option argument proves nothing. fetch/api.request options must be one inline object
+// literal without top-level spread, computed or accessor keys, or a repeated method key, else the verb is unknown.
+// Residual: a bare helper whose unresolved target is followed by a path-shaped string body credits that path. A binding ends at its value and is dropped when rebound or
+// shadowed by a parameter.
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
 // that a helper is called, that a conditional skip is not taken, that a request is served, or its status.
 // A user-defined non-HTTP get/post/put/patch method remains a residual risk.
@@ -104,17 +110,29 @@ function splitArgs(args) {
   }
   return [...out, args.slice(from).trim()];
 }
-// [verb, route-position candidates]. fetch/api.request: first argument, GET unless a method option exists (non-literal
-// proves nothing). Verb-named helpers: any argument. Others: arguments after a whole-argument literal verb.
-function request(name, args) {
+const ROUTE_ARG = /^(?:[\w.]+\s*\+\s*)?(["'`])(?:\$\{[^{}]*\})?(?:\/|\w+:\/\/)/;
+function routeArg(parts, bound) {
+  const at = parts.findIndex(p => !/^(["'`])\1$/.test(p) && !(/^\w+$/.test(p) && !routesIn(bound.get(p) ?? '').length));
+  return at === 0 || ROUTE_ARG.test(parts[at] ?? '') || bound.has(parts[at]) ? parts.slice(at, at + 1) : [];
+}
+// [verb, [route-position argument]] per the header rules; no other argument is consulted. fetch/api.request: GET unless a
+// top-level method option exists; unknown (null) when options are not one inline object literal, have a top-level
+// spread, or carry a non-literal method.
+function request(name, args, bare, bound) {
   const key = name.toLowerCase(), parts = splitArgs(args);
-  if (FIXED[key]) return [FIXED[key], parts];
+  if (FIXED[key]) return [FIXED[key], bare ? routeArg(parts, bound) : parts.slice(0, 1)];
   if (DEFAULT_GET.has(key)) {
-    const opts = parts.slice(1).join(','), lit = /\bmethod\s*:\s*["'`]([A-Za-z]+)["'`]/.exec(opts);
-    return lit ? [lit[1].toUpperCase(), parts.slice(0, 1)] : /\bmethod\b/.test(opts) ? null : ['GET', parts.slice(0, 1)];
+    const opts = parts.slice(1).filter(Boolean);
+    if (opts.length > 1 || opts.some(o => !/^\{[\s\S]*\}$/.test(o))) return null;
+    const props = opts.length ? splitArgs(opts[0].slice(1, -1)) : [];
+    const ms = props.filter(p => /^["'`]?method["'`]?\s*(?::|$)/.test(p)), m = ms[0];
+    const lit = m && /^["'`]?method["'`]?\s*:\s*["'`]([A-Za-z]+)["'`]$/.exec(m);
+    // Spread, computed, accessor or repeated keys could set the effective method: unknown.
+    if (ms.length > 1 || props.some(p => /^(?:\.\.\.|\[|(?:get|set|async)\s)/.test(p)) || (m && !lit)) return null;
+    return [lit ? lit[1].toUpperCase() : 'GET', parts.slice(0, 1)];
   }
   const at = parts.findIndex(p => VERB_ARG.test(p)), v = VERB_ARG.exec(parts[at] ?? '');
-  return v ? [(v[1] || v[2]).toUpperCase(), parts.slice(at + 1)] : null;
+  return v ? [(v[1] || v[2]).toUpperCase(), parts.slice(at + 1, at + 2)] : null;
 }
 export const routesIn = text => text.replace(/\w+:\/\/[^/\s"'`]+/g, '').replace(PLACEHOLDER, '{}').replace(/\?[^"'`\s]*/g, '').match(ROUTE) ?? [];
 function routeScore(tpl, segs) {
@@ -151,8 +169,7 @@ function bindings(code, masked, at) {
   }
   return out;
 }
-function argRoutes(code, masked, at, candidates) {
-  const bound = bindings(code, masked, at);
+function argRoutes(bound, candidates) {
   for (const args of candidates) {
     const names = args.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '').match(/(?<![\w.])[A-Za-z_]\w*(?![\w.(])/g) ?? [];
     const found = [args, ...names.filter(n => bound.has(n)).map(n => bound.get(n))].flatMap(routesIn);
@@ -167,9 +184,11 @@ export function evidence(ops, text) {
   for (const m of masked.matchAll(CALL)) {
     const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
     const recv = /(\w+)\s*\.\s*\w+\s*\($/.exec(before);
-    const req = NON_HTTP.test(before) || (recv && cols.has(recv[1])) ? null : request(m[1], callArgs(code, end));
+    if (NON_HTTP.test(before) || (recv && cols.has(recv[1]))) continue;
+    const bound = bindings(code, masked, m.index);
+    const req = request(m[1], callArgs(code, end), !/\.\s*\w+\s*\($/.test(before), bound);
     if (!req) continue;
-    for (const path of argRoutes(code, masked, m.index, req[1]).map(r => resolveRoute(ops, r))) {
+    for (const path of argRoutes(bound, req[1]).map(r => resolveRoute(ops, r))) {
       const op = ops.find(o => o.path === path && o.method === req[0]);
       if (op) ids.add(op.id);
     }
@@ -208,6 +227,20 @@ const CONTROLS = [
   ["test('x', { skip: true }, async () => { await fetch('/api/a/1'); });", ''],
   ["test.fixme('x', async () => { await fetch('/api/a/1'); });", ''],
   ['func TestX(t *testing.T) {\n\tt.Skip("later")\n\t_ = httptest.NewRequest("GET", "/api/a/1", nil)\n}', ''],
+  ['func TestX(t *testing.T) {\n\tu := srv.URL\n\tdo(h, http.MethodPost, u, `{"next":"/api/a"}`, nil)\n}', ''],
+  ["await postJSON(target, { next: '/api/a' });", ''],
+  ["const opts = { method: 'DELETE' };\nawait fetch('/api/a/1', opts);", ''],
+  ["await fetch('/api/a/1', { ...init });", ''],
+  ["await fetch('/api/a', { method: 'POST', headers: { ...h } });", 'createA'],
+  ['postJSON(t, c.URL+"/api/a", "", body)', 'createA'],
+  ['dashboardGet(handler, "", "/api/a/1?x=1")', 'getA'],
+  ['session := "s1"\ndashboardGet(handler, session, "/api/a/export.csv")', 'exportA'],
+  ["await get('/api/a/1');", 'getA'],
+  ['postJSON(t, target, `{"next":"/api/a"}`)', ''],
+  ["await postJSON(t, opts, { ...body, next: '/api/a' });", ''],
+  ['store.get(ctx, "/api/a/1")', ''],
+  ["await fetch('/api/a/export.csv', { method: 'GET', method: 'POST' });", ''],
+  ["await fetch('/api/a/export.csv', { ['method']: 'POST' });", ''],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
