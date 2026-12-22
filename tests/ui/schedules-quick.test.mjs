@@ -18,7 +18,7 @@ function element(tag, attrs, children = []) {
     matches: selector => selector === tag,
     querySelector: () => null
   };
-  [children].flat(Infinity).forEach(child => { if (child != null && child !== false) el.children.push(child); });
+  [children].flat(Number.POSITIVE_INFINITY).forEach(child => { if (child != null && child !== false) el.children.push(child); });
   return el;
 }
 const h = (tag, attrs, ...children) => element(tag, attrs, children);
