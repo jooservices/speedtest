@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -195,22 +196,47 @@ func TestHTTPDiagBootstrapFailureCategoriesAC1(t *testing.T) {
 	}
 }
 
-// Real kernel ECONNREFUSED through the default transport, not a fabricated error.
-func TestHTTPDiagRealRefusedConnection(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("listen")
+// AC1: wrapped syscall.ECONNREFUSED injected at the dial layer of a real
+// http.Transport (no socket, no free-port race), classified via doHTTP.
+func TestHTTPDiagTransportDialRefusedAC1(t *testing.T) {
+	refusedNet, refusedAddr := func(n, a string) (string, string) { return n, a }("tcp", "127.0.0.1:0")
+	refused := func(m markers) *net.OpError {
+		return &net.OpError{Op: "dial", Net: refusedNet, Err: os.NewSyscallError("connect "+m.errText, syscall.ECONNREFUSED)}
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	m := newMarkers(t)
-	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/"+m.url, nil)
-	req.Header.Set("Authorization", "Bearer "+m.hdr)
-	client := &http.Client{Timeout: 3 * time.Second}
-	rec, completed := runReported(t, func(tb testing.TB) { doHTTP(tb, client, req, opBootstrap) })
-	assertReported(t, rec, completed, m, opBootstrap, catRefused, 0)
-	if strings.Contains(rec.msgs[0], addr) {
-		t.Fatal("diagnostic leaked address")
+	cases := []struct {
+		name string
+		err  func(m markers) error
+	}{
+		{"op_error", func(m markers) error { return refused(m) }},
+		{"fmt_wrapped", func(m markers) error { return fmt.Errorf("%s: %w", m.errText, refused(m)) }},
+		{"double_wrapped", func(m markers) error {
+			return fmt.Errorf("outer: %w", fmt.Errorf("%s: %w", m.errText, refused(m)))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMarkers(t)
+			req, err := http.NewRequest(http.MethodGet, "http://"+refusedAddr+"/"+m.url, nil)
+			if err != nil {
+				t.Fatal("build request")
+			}
+			req.Header.Set("Authorization", "Bearer "+m.hdr)
+			var dials atomic.Int32
+			tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				dials.Add(1)
+				return nil, tc.err(m)
+			}}
+			t.Cleanup(tr.CloseIdleConnections)
+			client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+			rec, completed := runReported(t, func(tb testing.TB) { doHTTP(tb, client, req, opBootstrap) })
+			assertReported(t, rec, completed, m, opBootstrap, catRefused, 0)
+			if n := dials.Load(); n != 1 {
+				t.Fatalf("dials=%d, want 1", n)
+			}
+			if strings.Contains(rec.msgs[0], refusedAddr) {
+				t.Fatal("diagnostic leaked address")
+			}
+		})
 	}
 }
 
