@@ -12,6 +12,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/agentapi"
 	"github.com/jooservices/speedtest/internal/center/catalog"
 	"github.com/jooservices/speedtest/internal/center/notify"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 type testOutcomeBatchKey struct{}
@@ -416,6 +417,10 @@ func (s *Store) emitOneTestOutcome(ctx context.Context, tx pgx.Tx, node string, 
 	detail := "Test finished"
 	if result.Error != nil {
 		detail = *result.Error
+	}
+	if key == "test.manual_finished" && failureclass.Normalize(result.FailureClass) == failureclass.RateLimited {
+		// Provider-limit errors may carry raw engine output; publish only the classified label.
+		detail = failureclass.ShortLabel(result.FailureClass)
 	}
 	_, err = s.insertCatalogEventWithSettings(ctx, tx, key, node, ev.Title, detail, result.ID, payload, ts, config.EventSettings)
 	return err

@@ -35,6 +35,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-215: new informational alerts are acknowledged and resolved at their event time. They stay visible in Activity and continue to use their configured notification channels.
 - JOOST-269: follow the exact staging smoke command to its successful measurement and report provider rate limits and command failures without waiting for the full deadline.
 - JOOST-281: preserve a supplied server ID when replaying a result after a lost acknowledgement. The same submission no longer goes to quarantine when only `server.id` is present. A changed ID still returns 409. Server-mismatch alerts compare the reported server, submitted or catalog-enriched, with Center's configured pin read under the ingestion lock; the reported selection snapshot is kept for result reads only.
+- JOOST-223: when `test.manual_finished` is enabled, a provider-limited manual test emits one such event that shows its classified reason, respects the configured channels and quiet hours and does not affect failure or recovery streaks.
 - JOOST-205: use one failure vocabulary for agent fallback and stored results. A pinned-server deadline can trigger one automatic retry, and the final attempt determines the stored result class. Licence refusals stay in the existing `other` filter.
 - JOOST-279: check all six failure labels on Results after the filtered response and table render complete.
 - JOOST-277: Fix a flaky test for no retry after caller expiry, with no user behavior change.
