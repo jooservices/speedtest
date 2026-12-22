@@ -132,15 +132,21 @@ async function restartAgentAndWait(T, agent, name, scenario = 'rate_limited') {
   await T.eventually(() => T.db(`SELECT (last_seen_at > '${since}'::timestamptz)::int FROM nodes WHERE name='${name}'`) === '1', 'the restarted rate-limited agent checked in');
 }
 
-async function verifyRateLimitedAgent(T, agent, name, receiver) {
+async function setWebhookEnabled(T, enabled) {
+  await T.open('#/settings', 'Settings');
+  await T.tab('Notifications');
+  await T.page.getByLabel('Enable Webhook').setChecked(enabled, { force: true });
+  await T.settled();
+}
+
+export async function verifyRateLimitedAgent(T, agent, name, receiver) {
   const { assert, page } = T;
   const alertsBefore = Number(T.db(`SELECT count(*) FROM alert_events e JOIN alert_rules r ON r.id=e.rule_id JOIN nodes n ON n.id=e.node_id WHERE n.name='${name}' AND r.metric='failed'`));
   T.db("UPDATE alert_rules SET for_tests=1 WHERE metric='failed'");
+  let webhookDisabled = false, failed = false;
   try {
-    await T.open('#/settings', 'Settings');
-    await T.tab('Notifications');
-    await page.getByLabel('Enable Webhook').uncheck({ force: true });
-    await T.settled();
+    webhookDisabled = true;
+    await setWebhookEnabled(T, false);
     const receivedBefore = receiver.bodies.length;
     await restartAgentAndWait(T, agent, name);
     await runManual(T, name, /Failed: speedtest: rate_limited/);
@@ -164,16 +170,27 @@ async function verifyRateLimitedAgent(T, agent, name, receiver) {
     assert.equal(T.db(manualEventsSql), '1', 'exactly one finished-test event exists for the rate-limited result');
     assert.equal(T.db(`SELECT coalesce(string_agg(d.channel||':'||d.status,','),'none') FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id WHERE e.trigger_result_id='${limitedID}' AND e.event_key='test.manual_finished'`), 'webhook:pending', 'the disabled webhook keeps exactly one pending manual delivery and sends nothing');
     assert.equal(receiver.bodies.length, receivedBefore, 'the local webhook receiver gets no attempts while the webhook is disabled');
-    await T.open('#/settings', 'Settings');
-    await T.tab('Notifications');
-    await page.getByLabel('Enable Webhook').check({ force: true });
-    await T.settled();
+    await setWebhookEnabled(T, true);
+    webhookDisabled = false;
     assert.equal(T.db(`SELECT array_to_string(channels,',') FROM notification_event_settings WHERE event_key='test.manual_finished'`), 'webhook', 'the selected manual channel is kept');
     await agent.restart({ scenario: 'success' });
     await runManual(T, name, /Mbps ↓|Gbps ↓|kbps ↓/);
     assert.equal(Number(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.status='ok' AND r.manual`)), successfulManuals + 1, 'the real agent resumes successful measurements after the deadline');
+  } catch (error) {
+    failed = true;
+    try { await T.evidence?.captureFailure(page); } catch { /* keep the original failure */ }
+    throw error;
   } finally {
-    T.db("UPDATE alert_rules SET for_tests=2 WHERE metric='failed'");
+    // Attempt both restores whatever happened; a cleanup error never replaces the first failure.
+    // Only fixed step names are reported: T.db error text may contain credentials.
+    const failedCleanups = [];
+    try { T.db("UPDATE alert_rules SET for_tests=2 WHERE metric='failed'"); } catch { failedCleanups.push('alert-rule restore'); }
+    if (webhookDisabled) {
+      const restore = () => setWebhookEnabled(T, true);
+      try { await (T.evidence ? T.evidence.cleanup(restore) : restore()); } catch { failedCleanups.push('webhook restore'); }
+    }
+    if (failed) for (const step of failedCleanups) console.error(`verifyRateLimitedAgent cleanup failed: ${step}`);
+    else if (failedCleanups.length) throw new Error(`verifyRateLimitedAgent cleanup failed: ${failedCleanups.join(', ')}`);
   }
 }
 
