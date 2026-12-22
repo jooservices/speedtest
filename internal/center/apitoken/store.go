@@ -16,6 +16,8 @@ var (
 	// ErrUnauthorized means the caller's authority does not hold at the moment of the write.
 	ErrUnauthorized   = errors.New("unauthorized")
 	errCouldNotCreate = errors.New("could not create API token")
+	// ErrInvalidInput means the token request failed validation, either up front or after the account lock wait.
+	ErrInvalidInput = errors.New("invalid API token input")
 )
 
 // DB is the database surface used by the token store.
@@ -45,7 +47,7 @@ func (s *Store) now() time.Time {
 func (s *Store) Create(ctx context.Context, userID string, input CreateInput) (Token, string, error) {
 	input, valid := normalizedInput(input, s.now())
 	if !valid {
-		return Token{}, "", errors.New("invalid API token input")
+		return Token{}, "", ErrInvalidInput
 	}
 	sessionHash, ok := SessionAuthorityFromContext(ctx)
 	if !ok {
@@ -65,6 +67,7 @@ func (s *Store) Create(ctx context.Context, userID string, input CreateInput) (T
 // insertAuthorized takes the same account lock as a credential reset, then reads the session and inserts.
 // A reset holds that lock across revocation and session deletion, so the two transactions cannot overlap.
 // Read committed is explicit so the session read after a lock wait takes a fresh snapshot regardless of the default.
+// The input is revalidated with a fresh clock once authority holds, because the lock wait can outlast the expiry.
 func (s *Store) insertAuthorized(ctx context.Context, userID, sessionHash, id string, hash [32]byte, input CreateInput) (time.Time, error) {
 	tx, err := s.DB.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
@@ -76,6 +79,9 @@ func (s *Store) insertAuthorized(ctx context.Context, userID, sessionHash, id st
 	}
 	if err := requireLiveSession(ctx, tx, sessionHash, userID); err != nil {
 		return time.Time{}, err
+	}
+	if !ValidInput(input, s.now()) {
+		return time.Time{}, ErrInvalidInput
 	}
 	created, err := insertAccessToken(ctx, tx, id, userID, hash, input)
 	if err != nil {

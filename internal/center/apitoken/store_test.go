@@ -468,6 +468,76 @@ func TestStoreCreateRefusesWhenTheAccountRowIsGone(t *testing.T) {
 	}
 }
 
+func TestStoreCreateRechecksExpiryAfterAccountLockWait(t *testing.T) {
+	start := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	expires := start.Add(time.Minute)
+	ctx := WithSessionAuthority(context.Background(), "observed-session")
+	input := CreateInput{Name: "automation", Scope: ReadOnly, ExpiresAt: &expires}
+	_, _, early := (&Store{DB: &fakeDB{}, Now: func() time.Time { return expires }}).Create(ctx, "owner", input)
+	for _, tc := range []struct {
+		name  string
+		wait  time.Duration
+		valid bool
+	}{
+		{name: "expired during lock wait", wait: 2 * time.Minute},
+		{name: "still valid after lock wait", wait: 30 * time.Second, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := start
+			var steps []string
+			db := &fakeDB{row: lockWaitCreateRow(t, &clock, tc.wait, start, &steps)}
+			store := Store{DB: db, Now: func() time.Time { return clock }}
+			token, raw, err := store.Create(ctx, "owner", input)
+			if tc.valid {
+				assertCreatedWithExpiry(t, db, steps, token, raw, err, expires)
+				return
+			}
+			assertRejectedAfterLockWait(t, db, steps, token, raw, err, early)
+		})
+	}
+}
+
+// lockWaitCreateRow advances the store clock while the account lock is held, simulating a wait behind a reset.
+func lockWaitCreateRow(t *testing.T, clock *time.Time, wait time.Duration, created time.Time, steps *[]string) func(string, ...any) pgx.Row {
+	t.Helper()
+	return func(query string, args ...any) pgx.Row {
+		switch {
+		case strings.Contains(query, "FOR UPDATE"):
+			*steps = append(*steps, "lock")
+			*clock = clock.Add(wait)
+			return lockedAccountRow(t, "owner", query, args...)
+		case strings.Contains(query, "FROM sessions"):
+			*steps = append(*steps, "session")
+			return liveSessionRow(t, "owner", "observed-session", query, args...)
+		}
+		*steps = append(*steps, "insert")
+		return insertedTokenRow(t, created, "owner", query, args...)
+	}
+}
+
+func assertRejectedAfterLockWait(t *testing.T, db *fakeDB, steps []string, token Token, raw string, err, early error) {
+	t.Helper()
+	if early != ErrInvalidInput || err != ErrInvalidInput {
+		t.Fatalf("expired-after-lock error = %v, want %v", err, early)
+	}
+	if !reflect.DeepEqual(token, Token{}) || raw != "" {
+		t.Fatalf("expired-after-lock returned token %+v with raw length %d", token, len(raw))
+	}
+	if !reflect.DeepEqual(steps, []string{"lock", "session"}) || db.begins != 1 || committed(db) {
+		t.Fatalf("steps=%v begins=%d committed=%t, want lock and session read without insert or commit", steps, db.begins, committed(db))
+	}
+}
+
+func assertCreatedWithExpiry(t *testing.T, db *fakeDB, steps []string, token Token, raw string, err error, expires time.Time) {
+	t.Helper()
+	if err != nil || !strings.HasPrefix(raw, tokenPrefix) || token.ExpiresAt == nil || !token.ExpiresAt.Equal(expires) {
+		t.Fatalf("still-valid Create() token=%+v raw length=%d err=%v", token, len(raw), err)
+	}
+	if !reflect.DeepEqual(steps, []string{"lock", "session", "insert"}) || !committed(db) {
+		t.Fatalf("steps=%v committed=%t, want full committed create", steps, committed(db))
+	}
+}
+
 func TestStoreCreateRefusesWithoutSessionAuthority(t *testing.T) {
 	db := &fakeDB{row: func(string, ...any) pgx.Row {
 		t.Fatal("create queried the database without a session")
