@@ -102,6 +102,10 @@ func (h *accessTokens) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item, raw, err := h.store.Create(r.Context(), principal, input)
+	if errors.Is(err, apitoken.ErrUnauthorized) {
+		writeUnauthorized(w, r)
+		return
+	}
 	if err != nil {
 		writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "The API token could not be created.")
 		return

@@ -18,6 +18,9 @@ type fakeDB struct {
 	rows    func(string, ...any) (pgx.Rows, error)
 	exec    func(string, ...any) (pgconn.CommandTag, error)
 	queries int
+	begins  int
+	txOpts  *pgx.TxOptions
+	tx      *fakeTx
 }
 
 func (db *fakeDB) QueryRow(_ context.Context, query string, args ...any) pgx.Row {
@@ -31,6 +34,31 @@ func (db *fakeDB) Query(_ context.Context, query string, args ...any) (pgx.Rows,
 func (db *fakeDB) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	db.queries++
 	return db.exec(query, args...)
+}
+func (db *fakeDB) BeginTx(_ context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	db.begins++
+	db.txOpts = &opts
+	db.tx = &fakeTx{db: db}
+	return db.tx, nil
+}
+
+type fakeTx struct {
+	pgx.Tx
+	db        *fakeDB
+	committed bool
+}
+
+func (tx *fakeTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
+	return tx.db.QueryRow(ctx, query, args...)
+}
+func (tx *fakeTx) Commit(context.Context) error {
+	tx.committed = true
+	return nil
+}
+func (tx *fakeTx) Rollback(context.Context) error { return nil }
+
+func committed(db *fakeDB) bool {
+	return db.tx != nil && db.tx.committed
 }
 
 type scanRow func(...any) error
@@ -99,28 +127,91 @@ func assignScan(destination, source any) error {
 
 func TestStoreCreateAndValidationFailures(t *testing.T) {
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	db := &fakeDB{row: func(query string, args ...any) pgx.Row {
-		if !strings.Contains(query, "INSERT INTO api_access_tokens") || len(args) != 6 {
-			t.Fatalf("unexpected create SQL or args: %q, %d", query, len(args))
-		}
-		rawHash, ok := args[4].([]byte)
-		if !ok || len(rawHash) != 32 {
-			t.Fatalf("stored hash arg = %#v", args[4])
-		}
-		return scanRow(func(dest ...any) error { *dest[0].(*time.Time) = now; return nil })
-	}}
+	const sessionHash = "observed-session"
+	db := &fakeDB{row: orderedCreateRow(t, now, "owner", sessionHash)}
 	store := Store{DB: db, Now: func() time.Time { return now }}
-	token, raw, err := store.Create(context.Background(), "owner", CreateInput{Name: "  automation ", Scope: ReadWrite})
+	ctx := WithSessionAuthority(context.Background(), sessionHash)
+	token, raw, err := store.Create(ctx, "owner", CreateInput{Name: "  automation ", Scope: ReadWrite})
+	assertCreatedToken(t, token, raw, err, now)
+	assertCreateTransaction(t, db)
+	db.queries = 0
+	_, _, err = store.Create(context.Background(), "owner", CreateInput{Name: "bad", Scope: "unknown"})
+	if err == nil || errors.Is(err, ErrUnauthorized) || db.queries != 0 {
+		t.Fatalf("invalid Create() error = %v, query count = %d", err, db.queries)
+	}
+}
+
+func assertCreatedToken(t *testing.T, token Token, raw string, err error, now time.Time) {
+	t.Helper()
 	if err != nil || token.Name != "automation" || token.Scope != ReadWrite || token.CreatedAt != now || !strings.HasPrefix(raw, tokenPrefix) {
 		t.Fatalf("Create() = (%+v, %q, %v)", token, raw[:min(len(raw), 12)], err)
 	}
-	if db.queries != 1 {
-		t.Fatalf("query count = %d, want 1", db.queries)
+}
+
+func assertCreateTransaction(t *testing.T, db *fakeDB) {
+	t.Helper()
+	if db.queries != 3 || db.begins != 1 || !committed(db) {
+		t.Fatalf("queries=%d begins=%d committed=%t", db.queries, db.begins, committed(db))
 	}
-	db.queries = 0
-	if _, _, err := store.Create(context.Background(), "owner", CreateInput{Name: "bad", Scope: "unknown"}); err == nil || db.queries != 0 {
-		t.Fatalf("invalid Create() error = %v, query count = %d", err, db.queries)
+	if db.txOpts == nil || db.txOpts.IsoLevel != pgx.ReadCommitted {
+		t.Fatalf("create transaction options = %+v, want explicit read committed", db.txOpts)
 	}
+}
+
+func orderedCreateRow(t *testing.T, created time.Time, userID, sessionHash string) func(string, ...any) pgx.Row {
+	t.Helper()
+	step := 0
+	return func(query string, args ...any) pgx.Row {
+		step++
+		switch step {
+		case 1:
+			return lockedAccountRow(t, userID, query, args...)
+		case 2:
+			if !strings.Contains(query, "clock_timestamp()") {
+				t.Fatalf("session expiry must use revalidation time: %q", query)
+			}
+			return liveSessionRow(t, userID, sessionHash, query, args...)
+		case 3:
+			return insertedTokenRow(t, created, userID, query, args...)
+		default:
+			t.Fatalf("unexpected extra query %q", query)
+			return scanRow(func(...any) error { return errors.New("unexpected query") })
+		}
+	}
+}
+
+func lockedAccountRow(t *testing.T, userID, query string, args ...any) pgx.Row {
+	t.Helper()
+	if !strings.Contains(query, "FROM users") || !strings.Contains(query, "FOR UPDATE") || len(args) != 1 || args[0] != userID {
+		t.Fatalf("account lock = %q %#v", query, args)
+	}
+	return scanRow(func(dest ...any) error {
+		*dest[0].(*string) = userID
+		return nil
+	})
+}
+
+func liveSessionRow(t *testing.T, userID, sessionHash, query string, args ...any) pgx.Row {
+	t.Helper()
+	if !strings.Contains(query, "FROM sessions") || !strings.Contains(query, "expires_at") || len(args) != 2 || args[0] != sessionHash || args[1] != userID {
+		t.Fatalf("session lookup = %q %#v", query, args)
+	}
+	return scanRow(func(dest ...any) error {
+		*dest[0].(*int) = 1
+		return nil
+	})
+}
+
+func insertedTokenRow(t *testing.T, created time.Time, userID, query string, args ...any) pgx.Row {
+	t.Helper()
+	if !strings.Contains(query, "INSERT INTO api_access_tokens") || len(args) != 6 || args[1] != userID {
+		t.Fatalf("unexpected create SQL or args: %q %#v", query, args)
+	}
+	rawHash, ok := args[4].([]byte)
+	if !ok || len(rawHash) != 32 {
+		t.Fatalf("stored hash arg = %#v", args[4])
+	}
+	return scanRow(func(dest ...any) error { *dest[0].(*time.Time) = created; return nil })
 }
 
 func TestStoreListAndRevoke(t *testing.T) {
@@ -299,11 +390,12 @@ func revokedTokenStore(t *testing.T, id string, when time.Time) *Store {
 }
 
 func TestStoreCreateAndListDatabaseFailures(t *testing.T) {
-	store := &Store{DB: &fakeDB{row: func(string, ...any) pgx.Row {
-		return scanRow(func(...any) error { return errors.New("insert failed") })
-	}}}
+	db := &fakeDB{row: insertFailsAfterAuthority}
+	store := &Store{DB: db}
 	expires := time.Now().Add(time.Hour)
-	if _, _, err := store.Create(context.Background(), "owner", CreateInput{Name: "automation", Scope: ReadOnly, ExpiresAt: &expires}); err == nil {
+	ctx := WithSessionAuthority(context.Background(), "observed-session")
+	_, _, err := store.Create(ctx, "owner", CreateInput{Name: "automation", Scope: ReadOnly, ExpiresAt: &expires})
+	if err == nil || errors.Is(err, ErrUnauthorized) || db.queries != 3 || committed(db) {
 		t.Fatal("Create ignored insert failure")
 	}
 	countFailure := &fakeDB{row: func(string, ...any) pgx.Row {
@@ -329,6 +421,77 @@ func TestStoreCreateAndListDatabaseFailures(t *testing.T) {
 	}
 	if _, _, err := (&Store{DB: scanFailure}).List(context.Background(), "owner", 1, 20); err == nil {
 		t.Fatal("List ignored row scan failure")
+	}
+}
+
+func insertFailsAfterAuthority(query string, _ ...any) pgx.Row {
+	if strings.Contains(query, "INSERT INTO api_access_tokens") {
+		return scanRow(func(...any) error { return errors.New("insert failed") })
+	}
+	return scanRow(func(dest ...any) error { return assignPresent(dest[0]) })
+}
+
+func assignPresent(dest any) error {
+	switch value := dest.(type) {
+	case *string:
+		*value = "owner"
+	case *int:
+		*value = 1
+	default:
+		return errors.New("unexpected create scan")
+	}
+	return nil
+}
+
+func TestStoreCreateRefusesWhenTheSessionIsGone(t *testing.T) {
+	db := &fakeDB{row: func(query string, args ...any) pgx.Row {
+		if strings.Contains(query, "FROM sessions") {
+			return scanRow(func(...any) error { return pgx.ErrNoRows })
+		}
+		return lockedAccountRow(t, "owner", query, args...)
+	}}
+	ctx := WithSessionAuthority(context.Background(), "observed-session")
+	_, _, err := (&Store{DB: db}).Create(ctx, "owner", CreateInput{Name: "automation", Scope: ReadOnly})
+	if !errors.Is(err, ErrUnauthorized) || db.queries != 2 || committed(db) {
+		t.Fatalf("ended session error=%v queries=%d committed=%t", err, db.queries, committed(db))
+	}
+}
+
+func TestStoreCreateRefusesWhenTheAccountRowIsGone(t *testing.T) {
+	db := &fakeDB{row: func(string, ...any) pgx.Row {
+		return scanRow(func(...any) error { return pgx.ErrNoRows })
+	}}
+	ctx := WithSessionAuthority(context.Background(), "observed-session")
+	_, _, err := (&Store{DB: db}).Create(ctx, "owner", CreateInput{Name: "automation", Scope: ReadOnly})
+	if !errors.Is(err, ErrUnauthorized) || db.queries != 1 || committed(db) {
+		t.Fatalf("missing account error=%v queries=%d committed=%t", err, db.queries, committed(db))
+	}
+}
+
+func TestStoreCreateRefusesWithoutSessionAuthority(t *testing.T) {
+	db := &fakeDB{row: func(string, ...any) pgx.Row {
+		t.Fatal("create queried the database without a session")
+		return nil
+	}}
+	input := CreateInput{Name: "automation", Scope: ReadOnly}
+	_, _, err := (&Store{DB: db}).Create(context.Background(), "owner", input)
+	if !errors.Is(err, ErrUnauthorized) || db.queries != 0 || db.begins != 0 {
+		t.Fatalf("missing session error=%v queries=%d begins=%d", err, db.queries, db.begins)
+	}
+	_, _, err = (&Store{DB: db}).Create(WithSessionAuthority(context.Background(), ""), "owner", input)
+	if !errors.Is(err, ErrUnauthorized) || db.queries != 0 || db.begins != 0 {
+		t.Fatalf("empty session error=%v queries=%d begins=%d", err, db.queries, db.begins)
+	}
+}
+
+func TestStoreCreateKeepsDatabaseFailuresDistinctFromUnauthorized(t *testing.T) {
+	db := &fakeDB{row: func(string, ...any) pgx.Row {
+		return scanRow(func(...any) error { return errors.New("database error") })
+	}}
+	ctx := WithSessionAuthority(context.Background(), "observed-session")
+	_, _, err := (&Store{DB: db}).Create(ctx, "owner", CreateInput{Name: "automation", Scope: ReadOnly})
+	if err == nil || errors.Is(err, ErrUnauthorized) || strings.Contains(err.Error(), "reset") {
+		t.Fatalf("database error = %v", err)
 	}
 }
 
