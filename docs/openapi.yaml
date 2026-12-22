@@ -9933,7 +9933,38 @@ components:
             code:
               const: 202
             data:
-              $ref: "#/components/schemas/Job"
+              oneOf:
+                - $ref: "#/components/schemas/Job"
+                - type: object
+                  additionalProperties: false
+                  properties:
+                    id:
+                      $ref: "#/components/schemas/ID"
+                    status:
+                      type: string
+                      enum:
+                        - pending
+                        - running
+                        - succeeded
+                        - failed
+                    error:
+                      type:
+                        - string
+                        - "null"
+                    acknowledged:
+                      type: integer
+                      minimum: 0
+                      maximum: 500
+                    requested:
+                      type: integer
+                      minimum: 1
+                      maximum: 500
+                  required:
+                    - id
+                    - status
+                    - error
+                    - acknowledged
+                    - requested
     testNotificationResponse:
       allOf:
         - $ref: "#/components/schemas/Success"
