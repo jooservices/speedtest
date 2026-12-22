@@ -22,7 +22,7 @@ The baseline was measured with Go 1.27.3 and golangci-lint v2.15.0. The gated `g
 | `funlen` lines | 177 | 281 | 286 lines |
 | `funlen` statements | 79 | 192 | 193 statements |
 
-The gated `gocyclo` maxima are `TestTwoFactorHTTPLifecycle`, `TestFromEngineOK` and `TestBatchOutcomes` (29 each). The excluded integration maxima are `TestOwnerStatisticsHTTPFlowIntegration` (119) and `TestAgentIngestionProtocolIntegration` (83). The integration `funlen` maximum is `TestNotificationCenterEndToEndIntegration` (281 lines and 192 statements, reported by `funlen` at limits of 280 lines and 191 statements). Each `funlen` limit is set above its measured maximum.
+The gated `gocyclo` maxima are `TestTwoFactorHTTPLifecycle`, `TestFromEngineOK` and `TestBatchOutcomes` (29 each). The excluded integration maxima are `TestOwnerStatisticsHTTPFlowIntegration` (119) and `TestAgentIngestionProtocolIntegration` (83). The integration `funlen` maximum is `TestNotificationCenterEndToEndAC3Integration` (281 lines and 192 statements, reported by `funlen` at limits of 280 lines and 191 statements). Each `funlen` limit is set above its measured maximum.
 
 ### Lowering the ratchet
 

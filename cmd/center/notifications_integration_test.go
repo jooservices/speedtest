@@ -26,7 +26,7 @@ import (
 
 // This cross-component scenario runs the real center with real session middleware,
 // encrypted settings, PostgreSQL outbox, background loop and an HTTP destination.
-func TestNotificationCenterEndToEndIntegration(t *testing.T) {
+func TestNotificationCenterEndToEndAC3Integration(t *testing.T) {
 	values, err := godotenv.Read("../../.env")
 	if err != nil {
 		t.Fatal("worktree .env required")

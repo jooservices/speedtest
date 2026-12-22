@@ -137,7 +137,7 @@ func TestHTTPDiagElapsedMSParse(t *testing.T) {
 	}
 }
 
-func TestHTTPDiagBootstrapFailureCategories(t *testing.T) {
+func TestHTTPDiagBootstrapFailureCategoriesAC1(t *testing.T) {
 	cases := []struct {
 		name    string
 		cat     httpFailureCategory
@@ -214,7 +214,7 @@ func TestHTTPDiagRealRefusedConnection(t *testing.T) {
 	}
 }
 
-func TestHTTPDiagDeliveryNotLabelledBootstrap(t *testing.T) {
+func TestHTTPDiagDeliveryNotLabelledBootstrapAC2(t *testing.T) {
 	for _, c := range []struct {
 		method, path string
 		want         httpOp
