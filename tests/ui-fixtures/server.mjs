@@ -113,7 +113,7 @@ export async function startServer() {
           res.end(JSON.stringify(envelope({ id: '9b0f2c3e-1111-4222-8333-444455556666', nodeId: data.node.id, status: 'pending', step: 'queued', error: null }, {}, 202))); return;
         }
         const created = url.pathname === '/api/nodes' || url.pathname === '/api/alerts/rules';
-        const queued = url.pathname.endsWith('/run') || url.pathname.endsWith('/commands') || url.pathname.startsWith('/api/notifications/test/') || url.pathname === '/api/alerts/acknowledgements';
+        const queued = url.pathname.endsWith('/run') || url.pathname.endsWith('/commands') || url.pathname.startsWith('/api/notifications/test/') || url.pathname === '/api/alerts/acknowledgements' || url.pathname === '/api/alerts/acknowledgements/selection';
         if ((created || queued) && !req.headers['idempotency-key']) { send(400, problem(400)); return; }
         if (req.method === 'DELETE') {
           if (url.pathname.startsWith('/api/nodes/') && url.searchParams.get('confirm') !== 'true') { send(422, problem(422)); return; }
@@ -130,6 +130,11 @@ export async function startServer() {
           output = { node: { ...data.node, ...input }, token: 'fixture-issuance-only', expiresAt: new Date(Date.now() + 60000).toISOString() };
         } else if (url.pathname === '/api/alerts/rules') { status = 201; output = { ...data.rule, ...input }; }
         else if (url.pathname === '/api/alerts/acknowledgements') { status = 202; output = { id: 'job-fixture', status: 'pending', error: null }; }
+        else if (url.pathname === '/api/alerts/acknowledgements/preview') output = { total: 1, ids: [data.event.id], truncated: false, asOf: new Date().toISOString() };
+        else if (url.pathname === '/api/alerts/acknowledgements/selection') {
+          const ids = [].concat(input.ids || []);
+          status = 202; output = control.selectionReply ?? { acknowledged: ids.filter(id => id === data.event.id).length, requested: ids.length };
+        }
         else if (url.pathname.endsWith('/run')) {
           status = 202; output = { id: 'command-fixture', nodeId: data.node.id, type: 'run_now', version: null, status: 'pending',
             createdAt: new Date().toISOString(), ackedAt: null, phase: '', pct: 0, resultId: null, error: null };

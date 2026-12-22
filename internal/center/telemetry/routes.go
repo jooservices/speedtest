@@ -105,6 +105,8 @@ var apiRoutes = map[string]bool{
 	"/api/alerts/events/{id}":                         true,
 	"/api/alerts/events/{id}/ack":                     true,
 	"/api/alerts/acknowledgements":                    true,
+	"/api/alerts/acknowledgements/preview":            true,
+	"/api/alerts/acknowledgements/selection":          true,
 	"/api/notifications/test/{id}":                    true,
 	"/api/notifications/deliveries":                   true,
 	"/api/notifications/deliveries/{id}":              true,

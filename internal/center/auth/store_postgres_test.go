@@ -73,6 +73,13 @@ func (tx *storeTestTx) Exec(_ context.Context, query string, args ...any) (pgcon
 	return runStoreExec(&tx.exec)
 }
 
+func (tx *storeTestTx) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
+	if len(args) == 0 {
+		return storeTestRow{err: errors.New("missing query argument")}
+	}
+	return storeTestRow{values: []any{fmt.Sprint(args[0])}}
+}
+
 func (tx *storeTestTx) Commit(context.Context) error   { return tx.commitErr }
 func (tx *storeTestTx) Rollback(context.Context) error { return nil }
 

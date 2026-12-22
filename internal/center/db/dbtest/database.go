@@ -36,6 +36,8 @@ func speedtestRoutines() []resetRoutine {
 		{"speedtest_lock_usage_budget_changes", `DROP FUNCTION IF EXISTS speedtest_lock_usage_budget_changes()`, "could not reset usage lifecycle lock function"},
 		{"engine_schedules_stamp_valid_since", `DROP FUNCTION IF EXISTS public.engine_schedules_stamp_valid_since()`, "could not reset schedule evidence function"},
 		{"schedules_require_primary_mirror", `DROP FUNCTION IF EXISTS public.schedules_require_primary_mirror()`, "could not reset schedule mirror guard function"},
+		{"record_node_plan_assignment", `DROP FUNCTION IF EXISTS public.record_node_plan_assignment()`, "could not reset plan assignment history function"},
+		{"record_isp_plan_version", `DROP FUNCTION IF EXISTS public.record_isp_plan_version()`, "could not reset plan version history function"},
 	}
 }
 

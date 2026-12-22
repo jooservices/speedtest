@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jooservices/speedtest/internal/center/catalog"
@@ -75,12 +76,33 @@ type Event struct {
 	Acked      bool    `json:"acked"`
 }
 
-// EventFilter selects alert activity without changing its stable ordering.
+// EventFilter selects alert activity without changing its stable ordering. State "open" keeps the historical
+// unacknowledged-only view. Ongoing (unresolved) and Unacked are independent: "" matches any, otherwise "true" or
+// "false". A non-zero AsOf bounds ts so new events cannot enter a fixed set. A non-zero CursorTS with CursorID makes
+// ListEvents continue strictly after that (ts, id) in newest-first order: acknowledging, resolving or adding events
+// before the cursor then cannot shift or hide the remaining pages, as an offset over the live set would.
 type EventFilter struct {
 	State    string
 	Severity string
 	NodeID   string
 	ISPID    string
+	Ongoing  string
+	Unacked  string
+	AsOf     time.Time
+	CursorTS time.Time
+	CursorID string
+}
+
+// MaxAckIDs bounds one selective acknowledgement preview or confirmation.
+const MaxAckIDs = 500
+
+// AckPreview is the unacknowledged scope a selective acknowledgement would change, newest first. AsOf pins the
+// scope so a confirmation with the same filter cannot include events that arrived after the preview.
+type AckPreview struct {
+	Total     int      `json:"total"`
+	IDs       []string `json:"ids"`
+	Truncated bool     `json:"truncated"`
+	AsOf      string   `json:"asOf"`
 }
 
 var severities = map[string]bool{"info": true, "warn": true, "crit": true}

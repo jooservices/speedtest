@@ -376,6 +376,43 @@ in dashboard, results or statistics before interpreting trends; different engine
 are never averaged together. Alert rules without an engine evaluate the primary
 engine only.
 
+A change to how often an engine runs opens a review before anything is written.
+This covers the interval or enabled switch in Test engines and the How often
+selector on the Schedules page, which sets the primary engine's interval only. The review shows
+tests per continuous day (48 at 30 minutes, 288 at 5 minutes) and the estimated
+test data per month now and after the change. It also shows the difference and
+the shared budget check. Cancel, Close, Escape or the backdrop write nothing. One
+confirmation performs one write. If the draft is edited, a newer choice is staged,
+or schedules change elsewhere during the review, the write is refused. Reload and
+review again. Offset and server changes save without a review.
+
+Estimates are based on complete tests for that node and engine in the last 30
+days. A complete test has status ok or degraded and has both byte counts. The
+daily estimate is the average bytes down plus up multiplied by tests per day
+(1440 divided by the interval in minutes); the monthly estimate is the daily
+estimate multiplied by a fixed 30 days. Failed or incomplete tests are counted
+and shown but excluded from the average. With no complete tests the estimates are
+Unknown, not zero, no interval is recommended, and the budget check reports
+missing measurements when a budget is configured. The current estimate uses the
+saved interval only while both the engine schedule and its node are enabled;
+otherwise the current schedule is reported as not scheduled, with no current
+estimate or difference. Pause hours are not subtracted, so fewer tests may run
+than shown.
+
+The budget check compares each 30-day estimate with the remaining allowance of
+the tightest shared budget. The node budget and the global budget each reserve
+the estimated traffic of every other enabled engine schedule in their scope at
+its saved interval, including enabled schedules on a disabled node; the budget
+with the smallest remainder applies. It reports within, crosses, already used up,
+or no shared budget configured. Missing measurements for the reviewed engine are
+reported first. Otherwise, if any other enabled schedule in a configured budget's
+scope has no complete tests in the last 30 days, the check is Unknown. Each check
+assumes the other engines keep
+their saved schedules. Several changes at once show a combined difference but no
+combined verdict, and together they can use more of the budget than any single
+check shows. Figures are test traffic measured by the dashboard, not provider
+charges.
+
 For a center binary rollback, stop all center writers before rolling back
 migration 00015 and restoring the previous binary. Start the previous binary
 only after the database default is back to 30 minutes; its node-create response

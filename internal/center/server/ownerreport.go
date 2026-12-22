@@ -28,6 +28,23 @@ func newOwnerReportHandler(store OwnerReportStore, auth *serverAuth) http.Handle
 
 func ownerReportRoute(path string) bool { return path == "/api/reports/monthly" }
 
+// ownerReportFormat is one explicit download. JSON stays the default envelope. Every download is an attachment
+// the owner asked for; nothing is ever sent anywhere automatically.
+type ownerReportFormat struct {
+	contentType string
+	prefix      string
+	ext         string
+	redaction   string
+	render      func(report.Report) ([]byte, error)
+}
+
+var ownerReportFormats = map[string]ownerReportFormat{
+	"csv":          {contentType: "text/csv; charset=utf-8", prefix: "speedtest-report", ext: "csv", render: report.CSV},
+	"pdf":          {contentType: "application/pdf", prefix: "speedtest-report", ext: "pdf", render: report.PDF},
+	"periods.csv":  {contentType: "text/csv; charset=utf-8", prefix: "speedtest-plan-periods", ext: "csv", render: report.PlanPeriodsCSV},
+	"evidence.csv": {contentType: "text/csv; charset=utf-8", prefix: "speedtest-evidence", ext: "csv", redaction: "allowlist", render: report.EvidenceCSV},
+}
+
 func (h *ownerReport) serve(w http.ResponseWriter, r *http.Request) {
 	principal, err := ownerPrincipal(r)
 	if err != nil {
@@ -45,20 +62,8 @@ func (h *ownerReport) serve(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
-	month, format, ispID := q.Get("month"), q.Get("format"), q.Get("isp")
-	if month == "" {
-		month = report.PreviousMonth(h.now())
-	}
-	if format == "" {
-		format = "json"
-	}
-	if format != "json" && format != "csv" && format != "pdf" {
-		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "format must be json, csv or pdf.")
-		return
-	}
-	if ispID != "" && !idSegment.MatchString(ispID) {
-		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "isp must be an ISP ID.")
+	month, format, ispID, ok := h.query(w, r)
+	if !ok {
 		return
 	}
 	data, err := h.store.Build(r.Context(), month, engine, ispID)
@@ -73,30 +78,43 @@ func (h *ownerReport) serve(w http.ResponseWriter, r *http.Request) {
 	h.write(w, r, format, data)
 }
 
+// query reads month, format and ISP, writing a validation problem and returning false when one is wrong.
+func (h *ownerReport) query(w http.ResponseWriter, r *http.Request) (month, format, ispID string, ok bool) {
+	q := r.URL.Query()
+	month, format, ispID = q.Get("month"), q.Get("format"), q.Get("isp")
+	if month == "" {
+		month = report.PreviousMonth(h.now())
+	}
+	if format == "" {
+		format = "json"
+	}
+	if _, known := ownerReportFormats[format]; !known && format != "json" {
+		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "format must be json, csv or pdf. Downloads also accept periods.csv or evidence.csv.")
+		return "", "", "", false
+	}
+	if ispID != "" && !idSegment.MatchString(ispID) {
+		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "isp must be an ISP ID.")
+		return "", "", "", false
+	}
+	return month, format, ispID, true
+}
+
 func (h *ownerReport) write(w http.ResponseWriter, r *http.Request, format string, data report.Report) {
-	var body []byte
-	switch format {
-	case "csv":
-		raw, err := report.CSV(data)
-		if err != nil {
-			writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "Internal failure; safe detail only.")
-			return
-		}
-		body = raw
-		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	case "pdf":
-		raw, err := report.PDF(data)
-		if err != nil {
-			writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "Internal failure; safe detail only.")
-			return
-		}
-		body = raw
-		w.Header().Set("Content-Type", "application/pdf")
-	default:
+	out, ok := ownerReportFormats[format]
+	if !ok {
 		writeEnvelope(w, http.StatusOK, "Success", data)
 		return
 	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="speedtest-report-%s.%s"`, data.Month, format))
+	body, err := out.render(data)
+	if err != nil {
+		writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "Internal failure; safe detail only.")
+		return
+	}
+	w.Header().Set("Content-Type", out.contentType)
+	if out.redaction != "" {
+		w.Header().Set("X-Report-Redaction", out.redaction)
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.%s"`, out.prefix, data.Month, out.ext))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
