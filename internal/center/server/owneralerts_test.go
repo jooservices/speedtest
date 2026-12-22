@@ -338,6 +338,14 @@ func TestAC3OwnerRuleReplaceWithoutEngineKeepsPin(t *testing.T) {
 // Ongoing and unacked are independent, the historical open default is kept and asOf bounds stable pages.
 func TestOwnerAlertEventsIndependentStateFilters(t *testing.T) {
 	store := &fakeOwnerAlerts{}
+	assertOwnerAlertEventStateFilters(t, store)
+	assertOwnerAlertEventBoundedPage(t, store)
+	assertOwnerAlertEventCursorPage(t, store)
+	assertOwnerAlertEventInvalidFilters(t, store)
+}
+
+func assertOwnerAlertEventStateFilters(t *testing.T, store *fakeOwnerAlerts) {
+	t.Helper()
 	for _, tc := range []struct {
 		query string
 		want  alerts.EventFilter
@@ -356,16 +364,28 @@ func TestOwnerAlertEventsIndependentStateFilters(t *testing.T) {
 			t.Errorf("events%s = %d filter=%+v, want %+v", tc.query, rec.Code, store.filter, tc.want)
 		}
 	}
+}
+
+func assertOwnerAlertEventBoundedPage(t *testing.T, store *fakeOwnerAlerts) {
+	t.Helper()
 	rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events?unacked=true&asOf=2026-01-02T03:04:05Z&page=2&size=25", "", ownerRead)
 	if rec.Code != http.StatusOK || !store.filter.AsOf.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) || store.page != 2 || store.size != 25 {
 		t.Fatalf("bounded page = %d filter=%+v page=%d size=%d", rec.Code, store.filter, store.page, store.size)
 	}
-	// A cursor continues after the last event shown; no browser clock value is implied.
-	rec = do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events?unacked=true&cursorTs=2026-01-02T03:04:05.123456Z&cursorId="+strings.ToUpper(nodeID)+"&page=2&size=25", "", ownerRead)
+}
+
+// A cursor continues after the last event shown; no browser clock value is implied.
+func assertOwnerAlertEventCursorPage(t *testing.T, store *fakeOwnerAlerts) {
+	t.Helper()
+	rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events?unacked=true&cursorTs=2026-01-02T03:04:05.123456Z&cursorId="+strings.ToUpper(nodeID)+"&page=2&size=25", "", ownerRead)
 	if rec.Code != http.StatusOK || !store.filter.CursorTS.Equal(time.Date(2026, 1, 2, 3, 4, 5, 123456000, time.UTC)) || store.filter.CursorID != strings.ToLower(nodeID) ||
 		!store.filter.AsOf.IsZero() || store.page != 2 {
 		t.Fatalf("cursor page = %d filter=%+v page=%d", rec.Code, store.filter, store.page)
 	}
+}
+
+func assertOwnerAlertEventInvalidFilters(t *testing.T, store *fakeOwnerAlerts) {
+	t.Helper()
 	for _, query := range []string{"?ongoing=yes", "?unacked=1", "?state=open&unacked=false", "?asOf=yesterday", "?cursorTs=2026-01-02T03:04:05Z",
 		"?cursorId=" + nodeID, "?cursorTs=yesterday&cursorId=" + nodeID, "?cursorTs=2026-01-02T03:04:05Z&cursorId=bad"} {
 		if rec := do(alertsHandlerFor(store), http.MethodGet, "/api/alerts/events"+query, "", ownerRead); rec.Code != http.StatusUnprocessableEntity {
