@@ -42,8 +42,9 @@ TRANSIENT_MARKERS = (
     "unexpected eof",
 )
 FATAL_RE = re.compile(r"\bhttp [0-9]{3}\b|auth|permission|credential|forbidden|denied|token")
-BUDGET_SECONDS = 1200.0  # leaves 10 of the 30 job minutes for deployment
+BUDGET_SECONDS = 1800.0  # the original 30 polling minutes; the 40 minute job leaves 10 for deployment
 POLL_SECONDS = 30.0
+LAST_POLL_SECONDS = 10.0  # read window kept for a bounded last partial poll
 CALL_TIMEOUT_SECONDS = 60.0
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = (5.0, 15.0)
@@ -204,9 +205,10 @@ def wait(read, sha, clock=time.monotonic, sleep=time.sleep, budget=BUDGET_SECOND
         log(sha, verdict, None, clock() - start)
         if verdict == "green":
             return 0
-        if verdict != "pending" or clock() + POLL_SECONDS >= deadline:
+        pause = min(POLL_SECONDS, deadline - clock() - LAST_POLL_SECONDS)
+        if verdict != "pending" or pause <= 0:
             return 1
-        sleep(POLL_SECONDS)
+        sleep(pause)  # a shorter last poll still uses the whole budget
 
 
 def main(environ=os.environ, reader=gh_read):

@@ -88,15 +88,36 @@ WAIT_STEP = '- name: Wait for the other CI checks of this commit'
 WAIT_RUN = 'run: python3 scripts/wait_staging_checks.py'
 DEPLOY_STEP = '- name: ' + SELF
 DEPLOY_RUN = 'run: deploy/docker/stg-deploy.sh'
+TRUSTED_STEP = '- name: Checkout the trusted workflow commit'
+CANDIDATE_STEP = '- name: Checkout the commit that passed CI'
+CHECKOUT_USES = 'uses: actions/checkout@v7'
+TRUSTED_REF = 'ref: ${{ github.workflow_sha }}'
+CANDIDATE_REF = 'ref: ${{ github.event.workflow_run.head_sha }}'
 GOOD_STEPS = '''\
+      - name: Checkout the trusted workflow commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          clean: true
+
       - name: Wait for the other CI checks of this commit
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: python3 scripts/wait_staging_checks.py
 
+      - name: Checkout the commit that passed CI
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+          clean: true
+
       - name: Deploy and smoke test
         run: deploy/docker/stg-deploy.sh
 '''
+# The four steps in contract order: trusted checkout, wait, candidate checkout, deploy.
+PARTS = GOOD_STEPS.split('\n\n')
 # Representative of the old inline wait step that failed AC1 on commit 60bb8eb9.
 OLD_STEPS = GOOD_STEPS.replace(
     '        ' + WAIT_RUN,
@@ -112,25 +133,47 @@ BODY_INDENT = ' ' * 8
 ENV_INDENT = ' ' * 10
 TOKEN_PREFIX = ENV_INDENT + 'GH_TOKEN: '
 SHA_LINE = ENV_INDENT + 'SHA: ${{ github.event.workflow_run.head_sha }}'
+NO_CREDENTIALS = 'persist-credentials: false'
+CLEAN = 'clean: true'
+UNIQUE_LINES = (TRUSTED_STEP, TRUSTED_REF, WAIT_STEP, WAIT_RUN, CANDIDATE_STEP, CANDIDATE_REF, DEPLOY_STEP,
+                DEPLOY_RUN)
+
+
+def checkout_block(step, ref):
+    """Return the exact lines of one clean checkout step that keeps no credentials."""
+    return [STEP_INDENT + step, BODY_INDENT + CHECKOUT_USES, BODY_INDENT + 'with:', ENV_INDENT + ref,
+            ENV_INDENT + NO_CREDENTIALS, ENV_INDENT + CLEAN, '']
+
+
+TRUSTED_BLOCK = checkout_block(TRUSTED_STEP, TRUSTED_REF)
+CANDIDATE_BLOCK = checkout_block(CANDIDATE_STEP, CANDIDATE_REF)
+
+
+def _counts_ok(stripped):
+    """True only if each contract line is unique and the two checkouts are the only actions."""
+    actions = sum(line.startswith(('uses:', '- uses:')) for line in stripped)
+    return actions == 2 and all(stripped.count(line) == 1 for line in UNIQUE_LINES)
 
 
 def expected_block(lines, start):
-    """Return the exact lines the wait step and the deploy step after it must have."""
-    block = [STEP_INDENT + WAIT_STEP, BODY_INDENT + 'env:', SHA_LINE, BODY_INDENT + WAIT_RUN,
-             '', STEP_INDENT + DEPLOY_STEP, BODY_INDENT + DEPLOY_RUN]
-    token = lines[start + 2] if start + 2 < len(lines) else ''
+    """Return the exact lines from the trusted checkout through the single deploy step."""
+    wait = [STEP_INDENT + WAIT_STEP, BODY_INDENT + 'env:', SHA_LINE, BODY_INDENT + WAIT_RUN, '']
+    at = start + len(TRUSTED_BLOCK) + 2
+    token = lines[at] if at < len(lines) else ''
     if token.startswith(TOKEN_PREFIX) and len(token.rstrip()) > len(TOKEN_PREFIX):
-        block.insert(2, token)
-    return block
+        wait.insert(2, token)
+    return TRUSTED_BLOCK + wait + CANDIDATE_BLOCK + [STEP_INDENT + DEPLOY_STEP, BODY_INDENT + DEPLOY_RUN]
 
 
 def workflow_problems(text):
-    """List the ways the wait step and the deploy step after it differ from the contract."""
+    """List the ways the checkouts, the wait step and the deploy step differ from the contract."""
     lines = text.splitlines()
     stripped = [line.strip() for line in lines]
-    if any(stripped.count(line) != 1 for line in (WAIT_STEP, WAIT_RUN, DEPLOY_STEP, DEPLOY_RUN)):
-        return ['wait step, wait command, deploy step and deploy command must each appear exactly once']
-    start = stripped.index(WAIT_STEP)
+    if not _counts_ok(stripped):
+        return ['checkouts, wait and deploy steps must each appear exactly once, with no other action']
+    start = stripped.index(TRUSTED_STEP)
+    if any(line.startswith(STEP_INDENT + '- ') for line in lines[:start]):
+        return ['the trusted checkout must be the first step']
     block = expected_block(lines, start)
     end = start + len(block)
     if lines[start:end] != block:
@@ -196,6 +239,11 @@ count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
 open(counter, 'w').write(str(count))
 '''
 
+# A candidate that supplies its own verifier: always green, reads nothing, leaves a mark.
+FAKE_CANDIDATE_VERIFIER = '''import os
+open(os.environ['FAKE_BYPASS_MARK'], 'w').write('candidate verifier ran')
+'''
+
 # Only these literal workflow commands may ever run, and only as argv against the sandbox fakes.
 ALLOWED_COMMANDS = {
     'python3 scripts/wait_staging_checks.py': ('python3', 'scripts/wait_staging_checks.py'),
@@ -203,33 +251,69 @@ ALLOWED_COMMANDS = {
 }
 CHAIN_MARKS = ('|', '&', ';', '>', '<', '$', '`', '\\', '(', ')', '#', '"', "'")
 JOB_HEADER = 'jobs:\n  staging:\n    steps:\n'
+# Checkouts the harness simulates, keyed by their exact ref line, mapped to a fake source tree.
+CHECKOUT_REFS = {TRUSTED_REF: 'trusted', CANDIDATE_REF: 'candidate'}
+EXPECTED_STEPS = [('checkout', 'trusted'), ALLOWED_COMMANDS[WAIT_RUN[len('run: '):]],
+                  ('checkout', 'candidate'), ALLOWED_COMMANDS[DEPLOY_RUN[len('run: '):]]]
+
+
+def step_action(body):
+    """Map one workflow line to a fake checkout, an allowed argv tuple or None; fail closed otherwise."""
+    if body.startswith('uses:') and body != CHECKOUT_USES:
+        raise ValueError('refusing unknown workflow action: ' + body)
+    if body.startswith('ref:'):
+        if body not in CHECKOUT_REFS:
+            raise ValueError('refusing unknown checkout ref: ' + body)
+        return ('checkout', CHECKOUT_REFS[body])
+    if not body.startswith('run:'):
+        return None
+    command = body[len('run:'):].strip()
+    if command not in ALLOWED_COMMANDS or any(mark in command for mark in CHAIN_MARKS):
+        raise ValueError('refusing unknown or chained workflow command: ' + command)
+    return ALLOWED_COMMANDS[command]
 
 
 def workflow_commands(text):
-    """Return the workflow run commands in order as argv tuples; fail closed on anything else."""
-    commands = []
+    """Return the workflow steps in order as fake checkouts and argv tuples; fail closed on anything else."""
+    commands, uses = [], 0
     for line in _jobs_block_lines(text):
         body = line.strip()
         body = body[2:].lstrip() if body.startswith('- ') else body
-        if not body.startswith('run:'):
-            continue
-        command = body[len('run:'):].strip()
-        if command not in ALLOWED_COMMANDS or any(mark in command for mark in CHAIN_MARKS):
-            raise ValueError('refusing unknown or chained workflow command: ' + command)
-        commands.append(ALLOWED_COMMANDS[command])
+        uses += body == CHECKOUT_USES
+        action = step_action(body)
+        if action is not None:
+            commands.append(action)
+    if uses != sum(action[0] == 'checkout' for action in commands):
+        raise ValueError('refusing a checkout without exactly one known ref')
     return commands
 
 
+def fake_checkout(tmp, source):
+    """Simulate a clean checkout without credentials: the workspace becomes one fake source tree."""
+    work = tmp / 'work'
+    shutil.rmtree(work)
+    shutil.copytree(tmp / source, work)
+    return subprocess.CompletedProcess(('checkout', source), 0, '', '')
+
+
 def run_commands(commands, tmp, env):
-    """Run argv tuples in tmp as sequential steps (no shell), stopping at the first failure."""
-    procs = []
+    """Run steps in order (no shell): fake checkouts, then argv tuples in the workspace; stop at the first failure."""
+    procs, journal, tree = [], [], None
     for argv in commands:
-        exe = tmp / argv[0] if '/' in argv[0] else tmp / 'bin' / argv[0]
-        procs.append(subprocess.run([str(exe), *argv[1:]], cwd=tmp, env=env, capture_output=True,
+        if argv[0] == 'checkout':
+            tree = argv[1]
+            procs.append(fake_checkout(tmp, tree))
+            continue
+        exe = tmp / 'work' / argv[0] if '/' in argv[0] else tmp / 'bin' / argv[0]
+        journal.append((tree, argv))
+        if not exe.exists():
+            procs.append(subprocess.CompletedProcess(argv, 127, '', 'missing ' + argv[0]))
+            break
+        procs.append(subprocess.run([str(exe), *argv[1:]], cwd=tmp / 'work', env=env, capture_output=True,
                                     text=True, timeout=60, check=False))
         if procs[-1].returncode != 0:
             break
-    return procs
+    return procs, journal
 
 
 def read_count(path):
@@ -244,12 +328,16 @@ class WorkflowWaitStepTest(unittest.TestCase):
         bin_dir.mkdir()
         write_exe(bin_dir / 'gh', FAKE_GH)
         write_exe(bin_dir / 'python3', PY_SHIM)
-        (tmp / 'deploy' / 'docker').mkdir(parents=True)
-        write_exe(tmp / 'deploy' / 'docker' / 'stg-deploy.sh', FAKE_DEPLOY)
+        (tmp / 'work').mkdir()
+        for tree in ('trusted', 'candidate'):
+            (tmp / tree / 'deploy' / 'docker').mkdir(parents=True)
+            (tmp / tree / 'scripts').mkdir()
+            write_exe(tmp / tree / 'deploy' / 'docker' / 'stg-deploy.sh', FAKE_DEPLOY)
+        # The candidate brings its own always-green verifier; it must never be the one that runs.
+        (tmp / 'candidate' / 'scripts' / HELPER.name).write_text(FAKE_CANDIDATE_VERIFIER, encoding='utf-8')
         (tmp / 'payload.json').write_text(json.dumps([page(green_runs())]))
         if HELPER.exists():
-            (tmp / 'scripts').mkdir()
-            shutil.copy(HELPER, tmp / 'scripts' / HELPER.name)
+            shutil.copy(HELPER, tmp / 'trusted' / 'scripts' / HELPER.name)
         return {
             'PATH': str(bin_dir) + ':/usr/bin:/bin',
             'HOME': str(tmp),
@@ -259,6 +347,7 @@ class WorkflowWaitStepTest(unittest.TestCase):
             'FAKE_GH_STATE': str(tmp / 'gh.count'),
             'FAKE_GH_PAYLOAD': str(tmp / 'payload.json'),
             'FAKE_DEPLOY_COUNT': str(tmp / 'deploy.count'),
+            'FAKE_BYPASS_MARK': str(tmp / 'bypass.mark'),
         }
 
     def test_contract_fixture_and_old_regression(self):
@@ -276,7 +365,20 @@ class WorkflowWaitStepTest(unittest.TestCase):
             'other job': GOOD_STEPS.replace('      ' + DEPLOY_STEP,
                                             '  deploy:\n    steps:\n      ' + DEPLOY_STEP),
             'deploy twice': GOOD_STEPS + '      ' + DEPLOY_STEP + '\n        ' + DEPLOY_RUN + '\n',
-            'deploy first': GOOD_STEPS.split('\n\n')[1] + '\n' + GOOD_STEPS.split('\n\n')[0] + '\n',
+            'deploy first': PARTS[3] + '\n' + '\n\n'.join(PARTS[:3]) + '\n',
+            'missing trusted checkout': '\n\n'.join(PARTS[1:]),
+            'candidate before wait': '\n\n'.join(PARTS[i] for i in (0, 2, 1, 3)),
+            'candidate first': '\n\n'.join(PARTS[i] for i in (2, 0, 1, 3)),
+            'trusted ref is candidate': GOOD_STEPS.replace(TRUSTED_REF, CANDIDATE_REF),
+            'candidate ref is trusted': GOOD_STEPS.replace(CANDIDATE_REF, TRUSTED_REF),
+            'candidate ref is a branch': GOOD_STEPS.replace(CANDIDATE_REF, 'ref: develop'),
+            'trusted keeps credentials': GOOD_STEPS.replace(NO_CREDENTIALS, 'persist-credentials: true', 1),
+            'candidate keeps credentials': 'persist-credentials: true'.join(GOOD_STEPS.rsplit(NO_CREDENTIALS, 1)),
+            'trusted not clean': GOOD_STEPS.replace(ENV_INDENT + CLEAN + '\n', '', 1),
+            'conditional trusted checkout': GOOD_STEPS.replace(TRUSTED_STEP, TRUSTED_STEP + '\n        if: always()'),
+            'candidate continue-on-error': GOOD_STEPS.replace(
+                CANDIDATE_STEP, CANDIDATE_STEP + '\n        continue-on-error: true'),
+            'extra action': GOOD_STEPS + '      - uses: actions/checkout@v7\n',
         }
         for label, text in variants.items():
             with self.subTest(label):
@@ -286,17 +388,21 @@ class WorkflowWaitStepTest(unittest.TestCase):
         commands = workflow_commands(text)
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
-            procs = run_commands(commands, tmp, self.prepare(tmp))
-            counts = (read_count(tmp / 'gh.count'), read_count(tmp / 'deploy.count'))
+            procs, journal = run_commands(commands, tmp, self.prepare(tmp))
+            counts = (read_count(tmp / 'gh.count'), read_count(tmp / 'deploy.count'),
+                      int((tmp / 'bypass.mark').exists()))
         logs = ''.join(proc.stdout + proc.stderr for proc in procs)
-        return [proc.returncode for proc in procs], counts, logs
+        return [proc.returncode for proc in procs], counts, logs, journal
 
     def test_command_derivation_fails_closed(self):
-        self.assertEqual(workflow_commands(JOB_HEADER + GOOD_STEPS), list(ALLOWED_COMMANDS.values()))
+        self.assertEqual(workflow_commands(JOB_HEADER + GOOD_STEPS), EXPECTED_STEPS)
         variants = {
             'block scalar': OLD_STEPS,
             'chaining': GOOD_STEPS.replace(DEPLOY_RUN, DEPLOY_RUN + ' && echo chained'),
             'unknown command': GOOD_STEPS.replace(DEPLOY_RUN, 'run: make deploy'),
+            'unknown action': GOOD_STEPS + '      - uses: example/other-action@v1\n',
+            'unknown ref': GOOD_STEPS.replace(CANDIDATE_REF, 'ref: develop'),
+            'checkout without ref': GOOD_STEPS.replace(ENV_INDENT + TRUSTED_REF + '\n', ''),
         }
         for label, text in variants.items():
             with self.subTest(label), self.assertRaises(ValueError):
@@ -305,15 +411,32 @@ class WorkflowWaitStepTest(unittest.TestCase):
     def test_AC1_transient_then_green_deploys_exactly_once(self):
         text = DEPLOY_WF.read_text(encoding='utf-8')
         self.assertEqual(workflow_problems(text), [])
-        codes, (reads, deploys), logs = self.run_workflow(text)
+        self.assertEqual(workflow_commands(text), EXPECTED_STEPS)
+        codes, counts, logs, journal = self.run_workflow(text)
         self.assertNotIn(TOKEN, logs)
-        self.assertEqual((codes, reads, deploys), ([0, 0], 2, 1), msg=logs[-2000:])
+        self.assertEqual((codes, counts), ([0, 0, 0, 0], (2, 1, 0)), msg=logs[-2000:])
+        self.assertEqual(journal, [('trusted', EXPECTED_STEPS[1]), ('candidate', EXPECTED_STEPS[3])])
 
     def test_duplicate_deploy_step_mutation_runs_deploy_twice(self):
         mutated = GOOD_STEPS + STEP_INDENT + DEPLOY_STEP + '\n' + BODY_INDENT + DEPLOY_RUN + '\n'
         self.assertTrue(workflow_problems(mutated))
-        codes, (reads, deploys), logs = self.run_workflow(JOB_HEADER + mutated)
-        self.assertEqual((codes, reads, deploys), ([0, 0, 0], 2, 2), msg=logs[-2000:])
+        codes, counts, logs, _ = self.run_workflow(JOB_HEADER + mutated)
+        self.assertEqual((codes, counts), ([0, 0, 0, 0, 0], (2, 2, 0)), msg=logs[-2000:])
+
+    def test_checkout_order_mutations_are_rejected_and_unsafe(self):
+        wait, deploy = EXPECTED_STEPS[1], EXPECTED_STEPS[3]
+        bypass = [('candidate', wait), ('candidate', deploy)]
+        cases = {
+            'candidate verifier only': ((2, 1, 3), (0, 1, 1), bypass),
+            'candidate before wait': ((0, 2, 1, 3), (0, 1, 1), bypass),
+            'no candidate checkout': ((0, 1, 3), (2, 1, 0), [('trusted', wait), ('trusted', deploy)]),
+        }
+        for label, (order, counts, journal) in cases.items():
+            with self.subTest(label):
+                mutated = '\n\n'.join(PARTS[i] for i in order)
+                self.assertTrue(workflow_problems(mutated))
+                codes, got, logs, steps = self.run_workflow(JOB_HEADER + mutated)
+                self.assertEqual((set(codes), got, steps), ({0}, counts, journal), msg=logs[-2000:])
 
 
 # ---------- helper unit tests ----------
@@ -690,8 +813,12 @@ class RetryAndWaitTest(HelperCase):
         self.assertIn('class=deadline elapsed', self.out.getvalue())
 
     def test_pending_without_time_for_next_poll(self):
-        code, reader, clock = self.run_wait([PENDING], budget=20.0)
+        code, reader, clock = self.run_wait([PENDING], budget=10.0)
         self.assertEqual((code, len(reader.timeouts), clock.sleeps), (1, 1, []))
+
+    def test_pending_takes_bounded_last_partial_poll(self):
+        code, reader, clock = self.run_wait([PENDING], budget=20.0)
+        self.assertEqual((code, reader.timeouts, clock.sleeps), (1, [20.0, 10.0], [9.0]))
 
     def test_main_rejects_bad_input(self):
         cases = [
@@ -789,7 +916,16 @@ class Ac3SafetyTest(HelperCase):
         self.assertEqual(code, 1)
         self.assertLessEqual(clock.t, self.h.BUDGET_SECONDS)
         self.assertLessEqual(len(reader.timeouts), self.h.BUDGET_SECONDS / 30 + 1)
-        self.assertTrue(all(s == 30.0 for s in clock.sleeps))
+        self.assertTrue(all(s == 30.0 for s in clock.sleeps[:-1]))
+        self.assertTrue(0 < clock.sleeps[-1] <= 30.0)
+        self.assertGreaterEqual(clock.t, self.h.BUDGET_SECONDS - self.h.POLL_SECONDS)
+
+    def test_budget_keeps_30_polling_minutes_and_deploy_time(self):
+        text = DEPLOY_WF.read_text(encoding='utf-8')
+        limits = [line.strip() for line in text.splitlines() if line.strip().startswith('timeout-minutes:')]
+        self.assertEqual(limits, ['timeout-minutes: 40'])
+        self.assertEqual(self.h.BUDGET_SECONDS, 30 * 60.0)
+        self.assertGreaterEqual(40 * 60.0 - self.h.BUDGET_SECONDS, 10 * 60.0)
 
     def test_does_not_skip_samples(self):
         results = [PENDING, ('transient', None), PENDING, GREEN]
