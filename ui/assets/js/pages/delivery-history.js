@@ -61,10 +61,16 @@
   // Only a non-blank error that is not a known configuration hold counts as a previous failure.
   // The error text itself is never shown for pending rows.
   function hadFailure(delivery) { return typeof delivery.error === 'string' && delivery.error.trim() !== '' && !configurationHold(delivery); }
+  // Only the exact transient receipt-check text marks a submitted row; the text itself is never shown.
+  var RECEIPT_RETRY_TEXT = 'shared notification service unavailable';
+  function receiptCheckFailed(delivery) { return delivery.status === 'submitted' && hadFailure(delivery) && delivery.error.trim() === RECEIPT_RETRY_TEXT; }
   function pendingState(delivery) {
     var hold = configurationHold(delivery);
     var serviceHold = serviceHoldState(hold);
-    if (delivery.status === 'submitted') return serviceHold ? serviceHold + ' · ' + tr('A delivery receipt may still be outstanding') : tr('Awaiting delivery receipt');
+    if (delivery.status === 'submitted') {
+      if (serviceHold) return serviceHold + ' · ' + tr('A delivery receipt may still be outstanding');
+      return receiptCheckFailed(delivery) ? tr('Awaiting delivery receipt after a failed receipt check') : tr('Awaiting delivery receipt');
+    }
     if (delivery.holdReason === 'quiet_hours') return hadFailure(delivery) ? tr('Held for quiet hours after a failed attempt') : tr('Held for quiet hours');
     if (hold === 'channel_disabled') return tr('Held until the channel is enabled');
     if (hold === 'preparation_unavailable') return tr('Held until notification preparation is available');

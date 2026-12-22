@@ -712,6 +712,7 @@
     'Paused': 'Tạm dừng',
     'Pending': 'Đang chờ',
     'Awaiting delivery receipt': 'Đang chờ xác nhận đã nhận',
+    'Awaiting delivery receipt after a failed receipt check': 'Đang chờ xác nhận giao tin. Lần kiểm tra gần nhất không thành công',
     'Held for quiet hours': 'Tạm giữ trong giờ yên tĩnh',
     'Held for quiet hours after a failed attempt': 'Tạm giữ trong giờ yên tĩnh sau lần gửi lỗi',
     'Next check': 'Kiểm tra tiếp theo',

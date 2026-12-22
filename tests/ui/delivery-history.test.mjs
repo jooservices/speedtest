@@ -204,6 +204,29 @@ test('AC4 shared service holds keep pending or submitted status, never claim sen
   assert.equal(rowView({ status: 'pending', error: '__proto__' }).detail, 'Retrying after a failed attempt');
 });
 
+test('AC4 submitted rows distinguish a failed receipt check from normal waiting and service holds', () => {
+  const rowView = deliveryView();
+  const next = '2026-12-22T22:00:00Z';
+  const opts = { now: Date.parse(next) - 60000 };
+  const failedCheck = rowView({ status: 'submitted', attempts: 2, error: 'shared notification service unavailable', nextAttemptAt: next }, opts);
+  assert.match(failedCheck.detail, /^Awaiting delivery receipt after a failed receipt check · Next check .*2026/);
+  assert.ok(!/unavailable|shared/i.test(failedCheck.detail));
+  assert.equal(failedCheck.statusLabel, 'Submitted to service');
+  assert.equal(failedCheck.statusKind, 'warn');
+
+  const waiting = rowView({ status: 'submitted', attempts: 1, nextAttemptAt: next }, opts);
+  assert.match(waiting.detail, /^Awaiting delivery receipt · Next check .*2026/);
+  assert.notEqual(waiting.detail, failedCheck.detail);
+
+  const held = rowView({ status: 'submitted', error: 'shared notification service configuration unavailable', nextAttemptAt: next }, opts);
+  assert.ok(held.detail.startsWith('Held until the notification service is configured · A delivery receipt may still be outstanding · Next check '), held.detail);
+  assert.ok(!held.detail.includes('failed receipt check'));
+
+  assert.equal(rowView({ status: 'submitted', error: 'shared notification service unavailable!' }).detail, 'Awaiting delivery receipt');
+  assert.equal(rowView({ status: 'pending', error: 'shared notification service unavailable' }).detail, 'Retrying after a failed attempt');
+  assert.equal(rowView({ status: 'sent', error: 'shared notification service unavailable' }).detail, '—');
+});
+
 test('AC4 overdue hint appears only beyond 600 seconds after the next check, using the injected time', () => {
   const rowView = deliveryView();
   const next = '2026-12-22T22:00:00Z';
@@ -253,7 +276,7 @@ test('AC4 overdue hint appears only beyond 600 seconds after the next check, usi
 
 test('AC4 new owner strings have Vietnamese translations', () => {
   const vi = readFileSync('ui/assets/js/i18n-vi.js', 'utf8');
-  for (const key of ['Held until the channel is enabled', 'Held until notification preparation is available', 'Overdue: next check passed over 10 minutes ago (device clock)']) {
+  for (const key of ['Held until the channel is enabled', 'Held until notification preparation is available', 'Overdue: next check passed over 10 minutes ago (device clock)', 'Awaiting delivery receipt after a failed receipt check']) {
     assert.ok(vi.includes(`'${key}':`), key);
   }
 });
