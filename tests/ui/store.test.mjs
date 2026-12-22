@@ -44,6 +44,64 @@ test('superseded and cancelled loads cannot overwrite the current snapshot', asy
   const third = ST.load(); ST.cancelLoad(); await third;
   assert.equal(ST.remote.status, 'idle');
 });
+test('ISP plans resolve the assigned plan once per ISP and a failed plan read falls back to no plan', async t => {
+  const { ST, data, control } = await setup(t);
+  const ispId = data.isp.id, plansPath = `/api/isps/${ispId}/plans`;
+  assert.equal(ST.nodePlan(null), null);
+  data.node.ispPlanId = 'plan-a'; data.node.isp = { id: ispId, name: data.isp.name };
+  assert.equal(ST.nodePlan(data.node), null);
+  const plans = [{ id: 'plan-b', ispId, name: 'Other plan' }, { id: 'plan-a', ispId: 'other-isp', name: 'Foreign plan' }, { id: 'plan-a', ispId: null, name: 'Fixture plan' }];
+  const request = ST.api.request;
+  ST.api.request = (path, options) => request.call(ST.api, path, options).then(response => path === plansPath ? { ...response, data: plans } : response);
+  const list = ST.api.list;
+  ST.api.list = (path, options) => list.call(ST.api, path, options).then(rows => path === '/api/nodes'
+    ? [...rows, { ...rows[0], id: 'node-same-isp', ispPlanId: 'plan-b' }, { ...rows[0], id: 'node-unassigned', ispPlanId: null }] : rows);
+  assert.equal(JSON.stringify(await ST.listISPPlans(ispId)), JSON.stringify(plans));
+  const planReads = () => control.requests.filter(r => r.path === plansPath).length;
+  assert.equal(planReads(), 1);
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(planReads(), 2, 'one plan read per ISP per snapshot');
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fixture plan');
+  assert.equal(ST.nodePlan(ST.node('node-same-isp')).id, 'plan-b');
+  assert.equal(ST.nodePlan(ST.node('node-unassigned')), null);
+  assert.equal(ST.nodePlan({ ...ST.node(data.node.id), isp: null }), null);
+  control.failPaths.add(plansPath);
+  await assert.rejects(ST.listISPPlans(ispId), error => error.status === 500);
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.nodes().length, 3);
+  assert.equal(ST.nodePlan(ST.node(data.node.id)), null);
+  assert.equal(ST.nodePlan(ST.node('node-same-isp')), null);
+  assert.ok(control.responses.some(r => r.path === plansPath && r.status === 500));
+  control.failPaths.delete(plansPath);
+  await ST.load();
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fixture plan');
+});
+test('a stale plan read cannot override the plans of a later refresh', async t => {
+  const { ST, data, control } = await setup(t);
+  const ispId = data.isp.id, plansPath = `/api/isps/${ispId}/plans`;
+  data.node.ispPlanId = 'plan-a'; data.node.isp = { id: ispId, name: data.isp.name };
+  const stale = [{ id: 'plan-a', ispId, name: 'Stale plan' }], fresh = [{ id: 'plan-a', ispId, name: 'Fresh plan' }];
+  let release, reached, calls = 0;
+  const held = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { reached = resolve; });
+  const request = ST.api.request;
+  ST.api.request = (path, options) => {
+    if (path !== plansPath) return request.call(ST.api, path, options);
+    calls++;
+    if (calls === 1) { reached(); return held.then(() => ({ data: stale })); }
+    return request.call(ST.api, path, options).then(response => ({ ...response, data: fresh }));
+  };
+  const first = ST.load(); await started;
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fresh plan');
+  release(); await first;
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fresh plan');
+  assert.equal(calls, 2);
+  assert.equal(control.requests.filter(r => r.path === plansPath).length, 1);
+});
 test('demo mode seeds and persists locally without making API calls', () => {
   const { ST, storage } = runtime('http://localhost', { demo: true, fetch: () => { throw Error('demo fetched API'); } });
   assert.equal(ST.nodes().length, 5); assert.ok(ST.results().length > 5000);
