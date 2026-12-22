@@ -103,9 +103,12 @@ export function alertsSuite(T) {
       const scoped = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.find(event => event.title === alertTitle);
       assert.ok(scoped, 'the reopened alert is unacknowledged again');
       const ackState = () => new Map(T.db("select coalesce(string_agg(id::text || '=' || acked::text, ',' order by id), '') from alert_events").split(',').filter(Boolean).map(pair => pair.split('=')));
+      // Preview and selection have their own routes; Activity never calls the legacy acknowledge-everything route.
+      const legacy = [], watchLegacy = request => { if (new URL(request.url()).pathname === '/api/alerts/acknowledgements') legacy.push(request.method()); };
+      page.on('request', watchLegacy);
       const acknowledgements = kind => page.waitForResponse(response => {
         const request = response.request();
-        if (request.method() !== 'POST' || new URL(response.url()).pathname !== '/api/alerts/acknowledgements') return false;
+        if (request.method() !== 'POST' || new URL(response.url()).pathname !== `/api/alerts/acknowledgements/${kind === 'preview' ? 'preview' : 'selection'}`) return false;
         const body = request.postDataJSON();
         return kind === 'preview' ? body?.preview === true : Array.isArray(body?.ids);
       });
@@ -117,11 +120,12 @@ export function alertsSuite(T) {
       const previewScope = async severity => {
         const [response] = await Promise.all([acknowledgements('preview'), T.press('Acknowledge all')]);
         const preview = (await response.json()).data;
+        assert.equal(response.request().headers()['idempotency-key'], undefined, 'a preview carries no idempotency key');
         assert.equal(preview.truncated, false);
         assert.equal(preview.total, preview.ids.length);
         assert.deepEqual(preview.ids.map(id => id.toLowerCase()).sort(), await matching(severity, preview.asOf));
         const confirm = T.dialog('Acknowledge matching alerts?');
-        await T.see(`${preview.ids.length} unacknowledged alerts match these filters and will be acknowledged.`, confirm);
+        await T.see(preview.ids.length === 1 ? '1 unacknowledged alert matches these filters and will be acknowledged.' : `${preview.ids.length} unacknowledged alerts match these filters and will be acknowledged.`, confirm);
         return { preview, confirm };
       };
       const confirmScope = async (severity, { preview, confirm }) => {
@@ -132,8 +136,9 @@ export function alertsSuite(T) {
         assert.equal(sent.asOf, preview.asOf);
         assert.equal(sent.severity, severity);
         assert.equal(response.status(), 202);
+        assert.ok(response.request().headers()['idempotency-key'], 'the selection carries an idempotency key');
         assert.equal((await response.json()).data.acknowledged, preview.ids.length);
-        await T.toast(`${preview.ids.length} alerts acknowledged`).waitFor();
+        await T.toast(preview.ids.length === 1 ? '1 alert acknowledged' : `${preview.ids.length} alerts acknowledged`).waitFor();
         const ids = new Set(preview.ids.map(id => id.toLowerCase()));
         for (const id of ids) assert.equal(previous.get(id), 'false');
         const expected = [...previous].map(([id, acked]) => [id, ids.has(id) ? 'true' : acked]);
@@ -152,6 +157,8 @@ export function alertsSuite(T) {
       await T.settled();
       assert.deepEqual([...ackState()], [...unchanged]);
       await confirmScope(scoped.severity, await previewScope(scoped.severity));
+      page.off('request', watchLegacy);
+      assert.deepEqual(legacy, [], 'Activity never calls the legacy acknowledgement route');
       await T.choose(T.selectWith('Any importance'), 'all');
       await T.settled();
       await confirmScope(undefined, await previewScope(undefined));

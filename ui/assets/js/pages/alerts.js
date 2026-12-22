@@ -17,7 +17,9 @@
   var q = { tab: 'events', ongoing: '', unacked: 'true', sev: 'all', ispId: '', page: 1, cursors: [] };
   // Activity pages newest first; each later page continues after the last alert shown (q.cursors[page]), so alerts that
   // arrive, are acknowledged or resolve elsewhere never shift a page. A newer request discards older answers.
-  var PAGE = 25, listRun = 0, listController = null, openTotal = null, pagerFocus = null, bulkRun = 0;
+  // bulk is the one pending bulk acknowledgement (preview request and confirmation dialog), or null. renders counts
+  // renders of this page so its cleanup can tell a refresh of Activity from leaving it.
+  var PAGE = 25, listRun = 0, listController = null, openTotal = null, pagerFocus = null, bulk = null, renders = 0;
   var METRICS = [
     { value: 'down_pct', threshold: 50, get label() { return tr('Download (% of expected)'); }, unit: '%', ops: ['<'] },
     { value: 'up_pct', threshold: 50, get label() { return tr('Upload (% of expected)'); }, unit: '%', ops: ['<'] },
@@ -158,13 +160,14 @@
 
   // A changed filter is a new scope: start at its first page and forget the cursors of the old one.
   function rescope(key, value) {
+    cancelBulk();
     q[key] = value;
     q.page = 1;
     q.cursors = [];
     ST.refresh();
   }
 
-  // No asOf: the center bounds reads and previews with its own clock, never the browser's.
+  // No asOf: reads are unbounded and the center pins previews to the later of its clock and the newest matching alert, never the browser's.
   function eventFilter() {
     return { severity: q.sev === 'all' ? '' : q.sev, isp: q.ispId, ongoing: q.ongoing === '' ? null : q.ongoing === 'true',
       unacked: q.unacked === '' ? null : q.unacked === 'true', cursor: q.page > 1 ? q.cursors[q.page] || null : null };
@@ -212,41 +215,83 @@
       button.setAttribute('aria-disabled', String(off));
       return button;
     }
+    var pageVars = countVars(list.total, { page: F.count(q.page), pages: F.count(list.lastPage) });
     return h('nav', { class: 'row wrap', style: 'gap:8px;padding-top:10px;align-items:center', 'aria-label': tr('Alert pages') },
       step('alerts-prev', tr('Previous page'), q.page - 1, q.page <= 1),
-      h('span', { class: 'muted', role: 'status' }, tr('Page {page} of {pages} · {count} alerts', { page: q.page, pages: list.lastPage, count: list.total })),
+      h('span', { class: 'muted', role: 'status' }, list.total === 1 ? tr('Page {page} of {pages} · {count} alert', pageVars) : tr('Page {page} of {pages} · {count} alerts', pageVars)),
       step('alerts-next', tr('Next page'), q.page + 1, q.page >= list.lastPage, list.next));
   }
 
+  // Variables for a localized count message: the given vars plus {count}, with every number formatted.
+  // Callers pick the literal singular or plural key themselves so every key stays statically visible.
+  function countVars(n, vars) {
+    return Object.assign({}, vars, { count: F.count(n) });
+  }
+
+  // Ends the pending bulk acknowledgement: aborts its preview request and closes its dialog. Nothing is written and no
+  // new preview is requested; the user starts again from the button.
+  function cancelBulk() {
+    var flow = bulk;
+    if (!flow) return;
+    bulk = null;
+    flow.controller.abort();
+    if (flow.layer) flow.layer.close();
+  }
+
   // Bulk acknowledgement: preview what matches the current filters, confirm that exact list, then send only those IDs.
+  // Leaving Activity, switching tabs or changing a filter cancels it (see cancelBulk); a refresh of the same view keeps it.
   function ackMatching() {
-    var run = ++bulkRun, scope = scopeKey(), filter = eventFilter();
-    settle(ST.previewAck(filter), function (preview) {
-      if (run !== bulkRun) return;
-      if (scope !== scopeKey()) { ackMatching(); return; }
-      if (!preview.total || !preview.ids.length) { U.toast(tr('No unacknowledged alerts match these filters.')); return; }
+    cancelBulk();
+    var filter = eventFilter(), flow = { scope: scopeKey(), controller: new AbortController(), layer: null };
+    bulk = flow;
+    function current() { return bulk === flow && q.tab === 'events' && flow.scope === scopeKey(); }
+    settle(ST.previewAck(filter, { signal: flow.controller.signal }), function (preview) {
+      if (!current()) { if (bulk === flow) cancelBulk(); return; }
+      var n = preview.ids.length;
+      if (!preview.total || !n) { bulk = null; U.toast(tr('No unacknowledged alerts match these filters.')); return; }
       var text = preview.truncated
-        ? tr('{total} unacknowledged alerts match these filters. The first {count} are acknowledged now; repeat to acknowledge the rest.', { total: preview.total, count: preview.ids.length })
-        : tr('{count} unacknowledged alerts match these filters and will be acknowledged.', { count: preview.ids.length });
-      U.confirm({ title: tr('Acknowledge matching alerts?'), text: text, confirm: tr('Acknowledge {count}', { count: preview.ids.length }) }).then(function (ok) {
-        if (!ok || run !== bulkRun) return;
-        // The filters changed while the dialog was open: preview the new scope and ask again.
-        if (scope !== scopeKey()) { ackMatching(); return; }
-        settle(ST.ackSelected(Object.assign({}, filter, { asOf: preview.asOf }), preview.ids), function (job) {
-          var done = job && job.acknowledged != null ? job.acknowledged : preview.ids.length;
-          U.toast(done === preview.ids.length ? tr('{count} alerts acknowledged', { count: done }) : tr('{count} of {total} alerts acknowledged. The others changed elsewhere.', { count: done, total: preview.ids.length }));
-        });
+        ? tr('{total} unacknowledged alerts match these filters. The first {count} are acknowledged now; repeat to acknowledge the rest.', { total: F.count(preview.total), count: F.count(n) })
+        : (n === 1 ? tr('{count} unacknowledged alert matches these filters and will be acknowledged.', countVars(n)) : tr('{count} unacknowledged alerts match these filters and will be acknowledged.', countVars(n)));
+      flow.layer = U.modal({
+        title: tr('Acknowledge matching alerts?'), body: h('p', null, text),
+        onClose: function () { if (bulk === flow) bulk = null; },
+        actions: function (layer) {
+          return [U.btn(tr('Cancel'), { onClick: layer.close }), U.btn(tr('Acknowledge {count}', { count: F.count(n) }), { variant: 'primary', onClick: function () {
+            if (!current()) { layer.close(); return; }
+            bulk = null;
+            layer.close();
+            sendSelection(filter, preview);
+          } })];
+        }
       });
+    }, function (error) {
+      if (bulk !== flow || (error && error.name === 'AbortError')) return;
+      bulk = null;
+      U.toast(friendly(error), 'error');
+    });
+  }
+
+  // Sends the confirmed IDs with the preview's filter and asOf. Only a count the center reported is shown.
+  function sendSelection(filter, preview) {
+    var n = preview.ids.length;
+    settle(ST.ackSelected(Object.assign({}, filter, { asOf: preview.asOf }), preview.ids), function (job) {
+      var done = job && Number.isInteger(job.acknowledged) && job.acknowledged >= 0 && job.acknowledged <= n ? job.acknowledged : null;
+      if (done == null) U.toast(tr('The acknowledgement was sent, but the command center did not report how many alerts changed. The list shows the current state.'));
+      else if (done === n) U.toast(done === 1 ? tr('{count} alert acknowledged', countVars(done)) : tr('{count} alerts acknowledged', countVars(done)));
+      else if (done === 0) U.toast(n === 1 ? tr('The alert was not acknowledged. It changed elsewhere.') : tr('No alerts were acknowledged. They changed elsewhere.'));
+      else U.toast(tr('{count} of {total} alerts acknowledged. The others changed elsewhere.', { count: F.count(done), total: F.count(n) }));
     });
   }
 
   ST.pages.alerts = function (root) {
-    var write = ST.can.write();
+    var write = ST.can.write(), mine = ++renders;
+    // A refresh of the same view keeps a pending acknowledgement; another tab, another scope or lost write access ends it.
+    if (bulk && (!write || q.tab !== 'events' || bulk.scope !== scopeKey())) cancelBulk();
     var events = ST.events(), rules = ST.rules(), open = events.filter(function (e) { return !e.acked; });
     var head = null, openCount = openTotal == null ? open.length : openTotal;
     if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !openCount || q.unacked === 'false', onClick: ackMatching })];
     root.appendChild(U.pageHead(tr('Alerts'), tr('Get told when a connection slows down, drops, or changes address.'), head));
-    root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: openCount }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { q.tab = v; ST.refresh(); }));
+    root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: openCount }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { if (v !== q.tab) cancelBulk(); q.tab = v; ST.refresh(); }));
 
     if (q.tab === 'events') {
       var filt = h('div', { class: 'row wrap mb' },
@@ -289,5 +334,14 @@
       root.appendChild(rc);
       root.appendChild(h('div', { class: 'mt alert-rules-info' }, U.callout(ST.demo ? tr('Rules are checked against every new result. Alerts in this preview are worked out from the sample data, so editing a rule changes the Activity tab immediately.') : tr('Speed and failure rules use consecutive tests. IP changes trigger once per change. Offline rules use the time since the last heartbeat.'), null, 'info')));
     }
+    // app.js runs this before every render. If no render of this page follows, the user left Activity: end the pending
+    // acknowledgement and the list request.
+    return function () {
+      Promise.resolve().then(function () {
+        if (renders !== mine) return;
+        cancelBulk();
+        if (listController) { listController.abort(); listController = null; }
+      });
+    };
   };
 })();

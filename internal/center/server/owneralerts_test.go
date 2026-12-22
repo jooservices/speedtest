@@ -22,6 +22,8 @@ type fakeOwnerAlerts struct {
 	filter     alerts.EventFilter
 	page, size int
 	acked      bool
+	replayed   bool
+	unchanged  bool
 	ids        []string
 	calls      []string
 }
@@ -78,15 +80,33 @@ func (f *fakeOwnerAlerts) PreviewAcknowledge(_ context.Context, filter alerts.Ev
 	return alerts.AckPreview{Total: 1, IDs: []string{nodeID}, AsOf: "2026-01-02T03:04:05Z"}, f.err
 }
 
-func (f *fakeOwnerAlerts) AcknowledgeSelected(_ context.Context, filter alerts.EventFilter, ids []string) (string, int, error) {
+func (f *fakeOwnerAlerts) AcknowledgeSelected(_ context.Context, principal, key string, filter alerts.EventFilter, ids []string) (string, int, bool, error) {
 	f.calls = append(f.calls, "ack-selected")
-	f.filter, f.ids = filter, ids
-	return commandID, len(ids), f.err
+	f.principal, f.key, f.filter, f.ids = principal, key, filter, ids
+	affected := len(ids)
+	if f.unchanged {
+		affected = 0
+	}
+	return commandID, affected, f.replayed, f.err
 }
 
 var (
 	_ OwnerAlertsSelectiveAck = (*fakeOwnerAlerts)(nil)
 	_ OwnerAlertsSelectiveAck = (*alerts.Store)(nil)
+)
+
+// The legacy acknowledge-everything collection and its dedicated selective acknowledgement actions.
+const (
+	alertAckLegacyPath    = "/api/alerts/acknowledgements"
+	alertAckPreviewPath   = alertAckLegacyPath + "/preview"
+	alertAckSelectionPath = alertAckLegacyPath + "/selection"
+	alertAckReplayKey     = "ack-selected-1"
+	ackPreviewOnlyJSON    = `{"preview":true}`
+)
+
+var (
+	ackIDsJSON   = `{"ids":["` + nodeID + `"]}`
+	ackMixedJSON = `{"preview":true,"ids":["` + nodeID + `"]}`
 )
 
 const alertRuleJSON = `{"name":"Slow download","metric":"down_pct","op":"<","value":80,"forTests":3,"nodes":"all","severity":"warn","channels":["email"],"enabled":true}`
@@ -397,38 +417,107 @@ func assertOwnerAlertEventInvalidFilters(t *testing.T, store *fakeOwnerAlerts) {
 // Preview shows the unacknowledged matching scope; only a keyed owner confirmation of valid IDs reaches the write.
 func TestOwnerAlertsSelectiveAcknowledgement(t *testing.T) {
 	store := &fakeOwnerAlerts{}
-	path := "/api/alerts/acknowledgements"
-	assertSelectiveAckPreview(t, store, path)
+	assertSelectiveAckPreview(t, store)
 	confirm := `{"ids":["` + nodeID + `"],"ongoing":true,"severity":"crit","asOf":"2026-01-02T03:04:05Z"}`
-	assertSelectiveAckConfirm(t, store, path, confirm)
+	assertSelectiveAckConfirm(t, store, confirm)
+	assertSelectiveAckOutcomes(t, store, confirm)
+	assertSelectiveAckMethods(t, store)
 	key := ownerWriteWith(map[string]string{"Idempotency-Key": "ack-selected-2"})
-	assertSelectiveAckRejections(t, store, path, selectiveAckRejectionCases(confirm, key))
-	assertSelectiveAckFailureAndLegacy(t, store, path, confirm, key)
+	for _, cases := range [][]selectiveAckCase{
+		previewAckRejectionCases(key),
+		selectiveAckRejectionCases(confirm, key),
+		legacyAckRejectionCases(confirm, key),
+		wrongAckEndpointCases(confirm, key),
+	} {
+		assertSelectiveAckRejections(t, store, cases)
+	}
+	assertSelectiveAckFailureAndLegacy(t, store, confirm, key)
 }
 
 type selectiveAckCase struct {
-	name, body string
-	auth       func(*http.Request)
+	name, path, body string
+	auth             func(*http.Request)
 }
 
-func assertSelectiveAckPreview(t *testing.T, store *fakeOwnerAlerts, path string) {
+// assertSelectiveAckPreview checks the owner-only preview needs no Idempotency-Key and only reads the scope.
+func assertSelectiveAckPreview(t *testing.T, store *fakeOwnerAlerts) {
 	t.Helper()
-	preview := do(alertsHandlerFor(store), http.MethodPost, path, `{"preview":true,"ongoing":true,"severity":"crit"}`, ownerWriteWith(nil))
+	preview := do(alertsHandlerFor(store), http.MethodPost, alertAckPreviewPath, `{"preview":true,"ongoing":true,"severity":"crit"}`, ownerWriteWith(nil))
 	if preview.Code != http.StatusOK || !strings.Contains(preview.Body.String(), `"ids":["`+nodeID+`"]`) ||
 		store.filter != (alerts.EventFilter{State: "all", Severity: "crit", Ongoing: "true", Unacked: "true"}) {
 		t.Fatalf("preview = %d %s filter=%+v", preview.Code, preview.Body.String(), store.filter)
 	}
+	if strings.Join(store.calls, ",") != "ack-preview" || store.key != "" || store.principal != "" {
+		t.Fatalf("preview must only read: calls=%v key=%q principal=%q", store.calls, store.key, store.principal)
+	}
 }
 
-func assertSelectiveAckConfirm(t *testing.T, store *fakeOwnerAlerts, path, confirm string) {
+// assertSelectiveAckConfirm checks the keyed selection propagates the principal, key, filter and confirmed IDs.
+func assertSelectiveAckConfirm(t *testing.T, store *fakeOwnerAlerts, confirm string) {
 	t.Helper()
-	rec := do(alertsHandlerFor(store), http.MethodPost, path, confirm, ownerWriteWith(map[string]string{"Idempotency-Key": "ack-selected-1"}))
-	if rec.Code != http.StatusAccepted || rec.Header().Get("Location") != "/api/jobs/"+commandID || len(store.ids) != 1 || store.ids[0] != nodeID ||
-		store.filter.Unacked != "true" || store.filter.AsOf.IsZero() || !strings.Contains(rec.Body.String(), `"acknowledged":1`) {
+	rec := do(alertsHandlerFor(store), http.MethodPost, alertAckSelectionPath, confirm, ownerWriteWith(map[string]string{"Idempotency-Key": alertAckReplayKey}))
+	if !selectiveAckJobAccepted(rec.Code, rec.Header().Get("Location"), rec.Body.String()) || !selectiveAckScopedToNode(store) {
 		t.Fatalf("confirm = %d %s filter=%+v ids=%v", rec.Code, rec.Body.String(), store.filter, store.ids)
 	}
-	if strings.Join(store.calls, ",") != "ack-preview,ack-selected" {
-		t.Fatalf("calls = %v", store.calls)
+	if strings.Join(store.calls, ",") != "ack-preview,ack-selected" || store.principal == "" || store.key != alertAckReplayKey {
+		t.Fatalf("calls = %v principal=%q key=%q", store.calls, store.principal, store.key)
+	}
+}
+
+// selectiveAckJobAccepted reports whether a confirmation was accepted as the command job with one acknowledgement.
+func selectiveAckJobAccepted(code int, location, body string) bool {
+	return code == http.StatusAccepted && location == "/api/jobs/"+commandID && strings.Contains(body, `"acknowledged":1`)
+}
+
+// selectiveAckScopedToNode reports whether the store received only the node within a pinned unacknowledged scope.
+func selectiveAckScopedToNode(store *fakeOwnerAlerts) bool {
+	return len(store.ids) == 1 && store.ids[0] == nodeID && store.filter.Unacked == "true" && !store.filter.AsOf.IsZero()
+}
+
+// assertSelectiveAckOutcomes covers a keyed replay, a confirmation that changed nothing and a key reused with another payload.
+func assertSelectiveAckOutcomes(t *testing.T, store *fakeOwnerAlerts, confirm string) {
+	t.Helper()
+	key := ownerWriteWith(map[string]string{"Idempotency-Key": alertAckReplayKey})
+	store.replayed = true
+	rec := do(alertsHandlerFor(store), http.MethodPost, alertAckSelectionPath, confirm, key)
+	if rec.Code != http.StatusAccepted || rec.Header().Get("Location") != "/api/jobs/"+commandID || store.key != alertAckReplayKey {
+		t.Fatalf("replay = %d %v key=%q", rec.Code, rec.Header(), store.key)
+	}
+	store.replayed, store.unchanged = false, true
+	rec = do(alertsHandlerFor(store), http.MethodPost, alertAckSelectionPath, confirm, key)
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"acknowledged":0`) || !strings.Contains(rec.Body.String(), `"requested":1`) {
+		t.Fatalf("no affected rows = %d %s", rec.Code, rec.Body.String())
+	}
+	store.unchanged, store.err = false, alerts.ErrConflict
+	rec = do(alertsHandlerFor(store), http.MethodPost, alertAckSelectionPath, ackIDsJSON, key)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("payload conflict = %d %s", rec.Code, rec.Body.String())
+	}
+	store.err = nil
+}
+
+// assertSelectiveAckMethods checks the dedicated actions accept only POST.
+func assertSelectiveAckMethods(t *testing.T, store *fakeOwnerAlerts) {
+	t.Helper()
+	store.calls = nil
+	for _, path := range []string{alertAckPreviewPath, alertAckSelectionPath} {
+		if rec := do(alertsHandlerFor(store), http.MethodGet, path, "", ownerRead); rec.Code != http.StatusMethodNotAllowed || len(store.calls) != 0 {
+			t.Errorf("GET %s = %d calls=%v", path, rec.Code, store.calls)
+		}
+	}
+}
+
+func previewAckRejectionCases(key func(*http.Request)) []selectiveAckCase {
+	return []selectiveAckCase{
+		{"anonymous preview", alertAckPreviewPath, ackPreviewOnlyJSON, nil},
+		{"viewer preview", alertAckPreviewPath, ackPreviewOnlyJSON, ownerRead},
+		{"preview empty body", alertAckPreviewPath, "", key},
+		{"preview without flag", alertAckPreviewPath, `{}`, key},
+		{"not a preview", alertAckPreviewPath, `{"preview":false}`, key},
+		{"preview with ids", alertAckPreviewPath, ackMixedJSON, key},
+		{"preview unknown field", alertAckPreviewPath, `{"preview":true,"acked":true}`, key},
+		{"preview invalid filter", alertAckPreviewPath, `{"preview":true,"severity":"urgent"}`, key},
+		{"preview null body", alertAckPreviewPath, `null`, key},
 	}
 }
 
@@ -441,56 +530,88 @@ func selectiveAckRejectionCases(confirm string, key func(*http.Request)) []selec
 		*r = *r.WithContext(ctx)
 	}
 	return []selectiveAckCase{
-		{"anonymous", confirm, nil},
-		{"viewer", confirm, ownerRead},
-		{"viewer preview", `{"preview":true}`, ownerRead},
-		{"no idempotency key", confirm, ownerWriteWith(nil)},
-		{"filter without ids", `{"ongoing":true}`, key},
-		{"not a preview", `{"preview":false}`, key},
-		{"preview with ids", `{"preview":true,"ids":["` + nodeID + `"]}`, key},
-		{"invalid id", `{"ids":["bad"]}`, key},
-		{"duplicate ids", `{"ids":["` + nodeID + `","` + nodeID + `"]}`, key},
-		{"unknown field", `{"ids":["` + nodeID + `"],"acked":true}`, key},
-		{"invalid filter", `{"ids":["` + nodeID + `"],"severity":"urgent"}`, key},
-		{"null body", `null`, key},
-		{"padded null body", " null\n", key},
-		{"empty ids confirmation", `{"ids":[]}`, key},
-		{"null ids confirmation", `{"ids":null}`, key},
-		{"cancelled", confirm, cancelled},
+		{"anonymous", alertAckSelectionPath, confirm, nil},
+		{"viewer", alertAckSelectionPath, confirm, ownerRead},
+		{"no idempotency key", alertAckSelectionPath, confirm, ownerWriteWith(nil)},
+		{"filter without ids", alertAckSelectionPath, `{"ongoing":true}`, key},
+		{"selection as preview", alertAckSelectionPath, ackMixedJSON, key},
+		{"invalid id", alertAckSelectionPath, `{"ids":["bad"]}`, key},
+		{"duplicate ids", alertAckSelectionPath, `{"ids":["` + nodeID + `","` + nodeID + `"]}`, key},
+		{"unknown field", alertAckSelectionPath, `{"ids":["` + nodeID + `"],"acked":true}`, key},
+		{"invalid filter", alertAckSelectionPath, `{"ids":["` + nodeID + `"],"severity":"urgent"}`, key},
+		{"empty body", alertAckSelectionPath, "", key},
+		{"empty object", alertAckSelectionPath, `{}`, key},
+		{"null body", alertAckSelectionPath, `null`, key},
+		{"padded null body", alertAckSelectionPath, " null\n", key},
+		{"empty ids confirmation", alertAckSelectionPath, `{"ids":[]}`, key},
+		{"null ids confirmation", alertAckSelectionPath, `{"ids":null}`, key},
+		{"cancelled", alertAckSelectionPath, confirm, cancelled},
 	}
 }
 
-func assertSelectiveAckRejections(t *testing.T, store *fakeOwnerAlerts, path string, cases []selectiveAckCase) {
+// legacyAckRejectionCases ensures the acknowledge-everything route refuses any scoped, mixed or unknown body.
+func legacyAckRejectionCases(confirm string, key func(*http.Request)) []selectiveAckCase {
+	return []selectiveAckCase{
+		{"legacy preview", alertAckLegacyPath, ackPreviewOnlyJSON, key},
+		{"legacy ids", alertAckLegacyPath, ackIDsJSON, key},
+		{"legacy selection", alertAckLegacyPath, confirm, key},
+		{"legacy mixed", alertAckLegacyPath, ackMixedJSON, key},
+		{"legacy unknown field", alertAckLegacyPath, `{"acked":true}`, key},
+		{"legacy null body", alertAckLegacyPath, `null`, key},
+		{"legacy array body", alertAckLegacyPath, `[]`, key},
+		{"legacy invalid json", alertAckLegacyPath, `{`, key},
+	}
+}
+
+func wrongAckEndpointCases(confirm string, key func(*http.Request)) []selectiveAckCase {
+	return []selectiveAckCase{
+		{"preview subpath", alertAckPreviewPath + "/" + nodeID, ackPreviewOnlyJSON, key},
+		{"selection subpath", alertAckSelectionPath + "/" + nodeID, confirm, key},
+		{"nested selection subpath", alertAckSelectionPath + "/" + nodeID + "/ack", confirm, key},
+		{"unknown action", alertAckLegacyPath + "/previews", ackPreviewOnlyJSON, key},
+		{"id as action", alertAckLegacyPath + "/" + nodeID, confirm, key},
+		{"selection under events", "/api/alerts/events/selection", confirm, key},
+	}
+}
+
+func assertSelectiveAckRejections(t *testing.T, store *fakeOwnerAlerts, cases []selectiveAckCase) {
 	t.Helper()
 	for _, tc := range cases {
 		store.calls = nil
-		if rec := do(alertsHandlerFor(store), http.MethodPost, path, tc.body, tc.auth); rec.Code < 400 || len(store.calls) != 0 {
-			t.Errorf("%s = %d calls=%v", tc.name, rec.Code, store.calls)
+		if rec := do(alertsHandlerFor(store), http.MethodPost, tc.path, tc.body, tc.auth); rec.Code < 400 || len(store.calls) != 0 {
+			t.Errorf("%s %s = %d calls=%v", tc.name, tc.path, rec.Code, store.calls)
 		}
 	}
 }
 
-func assertSelectiveAckFailureAndLegacy(t *testing.T, store *fakeOwnerAlerts, path, confirm string, key func(*http.Request)) {
+func assertSelectiveAckFailureAndLegacy(t *testing.T, store *fakeOwnerAlerts, confirm string, key func(*http.Request)) {
 	t.Helper()
 	store.err = errors.New("private db error")
-	if rec := do(alertsHandlerFor(store), http.MethodPost, path, confirm, key); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "private db error") {
-		t.Fatalf("store failure = %d %s", rec.Code, rec.Body.String())
+	for _, tc := range []selectiveAckCase{{"preview", alertAckPreviewPath, ackPreviewOnlyJSON, key}, {"selection", alertAckSelectionPath, confirm, key}} {
+		if rec := do(alertsHandlerFor(store), http.MethodPost, tc.path, tc.body, tc.auth); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "private db error") {
+			t.Fatalf("%s store failure = %d %s", tc.name, rec.Code, rec.Body.String())
+		}
 	}
-	store.err, store.calls = nil, nil
-	if rec := do(alertsHandlerFor(store), http.MethodPost, path, `{}`, ownerWriteWith(map[string]string{"Idempotency-Key": "ack-all-legacy"})); rec.Code != http.StatusAccepted || strings.Join(store.calls, ",") != "ack-all" {
-		t.Fatalf("legacy acknowledge all = %d calls=%v", rec.Code, store.calls)
+	store.err = nil
+	for _, body := range []string{"", `{}`, " {}\n"} {
+		store.calls = nil
+		if rec := do(alertsHandlerFor(store), http.MethodPost, alertAckLegacyPath, body, ownerWriteWith(map[string]string{"Idempotency-Key": "ack-all-legacy"})); rec.Code != http.StatusAccepted || strings.Join(store.calls, ",") != "ack-all" {
+			t.Fatalf("legacy acknowledge all %q = %d calls=%v", body, rec.Code, store.calls)
+		}
 	}
 }
 
 // Missing selective support and oversized acknowledgement bodies return safe API problems without store writes.
 func TestOwnerAlertsAcknowledgementProblems(t *testing.T) {
 	store := &fakeOwnerAlerts{}
-	path := "/api/alerts/acknowledgements"
+	path := alertAckLegacyPath
 	key := ownerWriteWith(map[string]string{"Idempotency-Key": "ack-problem-1"})
 	basic := alertsHandlerFor(struct{ OwnerAlertsStore }{store})
-	if rec := do(basic, http.MethodPost, path, `{"preview":true}`, key); rec.Code != http.StatusInternalServerError ||
-		!strings.Contains(rec.Body.String(), "Internal failure; safe detail only.") || len(store.calls) != 0 {
-		t.Fatalf("missing selective support = %d %s calls=%v", rec.Code, rec.Body.String(), store.calls)
+	for _, tc := range []selectiveAckCase{{"preview", alertAckPreviewPath, ackPreviewOnlyJSON, key}, {"selection", alertAckSelectionPath, ackIDsJSON, key}} {
+		if rec := do(basic, http.MethodPost, tc.path, tc.body, tc.auth); rec.Code != http.StatusInternalServerError ||
+			!strings.Contains(rec.Body.String(), "Internal failure; safe detail only.") || len(store.calls) != 0 {
+			t.Fatalf("missing selective support for %s = %d %s calls=%v", tc.name, rec.Code, rec.Body.String(), store.calls)
+		}
 	}
 	oversized := "{}" + strings.Repeat(" ", int(maxNodeRequestBody))
 	if rec := do(alertsHandlerFor(store), http.MethodPost, path, oversized, key); rec.Code != http.StatusRequestEntityTooLarge ||

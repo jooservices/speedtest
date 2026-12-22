@@ -432,41 +432,6 @@ func (s *Store) PreviewAcknowledge(ctx context.Context, filter EventFilter) (Ack
 	return preview, nil
 }
 
-// AcknowledgeSelected acknowledges only the listed events that are still unacknowledged and still match filter, and
-// records the work as a job. Nothing changes unless the whole transaction commits, so a failed or cancelled request
-// leaves every event untouched. It returns the job ID and the number of events acknowledged.
-func (s *Store) AcknowledgeSelected(ctx context.Context, filter EventFilter, ids []string) (string, int, error) {
-	clean, err := normalizeEventIDs(ids)
-	if err != nil {
-		return "", 0, err
-	}
-	filter.Unacked = "true"
-	where, args := eventWhere(filter)
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return "", 0, err
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-	id, err := jobs.Start(ctx, tx, "alerts-acknowledge-selected")
-	if err != nil {
-		return "", 0, err
-	}
-	tag, execErr := tx.Exec(ctx, `UPDATE alert_events e SET acked = true WHERE e.id=ANY($8::uuid[]) AND `+where, append(args, clean)...)
-	if err = jobs.Finish(ctx, tx, id, execErr); err != nil {
-		return "", 0, err
-	}
-	if execErr != nil {
-		return "", 0, execErr
-	}
-	if err = ctx.Err(); err != nil {
-		return "", 0, err
-	}
-	if err = tx.Commit(ctx); err != nil {
-		return "", 0, err
-	}
-	return id, int(tag.RowsAffected()), nil
-}
-
 // previewInstant is the asOf a preview pins: the center clock, or the newest matching event's ts when that is later,
 // so clock skew between the ts source and this process cannot hide a listed event from the bulk scope.
 func previewInstant(now time.Time, latest *time.Time) time.Time {

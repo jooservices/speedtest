@@ -355,17 +355,22 @@
   // Newest first with ties by ID, and a cursor continues after the last alert shown, as the center pages.
   function newestFirst(a, b) { return b.ts - a.ts || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0); }
   function afterCursor(e, c) { return e.ts < c.ts || (e.ts === c.ts && e.id < c.id); }
+  // Like the center, no clock bound unless the caller passes asOf.
   ST.listEvents = function (filter, page, size) {
-    var scope = Object.assign({}, filter, { asOf: filter.asOf || new Date().toISOString() }), c = filter.cursor;
-    var rows = state.events.filter(function (e) { return eventMatches(e, scope); }).sort(newestFirst);
+    var c = filter.cursor;
+    var rows = state.events.filter(function (e) { return eventMatches(e, filter); }).sort(newestFirst);
     var rest = c ? rows.filter(function (e) { return afterCursor(e, c); }) : rows.slice((page - 1) * size);
     var total = c ? (page - 1) * size + rest.length : rows.length, items = rest.slice(0, size), last = items[items.length - 1];
-    return Promise.resolve({ items: items, total: total, lastPage: Math.max(1, Math.ceil(total / size)), asOf: scope.asOf, next: last ? { ts: last.ts, id: last.id } : null });
+    return Promise.resolve({ items: items, total: total, lastPage: Math.max(1, Math.ceil(total / size)), asOf: filter.asOf || null, next: last ? { ts: last.ts, id: last.id } : null });
   };
+  // Unbounded like the center; the captured asOf is never earlier than the newest matching alert, so confirming keeps all
+  // previewed IDs in scope. Sorted as pages are before the 500 cap.
   ST.previewAck = function (filter) {
-    var scope = Object.assign({}, filter, { unacked: true, asOf: filter.asOf || new Date().toISOString() });
-    var ids = state.events.filter(function (e) { return eventMatches(e, scope); }).map(function (e) { return e.id; });
-    return Promise.resolve({ total: ids.length, ids: ids.slice(0, 500), truncated: ids.length > 500, asOf: scope.asOf });
+    var scope = Object.assign({}, filter, { unacked: true });
+    var rows = state.events.filter(function (e) { return eventMatches(e, scope); }).sort(newestFirst);
+    var asOf = filter.asOf || new Date(Math.max(Date.now(), rows.length ? rows[0].ts : 0)).toISOString();
+    var ids = rows.map(function (e) { return e.id; });
+    return Promise.resolve({ total: ids.length, ids: ids.slice(0, 500), truncated: ids.length > 500, asOf: asOf });
   };
   ST.ackSelected = function (filter, ids) {
     var scope = Object.assign({}, filter, { unacked: true }), acknowledged = 0;
@@ -703,7 +708,7 @@
         var last = response.data[response.data.length - 1];
         return { items: response.data.map(function (e) { return Object.assign({}, e, { ts: timestamp(e.ts), resolvedAt: timestamp(e.resolvedAt) }); }),
           total: pagination.total, lastPage: pagination.last_page, next: last ? { ts: last.ts, id: last.id } : null,
-          // The snapshot this read was bounded by: the caller's asOf, or null when the center's clock bounds it.
+          // The snapshot this read was bounded by: the caller's asOf, or null when the read is unbounded.
           asOf: filter.asOf || null };
       });
     };
@@ -716,16 +721,47 @@
       if (filter.asOf) body.asOf = filter.asOf;
       return Object.assign(body, extra);
     }
-    // A preview changes nothing; the confirmed IDs are sent with the same filter and the preview's asOf.
-    ST.previewAck = function (filter) {
-      return API.request('/api/alerts/acknowledgements', { method: 'POST', body: ackSelection(filter, { preview: true }) }).then(function (response) {
-        var data = response.data;
-        if (!data || !Number.isInteger(data.total) || !Array.isArray(data.ids)) throw new Error(tr('The command center returned an invalid response. Please retry.'));
-        return data;
+    var MAX_PREVIEW_IDS = 500;
+    var UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Identity of a preview ID: 7 and '7' are the same alert, and UUIDs compare case-insensitively. '' means invalid.
+    function previewIdKey(id) {
+      if (typeof id === 'string') return id.trim() && (UUID_ID.test(id) ? id.toLowerCase() : id);
+      return Number.isSafeInteger(id) && id >= 0 ? String(id) : '';
+    }
+    function validPreviewIds(ids) {
+      var seen = new Set();
+      return ids.length <= MAX_PREVIEW_IDS && ids.every(function (id) {
+        var key = previewIdKey(id);
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    function validPreview(data) {
+      if (!data || !Number.isInteger(data.total) || data.total < 0 || !Array.isArray(data.ids) || data.ids.length > data.total) return false;
+      // A non-empty match must list at least one ID, and an empty one none, so the UI never claims zero or overcounts.
+      if ((data.ids.length === 0) !== (data.total === 0) || !validPreviewIds(data.ids)) return false;
+      if (!data.ids.every(function (id) { return typeof id === 'string' || Number.isInteger(id); })) return false;
+      if (typeof data.asOf !== 'string' || isNaN(Date.parse(data.asOf))) return false;
+      return data.truncated == null || data.truncated === (data.ids.length < data.total);
+    }
+    // A preview changes nothing, so it has its own route without an idempotency key; the body keeps {preview: true}.
+    ST.previewAck = function (filter, options) {
+      var request = Object.assign({ method: 'POST', body: ackSelection(filter, { preview: true }) }, options && options.signal ? { signal: options.signal } : {});
+      return API.request('/api/alerts/acknowledgements/preview', request).then(function (response) {
+        var data = response && response.data;
+        if (!validPreview(data)) throw new Error(tr('The command center returned an invalid response. Please retry.'));
+        return { total: data.total, ids: data.ids.slice(), truncated: data.ids.length < data.total, asOf: data.asOf };
       });
     };
+    // Only the confirmed IDs, with the preview's filter and asOf. acknowledged is null when the center did not report a
+    // valid count; callers must not assume one. ackAll stays only for legacy acknowledge-everything requests.
     ST.ackSelected = function (filter, ids) {
-      return mutation('/api/alerts/acknowledgements', 'POST', ackSelection(filter, { ids: ids }), { idempotencyKey: API.key() });
+      return mutation('/api/alerts/acknowledgements/selection', 'POST', ackSelection(filter, { ids: ids }), { idempotencyKey: API.key() }).then(function (result) {
+        var data = result && typeof result === 'object' && 'data' in result ? result.data : result;
+        var done = data && Number.isInteger(data.acknowledged) && data.acknowledged >= 0 && data.acknowledged <= ids.length ? data.acknowledged : null;
+        return { acknowledged: done, requested: ids.length };
+      });
     };
     ST.setSettings = function (patch) {
       return conditional('/api/settings', function (response) {

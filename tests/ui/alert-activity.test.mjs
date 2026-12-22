@@ -3,24 +3,30 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startServer } from '../ui-fixtures/server.mjs';
 
-// JOOST-225: Activity pages the whole alert history after a cursor, bounded by the center clock; only alert reads, acknowledgements and the session are routed.
+// JOOST-225: Activity pages the whole alert history after a cursor, unbounded unless asOf is passed; only alert reads, acknowledgements and the session are routed.
 const tied = new Date(Date.now() - 3600e3).toISOString(), resolved = new Date(Date.now() - 1800e3).toISOString();
 const events = Array.from({ length: 120 }, (_, i) => ({ id: `tied-${String(i).padStart(3, '0')}`, ruleId: 'rule-fixture', nodeId: 'node-contract', ispId: null,
   severity: 'warn', ts: tied, resolvedAt: i % 2 ? resolved : null, title: `Tied alert ${String(i).padStart(3, '0')}`, detail: 'Fixture alert', acked: false }));
 events.push({ ...events[0], id: 'older-ongoing', ts: new Date(Date.now() - 30 * 864e5).toISOString(), title: 'Older ongoing alert', acked: true });
-const openIds = events.filter(e => !e.acked).map(e => e.id);
 // The center orders newest first with ties by ID, and its clock runs five minutes ahead of the browser.
 const newestFirst = (a, b) => Date.parse(b.ts) - Date.parse(a.ts) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+const openIds = events.filter(e => !e.acked).sort(newestFirst).map(e => e.id);
 const serverNow = () => new Date(Date.now() + 5 * 60e3).toISOString();
 const envelope = (data, meta = {}, code = 200) => ({ success: true, code, data, meta, errors: null });
 const json = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
-let server, browser, context, page, pinned;
+let server, browser, context, page, pinned, calls = [], replies = [];
+const PREVIEW = '/api/alerts/acknowledgements/preview', SELECTION = '/api/alerts/acknowledgements/selection';
 before(async () => { server = await startServer(); browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
   : await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) }); });
 after(async () => { await browser?.close(); await server?.close(); });
-beforeEach(async () => { context = await browser.newContext({ serviceWorkers: 'block' }); page = await context.newPage(); });
-afterEach(() => context.close());
+beforeEach(async () => { calls = []; replies = []; context = await browser.newContext({ serviceWorkers: 'block' }); page = await context.newPage(); });
+afterEach(async () => {
+  try {
+    assert.deepEqual(calls.filter(c => c.path !== PREVIEW && c.path !== SELECTION), [], 'nothing reaches the legacy acknowledgement route');
+    for (const c of calls) assert.equal(c.key !== null, c.path === SELECTION, 'only the selection carries an idempotency key');
+  } finally { await context.close(); }
+});
 
 async function open(role, source = events) {
   const origin = server.origin, sent = [];
@@ -40,16 +46,23 @@ async function open(role, source = events) {
     return json(route, 200, envelope(rest.slice(0, size),
       { pagination: { current_page: current, per_page: size, total, last_page: Math.max(1, Math.ceil(total / size)) } }));
   });
-  await page.route(url => url.origin === origin && url.pathname === '/api/alerts/acknowledgements', route => {
-    const body = route.request().postDataJSON() ?? {};
+  await page.route(url => url.origin === origin && url.pathname.startsWith('/api/alerts/acknowledgements'), route => {
+    const request = route.request(), path = new URL(request.url()).pathname;
+    calls.push({ path, key: request.headers()['idempotency-key'] ?? null });
+    // The legacy acknowledge-everything route is refused; afterEach asserts it is never called.
+    if (path !== PREVIEW && path !== SELECTION) return route.abort();
+    const body = request.postDataJSON() ?? {};
     sent.push(body);
-    // Like the center: an unset asOf is pinned to the center clock and returned with the preview.
-    const asOf = body.asOf ?? serverNow();
-    const ids = source.filter(e => !e.acked && Date.parse(e.ts) <= Date.parse(asOf)).map(e => e.id);
-    if (body.preview) {
+    // Like the center: an unset asOf is pinned to the later of the center clock and the newest matching alert and returned with
+    // the preview, newest first and capped at 500.
+    const asOf = body.asOf ?? new Date(Math.max(Date.parse(serverNow()), ...source.filter(e => !e.acked).map(e => Date.parse(e.ts)))).toISOString();
+    const ids = source.filter(e => !e.acked && Date.parse(e.ts) <= Date.parse(asOf)).sort(newestFirst).map(e => e.id);
+    if (path === PREVIEW) {
       pinned.push(asOf);
-      return json(route, 200, envelope({ total: ids.length, ids, truncated: false, asOf }));
+      return json(route, 200, envelope({ total: ids.length, ids: ids.slice(0, 500), truncated: ids.length > 500, asOf }));
     }
+    const reply = replies.shift();
+    if (reply) return json(route, 202, envelope(reply, {}, 202));
     return json(route, 409, { type: 'about:blank', title: 'Conflict', status: 409, detail: 'Changed elsewhere' });
   });
   await page.goto(`${server.origin}/#/alerts`);
@@ -122,7 +135,7 @@ test('JOOST-225 a normal refresh after an empty Activity shows a later alert and
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await dialog.waitFor({ state: 'hidden' });
   assert.deepEqual(sent.map(body => body.preview), [true], 'cancel sends no acknowledgement');
-  assert.equal(sent[0].asOf, undefined, 'the preview is bounded by the center clock, not the browser clock');
+  assert.equal(sent[0].asOf, undefined, 'the preview leaves the instant to the center, never the browser clock');
 });
 
 test('JOOST-225 an alert acknowledged elsewhere mid-paging hides no later alert', async () => {
@@ -140,4 +153,83 @@ test('JOOST-225 an alert acknowledged elsewhere mid-paging hides no later alert'
   const expected = events.filter(e => !e.acked).map(e => e.title);
   assert.equal(seen.length, expected.length, 'every page is full');
   assert.deepEqual([...new Set(seen)].sort(), expected.sort(), 'every open alert is listed exactly once');
+});
+
+test('JOOST-225 the preview offers the newest 500 tied alerts and the confirmation sends only those', async () => {
+  const many = Array.from({ length: 501 }, (_, i) => ({ ...events[0], id: `many-${String(i).padStart(3, '0')}`, title: `Many alert ${i}` }));
+  many.push({ ...events.at(-1), acked: false });
+  const sent = await open('owner', many);
+  await status('Page 1 of 21 · 502 alerts');
+  replies.push({ acknowledged: 500, requested: 500 });
+  const dialog = page.getByRole('dialog', { name: 'Acknowledge matching alerts?' });
+  await page.getByRole('button', { name: 'Acknowledge all' }).click();
+  await dialog.getByText('502 unacknowledged alerts match these filters. The first 500 are acknowledged now; repeat to acknowledge the rest.').waitFor();
+  await dialog.getByRole('button', { name: 'Acknowledge 500' }).click();
+  await page.getByText('500 alerts acknowledged').waitFor();
+  const ids = sent.at(-1).ids;
+  assert.deepEqual(ids, [...many].sort(newestFirst).slice(0, 500).map(e => e.id));
+  assert.equal(ids[0], 'many-500', 'ties are ordered by ID, highest first');
+  assert.ok(!ids.includes('many-000') && !ids.includes('older-ongoing'), 'the lowest tied ID and the older alert are left for the next round');
+  assert.equal(sent.at(-1).asOf, pinned.at(-1));
+});
+
+test('JOOST-225 a single acknowledgement is singular and a wrong or missing count is never shown as success', async () => {
+  // Stamped by the center clock, five minutes ahead of the browser, and still inside the preview.
+  const sent = await open('owner', [{ ...events[0], id: 'skewed', ts: serverNow(), title: 'Skewed alert' }]);
+  await status(/^Page 1 of 1 · 1 alerts?$/);
+  const dialog = page.getByRole('dialog', { name: 'Acknowledge matching alerts?' });
+  const confirmOne = async reply => {
+    replies.push(reply);
+    await page.getByRole('button', { name: 'Acknowledge all' }).click();
+    await dialog.getByText('1 unacknowledged alert matches these filters and will be acknowledged.').waitFor();
+    await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === SELECTION), dialog.getByRole('button', { name: 'Acknowledge 1' }).click()]);
+    await dialog.waitFor({ state: 'hidden' });
+  };
+  const unreported = page.getByText('The acknowledgement was sent, but the command center did not report how many alerts changed. The list shows the current state.');
+  for (const reply of [{ requested: 1 }, { acknowledged: 2, requested: 1 }, { acknowledged: '1', requested: 1 }, { acknowledged: -1, requested: 1 }]) {
+    await confirmOne(reply);
+    await unreported.first().waitFor();
+  }
+  assert.equal(await page.getByText(/alerts? acknowledged/).count(), 0, 'a wrong or missing count is not reported as acknowledged');
+  await confirmOne({ acknowledged: 0, requested: 1 });
+  await page.getByText('The alert was not acknowledged. It changed elsewhere.').waitFor();
+  await confirmOne({ acknowledged: 1, requested: 1 });
+  await page.getByText('1 alert acknowledged').waitFor();
+  const confirms = sent.filter(body => body.ids);
+  assert.equal(confirms.length, 6);
+  assert.ok(confirms.every(body => JSON.stringify(body.ids) === '["skewed"]'));
+  assert.ok(sent.filter(body => body.preview).every(body => body.asOf === undefined), 'previews leave the instant to the center clock');
+});
+
+test('JOOST-225 Acknowledge all is off for acknowledged-only and a late preview opens nothing after the view moves on', async () => {
+  const sent = await open('owner');
+  await status('Page 1 of 5 · 120 alerts');
+  const all = page.getByRole('button', { name: 'Acknowledge all' });
+  const dialog = page.getByRole('dialog', { name: 'Acknowledge matching alerts?' });
+  await choose('Acknowledged or not', 'false');
+  await status(/^Page 1 of 1 · 1 alerts?$/);
+  assert.equal(await all.isDisabled(), true, 'acknowledged alerts offer no bulk acknowledgement');
+  await choose('Acknowledged or not', 'true');
+  await status('Page 1 of 5 · 120 alerts');
+  // Each preview resolves only when the test releases it; release flushes the page's callbacks before returning.
+  await page.evaluate(() => {
+    const preview = window.ST.previewAck;
+    window.ST.previewAck = filter => {
+      const result = preview(filter);
+      return new Promise(resolve => { window.releasePreview = async () => { resolve(result); await result.catch(() => {}); await new Promise(done => setTimeout(done)); }; });
+    };
+  });
+  const release = () => page.evaluate(() => window.releasePreview());
+  await all.click();
+  await choose('Ongoing or ended', 'true');
+  await status('Page 1 of 3 · 60 alerts');
+  await release();
+  assert.equal(await dialog.count(), 0, 'a preview for the previous filter opens no confirmation');
+  await all.click();
+  await page.getByRole('tab', { name: /^Rules/ }).or(page.getByRole('button', { name: /^Rules/ })).first().click();
+  await page.locator('#new-rule').waitFor();
+  await release();
+  assert.equal(await dialog.count(), 0, 'a preview resolving after leaving Activity opens no confirmation');
+  assert.equal(sent.filter(body => body.preview).length, 2, 'both previews reached the center');
+  assert.deepEqual(sent.filter(body => body.ids), [], 'a late preview writes nothing');
 });

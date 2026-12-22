@@ -30,7 +30,10 @@ type OwnerAlertsStore interface {
 // filtered scope. It is separate so existing OwnerAlertsStore implementations keep compiling unchanged.
 type OwnerAlertsSelectiveAck interface {
 	PreviewAcknowledge(context.Context, alerts.EventFilter) (alerts.AckPreview, error)
-	AcknowledgeSelected(context.Context, alerts.EventFilter, []string) (string, int, error)
+	// AcknowledgeSelected acknowledges the confirmed ids that still match filter under principal's idempotency key. It
+	// returns the original job ID, the number of events changed and whether the call replayed an earlier one, or
+	// alerts.ErrConflict when key was already used with a different payload.
+	AcknowledgeSelected(ctx context.Context, principal, key string, filter alerts.EventFilter, ids []string) (string, int, bool, error)
 }
 
 type ownerAlerts struct {
@@ -57,7 +60,7 @@ func ownerAlertsRoute(path string) bool {
 		return false
 	}
 	if parts[2] == "acknowledgements" {
-		return len(parts) == 3
+		return len(parts) == 3 || (len(parts) == 4 && ackActionRoute(parts[3]))
 	}
 	if parts[2] == "rules" {
 		return len(parts) == 3 || len(parts) == 4
@@ -78,44 +81,70 @@ func (h *ownerAlerts) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) == 3 {
-		switch parts[2] {
-		case "rules":
-			h.ruleCollection(w, r, principal)
-		case "events":
-			h.eventCollection(w, r)
-		case "acknowledgements":
-			h.acknowledgeAll(w, r)
-		default:
-			writeRouteNotFound(w, r)
-		}
+	if len(parts) < 3 {
+		writeRouteNotFound(w, r)
 		return
 	}
-	if len(parts) == 4 && parts[2] == "rules" {
-		if !uuidPattern.MatchString(parts[3]) {
-			writeNotFoundProblem(w, r)
-			return
-		}
-		h.ruleResource(w, r, parts[3])
+	switch {
+	case len(parts) == 3:
+		h.collection(w, r, principal, parts[2])
+	case len(parts) == 4 && parts[2] == "acknowledgements":
+		h.acknowledgementAction(w, r, principal, parts[3])
+	case len(parts) == 4 && parts[2] == "rules":
+		h.ruleItem(w, r, parts[3])
+	case parts[2] == "events":
+		h.eventItem(w, r, parts)
+	default:
+		writeRouteNotFound(w, r)
+	}
+}
+
+// collection dispatches /api/alerts/rules, /api/alerts/events and the legacy /api/alerts/acknowledgements.
+func (h *ownerAlerts) collection(w http.ResponseWriter, r *http.Request, principal, name string) {
+	switch name {
+	case "rules":
+		h.ruleCollection(w, r, principal)
+	case "events":
+		h.eventCollection(w, r)
+	case "acknowledgements":
+		h.acknowledgeAll(w, r)
+	default:
+		writeRouteNotFound(w, r)
+	}
+}
+
+// ruleItem serves /api/alerts/rules/{id}.
+func (h *ownerAlerts) ruleItem(w http.ResponseWriter, r *http.Request, id string) {
+	if !uuidPattern.MatchString(id) {
+		writeNotFoundProblem(w, r)
 		return
 	}
-	if len(parts) == 4 && parts[2] == "events" {
+	h.ruleResource(w, r, id)
+}
+
+// eventItem serves /api/alerts/events/{id} and /api/alerts/events/{id}/ack.
+func (h *ownerAlerts) eventItem(w http.ResponseWriter, r *http.Request, parts []string) {
+	switch {
+	case len(parts) == 4:
 		h.getEvent(w, r, parts[3])
+	case len(parts) == 5 && parts[4] == "ack":
+		h.eventAck(w, r, parts[3])
+	default:
+		writeRouteNotFound(w, r)
+	}
+}
+
+// eventAck acknowledges or reopens one event (PUT /api/alerts/events/{id}/ack).
+func (h *ownerAlerts) eventAck(w http.ResponseWriter, r *http.Request, id string) {
+	if !uuidPattern.MatchString(id) {
+		writeNotFoundProblem(w, r)
 		return
 	}
-	if len(parts) == 5 && parts[2] == "events" && parts[4] == "ack" {
-		if !uuidPattern.MatchString(parts[3]) {
-			writeNotFoundProblem(w, r)
-			return
-		}
-		if r.Method != http.MethodPut {
-			methodNotAllowed(w, r, http.MethodPut)
-			return
-		}
-		h.acknowledge(w, r, strings.ToLower(parts[3]))
+	if r.Method != http.MethodPut {
+		methodNotAllowed(w, r, http.MethodPut)
 		return
 	}
-	writeRouteNotFound(w, r)
+	h.acknowledge(w, r, strings.ToLower(id))
 }
 
 // getEvent returns one alert event with its ETag (GET /api/alerts/events/{id}).
@@ -392,19 +421,7 @@ func (h *ownerAlerts) acknowledgeAll(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, r, http.MethodPost)
 		return
 	}
-	body, ok := readAckRequestBody(w, r)
-	if !ok {
-		return
-	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	// An empty body or {} keeps the historical acknowledge-everything request; any other body is a selection.
-	var fields map[string]json.RawMessage
-	if len(bytes.TrimSpace(body)) != 0 && (json.Unmarshal(body, &fields) != nil || fields == nil || len(fields) != 0) {
-		var wire ackSelectionWire
-		if !decodeExactJSON(w, r, &wire, "preview", "ids", "severity", "node", "isp", "ongoing", "asOf") {
-			return
-		}
-		h.acknowledgeSelected(w, r, wire)
+	if !legacyAckBodyEmpty(w, r) {
 		return
 	}
 	if _, ok := idempotencyKey(w, r); !ok {
@@ -517,23 +534,114 @@ type ackSelectionWire struct {
 	AsOf     string   `json:"asOf"`
 }
 
-// acknowledgeSelected previews the unacknowledged events matching a filter without changing anything, or acknowledges
-// only the confirmed IDs that still match. Invalid, unkeyed or cancelled requests never reach the store write.
-func (h *ownerAlerts) acknowledgeSelected(w http.ResponseWriter, r *http.Request, wire ackSelectionWire) {
+// The dedicated selective acknowledgement actions under /api/alerts/acknowledgements/. They are fixed words, so they
+// never collide with the legacy collection route or the UI fallback, and they are safe metric/log route labels.
+const (
+	ackActionPreview   = "preview"
+	ackActionSelection = "selection"
+)
+
+// ackActionRoute reports whether action is one of the selective acknowledgement endpoints.
+func ackActionRoute(action string) bool {
+	return action == ackActionPreview || action == ackActionSelection
+}
+
+// legacyAckBodyEmpty accepts only an empty body or {} on the legacy acknowledge-everything route. Any selection or
+// preview there is refused so a scoped request can never acknowledge, or be audited as acknowledging, all alerts.
+func legacyAckBodyEmpty(w http.ResponseWriter, r *http.Request) bool {
+	body, ok := readAckRequestBody(w, r)
+	if !ok {
+		return false
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		writeAPIProblem(w, r, http.StatusBadRequest, "Bad request", "The JSON request body is invalid.")
+		return false
+	}
+	if len(fields) != 0 {
+		invalid(w, r, "This endpoint acknowledges all alerts and accepts only an empty body or {}; use /api/alerts/acknowledgements/preview and /api/alerts/acknowledgements/selection for a selection.")
+		return false
+	}
+	return true
+}
+
+// acknowledgementAction serves POST /api/alerts/acknowledgements/preview (read only, no key, never audited as a
+// change) and POST /api/alerts/acknowledgements/selection (keyed write of confirmed IDs). Both are owner-only.
+func (h *ownerAlerts) acknowledgementAction(w http.ResponseWriter, r *http.Request, principal, action string) {
+	if !ackActionRoute(action) {
+		writeRouteNotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, http.MethodPost)
+		return
+	}
+	wire, ok := decodeAckSelection(w, r)
+	if !ok {
+		return
+	}
+	if action == ackActionPreview {
+		h.previewSelection(w, r, wire)
+		return
+	}
+	h.confirmSelection(w, r, principal, wire)
+}
+
+// decodeAckSelection reads the size-limited body once and decodes the exact selective acknowledgement wire.
+func decodeAckSelection(w http.ResponseWriter, r *http.Request) (ackSelectionWire, bool) {
+	body, ok := readAckRequestBody(w, r)
+	if !ok {
+		return ackSelectionWire{}, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var wire ackSelectionWire
+	if !decodeExactJSON(w, r, &wire, "preview", "ids", "severity", "node", "isp", "ongoing", "asOf") {
+		return ackSelectionWire{}, false
+	}
+	return wire, true
+}
+
+// previewSelection returns the matching unacknowledged scope; it requires preview=true and never writes.
+func (h *ownerAlerts) previewSelection(w http.ResponseWriter, r *http.Request, wire ackSelectionWire) {
+	if !wire.Preview {
+		invalid(w, r, "preview must be true.")
+		return
+	}
+	selective, filter, ok := h.selectionScope(w, r, wire)
+	if !ok {
+		return
+	}
+	previewSelectedAcknowledgement(w, r, selective, filter, wire.IDs)
+}
+
+// confirmSelection acknowledges the confirmed IDs; a preview is refused so it can never be recorded as a change.
+func (h *ownerAlerts) confirmSelection(w http.ResponseWriter, r *http.Request, principal string, wire ackSelectionWire) {
+	if wire.Preview {
+		invalid(w, r, "A selection cannot be a preview.")
+		return
+	}
+	selective, filter, ok := h.selectionScope(w, r, wire)
+	if !ok {
+		return
+	}
+	confirmSelectedAcknowledgement(w, r, selective, principal, filter, wire.IDs)
+}
+
+// selectionScope resolves the optional selective store and validates the shared unacknowledged-event filter.
+func (h *ownerAlerts) selectionScope(w http.ResponseWriter, r *http.Request, wire ackSelectionWire) (OwnerAlertsSelectiveAck, alerts.EventFilter, bool) {
 	selective, ok := h.store.(OwnerAlertsSelectiveAck)
 	if !ok {
 		writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "Internal failure; safe detail only.")
-		return
+		return nil, alerts.EventFilter{}, false
 	}
 	filter, ok := eventFilterFrom(w, r, "all", wire.Severity, wire.Node, wire.ISP, ackOngoingFilter(wire.Ongoing), "true", wire.AsOf)
 	if !ok {
-		return
+		return nil, alerts.EventFilter{}, false
 	}
-	if wire.Preview {
-		previewSelectedAcknowledgement(w, r, selective, filter, wire.IDs)
-		return
-	}
-	confirmSelectedAcknowledgement(w, r, selective, filter, wire.IDs)
+	return selective, filter, true
 }
 
 // ackOngoingFilter maps the optional ongoing selection to the shared "true"/"false" filter value.
@@ -562,22 +670,27 @@ func previewSelectedAcknowledgement(w http.ResponseWriter, r *http.Request, sele
 }
 
 // confirmSelectedAcknowledgement acknowledges the validated, keyed IDs that still match filter.
-func confirmSelectedAcknowledgement(w http.ResponseWriter, r *http.Request, selective OwnerAlertsSelectiveAck, filter alerts.EventFilter, requested []string) {
+// A replay or a call that changed nothing marks the audit as already recorded, so withAudit adds no success entry.
+func confirmSelectedAcknowledgement(w http.ResponseWriter, r *http.Request, selective OwnerAlertsSelectiveAck, principal string, filter alerts.EventFilter, requested []string) {
 	ids, ok := normalizeAckIDs(w, r, requested)
 	if !ok {
 		return
 	}
-	if _, ok := idempotencyKey(w, r); !ok {
+	key, ok := idempotencyKey(w, r)
+	if !ok {
 		return
 	}
 	if err := r.Context().Err(); err != nil {
 		writeAlertError(w, r, err)
 		return
 	}
-	id, acknowledged, err := selective.AcknowledgeSelected(r.Context(), filter, ids)
+	id, acknowledged, replayed, err := selective.AcknowledgeSelected(r.Context(), principal, key, filter, ids)
 	if err != nil {
 		writeAlertError(w, r, err)
 		return
+	}
+	if replayed || acknowledged == 0 {
+		markAuditRecorded(r.Context())
 	}
 	w.Header().Set("Location", "/api/jobs/"+id)
 	writeEnvelope(w, http.StatusAccepted, "Acknowledgement started", map[string]any{"id": id, "status": "succeeded", "error": nil, "acknowledged": acknowledged, "requested": len(ids)})

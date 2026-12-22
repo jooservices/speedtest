@@ -161,7 +161,7 @@ test('demo activity pages the whole history at one asOf instant and narrows by e
   const event = ST.events().find(e => e.severity !== 'info');
   assert.ok(event);
   const all = await ST.listEvents({}, 1, 10);
-  assert.ok(!Number.isNaN(Date.parse(all.asOf)));
+  assert.equal(all.asOf, null, 'an unpinned demo read is unbounded like the center, never pinned to the browser clock');
   assert.equal(all.items.length, Math.min(10, all.total)); assert.equal(all.lastPage, Math.max(1, Math.ceil(all.total / 10)));
   const asOf = new Date(event.ts).toISOString();
   const narrowed = await ST.listEvents({ asOf, severity: event.severity, node: event.nodeId, ongoing: !event.resolvedAt, unacked: !event.acked }, 1, 500);
@@ -201,6 +201,31 @@ test('demo selective acknowledgement previews the unacknowledged scope, confirms
   const empty = await ST.previewAck({ node: 'missing' });
   assert.equal(empty.total, 0); assert.equal(empty.ids.length, 0); assert.equal(empty.truncated, false);
 });
+test('demo preview pins 502 tied alerts ahead of the browser clock to the newest one while unpinned reads stay unbounded', async () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  // One fixed instant a day ahead of the browser clock, tied across every synthetic alert (demo ts are numeric ms).
+  const future = Date.now() + 864e5, base = ST.events()[0];
+  assert.ok(base);
+  const skewed = Array.from({ length: 502 }, (_, i) => ({ ...base, id: `skew-${String(i).padStart(3, '0')}`, severity: 'warn', nodeId: 'skew-node', ispId: null,
+    ts: future, resolvedAt: null, acked: false }));
+  ST.events().push(...skewed);
+  const newest = skewed.map(e => e.id).reverse(), scope = { node: 'skew-node' };
+  const preview = await ST.previewAck(scope);
+  assert.equal(preview.total, 502); assert.equal(preview.truncated, true); assert.equal(preview.ids.length, 500, '500 are selected');
+  assert.equal(JSON.stringify(preview.ids), JSON.stringify(newest.slice(0, 500)), 'the newest 500 with ties by ID, highest first');
+  assert.equal(preview.ids[0], 'skew-501'); assert.equal(preview.ids.at(-1), 'skew-002');
+  assert.equal(preview.asOf, new Date(future).toISOString(), 'pinned to the newest matching alert, not the earlier browser clock');
+  assert.equal(preview.total - preview.ids.length, 2, 'two alerts remain for the next round');
+  assert.equal(JSON.stringify(newest.slice(500)), JSON.stringify(['skew-001', 'skew-000']));
+  const unbounded = await ST.listEvents(scope, 1, 500);
+  assert.equal(unbounded.asOf, null); assert.equal(unbounded.total, 502, 'an unpinned read includes alerts stamped after the browser clock');
+  assert.equal(JSON.stringify(unbounded.items.map(e => e.id)), JSON.stringify(preview.ids));
+  const pinned = await ST.listEvents({ ...scope, asOf: preview.asOf }, 1, 500);
+  assert.equal(pinned.asOf, preview.asOf); assert.equal(pinned.total, 502);
+  const earlier = new Date(future - 1).toISOString();
+  const bounded = await ST.listEvents({ ...scope, asOf: earlier }, 1, 500);
+  assert.equal(bounded.asOf, earlier); assert.equal(bounded.total, 0, 'an explicit asOf excludes later alerts'); assert.equal(bounded.items.length, 0);
+});
 test('remote activity queries the whole history with empty and populated filters and validates pagination', async t => {
   const { ST, data, control } = await setup(t);
   await ST.load();
@@ -209,7 +234,7 @@ test('remote activity queries the whole history with empty and populated filters
   let query = control.requests.filter(r => r.path === '/api/alerts/events').at(-1).query;
   assert.equal(query.get('state'), 'all'); assert.equal(query.get('page'), '1'); assert.equal(query.get('size'), '25');
   assert.equal(query.get('asOf'), empty.asOf); assert.equal(query.has('severity'), false); assert.equal(query.has('unacked'), false);
-  assert.equal(empty.asOf, null, 'the center clock bounds an unpinned read, never the browser clock'); assert.equal(empty.next, null);
+  assert.equal(empty.asOf, null, 'an unpinned read is unbounded, never bounded by the browser clock'); assert.equal(empty.next, null);
   assert.equal(query.has('cursorTs'), false); assert.equal(query.has('cursorId'), false);
   const request = ST.api.request;
   t.after(() => { ST.api.request = request; });
@@ -249,37 +274,99 @@ test('remote activity continues after the raw cursor without a browser asOf and 
   assert.equal(JSON.stringify(page.next), JSON.stringify({ ts: data.event.ts, id: data.event.id }), 'next carries the raw center timestamp');
   assert.equal(page.items[0].ts, Date.parse(data.event.ts));
 });
-test('remote acknowledgement previews the scope without changes and confirms IDs with fresh idempotency keys', async t => {
+test('remote acknowledgement previews on its own route without a key and confirms IDs on the selection route with fresh keys', async t => {
   const { ST, data, control } = await setup(t);
   await ST.load();
-  const acks = () => control.requests.filter(r => r.path === '/api/alerts/acknowledgements');
+  const acks = () => control.requests.filter(r => r.path.startsWith('/api/alerts/acknowledgements'));
+  const on = route => acks().filter(r => r.path === `/api/alerts/acknowledgements/${route}`);
   const scope = { severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, unacked: true, asOf: data.event.ts };
-  await assert.rejects(ST.previewAck({}));
-  assert.equal(acks().length, 1); assert.equal(acks()[0].method, 'POST'); assert.deepEqual(acks()[0].body, { preview: true });
+  const fresh = await ST.previewAck({});
+  assert.deepEqual(fresh.ids, [data.event.id]); assert.equal(fresh.truncated, false);
+  assert.equal(acks().length, 1); assert.equal(on('preview').length, 1); assert.equal(on('preview')[0].method, 'POST'); assert.deepEqual(on('preview')[0].body, { preview: true });
+  assert.equal(on('preview')[0].headers['idempotency-key'], undefined, 'a preview changes nothing and carries no idempotency key');
   const request = ST.api.request;
   t.after(() => { ST.api.request = request; });
   let preview = { total: 1, ids: [data.event.id], truncated: false, asOf: data.event.ts };
-  const bodies = [];
+  const bodies = [], paths = [];
   ST.api.request = (path, options) => options && options.body && options.body.preview
-    ? (bodies.push(options.body), Promise.resolve({ data: preview })) : request.call(ST.api, path, options);
+    ? (bodies.push(options.body), paths.push(path), Promise.resolve({ data: preview })) : request.call(ST.api, path, options);
   const previewed = await ST.previewAck(scope);
   assert.equal(JSON.stringify(previewed), JSON.stringify(preview));
   assert.equal(JSON.stringify(bodies[0]), JSON.stringify({ severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, asOf: data.event.ts, preview: true }));
+  assert.deepEqual(paths, ['/api/alerts/acknowledgements/preview']);
   preview = { total: 1 };
   await assert.rejects(ST.previewAck(scope), /invalid response/);
   assert.equal(acks().length, 1, 'a preview sends no acknowledgement');
   ST.api.request = request;
-  await ST.ackSelected({ ...scope, asOf: previewed.asOf }, previewed.ids);
-  await ST.ackSelected({}, []);
-  const confirms = acks().filter(r => r.body && r.body.ids);
-  assert.equal(confirms.length, 2);
+  assert.equal(JSON.stringify(await ST.ackSelected({ ...scope, asOf: previewed.asOf }, previewed.ids)), JSON.stringify({ acknowledged: 1, requested: 1 }));
+  assert.equal(JSON.stringify(await ST.ackSelected({}, [])), JSON.stringify({ acknowledged: 0, requested: 0 }));
+  const confirms = on('selection');
+  assert.equal(confirms.length, 2); assert.equal(acks().filter(r => r.body && r.body.ids).length, 2, 'IDs go only to the selection route');
   assert.deepEqual(confirms[0].body, { severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, asOf: data.event.ts, ids: [data.event.id] });
   assert.deepEqual(confirms[1].body, { ids: [] });
   assert.equal(confirms[0].headers['x-csrf-token'], 'fixture-csrf');
   assert.ok(confirms[0].headers['idempotency-key']); assert.ok(confirms[1].headers['idempotency-key']);
   assert.notEqual(confirms[0].headers['idempotency-key'], confirms[1].headers['idempotency-key']);
+  for (const reply of [{ requested: 1 }, { acknowledged: 2, requested: 1 }, { acknowledged: '1', requested: 1 }, { acknowledged: -1, requested: 1 }]) {
+    control.selectionReply = reply;
+    assert.equal(JSON.stringify(await ST.ackSelected(scope, [data.event.id])), JSON.stringify({ acknowledged: null, requested: 1 }), 'a wrong or missing count is not reported as acknowledged');
+  }
+  delete control.selectionReply;
   control.failWrites = 1; control.failWriteStatus = 409;
   await assert.rejects(ST.ackSelected(scope, [data.event.id]));
+  // An older center without the new routes fails; the client never falls back to the legacy acknowledge-everything route.
+  control.failWrites = 1; control.failWriteStatus = 404;
+  await assert.rejects(ST.ackSelected(scope, [data.event.id]));
+  paths.length = 0;
+  ST.api.request = path => (paths.push(path), Promise.reject(Object.assign(new Error('Not Found'), { status: 404 })));
+  await assert.rejects(ST.previewAck(scope));
+  ST.api.request = request;
+  assert.deepEqual(paths, ['/api/alerts/acknowledgements/preview']);
+  assert.equal(control.requests.filter(r => r.path === '/api/alerts/acknowledgements').length, 0, 'the legacy route is never called');
+});
+
+test('acknowledgement previews reject malformed ID batches and keep valid zero, partial and full replies', async t => {
+  const { ST } = await setup(t);
+  await ST.load();
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  const asOf = '2026-01-01T00:00:00.000Z';
+  const uuid = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const many = Array.from({ length: 501 }, (_, i) => i + 1);
+  let preview;
+  ST.api.request = () => Promise.resolve({ data: preview });
+  const malformed = [
+    ['matches without IDs', { total: 2, ids: [], truncated: true }],
+    ['matches without IDs or flag', { total: 2, ids: [] }],
+    ['duplicate integers', { total: 2, ids: [7, 7] }],
+    ['duplicate strings', { total: 2, ids: ['a', 'a'] }],
+    ['string and integer duplicates', { total: 2, ids: [7, '7'] }],
+    ['case-insensitive UUID duplicates', { total: 2, ids: [uuid, uuid.toUpperCase()] }],
+    ['empty ID', { total: 1, ids: [''] }],
+    ['blank ID', { total: 1, ids: ['  '] }],
+    ['negative ID', { total: 1, ids: [-1] }],
+    ['fractional ID', { total: 1, ids: [1.5] }],
+    ['null ID', { total: 1, ids: [null] }],
+    ['batch above 500', { total: 501, ids: many }],
+    ['truncated batch above 500', { total: 600, ids: many, truncated: true }],
+  ];
+  for (const [label, bad] of malformed) {
+    preview = { ...bad, asOf };
+    await assert.rejects(ST.previewAck({}), /invalid response/, label);
+  }
+  const valid = [
+    { total: 0, ids: [], truncated: false },
+    { total: 0, ids: [] },
+    { total: 3, ids: [1, '2'], truncated: true },
+    { total: 2, ids: [uuid, 'evt-1'], truncated: false },
+    { total: 2, ids: ['Evt-1', 'evt-1'], truncated: false },
+    { total: 500, ids: many.slice(0, 500), truncated: false },
+    { total: 900, ids: many.slice(0, 500), truncated: true },
+  ];
+  for (const good of valid) {
+    preview = { ...good, asOf };
+    assert.deepEqual(structuredClone(await ST.previewAck({})), { total: good.total, ids: good.ids, truncated: good.ids.length < good.total, asOf });
+  }
 });
 test('duration formatting includes days', () => {
   const { ST } = runtime('http://localhost', { demo: true });

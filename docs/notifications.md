@@ -19,12 +19,22 @@ pages and how many alerts match. Rows keep their current Ongoing or Resolved
 status, which can still change after an alert is acknowledged.
 
 To acknowledge everything that matches the current filters, the owner selects
-Acknowledge all. Speedtest first shows Acknowledge matching alerts? with the
-number of unacknowledged alerts found. Cancel closes the dialog without changes.
-The confirm button, for example Acknowledge 12, acknowledges only the alerts
-counted in that dialog, not alerts that start matching later. If more alerts
-match than one confirmation covers, the first batch is acknowledged and
-Acknowledge all can be repeated for the rest. Confirmed alerts are marked
+Acknowledge all. Speedtest first checks which unacknowledged alerts match,
+without changing anything, and shows Acknowledge matching alerts? with the
+number found. If none match, it says so and nothing changes. Cancel closes the
+dialog without changes. One confirmation covers at most 500 alerts, newest
+first; when more match, the dialog shows the total, says the first 500 are
+acknowledged now, and Acknowledge all can be repeated for the rest. The confirm
+button, for example Acknowledge 12, acknowledges only the alerts listed in that
+dialog, never alerts that start matching later. Before sending, Speedtest
+rechecks that Activity still shows the same filters; if they changed, the
+dialog closes without changes. The command center then acknowledges only the
+listed alerts that are still unacknowledged and still match, and the message
+reports the result, for example 12 alerts acknowledged, or 10 of 12 alerts
+acknowledged when the others changed elsewhere. If the command center runs an
+older version that cannot check a selection first, Acknowledge all shows an
+error and acknowledges nothing; update the command center or acknowledge alerts
+one at a time with Acknowledge. Confirmed alerts are marked
 acknowledged. This action sends no notifications through any channel. Acknowledge
 all is unavailable when no alerts are unacknowledged or when Acknowledgement is
 set to Only acknowledged. Viewers can use the filters and pages but do not see
