@@ -172,10 +172,7 @@ func TestAC4StaleAdvertisementCannotInstallReplacedBytes(t *testing.T) {
 		err = json.Unmarshal(data, &rel)
 		return rel, err
 	}
-	offer, err := source(t.Context())
-	if err != nil || offer == nil {
-		t.Fatalf("initial offer: %v, %v", offer, err)
-	}
+	offer := requireOffer(t, source, "initial offer")
 	paths := update.Paths{Binary: filepath.Join(t.TempDir(), "installed"), StateDir: t.TempDir(), InboxDir: t.TempDir()}
 	if err := os.WriteFile(paths.Binary, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
@@ -195,22 +192,15 @@ func TestAC4StaleAdvertisementCannotInstallReplacedBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRejected(t, &node)
-	if c.CurrentAdvertisement(olderAgent) != nil {
-		t.Fatal("retained release announced during a failed refresh")
-	}
+	wantNone(t, c.CurrentAdvertisement(olderAgent), "retained release announced during a failed refresh")
 
 	// The same version republished with a corrected artifact becomes eligible
 	// again, but only once the documented retry gate has expired.
 	m.Files[name] = fmt.Sprintf("%x", sha256.Sum256([]byte("replacement")))
 	publish(t, dir, m)
 	now = now.Add(time.Minute)
-	if got := c.CurrentAdvertisement(olderAgent); got == nil || got["sha256"] != m.Files[name] {
-		t.Fatalf("recovery not announced with corrected checksum: %v", got)
-	}
-	corrected, err := source(t.Context())
-	if err != nil || corrected == nil {
-		t.Fatalf("corrected offer: %v, %v", corrected, err)
-	}
+	wantField(t, c.CurrentAdvertisement(olderAgent), "sha256", m.Files[name], "recovery not announced with corrected checksum")
+	corrected := requireOffer(t, source, "corrected offer")
 	checkCorrectedOffer(t, &node, corrected)
 }
 
@@ -240,30 +230,45 @@ func TestAnnouncementsOnlyFromCurrentManifest(t *testing.T) {
 	now := time.Now()
 	c := &Catalog{Dir: dir, PublicURL: "https://center.test", now: func() time.Time { return now }}
 	first := c.CurrentAdvertisement(olderAgent)
-	if first == nil || first["version"] != m.Version {
-		t.Fatalf("missing initial announcement: %v", first)
-	}
+	wantField(t, first, "version", m.Version, "missing initial announcement")
 	removePublication(t, dir)
 	now = now.Add(time.Minute)
-	if got := c.CurrentAdvertisement(olderAgent); got != nil {
-		t.Fatalf("announced retained release after failed refresh: %v", got)
-	}
-	if got := c.Advertisement(olderAgent); got == nil || got["sha256"] != first["sha256"] {
-		t.Fatalf("config did not retain last-good release: %v", got)
-	}
+	wantNone(t, c.CurrentAdvertisement(olderAgent), "announced retained release after failed refresh")
+	wantField(t, c.Advertisement(olderAgent), "sha256", first["sha256"], "config did not retain last-good release")
 	corrected := strings.Repeat("e", 64)
 	m.Files["speedtest-agent-linux-amd64"] = corrected
 	publish(t, dir, m)
-	if got := c.CurrentAdvertisement(olderAgent); got != nil {
-		t.Fatalf("announced before the quiet period ended: %v", got)
-	}
+	wantNone(t, c.CurrentAdvertisement(olderAgent), "announced before the quiet period ended")
 	now = now.Add(time.Minute)
 	got := c.CurrentAdvertisement(olderAgent)
-	if got == nil || got["version"] != m.Version || got["sha256"] != corrected {
-		t.Fatalf("same-version recovery not announced: %v", got)
+	wantField(t, got, "version", m.Version, "same-version recovery not announced")
+	wantField(t, got, "sha256", corrected, "same-version recovery not announced")
+	wantField(t, c.Advertisement(olderAgent), "sha256", corrected, "config not recovered")
+}
+
+// requireOffer fetches an offer from source and fails unless one is returned.
+func requireOffer(t *testing.T, source func(context.Context) (*update.Release, error), label string) *update.Release {
+	t.Helper()
+	rel, err := source(t.Context())
+	if err != nil || rel == nil {
+		t.Fatalf("%s: %v, %v", label, rel, err)
 	}
-	if cfg := c.Advertisement(olderAgent); cfg == nil || cfg["sha256"] != corrected {
-		t.Fatalf("config not recovered: %v", cfg)
+	return rel
+}
+
+// wantNone fails when an advertisement is present.
+func wantNone(t *testing.T, got map[string]any, msg string) {
+	t.Helper()
+	if got != nil {
+		t.Fatalf("%s: %v", msg, got)
+	}
+}
+
+// wantField fails unless the advertisement exists and key holds want.
+func wantField(t *testing.T, got map[string]any, key string, want any, msg string) {
+	t.Helper()
+	if got == nil || got[key] != want {
+		t.Fatalf("%s: %v", msg, got)
 	}
 }
 
