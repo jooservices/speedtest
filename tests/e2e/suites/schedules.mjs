@@ -16,9 +16,54 @@ export function schedulesSuite(T) {
       };
       const matchesEstimate = (text, expected) => expected.some(([daily, monthly]) => text.includes(daily) && text.includes(monthly));
       const usageRow = () => page.locator('.content table.data').nth(1).locator('tbody tr').filter({ hasText: 'VM1' });
+      const select = () => T.row('VM1').locator('select');
+      const stored = () => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'");
+      const review = T.dialog('Review schedule change for VM1');
+      const vm1Path = '/api/schedules/' + T.db("select id from nodes where name='VM1'");
+      const savedIntervals = [];
+      // Waits for the confirmed write itself, so the next change never races a save in flight.
+      const confirmInterval = async value => {
+        const writes = [];
+        const onRequest = req => { if (new URL(req.url()).pathname === vm1Path && req.method() !== 'GET') writes.push(req.method()); };
+        page.on('request', onRequest);
+        try {
+          await T.choose(select(), value);
+          await review.waitFor();
+          const [response] = await Promise.all([
+            page.waitForResponse(res => res.request().method() !== 'GET' && new URL(res.url()).pathname === vm1Path),
+            T.press('Confirm schedule change', review),
+          ]);
+          assert.equal(response.status(), 200);
+          await review.waitFor({ state: 'detached' });
+          assert.equal(writes.length, 1, 'one confirmation writes once');
+        } finally {
+          page.off('request', onRequest);
+        }
+        assert.equal(stored(), value, `the ${value}-minute interval is stored once confirmed`);
+        savedIntervals.push(stored());
+      };
       let rowText = await usageRow().innerText();
       assert.ok(matchesEstimate(rowText, await estimates(30)), `30-minute estimate matches its fixture: ${rowText}`);
-      await T.choose(T.row('VM1').locator('select'), '5');
+      // AC1: choosing 5 minutes previews the change with the real labels; AC2: Cancel writes nothing.
+      const cancelWrites = [];
+      const onCancelRequest = req => { if (new URL(req.url()).pathname === vm1Path && req.method() !== 'GET') cancelWrites.push(req.method()); };
+      page.on('request', onCancelRequest);
+      try {
+        await T.choose(select(), '5');
+        await review.waitFor();
+        await review.getByText('Tests per continuous day', { exact: true }).waitFor();
+        await review.getByText('Now: 48 · After: 288', { exact: true }).waitFor();
+        await review.getByRole('button', { name: 'Confirm schedule change', exact: true }).waitFor();
+        await T.press('Cancel', review);
+        await review.waitFor({ state: 'detached' });
+        await T.eventually(async () => await select().inputValue() === '30', 'Cancel restores the shown interval');
+      } finally {
+        page.off('request', onCancelRequest);
+      }
+      assert.deepEqual(cancelWrites, [], 'Cancel writes nothing');
+      assert.equal(stored(), '30', 'the stored interval is unchanged after Cancel');
+      // AC3: one confirmation writes the change once.
+      await confirmInterval('5');
       await T.toast('5 minutes').waitFor();
       await T.eventually(() => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'") === '5', 'the 5-minute interval is stored before the page is reloaded');
       await page.reload();
@@ -26,18 +71,19 @@ export function schedulesSuite(T) {
       assert.equal(await T.row('VM1').locator('select').inputValue(), '5', 'the 5-minute minimum persists after reload');
       rowText = await usageRow().innerText();
       assert.ok(matchesEstimate(rowText, await estimates(5)), `5-minute estimate matches its fixture: ${rowText}`);
-      await T.choose(T.row('VM1').locator('select'), '30');
-      // Reloading while this save is in flight would send the next change with a stale version (412), so wait until it is stored.
+      // The confirmation waits for its own write, so reloading never sends the next change with a stale version (412).
+      await confirmInterval('30');
       await T.eventually(() => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'") === '30', 'the 30-minute interval is stored before the page is reloaded');
       await page.reload();
       await T.heading('Schedules').waitFor();
-      await T.choose(T.row('VM1').locator('select'), '60');
+      await confirmInterval('60');
       await T.toast('hour').waitFor();
       await T.eventually(() => T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'") === '60', 'the 60-minute interval is stored before the page is reloaded');
       await page.reload();
       await T.heading('Schedules').waitFor();
       assert.equal(await T.row('VM1').locator('select').inputValue(), '60', 'the interval is stored on the center');
       assert.equal(T.db("select interval_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM1'"), '60');
+      assert.deepEqual(savedIntervals, ['5', '30', '60'], 'confirmed changes were written one at a time, in order');
       await T.press('Spread out evenly');
       await T.toast('Start times spread out').waitFor();
       assert.ok(Number(T.db('select count(distinct offset_minutes) from schedules')) > 1, 'staggering gives different start minutes');
@@ -61,6 +107,7 @@ export function schedulesSuite(T) {
       await offset.fill('7');
       await offset.blur();
       await T.toast('starts at minute 7').waitFor();
+      assert.equal(await T.dialog('Review schedule change for VM2').count(), 0, 'changing only the start minute opens no review');
       assert.equal(T.db("select offset_minutes from schedules s join nodes n on n.id=s.node_id where n.name='VM2'"), '7');
       await T.settled();
       await T.row('VM2').locator('.switch').click();
