@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	agentconfig "github.com/jooservices/speedtest/internal/agent/config"
 	"github.com/jooservices/speedtest/internal/agent/control"
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/netpath"
@@ -434,8 +438,8 @@ func TestConfiguredEnginesKeepIndependentSchedules(t *testing.T) {
 	}
 }
 
-func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
-	cfg := bootstrap(t)
+func freshLibreReport(t *testing.T) string {
+	t.Helper()
 	data, err := os.ReadFile("../engine/testdata/librespeed.json")
 	if err != nil {
 		t.Fatal(err)
@@ -446,8 +450,14 @@ func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
 	}
 	fixture["timestamp"] = time.Now().UTC().Format(time.RFC3339)
 	data, _ = json.Marshal(fixture)
+	return string(data)
+}
+
+func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
+	cfg := bootstrap(t)
+	data := freshLibreReport(t)
 	path := filepath.Join(t.TempDir(), "libre")
-	if err = os.WriteFile(path, []byte("#!/bin/sh\ncat <<'RESULT'\n"+string(data)+"\nRESULT\n"), 0700); err != nil {
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ncat <<'RESULT'\n"+data+"\nRESULT\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", path)
@@ -467,6 +477,14 @@ func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
 			t.Fatal(name, err)
 		}
 	}
+	verifyScheduledResults(t, loop)
+	if err = loop.RunEngine(t.Context(), "removed"); err == nil {
+		t.Fatal("removed schedule executed")
+	}
+}
+
+func verifyScheduledResults(t *testing.T, loop *Loop) {
+	t.Helper()
 	rows, err := loop.spool.Peek(10)
 	if err != nil || len(rows) != 2 {
 		t.Fatal(rows, err)
@@ -483,10 +501,739 @@ func TestScheduledEngineProcessesTagDurableResults(t *testing.T) {
 			t.Fatal(parsed, err)
 		}
 	}
-	if !engines["ookla"] || !engines["librespeed"] {
+	if !reflect.DeepEqual(engines, map[string]bool{"ookla": true, "librespeed": true}) {
 		t.Fatal(engines)
 	}
-	if err = loop.RunEngine(t.Context(), "removed"); err == nil {
-		t.Fatal("removed schedule executed")
+}
+
+// TestAC4LibreSpeedOnlyRestart exercises the controller and actual CLI invocation
+// with no other executable on PATH and a loopback-only server list.
+func TestAC4LibreSpeedOnlyRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("name: node\nengine: librespeed\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	cfg, err := agentconfig.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := freshLibreReport(t)
+	bin := filepath.Join(dir, "librespeed-cli")
+	script := `#!/bin/sh
+echo "$*" >> "$INVOCATIONS"
+[ "$*" = "--json --concurrent 4 --server-json http://127.0.0.1:9091/fixture" ] || exit 1
+/bin/cat <<'REPORT'
+[` + fixture + `]
+REPORT
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INVOCATIONS", filepath.Join(dir, "calls"))
+	t.Setenv("SPEEDTEST_SPOOL_DIR", filepath.Join(dir, "spool"))
+	t.Setenv("SPEEDTEST_LIBRESPEED_SERVER_JSON", "http://127.0.0.1:9091/fixture")
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", "")
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", "")
+	t.Setenv("PATH", dir)
+	center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "early", Type: "run_now"}, testutil.Command{ID: "early-resume", Type: "resume"}))
+	defer center.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/agent/config" {
+			_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"engine":"ookla","schedule":{"interval":60,"enabled":true}}}`))
+			return
+		}
+		center.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	for i := 0; i < 2; i++ {
+		verifyLibreBoot(t, cfg, proxy.URL, i)
+	}
+}
+
+func verifyLibreBoot(t *testing.T, cfg agentconfig.Config, url string, attempt int) {
+	t.Helper()
+	var logs strings.Builder
+	loop, err := New(cfg, parseURL(t, url), "test-node-credential", "test", slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	if got := installedEngines(); !reflect.DeepEqual(got, []string{"librespeed"}) {
+		t.Fatal(got)
+	}
+	loop.Controller.Once(t.Context())
+	loop.Controller.Once(t.Context())
+	if loop.Scheduler.Schedule().Enabled || len(loop.commands) > 0 || strings.Count(logs.String(), "enable an installed engine") != 1 {
+		t.Fatalf("unsafe startup %s", logs.String())
+	}
+	if _, err := os.Stat(os.Getenv("INVOCATIONS")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unexpected CLI invocation")
+	}
+	if attempt == 0 {
+		return
+	}
+	schedule := control.ScheduleInput{Engine: "librespeed", Interval: 60, Enabled: true}
+	if err := loop.applyConfig(control.AgentConfig{Engine: "librespeed", Schedules: []control.ScheduleInput{schedule}}, sched.Schedule{Interval: time.Hour, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.RunEngine(t.Context(), "librespeed"); err != nil {
+		t.Fatal(err)
+	}
+	verifyLibreResult(t, loop)
+}
+
+func verifyLibreResult(t *testing.T, loop *Loop) {
+	t.Helper()
+	rows, err := loop.spool.Peek(2)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected 1 stored result, got %d (%v)", len(rows), err)
+	}
+	if rows[0].Engine != "librespeed" || rows[0].Loss != nil || rows[0].Status != "ok" {
+		t.Fatal("wrong engine, loss or status")
+	}
+}
+
+func TestAC3LegacyLocalOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.yaml")
+	if err := os.WriteFile(path, []byte("name: legacy\nengine: speedtestcli\ninterval: 45m\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := agentconfig.Load(path)
+	if err != nil || cfg.Interval != 45*time.Minute {
+		t.Fatal("could not load legacy config", err)
+	}
+	if _, err = cfg.NewEngine(); err != nil {
+		t.Fatal(err)
+	}
+	if engine.Installed("speedtestcli") {
+		t.Fatal("local adapter advertised as fleet")
+	}
+	if _, err = New(cfg, parseURL(t, "http://127.0.0.1:1"), "credential", "test", quietLogger()); err == nil || !strings.Contains(err.Error(), "local only") {
+		t.Fatal(err)
+	}
+}
+
+func TestAC4MissingSecondaryKeepsPrimary(t *testing.T) {
+	cfg := bootstrap(t)
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", filepath.Join(t.TempDir(), "missing"))
+	loop, err := New(cfg, parseURL(t, "http://127.0.0.1:1"), "credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	remote := control.AgentConfig{Engine: "ookla", Schedules: []control.ScheduleInput{{Engine: "ookla", Interval: 30, Enabled: true}, {Engine: "librespeed", Interval: 60, Enabled: true}}}
+	sch := sched.Schedule{Interval: 30 * time.Minute, Enabled: true}
+	if err := loop.applyConfig(remote, sch); err != nil {
+		t.Fatal(err)
+	}
+	if !loop.Scheduler.Schedule().Enabled || len(loop.engineConfigs) != 1 || loop.engineConfigs["ookla"].name != "ookla" {
+		t.Fatal("missing secondary held the primary")
+	}
+	remote.Schedules[0].Enabled = false
+	sch.Enabled = false
+	if err := loop.applyConfig(remote, sch); err != nil || loop.Scheduler.Schedule().Enabled {
+		t.Fatal("disabled primary reactivated", err)
+	}
+}
+
+func TestAC4UnavailableCommandsAreTerminal(t *testing.T) {
+	cfg := bootstrap(t)
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", filepath.Join(t.TempDir(), "missing"))
+	center := testutil.NewCenter(testutil.WithCommands(
+		testutil.Command{ID: "manual", Type: "run_now"},
+		testutil.Command{ID: "resume", Type: "resume"},
+		testutil.Command{ID: "config", Type: "update_config"},
+	))
+	defer center.Close()
+	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	loop.Controller.Once(t.Context())
+	loop.Controller.Once(t.Context())
+	acks := center.Acks()
+	if len(acks) != 3 {
+		t.Fatalf("expected 3 terminal acks, got %d", len(acks))
+	}
+	for _, entry := range acks {
+		if entry.Ack.Status != "failed" || entry.Ack.Error == nil || !strings.Contains(*entry.Ack.Error, "engine") {
+			t.Fatal("missing engine remedy", entry.Ack.Status)
+		}
+	}
+	if len(loop.commands) != 0 || loop.Scheduler.Schedule().Enabled {
+		t.Fatal("unavailable test started")
+	}
+}
+
+func TestAC4ColdRestartRequiresTrustedSchedule(t *testing.T) {
+	cfg := bootstrap(t)
+	cfg.Interval = 15 * time.Minute
+	center := testutil.NewCenter()
+	defer center.Close()
+	var offline atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		center.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	var logs strings.Builder
+	open := func() *Loop {
+		l, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", slog.New(slog.NewTextHandler(&logs, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	loop := open()
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	offline.Store(true)
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if err := loop.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	loop = open()
+	defer func() { _ = loop.Close() }()
+	loop.Controller.Once(t.Context())
+	if loop.Scheduler.Schedule().Enabled || len(center.Results()) > 0 {
+		t.Fatal("untrusted bootstrap schedule ran")
+	}
+	t.Log("Warm outage retained 30m center schedule. Cold restart held 15m local bootstrap.")
+	if !strings.Contains(logs.String(), "waiting for the first valid center schedule") {
+		t.Errorf("missing cold-start diagnosis %s", logs.String())
+	}
+	offline.Store(false)
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+}
+
+func verifyCenterTimer(t *testing.T, loop *Loop) {
+	t.Helper()
+	sch := loop.Scheduler.Schedule()
+	if !sch.Enabled || sch.Interval != 30*time.Minute {
+		t.Fatalf("expected active 30m center schedule, got %+v", sch)
+	}
+}
+
+func TestAC4ConditionalConfigRechecksInstalledEngines(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", binary)
+	center := testutil.NewCenter()
+	defer center.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agent/config" {
+			center.Server.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("ETag", `"fixed"`)
+		if r.Header.Get("If-None-Match") == `"fixed"` {
+			w.WriteHeader(304)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"engine":"ookla","schedule":{"interval":30,"enabled":true},"schedules":[{"engine":"ookla","interval":30,"enabled":true},{"engine":"librespeed","interval":60,"enabled":true}]}}`))
+	}))
+	defer proxy.Close()
+	loop, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	for _, step := range []struct {
+		path  string
+		count int
+	}{{binary, 2}, {missing, 1}, {binary, 2}} {
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", step.path)
+		loop.Controller.Once(t.Context())
+		verifyCenterTimer(t, loop)
+		if got := len(loop.engineConfigs); got != step.count {
+			t.Fatalf("got %d runnable engines, expected %d", got, step.count)
+		}
+	}
+	loop.Scheduler.Pause()
+	loop.Controller.Once(t.Context())
+	if loop.Scheduler.Schedule().Enabled {
+		t.Fatal("unchanged center schedule resumed paused node")
+	}
+}
+
+func TestAC4ConfigSnapshotsEnginesBeforeApply(t *testing.T) {
+	cfg := bootstrap(t)
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", os.Getenv("SPEEDTEST_OOKLA_BINARY"))
+	center := testutil.NewCenter()
+	defer center.Close()
+	proxy := fixedConfigProxy(center.Server.Config.Handler)
+	defer proxy.Close()
+	loop, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	loop.Controller.ApplyConfig = func(remote control.AgentConfig, sch sched.Schedule) error {
+		err := loop.applyConfig(remote, sch)
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", filepath.Join(t.TempDir(), "missing"))
+		return err
+	}
+	loop.Controller.Once(t.Context())
+	if len(loop.engineConfigs) != 2 {
+		t.Fatal("expected both engines before the CLI was removed")
+	}
+	loop.Controller.ApplyConfig = loop.applyConfig
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if len(loop.engineConfigs) != 1 {
+		t.Fatal("304 missed a CLI removed during apply")
+	}
+}
+
+func TestAC4ApplyFiltersWithControllerEngineSnapshot(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	missing := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", binary)
+	center := testutil.NewCenter()
+	defer center.Close()
+	proxy := fixedConfigProxy(center.Server.Config.Handler)
+	defer proxy.Close()
+	loop, err := New(cfg, parseURL(t, proxy.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	applies := 0
+	// Present at the controller snapshot, absent during apply, present again before the next poll.
+	loop.Controller.ApplyConfig = func(remote control.AgentConfig, sch sched.Schedule) error {
+		applies++
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", missing)
+		err := loop.applyConfig(remote, sch)
+		t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", binary)
+		return err
+	}
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if len(loop.engineConfigs) != 2 {
+		t.Fatalf("apply filtered with a second probe: got %d runnable engines, expected 2", len(loop.engineConfigs))
+	}
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	if applies != 1 {
+		t.Fatalf("unchanged 304 with unchanged engines reapplied %d times", applies)
+	}
+	if len(loop.engineConfigs) != 2 {
+		t.Fatalf("304 left secondary missing: got %d runnable engines, expected 2", len(loop.engineConfigs))
+	}
+}
+
+func fixedConfigProxy(next http.Handler) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agent/config" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("ETag", `"fixed"`)
+		if r.Header.Get("If-None-Match") == `"fixed"` {
+			w.WriteHeader(304)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"code":200,"data":{"engine":"ookla","schedule":{"interval":30,"enabled":true},"schedules":[{"engine":"ookla","interval":30,"enabled":true},{"engine":"librespeed","interval":60,"enabled":true}]}}`))
+	}))
+}
+
+func TestAC4HeldManualRunNeverUsesPreviousProvider(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	center := testutil.NewCenter()
+	defer center.Close()
+	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	remote := control.AgentConfig{Engine: "ookla", Schedules: []control.ScheduleInput{{Engine: "ookla", Interval: 30, Enabled: true}}}
+	sch := sched.Schedule{Interval: 30 * time.Minute, Enabled: true}
+	if err := loop.applyConfig(remote, sch); err != nil {
+		t.Fatal(err)
+	}
+	queueCommand(loop, "held")
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", filepath.Join(t.TempDir(), "missing"))
+	if err := loop.applyConfig(remote, sch); !errors.Is(err, control.ErrEngineUnavailable) {
+		t.Fatal("missing primary accepted", err)
+	}
+	if err := loop.RunCommand(t.Context(), "held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	verifyHeldFailure(t, loop, "held")
+	if rows, _ := loop.spool.Peek(1); len(rows) != 0 {
+		t.Fatal("held primary ran the previous provider")
+	}
+	verifyRepairedPrimaryRuns(t, loop, remote, sch, binary)
+	verifyHeldFailure(t, loop, "held")
+	verifyForwardOnly(t, loop)
+}
+
+func verifyRepairedPrimaryRuns(t *testing.T, loop *Loop, remote control.AgentConfig, sch sched.Schedule, binary string) {
+	t.Helper()
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", binary)
+	if err := loop.applyConfig(remote, sch); err != nil {
+		t.Fatal(err)
+	}
+	queueCommand(loop, "next")
+	if err := loop.RunCommand(t.Context(), "next"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := loop.spool.Peek(2); len(rows) != 1 || loop.commands["next"].Result == "" {
+		t.Fatal("repaired primary did not run")
+	}
+}
+
+func queueCommand(loop *Loop, id string) {
+	loop.mu.Lock()
+	defer loop.mu.Unlock()
+	loop.commands[id] = commandState{Ack: control.CommandAck{Status: "running", Phase: "queued"}}
+}
+
+func verifyHeldFailure(t *testing.T, loop *Loop, id string) {
+	t.Helper()
+	saved, err := loop.spool.Commands()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state commandState
+	if err := json.Unmarshal(saved[id], &state); err != nil {
+		t.Fatal(err)
+	}
+	for _, ack := range []control.CommandAck{state.Ack, loop.commands[id].Ack} {
+		if ack.Status != "failed" || ack.Pct != 100 || !mentions(ack.Error, "engine") {
+			t.Fatalf("held command not failed durably: %+v", ack)
+		}
+	}
+}
+
+func verifyForwardOnly(t *testing.T, loop *Loop) {
+	t.Helper()
+	loop.mu.Lock()
+	before := loop.commands["next"].Ack.Pct
+	loop.progress("next", "queued", 0)
+	loop.progress("held", "testing", 20)
+	next, held := loop.commands["next"].Ack, loop.commands["held"].Ack
+	loop.mu.Unlock()
+	if before < 20 || next.Pct != before || held.Status != "failed" {
+		t.Fatal("command progress regressed or reopened")
+	}
+}
+
+func mentions(detail *string, text string) bool {
+	return detail != nil && strings.Contains(*detail, text)
+}
+
+func TestAC4RedeliveryAfterRestartUsesJournal(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", filepath.Join(t.TempDir(), "missing"))
+	center := testutil.NewCenter(testutil.WithCommands(
+		testutil.Command{ID: "done", Type: "run_now"},
+		testutil.Command{ID: "started", Type: "run_now"},
+	))
+	defer center.Close()
+	open := func() *Loop {
+		l, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	loop := open()
+	journal := map[string]commandState{
+		"done":    {Result: "result-1", Ack: control.CommandAck{Status: "succeeded", Phase: "done", Pct: 100}},
+		"started": {Ack: control.CommandAck{Status: "running", Phase: "testing", Pct: 20}},
+	}
+	for id, state := range journal {
+		data, _ := json.Marshal(state)
+		if err := loop.spool.SaveCommand(id, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := loop.Close(); err != nil {
+		t.Fatal(err)
+	}
+	loop = open()
+	defer func() { _ = loop.Close() }()
+	loop.Controller.Once(t.Context())
+	verifyJournaledAcks(t, center.Acks())
+	verifyHeldFailure(t, loop, "started")
+	loop.Controller.Once(t.Context())
+	verifyStableAcks(t, center.Acks(), "started")
+	if len(center.Results()) > 0 || loop.Scheduler.Schedule().Enabled {
+		t.Fatal("redelivery started work without a trusted schedule")
+	}
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", binary)
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
+	verifyRepairKeepsOutcomes(t, loop)
+	verifyMonotonicAcks(t, center.Acks(), "started", 20)
+	verifyStableAcks(t, center.Acks(), "started")
+}
+
+// verifyRepairKeepsOutcomes checks that repair neither reopens the durable
+// held failure nor re-runs the committed result, while a fresh command is
+// still accepted and claimed.
+func verifyRepairKeepsOutcomes(t *testing.T, loop *Loop) {
+	t.Helper()
+	failed, _ := loop.journaledCommand("started")
+	again := loop.command(t.Context(), control.Command{ID: "started", Type: "run_now"})
+	if again.Status != "failed" || again.Pct != failed.Pct || again.Phase != failed.Phase || !mentions(again.Error, "engine") {
+		t.Fatalf("durable held failure reopened after repair: %+v", again)
+	}
+	done := loop.command(t.Context(), control.Command{ID: "done", Type: "run_now"})
+	if done.Status != "succeeded" || done.Pct != 100 {
+		t.Fatalf("committed result was re-run: %+v", done)
+	}
+	fresh := loop.command(t.Context(), control.Command{ID: "fresh", Type: "run_now"})
+	if _, claimed := loop.journaledCommand("fresh"); !claimed || fresh.Status != "running" {
+		t.Fatalf("fresh command not accepted after repair: %+v", fresh)
+	}
+}
+
+// verifyStableAcks checks that every acknowledgement for id repeats the first
+// one, as the center requires for terminal commands.
+func verifyStableAcks(t *testing.T, records []testutil.AckRecord, id string) {
+	t.Helper()
+	first := -1
+	for i, record := range records {
+		if record.CommandID != id {
+			continue
+		}
+		if first < 0 {
+			first = i
+			continue
+		}
+		if !sameRecordAck(records[first], record) {
+			t.Fatalf("ack for %q changed after it was terminal", id)
+		}
+	}
+	if first < 0 {
+		t.Fatalf("no ack for %q", id)
+	}
+}
+
+func sameRecordAck(a, b testutil.AckRecord) bool {
+	return a.Ack.Status == b.Ack.Status && a.Ack.Phase == b.Ack.Phase && a.Ack.Pct == b.Ack.Pct && sameDetail(a.Ack.Error, b.Ack.Error)
+}
+
+func sameDetail(a, b *string) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+func TestAC4HeldRedeliveryFailsOnlyUnownedWork(t *testing.T) {
+	cfg := bootstrap(t)
+	center := testutil.NewCenter()
+	defer center.Close()
+	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	data, _ := json.Marshal(commandState{Ack: control.CommandAck{Status: "running", Phase: "testing", Pct: 20}})
+	if err := loop.spool.SaveCommand("orphan", data); err != nil {
+		t.Fatal(err)
+	}
+	queueCommand(loop, "live")
+	if ack, known := loop.journaledCommand("orphan"); !known || ack.Status != "running" || ack.Pct != 20 {
+		t.Fatalf("unheld restored command changed: %+v", ack)
+	}
+	loop.mu.Lock()
+	loop.engineHeld = true
+	loop.mu.Unlock()
+	if ack, owned := loop.journaledCommand("live"); !owned || ack.Status != "running" {
+		t.Fatalf("held redelivery raced an in-flight worker: %+v", ack)
+	}
+	first, _ := loop.journaledCommand("orphan")
+	again, _ := loop.journaledCommand("orphan")
+	verifyStableHeldFailure(t, first, again, 20)
+	verifyHeldFailure(t, loop, "orphan")
+	if rows, _ := loop.spool.Peek(1); len(rows) != 0 {
+		t.Fatal("held redelivery ran a provider")
+	}
+}
+
+// verifyStableHeldFailure checks that a held orphan failed without dropping
+// below floor and that a repeated redelivery returns the same acknowledgement.
+func verifyStableHeldFailure(t *testing.T, first, again control.CommandAck, floor float64) {
+	t.Helper()
+	if first.Status != "failed" || first.Pct < floor || again.Phase != first.Phase || again.Pct != first.Pct || !sameDetail(again.Error, first.Error) {
+		t.Fatalf("held orphan not failed stably: first=%+v again=%+v", first, again)
+	}
+}
+
+func TestAC4UntrustedRedeliveryFailsAfterOneConfigChance(t *testing.T) {
+	cfg := bootstrap(t)
+	center := testutil.NewCenter()
+	defer center.Close()
+	open := func() *Loop {
+		l, err := New(cfg, parseURL(t, center.URL), "fixture", "test", quietLogger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	loop := open()
+	data, _ := json.Marshal(commandState{Ack: control.CommandAck{Status: "running", Phase: "testing", Pct: 20}})
+	if err := loop.spool.SaveCommand("orphan", data); err != nil {
+		t.Fatal(err)
+	}
+	if ack, known := loop.journaledCommand("orphan"); !known || ack.Status != "running" || ack.Pct != 20 {
+		t.Fatalf("first untrusted redelivery changed progress: %+v", ack)
+	}
+	verifyConfigChance(t, loop, "orphan")
+	if err := loop.Close(); err != nil {
+		t.Fatal(err)
+	}
+	loop = open()
+	defer func() { _ = loop.Close() }()
+	first, _ := loop.journaledCommand("orphan")
+	again, _ := loop.journaledCommand("orphan")
+	verifyStableHeldFailure(t, first, again, 20)
+	verifyConfigFailure(t, loop, "orphan")
+	if rows, _ := loop.spool.Peek(1); len(rows) != 0 || len(center.Results()) > 0 {
+		t.Fatal("untrusted redelivery ran a provider")
+	}
+}
+
+func savedCommand(t *testing.T, loop *Loop, id string) commandState {
+	t.Helper()
+	saved, err := loop.spool.Commands()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state commandState
+	if err := json.Unmarshal(saved[id], &state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// verifyConfigChance checks that the first untrusted redelivery journaled its
+// one configuration chance without claiming the work, and that a trusted
+// configuration still lets the command through for a retry.
+func verifyConfigChance(t *testing.T, loop *Loop, id string) {
+	t.Helper()
+	state := savedCommand(t, loop, id)
+	loop.mu.Lock()
+	_, claimed := loop.commands[id]
+	loop.mu.Unlock()
+	if !state.ConfigPending || state.Ack.Status != "running" || state.Ack.Pct != 20 || claimed {
+		t.Fatalf("configuration chance not journaled: %+v claimed=%v", state, claimed)
+	}
+	loop.mu.Lock()
+	loop.engineConfigs = map[string]measurementConfig{}
+	loop.mu.Unlock()
+	_, known := loop.journaledCommand(id)
+	loop.mu.Lock()
+	loop.engineConfigs = nil
+	loop.mu.Unlock()
+	if known || savedCommand(t, loop, id).Ack.Status != "running" {
+		t.Fatal("trusted configuration did not leave the command retryable")
+	}
+}
+
+// verifyConfigFailure checks the durable and reported failure blames the
+// configuration rather than a missing engine.
+func verifyConfigFailure(t *testing.T, loop *Loop, id string) {
+	t.Helper()
+	loop.mu.Lock()
+	owned := loop.commands[id].Ack
+	loop.mu.Unlock()
+	for _, ack := range []control.CommandAck{savedCommand(t, loop, id).Ack, owned} {
+		if ack.Status != "failed" || ack.Pct != 100 || !mentions(ack.Error, "Configuration unavailable") || mentions(ack.Error, "Engine") || mentions(ack.Error, "engine") {
+			t.Fatalf("untrusted command not failed durably: %+v", ack)
+		}
+	}
+}
+
+// verifyMonotonicAcks checks that acknowledgements for id never fall below
+// floor or below an earlier acknowledgement.
+func verifyMonotonicAcks(t *testing.T, records []testutil.AckRecord, id string, floor float64) {
+	t.Helper()
+	for _, record := range records {
+		if record.CommandID != id {
+			continue
+		}
+		if record.Ack.Pct < floor {
+			t.Fatalf("ack for %q regressed to %v", id, record.Ack.Pct)
+		}
+		floor = record.Ack.Pct
+	}
+}
+
+// journaledAck is the acknowledgement expected for a redelivered command.
+type journaledAck struct {
+	status string
+	pct    float64
+}
+
+func verifyJournaledAcks(t *testing.T, records []testutil.AckRecord) {
+	t.Helper()
+	want := map[string]journaledAck{
+		"done":    {status: "succeeded", pct: 100},
+		"started": {status: "failed", pct: 100},
+	}
+	seen := map[string]int{}
+	for _, record := range records {
+		if err := checkJournaledAck(record, want); err != nil {
+			t.Fatal(err)
+		}
+		seen[record.CommandID]++
+	}
+	if len(seen) != len(want) || seen["done"] != 1 || seen["started"] != 1 {
+		t.Fatalf("unexpected acks %v", seen)
+	}
+}
+
+// checkJournaledAck compares one received ack with the journaled expectation.
+func checkJournaledAck(record testutil.AckRecord, want map[string]journaledAck) error {
+	expected, ok := want[record.CommandID]
+	ack := record.Ack
+	if !ok || ack.Status != expected.status || ack.Pct != expected.pct {
+		return fmt.Errorf("redelivery ignored the journal for %q: status=%q pct=%v", record.CommandID, ack.Status, ack.Pct)
+	}
+	if ack.Status == "running" && ack.Phase != "testing" {
+		return fmt.Errorf("redelivered %q progress lost its journaled phase", record.CommandID)
+	}
+	return nil
+}
+
+func TestAC4ResumeWhileHeldClearsPauseAfterRepair(t *testing.T) {
+	cfg := bootstrap(t)
+	binary := os.Getenv("SPEEDTEST_OOKLA_BINARY")
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", filepath.Join(t.TempDir(), "missing"))
+	center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "resume", Type: "resume"}))
+	defer center.Close()
+	loop, err := New(cfg, parseURL(t, center.URL), "test-node-credential", "test", quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loop.Close() }()
+	loop.Scheduler.Pause()
+	loop.Controller.Once(t.Context())
+	acks := center.Acks()
+	if len(acks) != 1 || acks[0].Ack.Status != "failed" || !mentions(acks[0].Ack.Error, "engine") {
+		t.Fatal("held resume was not refused with a remedy")
+	}
+	if loop.Scheduler.Schedule().Enabled || len(center.Results()) > 0 {
+		t.Fatal("held resume enabled measurements")
+	}
+	t.Setenv("SPEEDTEST_OOKLA_BINARY", binary)
+	loop.Controller.Once(t.Context())
+	verifyCenterTimer(t, loop)
 }

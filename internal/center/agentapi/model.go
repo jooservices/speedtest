@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
@@ -246,7 +247,7 @@ func validateDecodedResult(result *Result, fields map[string]json.RawMessage) er
 	if result.Engine == "" {
 		result.Engine = "ookla"
 	}
-	if result.Engine != "ookla" && result.Engine != "librespeed" {
+	if !enginecap.Fleet(result.Engine) {
 		return ErrInvalid
 	}
 	if err := validateResultValues(*result); err != nil {
@@ -355,7 +356,7 @@ func ParseHeartbeat(data []byte) (Heartbeat, error) {
 	}
 	seenEngines := map[string]bool{}
 	for _, name := range h.Engines {
-		if (name != "ookla" && name != "librespeed") || seenEngines[name] {
+		if !enginecap.Fleet(name) || seenEngines[name] {
 			return h, ErrInvalid
 		}
 		seenEngines[name] = true

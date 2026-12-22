@@ -15,6 +15,7 @@
   var quietDraft = null;
 
   function failed(error) { U.toast(error.message, 'error'); }
+  function scheduleFailed(error) { U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }
 
   ST.pages.schedules = function (root) {
     var nodes = ST.nodes(), s = ST.settings(), real = !ST.demo, info = real ? ST.scheduleInfo() : null;
@@ -66,10 +67,26 @@
 
     /* ---- per node ---- */
     var countdowns = [];
-    var rows = nodes.map(function (n) { return { n: n }; });
+    // Quick edits use the primary schedule shown at render time and send its reviewed snapshot. The store refuses the save
+    // once the persisted schedules differ, even when a failed reload left this page without a redraw.
+    function seenSchedule(n) {
+      var primary = n.primaryEngine || 'ookla';
+      var row = info.nodes.filter(function (x) { return x.nodeId === n.id && (x.engine || 'ookla') === primary; })[0];
+      if (!row || !row.config) return null;
+      return Object.freeze({ reviewed: ST.engineScheduleSnapshot(n), interval: +row.config.interval, offset: +(row.config.offset || 0), enabled: !!row.config.enabled });
+    }
+    function saveSeen(r, build) {
+      if (!r.seen) { scheduleFailed({ status: 412 }); return; }
+      var edit = build(r.seen);
+      ST.saveSchedule(r.n.id, edit.input, r.seen.reviewed).then(function () { U.toast(edit.message); }, scheduleFailed);
+    }
+    var rows = nodes.map(function (n) { return { n: n, seen: real ? seenSchedule(n) : null }; });
+    // Real quick edits show the primary row the handlers save, not the possibly stale cached node values.
+    function shownInterval(r) { return r.seen ? r.seen.interval : r.n.interval; }
+    function shownOffset(r) { return r.seen ? r.seen.offset : r.n.offset || 0; }
     function intervalSelect(r) {
-      var select = U.select(INTERVALS.map(function (m) { return { value: m, label: ivLabel(m) }; }), r.n.interval, function (v) {
-        if (real) { ST.saveSchedule(r.n.id, { interval: +v, offset: Math.min(r.n.offset || 0, +v - 1), enabled: byNode[r.n.id] ? byNode[r.n.id].config.enabled : true }).then(function () { U.toast(tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() })); }, failed); return; }
+      var select = U.select(INTERVALS.map(function (m) { return { value: m, label: ivLabel(m) }; }), shownInterval(r), function (v) {
+        if (real) { saveSeen(r, function (seen) { return { input: { interval: +v, offset: Math.min(seen.offset, +v - 1), enabled: seen.enabled }, message: tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() }) }; }); return; }
         ST.updateNode(r.n.id, { interval: +v, offset: Math.min(r.n.offset || 0, +v - 1) }); U.toast(tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() }));
       }, 'auto');
       select.setAttribute('aria-label', tr('How often for {name}', { name: r.n.name }));
@@ -79,11 +96,14 @@
       { key: 'n', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
       { key: 'iv', label: tr('How often'), render: function (r) { return write ? intervalSelect(r) : ivLabel(r.n.interval); } },
       { key: 'off', label: tr('Starts at minute'), render: function (r) {
-        if (!write) return String(r.n.offset || 0);
-        return h('div', { style: 'width:90px' }, U.input(r.n.offset || 0, function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: r.n.interval - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
+        if (!write) return String(shownOffset(r));
+        return h('div', { style: 'width:90px' }, U.input(shownOffset(r), function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: shownInterval(r) - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
           if (!real) { ST.emit('data'); return; }
-          var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+e.target.value) || 0));
-          ST.saveSchedule(r.n.id, { interval: r.n.interval, offset: x, enabled: byNode[r.n.id] ? byNode[r.n.id].config.enabled : true }).then(function () { U.toast(tr('{name} starts at minute {minute}', { name: r.n.name, minute: x })); }, failed);
+          var typed = Math.round(+e.target.value) || 0;
+          saveSeen(r, function (seen) {
+            var x = Math.max(0, Math.min(seen.interval - 1, typed));
+            return { input: { interval: seen.interval, offset: x, enabled: seen.enabled }, message: tr('{name} starts at minute {minute}', { name: r.n.name, minute: x }) };
+          });
         } }));
       } },
       { key: 'next', label: tr('Next test'), render: function (r) { var span = h('span', { class: 'tabnum' }); countdowns.push({ span: span, node: r.n }); return span; } },

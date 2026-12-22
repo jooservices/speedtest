@@ -122,7 +122,9 @@ const attributedSQL = `WITH attributed AS (
 	WHERE r.ts >= $1 AND r.ts < $2 AND %s
 )`
 
-// Only the Ookla mirror has a timestamp for the active schedule revision.
+// Ookla-primary slots need the timestamped schedules mirror at the matching revision.
+// Ookla-secondary slots need the engine row's own valid_since. The primary mirror never vouches for them.
+// Other engines are never estimated.
 // Empty epoch-grid slots between scheduled samples are estimates, never elapsed time.
 // An ad hoc run closes a failed measurement interval but cannot fill a scheduled slot.
 // Reminders resolve immediately with the producer's reminder detail. The
@@ -130,12 +132,13 @@ const attributedSQL = `WITH attributed AS (
 // Cap each interval in seconds before summing to preserve exact half minutes.
 const rowsSQL = `, slots AS (
 	SELECT a.node_id, a.id, a.ts, a.status, a.down_mbps, a.up_mbps, a.report_isp_id, a.manual,
-		CASE WHEN NOT a.manual AND n.enabled AND s.enabled AND e.enabled AND s.updated_at <= a.ts
+		CASE WHEN NOT a.manual AND n.enabled AND e.enabled AND a.engine='ookla' AND CASE WHEN n.primary_engine='ookla'
+			THEN s.enabled AND s.updated_at <= a.ts ELSE e.valid_since <= a.ts END
 			AND NOT EXISTS (SELECT 1 FROM settings WHERE key='quietStart' AND COALESCE(value #>> '{}','') <> '')
-			AND (s.revision,s.interval_minutes,s.offset_minutes) = (e.revision,e.interval_minutes,e.offset_minutes)
-		THEN floor((extract(epoch FROM a.ts)/60 - s.offset_minutes)/s.interval_minutes) END AS slot
+			AND (n.primary_engine <> 'ookla' OR (s.revision,s.interval_minutes,s.offset_minutes) = (e.revision,e.interval_minutes,e.offset_minutes))
+		THEN floor((extract(epoch FROM a.ts)/60 - e.offset_minutes)/e.interval_minutes) END AS slot
 	FROM attributed a JOIN nodes n ON n.id=a.node_id
-	LEFT JOIN schedules s ON s.node_id=a.node_id AND a.engine='ookla'
+	LEFT JOIN schedules s ON s.node_id=a.node_id AND a.engine='ookla' AND n.primary_engine='ookla'
 	LEFT JOIN engine_schedules e ON e.node_id=a.node_id AND e.engine=a.engine
 ), intervals AS (
 	SELECT slots.*,

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +21,7 @@ import (
 	"github.com/jooservices/speedtest/internal/agent/sched"
 	"github.com/jooservices/speedtest/internal/agent/update"
 	"github.com/jooservices/speedtest/internal/shared/agentid"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
@@ -39,9 +40,13 @@ type measurementConfig struct {
 	serverSnapshots bool
 }
 
+// commandState is the journaled record of one accepted command. ConfigPending
+// marks restored work that already used its one redelivery waiting for a
+// trusted configuration.
 type commandState struct {
-	Ack    control.CommandAck `json:"ack"`
-	Result string             `json:"result"`
+	Ack           control.CommandAck `json:"ack"`
+	Result        string             `json:"result"`
+	ConfigPending bool               `json:"configPending,omitempty"`
 }
 
 // Loop owns one spool and the three workers. Close only after Run returns.
@@ -61,6 +66,7 @@ type Loop struct {
 	measurementMu sync.Mutex
 	cfg           measurementConfig
 	engineConfigs map[string]measurementConfig
+	engineHeld    bool
 	commands      map[string]commandState
 	notify        chan struct{}
 	fatal         chan error
@@ -70,6 +76,11 @@ type Loop struct {
 func New(cfg agentconfig.Config, center *url.URL, credential, version string, logger *slog.Logger, schedulerOptions ...sched.Option) (*Loop, error) {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if !enginecap.Fleet(cfg.Engine) {
+		err := errors.New("managed agents require ookla or librespeed; speedtestcli is local only")
+		logger.Error(err.Error())
+		return nil, err
 	}
 	runner, err := cfg.NewEngine()
 	if err != nil {
@@ -105,11 +116,14 @@ func New(cfg agentconfig.Config, center *url.URL, credential, version string, lo
 	}
 	l.reporter = report.NewReporter(spool, &report.Client{BaseURL: center, Credential: credential}, report.WithLogger(logger), report.WithDeliveryObserver(l.delivered))
 	l.Scheduler = sched.New(l, logger, schedulerOptions...)
-	l.Scheduler.SetSchedule(sched.Schedule{Interval: cfg.Interval, Enabled: true})
+	// Bootstrap values are not authority to run a provider. Wait for a
+	// validated center schedule, including after a restart.
+	l.Scheduler.SetSchedule(sched.Schedule{Interval: cfg.Interval})
 	l.Controller = control.New(control.Client{BaseURL: center, Credential: credential, Agent: agentid.Current(version)}, l.Scheduler, control.WithLogger(logger))
 	l.Controller.Engines = installedEngines
 	l.Controller.ApplyConfig = l.applyConfig
 	l.Controller.RunCommand = l.command
+	l.Controller.CommandState = l.journaledCommand
 	l.Controller.ListServers = l.listServers
 	l.Updater = &update.Agent{Paths: update.DefaultPaths(), Version: version, Logger: logger, Restart: l.restartSoon}
 	l.Controller.UpdateResult = l.Updater.Result
@@ -200,7 +214,7 @@ func (l *Loop) updateAgent(cmd control.Command, cfg control.AgentConfig) control
 }
 
 func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOption, error) {
-	if name != "ookla" && name != "librespeed" {
+	if !enginecap.Fleet(name) {
 		return nil, errors.New("unsupported engine")
 	}
 	l.mu.Lock()
@@ -344,33 +358,10 @@ func (l *Loop) measureEngine(ctx context.Context, id, name string) error {
 }
 
 func (l *Loop) measureEngineLocked(ctx context.Context, id, name string) error {
-	l.mu.Lock()
-	cfg := l.cfg
-	if name != "" {
-		var ok bool
-		cfg, ok = l.engineConfigs[name]
-		if !ok {
-			l.mu.Unlock()
-			return errors.New("engine schedule was removed")
-		}
+	cfg, engineName, start, err := l.admit(id, name)
+	if !start {
+		return err
 	}
-	engineName := cfg.name
-	if engineName == "" {
-		engineName = name
-	}
-	if l.rateLimits != nil && l.rateLimits.Blocked(engineName) {
-		deadline, _ := l.rateLimits.Deadline(engineName)
-		l.mu.Unlock()
-		if id != "" {
-			message := fmt.Sprintf("Test deferred: %s provider rate-limit backoff is active until %s UTC", engineName, deadline.UTC().Format(time.RFC3339))
-			l.failCommand(id, &message)
-		} else {
-			l.logger.Info("skipping scheduled test during rate-limit backoff", "engine", engineName)
-		}
-		return nil
-	}
-	l.progress(id, "testing", 20)
-	l.mu.Unlock()
 	runner, err := netpath.NewRunner(cfg.engine, l.center, l.credential, cfg.binding)
 	if err != nil {
 		l.fail(errors.New("invalid measurement coordinator"))
@@ -404,7 +395,9 @@ func (l *Loop) spoolMeasurementResult(engineName, id string, res report.Result) 
 		if !record {
 			l.logger.Info("rate-limited failure already recorded in backoff window", "engine", engineName, "class", failureclass.RateLimited)
 			if id != "" {
-				l.failCommand(id, res.Error)
+				l.mu.Lock()
+				l.deferRateLimited(id, engineName)
+				l.mu.Unlock()
 			}
 			return false, nil
 		}
@@ -451,11 +444,69 @@ func (l *Loop) spoolResult(id string, res report.Result, update *report.RateLimi
 	return nil
 }
 
-func (l *Loop) failCommand(id string, detail *string) {
+// admit decides under l.mu whether a measurement may start. A held primary
+// never falls back to the previous provider; a measurement already past this
+// point completes and reports normally.
+func (l *Loop) admit(id, name string) (measurementConfig, string, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.engineHeld {
+		l.holdMeasurement(id)
+		return measurementConfig{}, "", false, nil
+	}
+	cfg, err := l.selectConfig(name)
+	if err != nil {
+		return cfg, "", false, err
+	}
+	engineName := cfg.name
+	if engineName == "" {
+		engineName = name
+	}
+	if l.rateLimits != nil && l.rateLimits.Blocked(engineName) {
+		l.deferRateLimited(id, engineName)
+		return cfg, engineName, false, nil
+	}
+	l.progress(id, "testing", 20)
+	return cfg, engineName, true, nil
+}
+
+func (l *Loop) selectConfig(name string) (measurementConfig, error) {
+	if name == "" {
+		return l.cfg, nil
+	}
+	cfg, ok := l.engineConfigs[name]
+	if !ok {
+		return cfg, errors.New("engine schedule was removed")
+	}
+	return cfg, nil
+}
+
+func (l *Loop) holdMeasurement(id string) {
+	if id == "" {
+		l.logger.Warn("skipping scheduled test until the primary engine is available")
+		return
+	}
+	detail := "Engine unavailable. Install its CLI or enable an installed engine under Node settings and save engine schedules."
+	l.failCommandLocked(id, &detail, "engine unavailable")
+}
+
+func (l *Loop) deferRateLimited(id, engineName string) {
+	if id == "" {
+		l.logger.Info("skipping scheduled test during rate-limit backoff", "engine", engineName)
+		return
+	}
+	deadline, _ := l.rateLimits.Deadline(engineName)
+	message := fmt.Sprintf("Test deferred: %s provider rate-limit backoff is active until %s UTC", engineName, deadline.UTC().Format(time.RFC3339))
+	l.failCommandLocked(id, &message, "rate limited")
+}
+
+// failCommandLocked journals a terminal failure once; l.mu must be held.
+func (l *Loop) failCommandLocked(id string, detail *string, phase string) {
 	state := l.commands[id]
-	state.Ack = control.CommandAck{Status: "failed", Error: detail, Phase: "rate limited", Pct: 100}
+	if terminal(state.Ack) {
+		return
+	}
+	state.Ack = control.CommandAck{Status: "failed", Error: detail, Phase: phase, Pct: 100}
 	data, _ := json.Marshal(state)
 	if err := l.spool.SaveCommand(id, data); err != nil {
 		l.fail(errors.New("command journal write failed"))
@@ -479,12 +530,139 @@ func applyMeasurementMetadata(result *report.Result, out netpath.RunResult, cfg 
 
 // progress is called with mu held. Engine CLIs expose final output only, so
 // percentages describe lifecycle milestones rather than invented byte progress.
+// progress journals forward-only progress so a redelivery after a restart never
+// reports a lower percentage or reopens a terminal command; l.mu must be held.
 func (l *Loop) progress(id, phase string, pct float64) {
-	if id != "" {
-		state := l.commands[id]
-		state.Ack = control.CommandAck{Status: "running", Phase: phase, Pct: pct}
-		l.commands[id] = state
+	state := l.commands[id]
+	if id == "" || terminal(state.Ack) || state.Ack.Pct > pct {
+		return
 	}
+	state.Ack = control.CommandAck{Status: "running", Phase: phase, Pct: pct}
+	data, _ := json.Marshal(state)
+	if err := l.spool.SaveCommand(id, data); err != nil {
+		l.fail(errors.New("command journal write failed"))
+		return
+	}
+	l.commands[id] = state
+}
+
+func terminal(ack control.CommandAck) bool {
+	return ack.Status == "succeeded" || ack.Status == "failed"
+}
+
+// journaledCommand reports an accepted command's durable state without
+// scheduling work. Uncommitted work from before a restart is reported at its
+// journaled progress until a trusted configuration lets a redelivery retry it.
+// Such unowned work gets one untrusted redelivery to wait for a configuration
+// and is failed durably on the next one, or at once while the primary engine
+// is held, so it cannot occupy the manual slot forever.
+func (l *Loop) journaledCommand(id string) (control.CommandAck, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if state, ok := l.commands[id]; ok {
+		return state.Ack, true
+	}
+	if l.engineConfigs != nil {
+		return control.CommandAck{}, false
+	}
+	state, restored, err := l.restoredCommand(id)
+	if err != nil {
+		return waitingCommandAck(0), true
+	}
+	if !restored {
+		return state.Ack, false
+	}
+	if l.engineHeld || state.ConfigPending {
+		return l.failRestoredLocked(id, state), true
+	}
+	return l.awaitConfigLocked(id, state), true
+}
+
+// awaitConfigLocked durably records that restored work used its one
+// redelivery waiting for a trusted configuration and reports its journaled
+// progress; a failed write changes nothing. l.mu must be held.
+func (l *Loop) awaitConfigLocked(id string, state commandState) control.CommandAck {
+	state.ConfigPending = true
+	data, _ := json.Marshal(state)
+	if err := l.spool.SaveCommand(id, data); err != nil {
+		l.fail(errors.New("command journal write failed"))
+	}
+	return state.Ack
+}
+
+// failRestoredLocked journals a terminal failure for uncommitted work no
+// worker in this process owns: engine unavailable while the primary engine is
+// held, otherwise configuration unavailable. The failure is reported at 100%,
+// so progress never regresses; if the journal write fails the journaled
+// progress is reported unchanged. l.mu must be held.
+func (l *Loop) failRestoredLocked(id string, state commandState) control.CommandAck {
+	if l.engineHeld {
+		l.holdMeasurement(id)
+	} else {
+		detail := "Configuration unavailable. No trusted configuration was received from the center; request a new test once the node configuration is valid."
+		l.failCommandLocked(id, &detail, "configuration unavailable")
+	}
+	if owned, ok := l.commands[id]; ok {
+		return owned.Ack
+	}
+	return state.Ack
+}
+
+// uncommitted reports journaled work that never stored a result.
+func uncommitted(state commandState) bool {
+	return state.Result == "" && state.Ack.Status == "running"
+}
+
+// restoredCommand returns uncommitted work journaled before a restart. Such
+// commands are not claimed in l.commands, so this process never runs them
+// twice; l.mu must be held.
+func (l *Loop) restoredCommand(id string) (commandState, bool, error) {
+	saved, err := l.spool.Commands()
+	if err != nil {
+		l.fail(errors.New("command journal read failed"))
+		return commandState{}, false, err
+	}
+	var state commandState
+	data, ok := saved[id]
+	if !ok || json.Unmarshal(data, &state) != nil || !uncommitted(state) {
+		return commandState{}, false, nil
+	}
+	return state, true, nil
+}
+
+// firstRunAck returns the first acknowledgement for a run. Restored work
+// resumes at its journaled progress so a retry never reports a lower
+// percentage; l.mu must be held.
+func (l *Loop) firstRunAck(id string) (control.CommandAck, bool, error) {
+	prior, restored, err := l.restoredCommand(id)
+	if err != nil || !restored {
+		return control.CommandAck{Status: "running", Phase: "queued", Pct: 0}, false, err
+	}
+	return prior.Ack, true, nil
+}
+
+func waitingCommandAck(pct float64) control.CommandAck {
+	return control.CommandAck{Status: "running", Phase: "waiting", Pct: pct}
+}
+
+// evictTerminalLocked frees one terminal history entry when the history is
+// full and reports whether the new command must wait; l.mu must be held.
+func (l *Loop) evictTerminalLocked() (control.CommandAck, bool) {
+	if len(l.commands) < 10000 {
+		return control.CommandAck{}, false
+	}
+	for id, state := range l.commands {
+		if state.Ack.Status == "running" {
+			continue
+		}
+		if err := l.spool.DeleteCommand(id); err != nil {
+			l.fail(err)
+			return state.Ack, true
+		}
+		delete(l.commands, id)
+		return control.CommandAck{}, false
+	}
+	return waitingCommandAck(0), true
 }
 
 func (l *Loop) command(_ context.Context, cmd control.Command) control.CommandAck {
@@ -493,33 +671,26 @@ func (l *Loop) command(_ context.Context, cmd control.Command) control.CommandAc
 	if state, ok := l.commands[cmd.ID]; ok {
 		return state.Ack
 	}
-	if len(l.commands) >= 10000 {
-		for id, state := range l.commands {
-			if state.Ack.Status != "running" {
-				if err := l.spool.DeleteCommand(id); err != nil {
-					l.fail(err)
-					return state.Ack
-				}
-				delete(l.commands, id)
-				break
-			}
-		}
-		if len(l.commands) >= 10000 {
-			return control.CommandAck{Status: "running", Phase: "waiting", Pct: 0}
-		}
+	if ack, blocked := l.evictTerminalLocked(); blocked {
+		return ack
 	}
-	ack := control.CommandAck{Status: "running", Phase: "queued", Pct: 0}
+	ack, restored, err := l.firstRunAck(cmd.ID)
+	if err != nil {
+		return waitingCommandAck(0)
+	}
 	// The worker cannot read the record until the lock is released.
 	state := commandState{Ack: ack}
 	data, _ := json.Marshal(state)
 	if err := l.spool.SaveCommand(cmd.ID, data); err != nil {
 		l.fail(errors.New("command journal write failed"))
-		return control.CommandAck{Status: "running", Phase: "waiting"}
+		return waitingCommandAck(ack.Pct)
 	}
 	if l.Scheduler.RequestRun(cmd.ID) {
 		l.commands[cmd.ID] = state
-	} else if err := l.spool.DeleteCommand(cmd.ID); err != nil {
-		l.fail(errors.New("command journal write failed"))
+	} else if !restored {
+		if err := l.spool.DeleteCommand(cmd.ID); err != nil {
+			l.fail(errors.New("command journal write failed"))
+		}
 	}
 	return ack
 }
@@ -584,17 +755,22 @@ func (l *Loop) applyConfig(remote control.AgentConfig, schedule sched.Schedule) 
 	if _, err := netpath.Resolve(cfg.binding); err != nil {
 		return fmt.Errorf("invalid binding: %w", err)
 	}
+	inputs, err := l.runnableSchedules(cfg.name, remote.Schedules, remote.InstalledEngines())
+	if err != nil {
+		return err
+	}
 	runner, err := engine.NewConfigured(cfg.name, cfg.threads)
 	if err != nil {
 		return err
 	}
 	cfg.engine = runner
-	configs, engineSchedules, err := configuredEngines(remote.Schedules, cfg, schedule)
+	configs, engineSchedules, err := configuredEngines(inputs, cfg, schedule)
 	if err != nil {
 		return err
 	}
 	l.cfg = cfg
 	l.engineConfigs = configs
+	l.engineHeld = false
 	l.Scheduler.SetSchedule(schedule)
 	l.Scheduler.SetEngines(engineSchedules)
 	return nil
@@ -612,34 +788,63 @@ func (l *Loop) restoreCommands() error {
 			_ = l.spool.Close()
 			return errors.New("invalid command journal")
 		}
-		if state.Result != "" || state.Ack.Status != "running" {
-			l.commands[id] = state
+		if uncommitted(state) {
+			// The worker that accepted this command is gone. Keep the journal
+			// entry unclaimed so a redelivery reports its progress and retries
+			// it once a trusted configuration is accepted, or fails it durably
+			// while the primary engine is held or after one untrusted redelivery.
+			continue
 		}
+		l.commands[id] = state
 	}
 	return nil
 }
 
 func installedEngines() []string {
 	names := []string{}
-	ookla, err := engine.ConfigFromEnv()
-	if ookla.Binary == "" {
-		ookla.Binary = "speedtest"
-	}
-	if err == nil {
-		if _, err := exec.LookPath(ookla.Binary); err == nil {
-			names = append(names, "ookla")
-		}
-	}
-	libre, err := engine.LibreSpeedConfigFromEnv()
-	if libre.Binary == "" {
-		libre.Binary = "librespeed-cli"
-	}
-	if err == nil {
-		if _, err := exec.LookPath(libre.Binary); err == nil {
-			names = append(names, "librespeed")
+	for _, name := range enginecap.FleetNames() {
+		if engine.Installed(name) {
+			names = append(names, name)
 		}
 	}
 	return names
+}
+
+// engineSnapshot prefers the controller's captured snapshot so filtering and the
+// 304 cache agree; direct callers without one probe once here.
+func engineSnapshot(captured []string) []string {
+	if captured != nil {
+		return captured
+	}
+	return installedEngines()
+}
+
+// The primary also handles manual tests, even when its timer is disabled.
+func (l *Loop) runnableSchedules(primary string, inputs []control.ScheduleInput, captured []string) ([]control.ScheduleInput, error) {
+	if !enginecap.Fleet(primary) {
+		return nil, errors.New("unsupported fleet engine")
+	}
+	installed := engineSnapshot(captured)
+	if !slices.Contains(installed, primary) {
+		// Never substitute the previous provider for a missing primary.
+		l.engineConfigs = nil
+		l.engineHeld = true
+		l.Scheduler.SetSchedule(sched.Schedule{})
+		l.Scheduler.SetEngines(nil)
+		return nil, control.ErrEngineUnavailable
+	}
+	available := make([]control.ScheduleInput, 0, len(inputs))
+	for _, input := range inputs {
+		if !enginecap.Fleet(input.Engine) {
+			return nil, errors.New("invalid engine schedule")
+		}
+		if slices.Contains(installed, input.Engine) {
+			available = append(available, input)
+		} else if input.Enabled {
+			l.logger.Warn("Secondary engine unavailable. Repair its CLI to resume this schedule.", "engine", input.Engine)
+		}
+	}
+	return available, nil
 }
 
 func configuredEngines(inputs []control.ScheduleInput, cfg measurementConfig, schedule sched.Schedule) (map[string]measurementConfig, []sched.Schedule, error) {
@@ -647,7 +852,7 @@ func configuredEngines(inputs []control.ScheduleInput, cfg measurementConfig, sc
 	var engineSchedules []sched.Schedule
 	seen := map[string]bool{}
 	for _, input := range inputs {
-		if seen[input.Engine] || (input.Engine != "ookla" && input.Engine != "librespeed") {
+		if seen[input.Engine] || !enginecap.Fleet(input.Engine) {
 			return nil, nil, errors.New("invalid engine schedule")
 		}
 		seen[input.Engine] = true

@@ -120,7 +120,7 @@
   function flush() {
     var patch = pending; pending = {};
     if (!Object.keys(patch).length) return Promise.resolve();
-    return Promise.resolve(ST.setSettings(patch)).then(function () { U.toast(tr('Saved')); }, function (error) { fail(error); });
+    return Promise.resolve(ST.setSettings(patch)).then(function () { U.toast(tr('Saved')); }, function (error) { fail(error); return false; });
   }
 
   ST.pages.settings = function (root) {
@@ -699,7 +699,7 @@
       var tzs = [{ value: 'browser', label: tr('This device ({zone})', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone }) }, { value: 'UTC', label: 'UTC' }, { value: 'Asia/Ho_Chi_Minh', label: tr('Ho Chi Minh City') }, { value: 'Asia/Singapore', label: tr('Singapore') }, { value: 'Europe/London', label: tr('London') }, { value: 'America/New_York', label: tr('New York') }];
       var languageSelect = U.select([{ value: 'en', label: tr('English') }, { value: 'vi', label: tr('Tiếng Việt') }], s.language || 'en', function (value) { saveLanguage(languageSelect, value); });
       body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), languageSelect));
-      body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), U.seg([{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }], s.theme === 'light' ? 'light' : 'dark', function (v) { set({ theme: v }); })));
+      body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), U.seg([{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }], s.theme === 'light' ? 'light' : 'dark', function (v, restore) { Promise.resolve(set({ theme: v })).then(function (saved) { if (saved === false) restore(ST.settings().theme === 'light' ? 'light' : 'dark'); }); })));
       body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); })));
       body.appendChild(row(tr('Decimal places'), null, U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); })));
       body.appendChild(row(tr('Time zone'), tr('Used for charts, tables and the week heatmap.'), U.select(tzs, s.timezone, function (v) { set({ timezone: v }); saved(); })));

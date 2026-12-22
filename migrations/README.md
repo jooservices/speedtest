@@ -89,6 +89,16 @@ their time-zone snapshot, expiring lease, retry time and completion marker. Its
 schedule watermark used to recover missed periods in bounded batches. The
 primary key on kind and local date keeps one completion when the owner time zone
 changes; its down migration drops both digest tables and the pending index.
+`00041_engine_schedule_evidence.sql` adds nullable `engine_schedules.valid_since`.
+Existing rows keep NULL; no history is backfilled. New rows default to `now()`. A
+row trigger resets the value to `now()` when revision, interval, offset or enabled
+changes, so every writer is covered, including stagger. Timestamp-only and no-op
+updates leave it unchanged. A guard trigger runs on
+`UPDATE OF interval_minutes, offset_minutes, enabled` on `schedules`. For nodes
+whose primary engine is not Ookla, it rejects (SQLSTATE 23514) any mirror tuple
+that differs from the primary engine row or has no primary engine row. Revision-only
+updates and Ookla-primary nodes are not affected. Current writers update engine
+rows first and then mirror them. See Version 41 rollback.
 Migration 00043 adds the nullable `notification_deliveries.submitted_at` column
 and the `notification_delivery_transitions` table keyed by outcome, with
 `failed` and `uncertain` seeded at 0. Rows already submitted get the migration
@@ -145,7 +155,7 @@ that a subsequent up can reapply version 1.
 | `node_ip_history` | Measurement-ordered address boundaries per node (initial row has null from_ip) |
 | `node_ip_addresses` | Per-node/address counts, first/last measurement time and speed sums |
 | `ip_change_signals` | Durable newest-only IP-change handoff to the alert engine |
-| `schedules` | One interval/offset configuration per node |
+| `schedules` | One interval/offset configuration per node; mirrors the primary engine schedule (guarded for non-Ookla primaries) |
 | `alert_rules` | Threshold, selected nodes, channels and severity (`info`, `warn`, `crit`) |
 | `alert_events` | Alert history, resolution and acknowledgement |
 | `alert_state` | Per-rule/per-node evaluation state |
@@ -298,3 +308,44 @@ the new per-engine catalog table and the command `engine` column; it preserves l
 node settings and results. Reapplying the migration backfills a primary-engine pin
 from `nodes.server_id`. `TestServerCatalogMigrationUpDownIntegration` verifies the
 backfill, down schema and preservation of the legacy pin on the disposable worktree DB.
+
+## Version 41 rollback
+
+Version 41 down refuses with SQLSTATE 55000 while any node has a non-Ookla primary
+engine. It holds a share lock on `nodes` until the migration transaction commits, so
+no node can switch primary after the check. A refusal rolls back, and data and the
+migration version stay unchanged. Without the guard, an older center would update
+only the mirror and the Ookla engine row of a non-Ookla primary node.
+
+Up and down both recreate a missing `schedules` mirror and leave existing mirrors
+untouched. Up copies the primary engine schedule and down copies the Ookla row. The
+current center also recreates a missing mirror whenever it writes or replaces an
+engine schedule, so a missing mirror can always be repaired.
+
+### Procedure
+
+1. Confirm that version 41 is the latest applied migration. Run the down target
+   only in that case. Otherwise roll back later versions first by their own steps.
+2. Record every primary engine, every per-engine server pin and every engine
+   schedule, including LibreSpeed schedules.
+3. For each non-Ookla primary node, confirm that its latest heartbeat reports Ookla
+   as installed. Then switch it to Ookla with the current center and set its Ookla
+   schedule. A replacement that omits LibreSpeed deletes the LibreSpeed schedule.
+4. Stop the current center binary and every other writer of nodes and schedules.
+   Keep all writers stopped from the final checks until down completes.
+5. Check again that every primary is Ookla and that version 41 is still latest.
+   Then run the make migrate-down target against the verified non-live target.
+6. Start the previous compatible center only after down succeeds.
+
+A binary-only rollback is unsupported. Never run an older center against version 41
+without first running down as described above.
+
+After upgrading again, restore the recorded primaries, pins and LibreSpeed schedules
+through the current center.
+
+Down drops both triggers, both functions and `valid_since`. Reapplying version 41
+leaves `valid_since` NULL for every existing row. Ookla-secondary empty-slot
+estimates are therefore lost for every sample taken before the rollback. A later
+schedule change stamps only the time of that change, so it never restores estimates
+for earlier samples. Ookla-primary estimates use the legacy mirror instead of
+`valid_since`.

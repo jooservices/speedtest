@@ -635,7 +635,7 @@ func enrollmentNodeRow(fail string) pgx.Row {
 	if fail == "lock-error" {
 		return scriptedRow{err: errors.New("node lock failed")}
 	}
-	return scriptedRow{values: []any{enrollmentNodeID, "edge", "", "", "", float64(300), float64(100), 4, pgtype.Int4{}, 1, true, false, "", pgtype.Text{}, "", int64(1), 30, 0, true, "", "", testTime()}}
+	return scriptedNodeRow()
 }
 
 func enrollmentExpiryRow(fail string) pgx.Row {
@@ -664,6 +664,10 @@ func testEnrollmentSuccess(t *testing.T) {
 		}
 		if result["nodeId"] != enrollmentNodeID || !strings.HasPrefix(result["credential"].(string), "sp_") {
 			t.Fatalf("Enroll() result = %#v", result)
+		}
+		cfg, ok := result["config"].(map[string]any)
+		if !ok || cfg["engine"] != scriptedNodePrimaryEngine {
+			t.Fatalf("Enroll() config engine = %#v, want %q", result["config"], scriptedNodePrimaryEngine)
 		}
 	})
 }
@@ -737,8 +741,7 @@ func testEnrollmentTokenBoundaries(t *testing.T) {
 			original := tx.queryRow
 			tx.queryRow = func(query string, args ...any) pgx.Row {
 				if strings.Contains(query, "FROM nodes n JOIN schedules") {
-					values := []any{enrollmentNodeID, test.nameOnNode, "", "", "", float64(300), float64(100), 4, pgtype.Int4{}, 1, true, false, "", pgtype.Text{}, "", int64(1), 30, 0, true, "", "", testTime()}
-					return scriptedRow{values: values}
+					return scriptedNodeRowNamed(test.nameOnNode)
 				}
 				if strings.Contains(query, "SELECT expires_at,consumed_at,revoked_at") {
 					consumed := pgtype.Timestamptz{}
@@ -776,8 +779,20 @@ func TestCredentialRotationAndRevocationTransactionPaths(t *testing.T) {
 	testCredentialRevocationPaths(t)
 }
 
+// scriptedNodePrimaryEngine is a non-default primary engine. Using it proves
+// that agent config reads primary_engine instead of falling back to the default.
+const scriptedNodePrimaryEngine = "librespeed"
+
+// scriptedNodeRow is the single node fixture. It mirrors the lockNode scan
+// order, which ends with n.primary_engine.
 func scriptedNodeRow() pgx.Row {
-	return scriptedRow{values: []any{enrollmentNodeID, "edge", "", "", "", float64(300), float64(100), 4, pgtype.Int4{}, 1, true, false, "", pgtype.Text{}, "", int64(1), 30, 0, true, "", "", testTime()}}
+	return scriptedNodeRowNamed("edge")
+}
+
+// scriptedNodeRowNamed builds the single node fixture with the given node name.
+// Every caller shares this scan shape, so a column change only needs one edit.
+func scriptedNodeRowNamed(name string) pgx.Row {
+	return scriptedRow{values: []any{enrollmentNodeID, name, "", "", "", float64(300), float64(100), 4, pgtype.Int4{}, 1, true, false, "", pgtype.Text{}, "", int64(1), 30, 0, true, "", "", testTime(), scriptedNodePrimaryEngine}}
 }
 
 func testCredentialRotationSuccess(t *testing.T) {

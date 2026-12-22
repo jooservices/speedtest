@@ -10,11 +10,16 @@ Local YAML seeds engine (`ookla`), interval (`60m`), binding (default route),
 `server_id` (`0`, automatic), and `parallel_connections` (`0`, engine default).
 A valid center configuration replaces engine, binding, server, threads and
 schedule atomically; a running measurement retains its original snapshot.
-An explicit YAML interval is retained as the startup fallback while the center
-is unavailable. Once the center responds, its saved schedule is authoritative;
-newly created nodes start at 60 minutes and offset 0.
+At startup the agent waits for its first valid center schedule before accepting
+timer, resume or manual test requests. Until then, a manual test or resume
+command receives a failed acknowledgement. The agent can still report installed
+engines and deliver pending results. Newly created nodes start at 60 minutes and
+offset 0.
 Invalid settings do not advance the ETag or partially replace the previous
-configuration. The controller keeps its last known configuration while offline.
+configuration. The controller keeps the last validated configuration in memory
+during an outage. A cold restart during the outage suspends measurements until
+the first valid center response. Restore connectivity and check enrollment when
+the log reports that the agent is waiting for its first valid center schedule.
 LibreSpeed supports source-IP binding; its CLI rejects interface binding rather
 than silently measuring the default route. Ookla chooses its own connection
 count; the thread setting controls LibreSpeed concurrency.
@@ -88,5 +93,7 @@ these schedules without restarting. One scheduler worker runs all engines and
 manual primary-engine requests in sequence, including coincident slots; overdue
 slots expire rather than building an unbounded queue. Every durable result keeps
 the engine used even if configuration changes while the subprocess is running.
-Missing/uninstalled binaries produce failed measurements; repair installation and
-wait for the next capability heartbeat before enabling the engine.
+A missing primary blocks measurements. Repair the installation or
+[select an installed engine](engine.md#fleet-compatibility). A missing secondary
+holds only its own schedule. The next successful configuration poll rechecks
+changes in installed engines even when the schedule ETag is unchanged.
