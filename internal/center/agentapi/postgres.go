@@ -324,7 +324,10 @@ func (s *Postgres) publishReleaseEvents(ctx context.Context, tx pgx.Tx, node, ag
 	if s.Events == nil || s.Releases == nil {
 		return nil
 	}
-	releaseInfo := s.Releases.Advertisement(agent)
+	// Only a manifest confirmed by the latest refresh may announce a release.
+	// For a retained last-good one PublishEventTx is never called, so no dedupe
+	// row is written and a publisher failure cannot roll back the heartbeat.
+	releaseInfo := s.Releases.CurrentAdvertisement(agent)
 	if releaseInfo == nil {
 		return nil
 	}

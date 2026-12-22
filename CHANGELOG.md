@@ -30,7 +30,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ### Fixed
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
 - JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
-- JOOST-280: require a matching request method and route in the API test matrix so comments and rejected response fixtures cannot hide gaps.
+- JOOST-210: keep the last validated agent update available when a release refresh fails, and report the time since the first failed check.
 - JOOST-226: lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
 - JOOST-270: expose the selected option of tabs and segmented controls to assistive technology on initial render and redraw.
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).
@@ -38,6 +38,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-260: the sidebar keeps the full active node count inside its background when the translation wraps onto two lines.
 - JOOST-221: phone layouts give rule descriptions the full row width above the controls. The Alerts editor explains missed heartbeats and IP changes in English and Vietnamese, accepts new IP-change rules and safely edits both original and current defaults. Rejected switches show the saved state and an explanation.
 - JOOST-259: agent credential tests now verify the intended file permissions even when a restrictive umask makes new files private.
+- JOOST-280: require a matching request method and route in the API test matrix so comments and rejected response fixtures cannot hide gaps.
 - JOOST-287: CI status lookups now retry transient failures a bounded number of times, and deployment is refused unless the full set of required checks is verified as complete and green.
 - JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits. IP history now reads the stored result and both adjacent samples in one query, saving two database reads per result with an address.
 - JOOST-285: report each error, message and recovered panic on its own Sentry scope, so concurrent requests and jobs no longer send events with another capture's tags or without their own fingerprint.
