@@ -17,7 +17,9 @@
 // other writes inside a block (an if/loop body may not run) drop the binding after the block.
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
 // that a helper is called, that a conditional skip is not taken, that a request is served, or its status.
-// A user-defined non-HTTP get/post/put/patch method remains a residual risk.
+// Verb-named methods count only on a request/api/client receiver: nock(...).get, http.get, router.get and mock.get
+// register mocks or routes. A fetch/api.request target built with a nested Request(...) leaves the verb unknown.
+// A user-defined non-HTTP get/post/put/patch method on those receivers remains a residual risk.
 // Usage: node scripts/test-matrix.mjs [--write] [--missing] [--root dir]
 //   --write regenerates docs/test-matrix.md; --missing lists non-evidence mentions of each missing operation.
 import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
@@ -43,6 +45,8 @@ const QUOTES = '\'"`';
 const CALL = /\b(fetch|api\.request|request|do|call|owner|withTestOwner|serveAuthTestRequest|ingestRequest|http\.NewRequest(?:WithContext)?|httptest\.NewRequest|dashboardGet|getProvidersAt|postJSON|get|post|put|patch|delete)\s*\(/gi;
 const FIXED = { get: 'GET', dashboardget: 'GET', getprovidersat: 'GET', post: 'POST', postjson: 'POST', put: 'PUT', patch: 'PATCH', delete: 'DELETE' };
 const DEFAULT_GET = new Set(['fetch', 'api.request']);
+// Receivers of verb-named methods that issue requests; others (nock(...).get, http.get, router.get, mock.get) register mocks.
+const CLIENT = /^(?:request|api|client)$/i;
 const VERB_ARG = /^(?:http\.Method([A-Za-z]+)|["'`](GET|POST|PUT|PATCH|DELETE)["'`])$/;
 // Not requests: the delete operator/builtin and get-style calls on collections, headers and query params.
 const NON_HTTP = /(?:^|[^\w.])delete\s*\($|\bnew\s+(?:Map|Set|WeakMap|WeakSet|URLSearchParams|Headers|FormData)\s*\([^()]*\)\s*\.\s*\w+\s*\($|\b(?:searchParams|headers|params)\s*\.\s*\w+\s*\($/;
@@ -117,22 +121,24 @@ function routeArg(parts, bound) {
   const at = parts.findIndex(p => !/^(["'`])\1$/.test(p) && !(/^\w+$/.test(p) && !routesIn(bound.get(p) ?? '').length));
   return at === 0 || ROUTE_ARG.test(parts[at] ?? '') || bound.has(parts[at]) ? parts.slice(at, at + 1) : [];
 }
-// [verb, [route-position argument]] per the header rules; no other argument is consulted. fetch/api.request: GET unless a
-// top-level method option exists; unknown (null) when options are not one inline object literal, have a top-level
-// spread, or carry a non-literal method.
+// fetch/api.request verb: GET unless a top-level method option exists; unknown (null) when the target is a nested
+// Request(...) (own init, which outer options may override), or options are not one inline object literal, have a
+// top-level spread, or carry a non-literal method.
+function defaultVerb(parts) {
+  const opts = parts.slice(1).filter(Boolean);
+  if (/\bRequest\s*\(/.test(parts[0]) || opts.length > 1 || opts.some(o => !/^\{[\s\S]*\}$/.test(o))) return null;
+  const props = opts.length ? splitArgs(opts[0].slice(1, -1)) : [];
+  const ms = props.filter(p => /^["'`]?method["'`]?\s*(?::|$)/.test(p)), m = ms[0];
+  const lit = m && /^["'`]?method["'`]?\s*:\s*["'`]([A-Za-z]+)["'`]$/.exec(m);
+  // Spread, computed, accessor or repeated keys could set the effective method: unknown.
+  if (ms.length > 1 || props.some(p => /^(?:\.\.\.|\[|(?:get|set|async)\s)/.test(p)) || (m && !lit)) return null;
+  return lit ? lit[1].toUpperCase() : 'GET';
+}
+// [verb, [route-position argument]] per the header rules; no other argument is consulted.
 function request(name, args, bare, bound) {
   const key = name.toLowerCase(), parts = splitArgs(args);
   if (FIXED[key]) return [FIXED[key], bare ? routeArg(parts, bound) : parts.slice(0, 1)];
-  if (DEFAULT_GET.has(key)) {
-    const opts = parts.slice(1).filter(Boolean);
-    if (opts.length > 1 || opts.some(o => !/^\{[\s\S]*\}$/.test(o))) return null;
-    const props = opts.length ? splitArgs(opts[0].slice(1, -1)) : [];
-    const ms = props.filter(p => /^["'`]?method["'`]?\s*(?::|$)/.test(p)), m = ms[0];
-    const lit = m && /^["'`]?method["'`]?\s*:\s*["'`]([A-Za-z]+)["'`]$/.exec(m);
-    // Spread, computed, accessor or repeated keys could set the effective method: unknown.
-    if (ms.length > 1 || props.some(p => /^(?:\.\.\.|\[|(?:get|set|async)\s)/.test(p)) || (m && !lit)) return null;
-    return [lit ? lit[1].toUpperCase() : 'GET', parts.slice(0, 1)];
-  }
+  if (DEFAULT_GET.has(key)) { const verb = defaultVerb(parts); return verb && [verb, parts.slice(0, 1)]; }
   const at = parts.findIndex(p => VERB_ARG.test(p)), v = VERB_ARG.exec(parts[at] ?? '');
   return v ? [(v[1] || v[2]).toUpperCase(), parts.slice(at + 1, at + 2)] : null;
 }
@@ -204,10 +210,11 @@ export function evidence(ops, text) {
   const cols = new Set([...masked.matchAll(COLLECTION)].map(c => c[1]));
   for (const m of masked.matchAll(CALL)) {
     const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
-    const recv = /(\w+)\s*\.\s*\w+\s*\($/.exec(before);
+    const recv = /(\w+)\s*\.\s*\w+\s*\($/.exec(before), bare = !/\.\s*\w+\s*\($/.test(before);
     if (NON_HTTP.test(before) || (recv && cols.has(recv[1]))) continue;
+    if (!bare && METHODS.includes(m[1].toLowerCase()) && !CLIENT.test(recv?.[1] ?? '')) continue;
     const bound = bindings(code, masked, m.index);
-    const req = request(m[1], callArgs(code, end), !/\.\s*\w+\s*\($/.test(before), bound);
+    const req = request(m[1], callArgs(code, end), bare, bound);
     if (!req) continue;
     for (const path of argRoutes(bound, req[1]).map(r => resolveRoute(ops, r))) {
       const op = ops.find(o => o.path === path && o.method === req[0]);
@@ -276,6 +283,15 @@ const CONTROLS = [
   ['p := "/api/a/1"\nif ok {\n p := "/api/a/export.csv"\n _ = p\n}\ndo(h, http.MethodGet, p, "", nil)', 'getA'],
   ["let u = '/api/a/1';\nif (ok) { u = '/api/a/export.csv'; }\nawait fetch(u);", ''],
   ['p := "/api/a/1"\nif ok {\n\tp = "/api/a/export.csv"\n}\ndo(h, http.MethodGet, p, "", nil)', ''],
+  ["nock('http://x').get('/api/a/1').reply(200, {});", ''],
+  ["http.get('/api/a/1', handler);", ''],
+  ["router.get('/api/a/1', handler);", ''],
+  ["mock.get('/api/a/1', handler);", ''],
+  ["await fetch(new Request('/api/a/1', { method: 'DELETE' }));", ''],
+  ["const m = 'DELETE';\nawait fetch(new Request('/api/a/1', { method: m }));", ''],
+  ["await fetch(new Request('/api/a/1'), { method: 'DELETE' });", ''],
+  ["await request.get('/api/a/1');", 'getA'],
+  ["await fetch('/api/a/1');", 'getA'],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
