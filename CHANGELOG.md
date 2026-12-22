@@ -71,8 +71,8 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-176: a mutation baseline failure writes its log beside the repository rather than inside the stage's temporary checkout, so the evidence the message points at still exists after the stage is cleaned up.
 
 ### Security
-- JOOST-214: a token-creation request that was authorized before a credential reset is refused once that reset has committed, so the reset also ends a token the in-flight request could still have created.
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
+- JOOST-214: reject token creation if a credential reset revoked the session or the requested token expired while waiting for the account lock.
 
 ## [1.1.0] - 2026-12-16
 
