@@ -6,8 +6,8 @@ Operations: 106. Without a test: 0.
 
 | Operation | Method | Path | Tests |
 |---|---|---|---|
-| getSession | GET | `/api/auth/me` | `cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>+12 more |
-| login | POST | `/api/auth/login` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>+6 more |
+| getSession | GET | `/api/auth/me` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notification_http_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>+14 more |
+| login | POST | `/api/auth/login` | `cmd/center/notification_http_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>+7 more |
 | logout | POST | `/api/auth/logout` | `internal/center/auth/auth_integration_test.go`<br>`internal/center/server/auth_test.go` |
 | changePassword | POST | `/api/auth/password` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/auth_integration_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/auth_test.go`<br>+4 more |
 | getTwoFactorStatus | GET | `/api/auth/2fa` | `internal/center/server/auth_twofactor_test.go`<br>`tests/e2e/suites/auth.mjs` |
@@ -83,9 +83,9 @@ Operations: 106. Without a test: 0.
 | getEvent | GET | `/api/alerts/events/{id}` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/httpx_test.go`<br>+3 more |
 | ackEvent | PUT | `/api/alerts/events/{id}/ack` | `internal/center/audit/audit_test.go`<br>`internal/center/mcpserver/server_test.go`<br>`internal/center/server/owneralerts_integration_test.go`<br>`internal/center/server/owneralerts_test.go` |
 | ackAllEvents | POST | `/api/alerts/acknowledgements` | `internal/center/server/owneralerts_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |
-| testNotification | POST | `/api/notifications/test/{channel}` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/e2e/suites/settings.mjs` |
-| listDeliveries | GET | `/api/notifications/deliveries` | `cmd/center/notifications_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownernotifications_integration_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>+5 more |
-| getDelivery | GET | `/api/notifications/deliveries/{id}` | `internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
+| testNotification | POST | `/api/notifications/test/{channel}` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>+1 more |
+| listDeliveries | GET | `/api/notifications/deliveries` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownernotifications_integration_test.go`<br>+6 more |
+| getDelivery | GET | `/api/notifications/deliveries/{id}` | `cmd/center/notification_http_diagnostics_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
 | listNotificationEvents | GET | `/api/notifications/events` | `internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs`<br>`tests/ui-fixtures/server.mjs` |
 | getNotificationEvent | GET | `/api/notifications/events/{key}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`internal/center/telemetry/telemetry_test.go`<br>`tests/ui/store.test.mjs` |
 | updateNotificationEvent | PATCH | `/api/notifications/events/{key}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
@@ -96,7 +96,7 @@ Operations: 106. Without a test: 0.
 | putNotificationTemplate | PUT | `/api/notifications/templates/{key}/{channel}` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`tests/ui/store.test.mjs` |
 | previewNotificationTemplate | POST | `/api/notifications/templates/{key}/{channel}/previews` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`internal/center/telemetry/telemetry_test.go`<br>`tests/ui/store.test.mjs` |
 | resetNotificationTemplate | POST | `/api/notifications/templates/{key}/{channel}/resets` | `internal/center/audit/audit_test.go`<br>`internal/center/server/ownernotifications_test.go`<br>`internal/center/telemetry/telemetry_test.go`<br>`tests/ui/store.test.mjs` |
-| getSettings | GET | `/api/settings` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_failures_test.go`<br>+14 more |
+| getSettings | GET | `/api/settings` | `cmd/center/notification_http_diagnostics_test.go`<br>`cmd/center/notification_http_test.go`<br>`cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>+16 more |
 | replaceSettings | PUT | `/api/settings` | `cmd/center/notifications_integration_test.go`<br>`internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_failures_test.go`<br>+11 more |
 | patchSettings | PATCH | `/api/settings` | `internal/center/audit/audit_test.go`<br>`internal/center/server/api_versioning_test.go`<br>`internal/center/server/settings_integration_test.go`<br>`internal/center/server/settings_test.go`<br>+2 more |
 | rotateEnrollmentKey | POST | `/api/settings/enrolment-key` | `internal/center/audit/audit_test.go`<br>`internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go`<br>+4 more |

@@ -28,6 +28,7 @@ All notable changes to Speedtest are recorded here. The format follows
 
 ### Fixed
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
+- JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
 - JOOST-226: lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
 - JOOST-270: expose the selected option of tabs and segmented controls to assistive technology on initial render and redraw.
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).
