@@ -22,7 +22,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-221: the owner alert rule API accepts an optional `engine` on `POST` and `PUT`. A `PUT` without `engine` keeps the previous pin instead of clearing it. `null` and `""` return 422. Replacing or deleting a rule waits for active evaluations, which share a transaction advisory lock, including when a simultaneous replacement makes the rule newly eligible. See [docs/alerts.md](docs/alerts.md#engine-pins-evaluation-locking-and-rollback).
 
 ### Fixed
-- JOOST-226 lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
+- JOOST-226: lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
 - JOOST-270: expose the selected option of tabs and segmented controls to assistive technology on initial render and redraw.
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).
 - JOOST-220: use the selected time window for bandwidth totals on Dashboard and Statistics, preserve the separate UTC calendar figures, and ignore superseded usage replies.
