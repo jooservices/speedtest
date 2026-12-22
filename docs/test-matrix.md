@@ -46,7 +46,7 @@ Operations: 108. Without a test: 0.
 | exportFilteredCSV | GET | `/api/results/export.csv` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | exportAllCSV | GET | `/api/export/results.csv` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | exportAllJSON | GET | `/api/export/results.json` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
-| getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/server/ownerreport_test.go` |
+| getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/server/ownerreport_test.go`<br>`internal/center/server/plan_export_test.go` |
 | listISPs | GET | `/api/isps` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs` |
 | compareISPs | GET | `/api/isps/compare` | `internal/center/server/ownerisp_test.go` |
 | getISP | GET | `/api/isps/{id}` | `internal/center/server/ownerisp_test.go` |
