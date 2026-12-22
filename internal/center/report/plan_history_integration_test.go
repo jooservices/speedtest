@@ -3,8 +3,12 @@
 package report_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,6 +266,119 @@ func TestPlanHistoryTriggersRecordPlanVersions(t *testing.T) {
 	wantEqual(t, "delete keeps history", len(historyIDs(t, ctx, pool, "isp_plan_versions", "plan_id", plan)), 2)
 }
 
+// TestPlanHistorySameInstantISPSwitchLeavesBoundsUnknown covers A -> B at one shared timestamp, then B -> A later.
+// Result id order owns the tie; the tie's adjoining bounds are null while the ordinary B -> A boundary is kept.
+func TestPlanHistorySameInstantISPSwitchLeavesBoundsUnknown(t *testing.T) {
+	pool, ctx := openPool(t)
+	viettel, fpt := historyISPs(t, ctx, pool)
+	historyNodeOnPlan(t, ctx, pool, historyNode, fpt, fpt, historyFPTIP)
+	backdatePlanFixture(t, ctx, pool, historyNode)
+	samples := []struct {
+		id  int
+		at  string
+		isp string
+	}{
+		{7301, "2026-10-03T10:00:00Z", fpt},
+		{7302, "2026-10-05T10:00:00Z", fpt},
+		{7303, "2026-10-05T10:00:00Z", viettel},
+		{7304, "2026-10-12T10:00:00Z", viettel},
+		{7305, "2026-10-18T10:00:00Z", fpt},
+		{7306, "2026-10-20T10:00:00Z", fpt},
+	}
+	for _, s := range samples {
+		historySample(t, ctx, pool, s.id, historyNode, s.at, historyFPTIP)
+		mustExec(t, ctx, pool, `UPDATE results SET isp_id=$3::uuid WHERE node_id=$1::uuid AND id=$2::uuid`, historyNode, historyResultID(s.id), s.isp)
+	}
+	wantEqual(t, "samples associated with A", countRows(t, ctx, pool,
+		`SELECT count(*)::int FROM results WHERE node_id=$1::uuid AND isp_id=$2::uuid`, historyNode, fpt), 4)
+	wantEqual(t, "samples associated with B", countRows(t, ctx, pool,
+		`SELECT count(*)::int FROM results WHERE node_id=$1::uuid AND isp_id=$2::uuid`, historyNode, viettel), 2)
+	wantEqual(t, "samples sharing the switch instant", countRows(t, ctx, pool,
+		`SELECT count(*)::int FROM results WHERE node_id=$1::uuid AND ts=$2`, historyNode, mustTime(t, "2026-10-05T10:00:00Z")), 2)
+	checkTieRuns(t, "filtered", rowFor(t, octoberReport(t, ctx, pool, fpt), &fpt, historyNode))
+	all := octoberReport(t, ctx, pool, "")
+	fptRow, viettelRow := rowFor(t, all, &fpt, historyNode), rowFor(t, all, &viettel, historyNode)
+	checkTieRuns(t, "all ISPs", fptRow)
+	checkTieOther(t, "all ISPs", viettelRow)
+	sub := all
+	sub.Rows = []report.Row{fptRow, viettelRow}
+	evidence, err := report.EvidenceCSV(sub)
+	checkTieExport(t, "evidence", evidence, err)
+	periods, err := report.PlanPeriodsCSV(sub)
+	checkTieExport(t, "periods", periods, err)
+	checkTieOther(t, "filtered", rowFor(t, octoberReport(t, ctx, pool, viettel), &viettel, historyNode))
+}
+
+// checkTieExport asserts an export of rows [A, B] keeps both tied sides blank, ordinary bounds intact and
+// group records clamped to the month.
+func checkTieExport(t *testing.T, label string, data []byte, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s export: %v", label, err)
+	}
+	recs, err := csv.NewReader(bytes.NewReader(data)).ReadAll()
+	if err != nil || len(recs) == 0 {
+		t.Fatalf("%s parse: %v (%d records)", label, err, len(recs))
+	}
+	col := map[string]int{}
+	for i, h := range recs[0] {
+		col[strings.TrimPrefix(h, "\ufeff")] = i
+	}
+	bounds := map[string][2]string{}
+	for _, rec := range recs[1:] {
+		b := [2]string{rec[col["effective_from_utc"]], rec[col["effective_to_utc"]]}
+		if rec[col["scope"]] == report.ExportScopeGroup {
+			wantEqual(t, label+" group month bounds kept", b[0] != "" && b[1] != "", true)
+			continue
+		}
+		bounds[rec[col["group"]]+"/"+rec[col["period"]]] = b
+	}
+	wantEqual(t, label+" period records", len(bounds), 3)
+	wantEqual(t, label+" A first run ordinary start kept", bounds["1/1"][0] != "", true)
+	wantEqual(t, label+" A first run tied end blank", bounds["1/1"][1], "")
+	wantEqual(t, label+" A second run ordinary start", strings.HasPrefix(bounds["1/2"][0], "2026-10-18"), true)
+	wantEqual(t, label+" A second run ordinary end kept", bounds["1/2"][1] != "", true)
+	wantEqual(t, label+" B tied start blank", bounds["2/1"][0], "")
+	wantEqual(t, label+" B ordinary end at A's return", strings.HasPrefix(bounds["2/1"][1], "2026-10-18"), true)
+}
+
+// checkTieRuns asserts ISP A keeps both runs and counts, with only the same-instant end unknown.
+func checkTieRuns(t *testing.T, label string, row report.Row) {
+	t.Helper()
+	wantEqual(t, label+" tests", row.Tests, 4)
+	wantEqual(t, label+" unmatched tests", row.UnmatchedTests, 0)
+	wantEqual(t, label+" coverage", row.PlanCoverage, "complete")
+	wantEqual(t, label+" periods", len(row.PlanPeriods), 2)
+	first, second := row.PlanPeriods[0], row.PlanPeriods[1]
+	wantMatched(t, label+" first run", first.Quality, first.PlanDownPct, first.PlanUpPct, 80, 100)
+	wantMatched(t, label+" second run", second.Quality, second.PlanDownPct, second.PlanUpPct, 80, 100)
+	wantEqual(t, label+" first run tests", first.Tests, 2)
+	wantEqual(t, label+" second run tests", second.Tests, 2)
+	wantEqual(t, label+" counts preserved", first.Tests+second.Tests, row.Tests)
+	wantEqual(t, label+" first run start", first.FirstSample.Equal(mustTime(t, "2026-10-03T10:00:00Z")), true)
+	wantEqual(t, label+" first run owns its tied sample", first.LastSample.Equal(mustTime(t, "2026-10-05T10:00:00Z")), true)
+	wantEqual(t, label+" second run start", second.FirstSample.Equal(mustTime(t, "2026-10-18T10:00:00Z")), true)
+	wantEqual(t, label+" second run end", second.LastSample.Equal(mustTime(t, "2026-10-20T10:00:00Z")), true)
+	wantEqual(t, label+" first run ordinary start kept", first.EffectiveFrom != nil && !first.EffectiveFrom.After(first.FirstSample), true)
+	wantEqual(t, label+" first run end unknown at tie", first.EffectiveTo == nil, true)
+	wantTime(t, label+" second run ordinary start", second.EffectiveFrom, "2026-10-18T10:00:00Z")
+	wantEqual(t, label+" second run ordinary end kept", second.EffectiveTo != nil && second.EffectiveTo.After(second.LastSample), true)
+}
+
+// checkTieOther asserts ISP B keeps its samples, with only the same-instant start unknown.
+func checkTieOther(t *testing.T, label string, row report.Row) {
+	t.Helper()
+	wantEqual(t, label+" B tests", row.Tests, 2)
+	wantEqual(t, label+" B periods", len(row.PlanPeriods), 1)
+	p := row.PlanPeriods[0]
+	wantEqual(t, label+" B quality", p.Quality, "isp_mismatch")
+	wantEqual(t, label+" B period tests", p.Tests, 2)
+	wantEqual(t, label+" B owns its tied sample", p.FirstSample.Equal(mustTime(t, "2026-10-05T10:00:00Z")), true)
+	wantEqual(t, label+" B last sample", p.LastSample.Equal(mustTime(t, "2026-10-12T10:00:00Z")), true)
+	wantEqual(t, label+" B start unknown at tie", p.EffectiveFrom == nil, true)
+	wantTime(t, label+" B ordinary end at A's return", p.EffectiveTo, "2026-10-18T10:00:00Z")
+}
+
 // historyNodeOnPlan creates a node measured on ip, owned by ipISP, since 2026-09-20 and assigns it a new
 // 100/50 Mbps plan of planISP. It returns the plan id.
 func historyNodeOnPlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, node, planISP, ipISP, ip string) string {
@@ -273,6 +390,9 @@ func historyNodeOnPlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, no
 	mustExec(t, ctx, pool, `UPDATE nodes SET isp_plan_id=$2::uuid WHERE id=$1::uuid`, node, plan)
 	return plan
 }
+
+// historyResultID is the deterministic result UUID historySample stores for id.
+func historyResultID(id int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012x", id) }
 
 // historySample stores a successful 80 Mbps down, 50 Mbps up sample measured on ip.
 func historySample(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id int, node, at, ip string) {

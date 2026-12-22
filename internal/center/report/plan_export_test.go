@@ -32,6 +32,34 @@ func ac3TP(s string) *time.Time {
 	return &t
 }
 
+// TestPDFRangeTieAndOrdinary checks that only same-instant tied sides render as unknown in the PDF, while
+// ordinary bounds keep their clamped times and an out-of-window range still renders as open.
+func TestPDFRangeTieAndOrdinary(t *testing.T) {
+	tieFrom := ac3Unmatched()
+	tieFrom.EffectiveFrom, tieFrom.EffectiveTo, tieFrom.tieFrom = nil, ac3TP("2026-10-20T00:00:00Z"), true
+	tieTo := ac3Unmatched()
+	tieTo.tieTo = true
+	both := ac3Unmatched()
+	both.EffectiveFrom, both.tieFrom, both.tieTo = nil, true, true
+	outside := ac3Unmatched()
+	outside.EffectiveFrom, outside.EffectiveTo = ac3TP("2026-12-01T00:00:00Z"), ac3TP("2026-12-05T00:00:00Z")
+	for name, c := range map[string]struct {
+		p    PlanPeriod
+		want string
+	}{
+		"ordinary clamped": {ac3Matched(), "2026-10-01 00:00 - 2026-10-20 00:00"},
+		"ordinary open to": {ac3Unmatched(), "2026-10-20 00:00 - 2026-11-01 00:00"},
+		"outside window":   {outside, "open / mở - open / mở"},
+		"tie from":         {tieFrom, "unknown / không rõ - 2026-10-20 00:00"},
+		"tie to":           {tieTo, "2026-10-20 00:00 - unknown / không rõ"},
+		"tie both":         {both, "unknown / không rõ - unknown / không rõ"},
+	} {
+		if got := periodExportRecord(ac3Report(), 1, 1, ac3Row(), c.p).pdfValues()[1]; got != c.want {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 func ac3Report() Report {
 	return Report{Month: "2026-10", From: ac3T("2026-10-01T00:00:00Z"), To: ac3T("2026-11-01T00:00:00Z"),
 		Engine: "primary", Generated: ac3T("2026-11-02T03:04:05Z"), Timezone: "UTC",

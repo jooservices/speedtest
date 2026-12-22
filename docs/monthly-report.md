@@ -80,6 +80,7 @@ Each period is a dated snapshot for part of a row's tests: `quality`, `engine`, 
 - Each sample is attributed to the node assignment and plan version in effect at its sample time, not to the current plan or targets.
 - A period is a consecutive run of samples. When an ISP returns on the same engine after samples from a different ISP, its later samples form a separate run and are not merged with the earlier one.
 - `effectiveFrom` and `effectiveTo` are constrained by the neighboring runs, so a period's bounds never overlap the run before or after it.
+- When the ISP changes between two samples taken at the same instant, no half-open time boundary can separate them. The earlier run's `effectiveTo` and the later run's `effectiveFrom` are then null (unavailable) rather than a misleading time. Samples sharing an instant are ordered by result id, so each belongs to exactly one run; counts and metrics are unchanged, and all other bounds keep their usual values. In CSV exports these tied sides are blank and the PDF shows them as unknown (`unknown / không rõ`), never as open. This unknown display applies to tied sides even when the plan assignment is unknown. Other null bounds are clamped to the report month, and the PDF shows `open / mở` only for a range with no bounds inside the report month.
 - `unknown_history` covers samples taken before history coverage began and samples with no covering assignment or plan version. Nothing is inferred retroactively.
 
 ### Linking a plan

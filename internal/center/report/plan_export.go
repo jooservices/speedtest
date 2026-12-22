@@ -57,6 +57,7 @@ type exportRecord struct {
 	group, period                int
 	quality, engine, coverage    string
 	from, to                     time.Time
+	tieFrom, tieTo               bool
 	tests, failures              int
 	unmatched                    *int
 	downSamples, upSamples       *int
@@ -102,9 +103,17 @@ func groupExportRecord(r Report, group int, row Row) exportRecord {
 // labelled expected targets and never gains a plan, a plan speed or a plan percentage.
 func periodExportRecord(r Report, group, period int, row Row, p PlanPeriod) exportRecord {
 	from, to := exportClamp(r, p.EffectiveFrom, p.EffectiveTo)
+	// A side left null by a same-instant ISP switch stays unset: clamping it would widen it to the whole month.
+	// The PDF marks it unknown rather than open. Ordinary null bounds still clamp to the month.
+	if p.tieFrom {
+		from = time.Time{}
+	}
+	if p.tieTo {
+		to = time.Time{}
+	}
 	down, up, servers := p.DownSamples, p.UpSamples, p.Servers
 	e := exportRecord{scope: ExportScopePeriod, group: group, period: period, quality: exportQuality(p.Quality), engine: exportPeriodEngine(r, p),
-		from: from, to: to, tests: p.Tests, failures: p.Failures, downSamples: &down, upSamples: &up, servers: &servers,
+		from: from, to: to, tieFrom: p.tieFrom, tieTo: p.tieTo, tests: p.Tests, failures: p.Failures, downSamples: &down, upSamples: &up, servers: &servers,
 		avgDown: p.AvgDown, p95Down: p.P95Down, avgUp: p.AvgUp, p95Up: p.P95Up,
 		expDown: p.ExpectedDown, expUp: p.ExpectedUp, expDownPct: p.ExpectedDownPct, expUpPct: p.ExpectedUpPct,
 		expDownDefault: p.ExpectedDownFromPlan, expUpDefault: p.ExpectedUpFromPlan,
@@ -316,7 +325,7 @@ func exportOrdinal(n int) string {
 
 // pdfValues renders one period for the owner PDF in pdfPeriodTable column order.
 func (e exportRecord) pdfValues() []string {
-	return []string{e.isp + " / " + e.node, pdfRange(e.from, e.to), pdfQuality(e), e.engine,
+	return []string{e.isp + " / " + e.node, pdfRange(e), pdfQuality(e), e.engine,
 		fmt.Sprintf("%d / %d", e.tests, e.failures), pdfCount(e.downSamples) + " / " + pdfCount(e.upSamples), pdfCount(e.servers),
 		pdfPair(e.avgDown, e.avgUp), pdfPair(e.p95Down, e.p95Up), pdfPlan(e), pdfPair(e.planDownPct, e.planUpPct),
 		pdfExpected(e), pdfPair(e.expDownPct, e.expUpPct)}
@@ -355,7 +364,17 @@ func pdfSource(v *bool) string {
 	return "node target / mục tiêu nút"
 }
 
-func pdfRange(from, to time.Time) string { return pdfTime(from) + " - " + pdfTime(to) }
+// pdfRange renders a period range. A side left null by a same-instant ISP switch is unknown, never open.
+func pdfRange(e exportRecord) string {
+	return pdfBound(e.from, e.tieFrom) + " - " + pdfBound(e.to, e.tieTo)
+}
+
+func pdfBound(t time.Time, tie bool) string {
+	if tie {
+		return "unknown / không rõ"
+	}
+	return pdfTime(t)
+}
 
 func pdfTime(t time.Time) string {
 	if t.IsZero() {

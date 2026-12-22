@@ -215,6 +215,8 @@ WHERE ts >= $1 AND ts < $2 AND from_ip IS NOT NULL %s GROUP BY to_isp_id, node_i
 // Runs are computed before the optional ISP filter, so a filtered report keeps the same boundaries.
 // A run entered by an observed ISP switch starts no earlier than its own first sample, and a run left by one ends no later
 // than the next run's first sample. Assignment and plan version transitions keep their real effective timestamps.
+// An ISP switch between two samples sharing one timestamp has no representable half-open boundary, so the earlier
+// run's end and the later run's start are null (unknown). Ordering by (ts, id) still fixes ownership of each sample.
 // Both bounds stay inside the real assignment and plan validity. Unknown assignments keep null bounds.
 // A sample with an assignment but no plan version in force is bounded by the nearest preceding version end and the
 // nearest following version start. Those lookups are gated on a missing version, so matched rows never run them.
@@ -258,6 +260,8 @@ const periodSQL = `, sampled AS (
 ), marked AS (
 	SELECT classified.*, LEAD(ts) OVER w AS next_ts,
 		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id THEN 1 ELSE 0 END AS isp_change,
+		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id
+			AND LAG(ts) OVER w = ts THEN 1 ELSE 0 END AS tie_change,
 		CASE WHEN LAG(sample_id) OVER w IS NOT NULL AND (LAG(report_isp_id) OVER w IS DISTINCT FROM report_isp_id
 			OR LAG(quality) OVER w IS DISTINCT FROM quality OR LAG(assignment_id) OVER w IS DISTINCT FROM assignment_id
 			OR LAG(version_id) OVER w IS DISTINCT FROM version_id OR LAG(gap_from) OVER w IS DISTINCT FROM gap_from
@@ -265,14 +269,14 @@ const periodSQL = `, sampled AS (
 	FROM classified
 	WINDOW w AS (PARTITION BY node_id, engine ORDER BY ts, sample_id)
 ), runs AS (
-	SELECT marked.*, SUM(change) OVER w AS run, LEAD(isp_change) OVER w AS next_isp_change
+	SELECT marked.*, SUM(change) OVER w AS run, LEAD(isp_change) OVER w AS next_isp_change, LEAD(tie_change) OVER w AS next_tie_change
 	FROM marked
 	WINDOW w AS (PARTITION BY node_id, engine ORDER BY ts, sample_id ROWS UNBOUNDED PRECEDING)
 )
 SELECT COALESCE(report_isp_id::text, ''), node_id::text, quality, engine, assignment_id, version_id,
-	CASE WHEN assignment_id IS NOT NULL THEN GREATEST(MIN(asg_from), MIN(pv_from), MIN(gap_from), $1::timestamptz,
+	CASE WHEN assignment_id IS NOT NULL AND MAX(tie_change) = 0 THEN GREATEST(MIN(asg_from), MIN(pv_from), MIN(gap_from), $1::timestamptz,
 		MIN(ts) FILTER (WHERE isp_change = 1)) END,
-	CASE WHEN assignment_id IS NOT NULL THEN LEAST(MIN(asg_to), MIN(pv_to), MIN(gap_to), $2::timestamptz,
+	CASE WHEN assignment_id IS NOT NULL AND COALESCE(MAX(next_tie_change), 0) = 0 THEN LEAST(MIN(asg_to), MIN(pv_to), MIN(gap_to), $2::timestamptz,
 		MIN(next_ts) FILTER (WHERE next_isp_change = 1)) END,
 	MIN(ts), MAX(ts),
 	CASE WHEN quality = 'matched' THEN MIN(plan_name) END,
@@ -286,7 +290,8 @@ SELECT COALESCE(report_isp_id::text, ''), node_id::text, quality, engine, assign
 	AVG(down_mbps) FILTER (WHERE status <> 'failed'),
 	percentile_cont(0.95) WITHIN GROUP (ORDER BY down_mbps) FILTER (WHERE status <> 'failed'),
 	AVG(up_mbps) FILTER (WHERE status <> 'failed'),
-	percentile_cont(0.95) WITHIN GROUP (ORDER BY up_mbps) FILTER (WHERE status <> 'failed')
+	percentile_cont(0.95) WITHIN GROUP (ORDER BY up_mbps) FILTER (WHERE status <> 'failed'),
+	MAX(tie_change) = 1, COALESCE(MAX(next_tie_change), 0) = 1
 FROM runs
 WHERE true %s
 GROUP BY report_isp_id, node_id, engine, run, quality, assignment_id, version_id
@@ -305,7 +310,8 @@ const planHistoryBasis = "versioned_at_sample_time"
 
 // PlanPeriod is one comparable effective period for an ISP and node.
 // It covers one contiguous run of samples on one node and engine with a single ISP, assignment snapshot and plan version,
-// each resolved at the sample's own timestamp. Effective bounds never overlap adjacent observed runs.
+// each resolved at the sample's own timestamp. Effective bounds never overlap adjacent observed runs; a bound that
+// would fall on a same-instant ISP switch is null because no half-open boundary can separate those samples.
 // Plan values come from verified plan versions. Expected values are the node's separate targets at that time.
 type PlanPeriod struct {
 	Quality           string     `json:"quality"`
@@ -334,6 +340,10 @@ type PlanPeriod struct {
 	P95Down     *float64 `json:"p95DownMbps"`
 	AvgUp       *float64 `json:"avgUpMbps"`
 	P95Up       *float64 `json:"p95UpMbps"`
+
+	// tieFrom and tieTo mark a bound left null by a same-instant ISP switch. Exports keep that side open
+	// instead of clamping it to the month. They are never serialized.
+	tieFrom, tieTo bool
 
 	PlanDownPct     *float64 `json:"planDownPercent"`
 	PlanUpPct       *float64 `json:"planUpPercent"`
@@ -453,7 +463,7 @@ func scanPeriod(rows pgx.Rows, key *metricKey) (PlanPeriod, error) {
 		&p.EffectiveFrom, &p.EffectiveTo, &p.FirstSample, &p.LastSample, &p.Plan, &p.PlanDown, &p.PlanUp,
 		&p.ExpectedDown, &p.ExpectedUp, &p.ExpectedDownFromPlan, &p.ExpectedUpFromPlan,
 		&p.Tests, &p.Failures, &p.DownSamples, &p.UpSamples, &p.Servers,
-		&p.AvgDown, &p.P95Down, &p.AvgUp, &p.P95Up); err != nil {
+		&p.AvgDown, &p.P95Down, &p.AvgUp, &p.P95Up, &p.tieFrom, &p.tieTo); err != nil {
 		return PlanPeriod{}, err
 	}
 	p.FirstSample, p.LastSample = p.FirstSample.UTC(), p.LastSample.UTC()

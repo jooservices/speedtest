@@ -168,6 +168,8 @@ func fakeAssign(dest, value any) error {
 		*p = value.(int)
 	case *int64:
 		*p = value.(int64)
+	case *bool:
+		*p = value.(bool)
 	case *time.Time:
 		*p = value.(time.Time)
 	case **string:
@@ -231,6 +233,7 @@ type fakePeriod struct {
 	expDown, expUp, expDefault any
 	tests, failures            int
 	avgDown, avgUp             any
+	tieFrom, tieTo             bool
 }
 
 func (p fakePeriod) row() []any {
@@ -238,7 +241,7 @@ func (p fakePeriod) row() []any {
 	ok := p.tests - p.failures
 	return []any{p.isp, p.node, p.quality, "ookla", p.version, p.version, p.from, p.to, first, first.Add(time.Hour),
 		p.plan, p.planDown, p.planUp, p.expDown, p.expUp, p.expDefault, p.expDefault,
-		p.tests, p.failures, ok, ok, 1, p.avgDown, p.avgDown, p.avgUp, p.avgUp}
+		p.tests, p.failures, ok, ok, 1, p.avgDown, p.avgDown, p.avgUp, p.avgUp, p.tieFrom, p.tieTo}
 }
 
 // fakeLegacyPeriods derives one matched period per mainRow with a plan, and a no_plan period otherwise.
