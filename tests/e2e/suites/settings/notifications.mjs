@@ -95,6 +95,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
 
     // Event catalog: edit, preview, deliver, and reset the exact event template.
     async notificationEventCatalog() {
+      const ruleDisclosure = card => card.getByText('Severity, delivery and rule settings', { selector: 'summary', exact: true });
       await T.open('#/settings', 'Settings');
       await T.tab('Notifications');
       // Each save redraws the page before its toast appears, so waiting for this save's own toast (toasts cleared first) means no redraw is pending.
@@ -114,7 +115,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await T.see('Events and message templates');
       const quality = page.locator('[data-event-key="quality.ping_high"]');
       await quality.waitFor();
-      await quality.getByText('Severity, delivery and rule settings', { selector: 'summary', exact: true }).click();
+      await ruleDisclosure(quality).click();
       const consecutive = quality.getByLabel('Threshold for tests for Ping above limit');
       await consecutive.fill('3');
       await T.press('Save event settings', quality);
@@ -137,7 +138,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await T.eventually(async () => (await editor.inputValue()).includes('{node}'), 'the default template loads');
       const original = await editor.inputValue();
       assert.ok(original.includes('{node}'), 'the default template loads');
-      await card.getByText('Severity, delivery and rule settings', { selector: 'summary', exact: true }).click();
+      await ruleDisclosure(card).click();
       await card.getByLabel('Route Test success to webhook').check({ force: true });
       await T.press('Save event settings', card);
       await T.toast('Event settings saved').waitFor();
@@ -192,7 +193,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await page.reload();
       await T.tab('Notifications');
       await card.waitFor();
-      await card.locator('details > summary').click();
+      await ruleDisclosure(card).click();
       await nodeToggle.waitFor();
       await T.eventually(() => nodeToggle.isEnabled(), 'the per-node setting has loaded after reload');
       assert.equal(await nodeToggle.isChecked(), false, 'the disabled per-node setting survives a reload');
