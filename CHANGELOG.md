@@ -16,6 +16,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-227: group Settings browser tests by feature and check the local webhook receiver before running them.
 - JOOST-278: show the five Statistics alert timings for each filter group with the revision and run attempt, preserving threshold failures.
 - JOOST-211: `make lint-repo`, run by `make lint` and by the CI lint job, lints the default build and the `integration` build with the same configuration, then runs fixture checks proving that tagged tests get `funlen`, that only `gocyclo` is relaxed for integration flows and that docs/quality.md matches the configuration. Two unchecked errors and a formatting defect in integration-tagged tests are fixed; no product change.
 - JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
