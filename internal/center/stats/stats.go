@@ -68,6 +68,9 @@ type Query struct {
 	Bucket       string
 	Bins         int
 	Combined     bool
+	// Relative marks a window derived from the current time (range/default or
+	// Dashboard). Only such windows may share Summary work; explicit from/to never do.
+	Relative bool
 }
 
 type MetricSummary struct {
@@ -166,7 +169,15 @@ type DB interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-type Store struct{ DB DB }
+type Store struct {
+	DB DB
+	// SummaryTTL, when positive, lets Relative Summary calls with the same scope
+	// and window lengths whose end falls in the same absolute TTL step share one
+	// computation. Zero disables sharing.
+	SummaryTTL time.Duration
+
+	summaries summaryFlights
+}
 
 const selectedNodes = `
 SELECT id, name, expected_down_mbps, expected_up_mbps, primary_engine
@@ -184,6 +195,13 @@ func (s *Store) Summary(ctx context.Context, q Query) ([]SummaryComparison, erro
 	if q.NodesSet && len(q.NodeIDs) == 0 {
 		return []SummaryComparison{}, nil
 	}
+	if s.SummaryTTL > 0 && q.Relative {
+		return s.summaries.do(ctx, s.SummaryTTL, time.Now, q, s.summaryUncached)
+	}
+	return s.summaryUncached(ctx, q)
+}
+
+func (s *Store) summaryUncached(ctx context.Context, q Query) ([]SummaryComparison, error) {
 	query := summarySQL()
 	rows, err := s.query(ctx, q, query, q.nodeIDs(), q.From, q.To, q.PreviousFrom, q.PreviousTo)
 	if err != nil {

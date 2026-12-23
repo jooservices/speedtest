@@ -191,7 +191,7 @@ func (s *Store) nodesAndSummaries(ctx context.Context, q stats.Query) ([]NodeVie
 	if err != nil {
 		return nil, nil, err
 	}
-	summaries, err := s.Stats.Summary(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo})
+	summaries, err := s.Stats.Summary(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo, Relative: q.Relative})
 	if err != nil {
 		return nil, nil, err
 	}

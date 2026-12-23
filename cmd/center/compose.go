@@ -147,7 +147,7 @@ func buildServices(ctx context.Context, pool *pgxpool.Pool, cfg config.CenterCon
 	nodeService := nodes.NewService(pool, cfg.AppKey)
 	releases := &release.Catalog{Dir: cfg.ReleaseDir, PublicURL: cfg.PublicURL, Logger: logger}
 	owner := &ownerapi.Store{DB: pool, Releases: releases}
-	statsStore := &stats.Store{DB: pool}
+	statsStore := &stats.Store{DB: pool, SummaryTTL: 5 * time.Second}
 	usageStore := &usage.Store{DB: pool}
 	preferences, notifications, err := buildPreferences(pool, cfg, logger)
 	if err != nil {
