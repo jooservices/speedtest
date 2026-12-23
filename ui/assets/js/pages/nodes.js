@@ -114,7 +114,7 @@
   function validHost(v) { return validIp(v) || /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v); }
 
   function openWizard() {
-    var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '' };
+    var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '', ack: false, createKey: null, createSig: null };
     var step = 0, body = h('div'), steps = h('div', { class: 'steps', 'aria-hidden': 'true' }, [0, 1, 2, 3].map(function () { return h('span'); }));
     var errBox = h('div');
     var timers = [], layer;
@@ -140,7 +140,22 @@
       return h('div', { class: 'stack' },
         h('p', null, boldHost(tr('The machine {host} introduced itself with this fingerprint. Continue only if it is the machine you meant.', { host: host }), host)),
         U.code(probe.fingerprint),
+        consentField(),
         h('span', { class: 'hint' }, tr('Nothing has been sent to it yet except this introduction. The installer stops if the machine ever shows a different fingerprint. If you can, compare it with the output of ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on the machine.')));
+    }
+    function consentField(onChange) {
+      var engine = created && created.primaryEngine;
+      var box = h('input', { type: 'checkbox', 'aria-describedby': 'setup-traffic-hint', onChange: function (event) {
+        d.ack = event.target.checked;
+        error(null);
+        if (onChange) onChange();
+      } });
+      box.checked = d.ack;
+      return h('div', { class: 'stack' },
+        h('label', { class: 'row' }, box, h('span', null, tr('Allow speed tests from this node'))),
+        h('p', { class: 'hint', id: 'setup-traffic-hint' },
+          engine ? tr('Setup uses {engine}. The first test and scheduled tests use network data.', { engine: engine })
+            : tr('Setup uses the configured engine. The first test and scheduled tests use network data.')));
     }
     function s1() {
       if (real && d.method === 'ssh' && probe) return confirmView();
@@ -158,9 +173,17 @@
             : U.field(tr('Private key'), h('textarea', { class: 'input', rows: 4, placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----', 'aria-label': tr('Private key'), onInput: function (e) { d.secret = e.target.value; } }), tr('Used once for the installation and never stored.')));
         } else {
           var cmd = 'curl -fsSL ' + (ST.settings().centerUrl || location.origin) + '/install.sh | sudo sh -s -- \\\n  --token ' + token + ' \\\n  --name "' + (d.name || 'node') + '"';
-          sshForm.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
-          sshForm.appendChild(U.code(cmd));
-          sshForm.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
+          var commandHost = h('div', { class: 'stack' });
+          function drawCommand() {
+            U.clear(commandHost);
+            if (real && !d.ack) return;
+            commandHost.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
+            commandHost.appendChild(U.code(cmd));
+            commandHost.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
+          }
+          if (real) sshForm.appendChild(consentField(drawCommand));
+          sshForm.appendChild(commandHost);
+          drawCommand();
         }
         if (d.method === 'ssh' && real) sshForm.appendChild(U.field(tr('Sudo password (only if it differs)'), U.input(d.sudoSecret, function (v) { d.sudoSecret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Sudo password') }), tr('Leave empty to use the sign-in password, or when sudo needs none. Never stored.')));
         sshForm.appendChild(h('details', null, h('summary', { style: 'cursor:pointer;font-weight:600' }, tr('Advanced')),
@@ -250,17 +273,27 @@
       return res && res.status !== 'failed' ? tr('First result: {down} down, {up} up, {ping} ping.', { down: F.speed(res.down), up: F.speed(res.up), ping: F.ms(res.ping) }) : null;
     }
     var firstRun = null;
+    function resultMessage(result) {
+      return firstResult(result) || (result.error
+        ? tr('The first test did not finish: {error}. You can run it again from the node page.', { error: result.error })
+        : tr('The first test did not finish. You can run it again from the node page.'));
+    }
     function s3() {
       var res = ST.latest(created.id);
       var line = h('p', { class: 'text-2', 'aria-live': 'polite' });
-      if (real && !res) {
-        // The node is up; run its first test right away so the owner sees a real result before closing the window.
+      if (res) {
+        line.textContent = resultMessage(res);
+      } else if (real && d.ack) {
         line.textContent = tr('Running the first speed test…');
         if (!firstRun) firstRun = ST.runTest(created.id);
         firstRun.then(function (result) {
-          line.textContent = firstResult(result) || (result.error ? tr('The first test did not finish: {error}. You can run it again from the node page.', { error: result.error }) : tr('The first test did not finish. You can run it again from the node page.'));
-        }, function () { line.textContent = tr('The node is connected. Its first scheduled test will run shortly.'); });
-      } else line.textContent = firstResult(res) || tr('The node is connected. Its first scheduled test will run shortly.');
+          line.textContent = resultMessage(result);
+        }, function () {
+          line.textContent = tr('Check the node page for updates on the first test.');
+        });
+      } else {
+        line.textContent = tr('The first test is pending.');
+      }
       return h('div', { class: 'stack', style: 'text-align:center;padding:6px 0' },
         h('div', { class: 'ev-ico good', style: 'width:48px;height:48px;margin:0 auto;border-radius:14px' }, U.icon('check', 26)),
         h('h2', null, tr('{name} is online', { name: created.name })),
@@ -274,6 +307,7 @@
         if (ST.nodes().some(function (n) { return n.name.toLowerCase() === d.name.trim().toLowerCase(); })) return tr('A node with this name already exists. Choose another name.');
         if (!(+d.down > 0) || !(+d.up > 0)) return tr('Enter the expected download and upload speed in Mbps.');
       }
+      if (real && step === 1 && d.method === 'manual' && !d.ack) return tr('Allow speed tests to continue setup.');
       if (step === 1 && d.method === 'ssh') {
         if (!validHost(d.host.trim())) return tr('Enter a valid IP address or host name for the machine.');
         if (!(+d.port >= 1 && +d.port <= 65535)) return tr('The port must be between 1 and 65535.');
@@ -285,7 +319,10 @@
     // In real mode the node is created on the center as soon as it is described: that is what issues its one-time enrolment key.
     function createNode(button) {
       button.disabled = true; error(null);
-      ST.addNode({ name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up }).then(function (data) {
+      var payload = { name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up }, sig = JSON.stringify(payload);
+      // Same description, same key: a retry after a lost reply replays the one created node instead of making another. Memory only, never persisted.
+      if (d.createSig !== sig) { d.createSig = sig; d.createKey = ST.api && typeof ST.api.key === 'function' ? ST.api.key() : null; }
+      ST.addNode(payload, d.createKey || undefined).then(function (data) {
         enrolled = data; created = data.node; token = data.token;
         step++; render();
       }, function (failure) {
@@ -314,6 +351,7 @@
       });
     }
     function startInstall(button) {
+      if (!d.ack) { error(tr('Allow speed tests to continue setup.')); return; }
       button.disabled = true; error(null);
       var ssh = { host: d.host.trim(), port: +d.port, user: d.user.trim(), auth: d.auth, secret: d.secret };
       if (d.sudoSecret) ssh.sudoPassword = d.sudoSecret;

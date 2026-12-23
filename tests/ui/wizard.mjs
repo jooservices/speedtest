@@ -37,6 +37,15 @@ try {
   const probeCall = server.control.requests.find(r => r.path === '/api/installer/probes');
   assert.deepEqual(probeCall.body, { host: '192.0.2.7', port: 22 }, 'the probe carries no credential');
   assert.ok(probeCall.headers['idempotency-key']);
+  const measurementConsent = dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' });
+  await measurementConsent.waitFor();
+  assert.equal(await measurementConsent.isChecked(), false);
+  await dialog.getByRole('button', { name: 'Trust it and install' }).click();
+  await dialog.getByText('Allow speed tests to continue setup.', { exact: true }).waitFor();
+  assert.equal(server.control.requests.some(r => r.path.endsWith('/installations')), false, 'confirmation is required before sending an installer request');
+  await measurementConsent.focus();
+  await page.keyboard.press('Space');
+  assert.equal(await measurementConsent.isChecked(), true);
   await dialog.getByRole('button', { name: 'Trust it and install' }).click();
   await dialog.getByText('Downloading the program').waitFor();
   await dialog.getByText('Wizard 1 is online').or(dialog.getByText('Contract node is online')).waitFor({ timeout: 10000 });
@@ -51,6 +60,7 @@ try {
   server.control.installFails = true;
   dialog = await describeNode('Wizard 2');
   await dialog.getByRole('button', { name: 'Check the machine' }).click();
+  await dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' }).check();
   await dialog.getByRole('button', { name: 'Trust it and install' }).click();
   await dialog.getByText('Sudo is not allowed for this account.').waitFor();
   await dialog.getByText('Nothing was left half-installed.').waitFor();

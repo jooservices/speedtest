@@ -649,7 +649,7 @@
       var ispId = n && n.ispPlanId != null && n.isp && n.isp.id, plans = ispId ? ispPlans[ispId] : null;
       return (plans || []).filter(function (p) { return p.id === n.ispPlanId && (p.ispId == null || p.ispId === ispId); })[0] || null;
     };
-    ST.addNode = function (node) { return mutation('/api/nodes', 'POST', node, { idempotencyKey: API.key() }); };
+    ST.addNode = function (node, key) { return mutation('/api/nodes', 'POST', node, { idempotencyKey: key || API.key() }); };
     ST.removeNode = function (id) {
       var path = '/api/nodes/' + encodeURIComponent(id);
       return API.request(path).then(function (response) {

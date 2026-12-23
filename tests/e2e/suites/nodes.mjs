@@ -575,9 +575,15 @@ export function nodesSuite(T, ctx) {
       await T.fill('Expected upload', '50', dialog);
       await T.press('Continue', dialog);
       await T.press(/I will run a command/, dialog);
-      const command = await dialog.locator('pre, code, .code').first().innerText();
+      const commandBlock = dialog.locator('pre, code, .code').first();
+      assert.equal(await commandBlock.isVisible(), false, 'command stays hidden before measurement consent');
+      const measurementConsent = dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' });
+      await measurementConsent.focus();
+      await page.keyboard.press('Space');
+      assert.equal(await measurementConsent.isChecked(), true);
+      const command = await commandBlock.innerText();
       const token = /--token\s+(\S+)/.exec(command)?.[1];
-      assert.ok(token && token.length > 20, 'the wizard shows a real one-time enrolment key: ' + command.slice(0, 80));
+      assert.ok(token && token.length > 20, 'the wizard shows a real one-time enrolment key');
       assert.match(command, /install\.sh/);
       await T.press('I ran the command', dialog);
       const agent = await startAgent(stack, { name: 'E2E-1', token, backoffInitial: '90s', backoffMax: '90s' });
