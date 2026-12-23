@@ -94,16 +94,8 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 }
 
 func (s *Transport) email(ctx context.Context, to, password, message string) error {
-	from, err := mail.ParseAddress(s.SMTPFrom)
-	if err != nil || from.Address != s.SMTPFrom {
-		return ErrSend
-	}
-	dest, err := mail.ParseAddress(to)
-	if err != nil || dest.Address != to || strings.ContainsAny(to+s.SMTPFrom, "\r\n") {
-		return ErrSend
-	}
-	host, _, err := net.SplitHostPort(s.SMTPAddr)
-	if err != nil {
+	host, ok := s.smtpTarget(to)
+	if !ok {
 		return ErrSend
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", s.SMTPAddr)
@@ -115,31 +107,67 @@ func (s *Transport) email(ctx context.Context, to, password, message string) err
 }
 
 func (s *Transport) sendSMTP(ctx context.Context, conn net.Conn, host, to, password, message string) error {
+	if _, err := s.withSMTP(ctx, conn, host, password, func(client *smtp.Client) error {
+		return sendSMTPMessage(client, s.SMTPFrom, to, message)
+	}); err != nil {
+		return ErrSend
+	}
+	return nil
+}
+
+// withSMTP is the bounded handshake shared by delivery and Preflight: one deadline of at most 10 seconds (earlier when
+// ctx says so), the connection closed on cancellation, an explicit Hello("localhost") (the same EHLO/HELO greeting
+// net/smtp sends by default), STARTTLS whenever offered (system roots, TLS 1.2+) and PLAIN auth only with a password.
+// tlsNegotiated reports whether STARTTLS completed, and stays true when AUTH or run fails afterwards. Failures are
+// smtpStage values or run's error; delivery collapses all of them to ErrSend.
+func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password string, run func(*smtp.Client) error) (tlsNegotiated bool, err error) {
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	if conn.SetDeadline(deadline) != nil {
-		return ErrSend
+		return false, errConnection
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
-		return ErrSend
+		return false, errGreeting
 	}
 	defer func() { _ = client.Close() }()
+	// Hello must come first; it runs EHLO and falls back to HELO, exactly as the implicit greeting would.
+	if client.Hello("localhost") != nil {
+		return false, errGreeting
+	}
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}) != nil {
-			return ErrSend
+			return false, errTLS
 		}
+		tlsNegotiated = true
 	}
 	if password != "" {
 		if client.Auth(smtp.PlainAuth("", s.SMTPUser, password, host)) != nil {
-			return ErrSend
+			return tlsNegotiated, errAuth
 		}
 	}
-	return sendSMTPMessage(client, s.SMTPFrom, to, message)
+	return tlsNegotiated, run(client)
+}
+
+// smtpTarget validates the envelope addresses and returns the relay host used for TLS and AUTH.
+func (s *Transport) smtpTarget(to string) (string, bool) {
+	from, err := mail.ParseAddress(s.SMTPFrom)
+	if err != nil || from.Address != s.SMTPFrom {
+		return "", false
+	}
+	dest, err := mail.ParseAddress(to)
+	if err != nil || dest.Address != to || strings.ContainsAny(to+s.SMTPFrom, "\r\n") {
+		return "", false
+	}
+	host, _, err := net.SplitHostPort(s.SMTPAddr)
+	if err != nil {
+		return "", false
+	}
+	return host, true
 }
 
 func sendSMTPMessage(client *smtp.Client, from, dest, message string) error {

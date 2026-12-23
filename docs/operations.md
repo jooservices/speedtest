@@ -342,6 +342,8 @@ Messages are failing or waiting. 1) Settings > Notifications > Send a test for t
 2) `curl -sS .../metrics | grep notification` for backlog, failures and the age of the oldest message. 3) Wrong chat id, revoked token
 or an unreachable SMTP/webhook host are the usual causes; fix the setting and the held messages are retried by themselves
 (they expire after 24 h). Notification quiet hours also hold alert messages on purpose.
+To check the SMTP relay without sending a message, run `center mail-preflight` with an explicit recipient on stdin; see
+[Mail preflight](mail-preflight.md). An accepted envelope only means the relay accepted that sender and recipient.
 
 ### database-pool
 The pool is almost fully used. 1) `SPEEDTEST_DB_MAX_CONNS` (default 10): raise it if PostgreSQL has room (`SHOW max_connections`).
