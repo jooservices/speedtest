@@ -224,7 +224,7 @@
         testButton.disabled = true;
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
-          U.toast(delivery.status === 'sent' ? sentTestMessage(requestedChannel, tr('Test message delivered')) : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
+          U.toast(delivery.status === 'sent' ? sentTestMessage(requestedChannel, tr('Test message delivered')) : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Delivery of the test was not confirmed. Check Delivery history for the latest status.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
         }, fail).finally(function () { ST.deliveryHistory.refresh(); if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
@@ -339,7 +339,9 @@
         h('div', { class: 'row', style: 'justify-content:space-between;gap:12px;align-items:center' },
           h('div', null, h('div', { style: 'font-weight:600' }, ev.title), h('div', { class: 'hint' }, ev.key + ' · ' + ev.category)),
           globalToggle), nodeOverrides(),
-        editorFields, U.field(tr('Template channel'), channelSelect), templateActions, editor, preview);
+        editorFields,
+        h('details', { class: 'stack', style: 'gap:8px' }, h('summary', null, tr('Template for {title}', { title: ev.title })),
+          U.field(tr('Template channel'), channelSelect), templateActions, editor, preview));
       editor.addEventListener('input', function () { previewTemplate(450); });
 
       function loadTemplate() {
@@ -395,7 +397,7 @@
       return flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
         if (delivery.status === 'sent') U.toast(sentTestMessage(c.key, tr('Test message sent to {name}', { name: tr(c.name) })));
         else if (delivery.status === 'submitted') U.toast(tr('Test submitted to service. Check Delivery history for the final result.'), 'warn');
-        else if (delivery.status === 'uncertain') U.toast(tr('Test outcome uncertain. Check Delivery history before retrying.'), 'warn');
+        else if (delivery.status === 'uncertain') U.toast(tr('Delivery of the test was not confirmed. Check Delivery history for the latest status.'), 'warn');
         else if (delivery.status === 'pending') U.toast(tr('Test is still pending. Check Delivery history.'), 'warn');
         else U.toast(delivery.error ? tr('The test to {name} did not go through: {error}', { name: tr(c.name), error: delivery.error }) : tr('The test to {name} did not go through.', { name: tr(c.name) }), 'error');
       }, function (error) {
@@ -771,12 +773,10 @@
           { key: 'actor', label: tr('Who'), render: function (r) {
             var identity = h('div', null, h('div', null, r.actor));
             var methodLabel = r.authMethod === 'bearer' ? tr('Bearer token') : tr('Session');
-            var source = h('span', { class: 'hint audit-auth', 'aria-label': r.credentialId ? tr('{method} {id}', { method: methodLabel, id: r.credentialId }) : methodLabel }, methodLabel);
-            if (r.credentialId) source.appendChild(h('span', { class: 'mono', 'aria-hidden': 'true' }, ' · ' + r.credentialId.slice(0, 8)));
+            var source = h('span', { class: 'hint audit-auth' }, methodLabel);
             identity.appendChild(source); return identity;
           } },
           { key: 'summary', label: tr('What'), render: function (r) { return r.summary; } },
-          { key: 'target', label: tr('Item'), render: function (r) { return h('span', { class: 'mono', title: r.targetId || '' }, r.targetId ? r.targetId.slice(0, 8) : '—'); } },
           { key: 'remote', label: tr('From'), render: function (r) { return h('span', { class: 'mono' }, r.remote || '—'); } }],
           rows: rows, empty: U.empty(tr('No changes recorded yet'), tr('Changes you make from now on appear here.')) }));
         if (rows.length < total) more.appendChild(U.btn(tr('Show more'), { size: 'sm', onClick: function () { load(); } }));

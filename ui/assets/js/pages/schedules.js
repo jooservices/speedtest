@@ -44,12 +44,12 @@
         if (v) autoStagger(); else ST.emit('data');
         U.toast(v ? tr('Tests are now spread out') : tr('Tests may overlap'));
       }, tr('Keep tests from overlapping'))),
-      settingRow(tr('Maximum tests at the same time'), tr('Used when overlapping is allowed.'), U.select([1, 2, 3, 4, 5].map(function (x) { return { value: x, label: String(x) }; }), s.maxConcurrent, function (v) { if (real) { ST.saveScheduleRules({ maxConcurrent: +v }).then(function () { U.toast(tr('Saved')); }, failed); return; } ST.setSettings({ maxConcurrent: +v }, true); U.toast(tr('Saved')); })),
+      settingRow(tr('Maximum tests at the same time'), tr('The most nodes that can run a test at the same time when overlapping is allowed.'), U.select([1, 2, 3, 4, 5].map(function (x) { return { value: x, label: String(x) }; }), s.maxConcurrent, function (v) { if (real) { ST.saveScheduleRules({ maxConcurrent: +v }).then(function () { U.toast(tr('Saved')); }, failed); return; } ST.setSettings({ maxConcurrent: +v }, true); U.toast(tr('Saved')); })),
       settingRow(tr('Pause tests during these hours'), tr('Leave empty to test around the clock.'), h('div', { class: 'row' },
         U.input(quietDraft.start, function (v) { if (!real) ST.setSettings({ quietStart: v }, true); }, { type: 'time', 'aria-label': tr('Pause from'), onChange: function (e) { quiet(e.target.value, undefined); } }), h('span', { class: 'muted' }, tr('to')),
         U.input(quietDraft.end, function (v) { if (!real) ST.setSettings({ quietEnd: v }, true); }, { type: 'time', 'aria-label': tr('Pause until'), onChange: function (e) { quiet(undefined, e.target.value); } })))]
       : [settingRow(tr('Keep tests from overlapping'), tr('Shifts each node by a few minutes so two tests never compete for the same bandwidth. Recommended when one node measures a combination of the others.'), h('span', null, s.stagger ? tr('On') : tr('Off'))),
-        settingRow(tr('Maximum tests at the same time'), tr('Used when overlapping is allowed.'), h('span', null, String(s.maxConcurrent))),
+        settingRow(tr('Maximum tests at the same time'), tr('The most nodes that can run a test at the same time when overlapping is allowed.'), h('span', null, String(s.maxConcurrent))),
         settingRow(tr('Pause tests during these hours'), tr('Leave empty to test around the clock.'), h('span', null, quietText))])));
     // Both ends must be empty or both set; the center refuses anything else, so wait until the pair is complete.
     function quiet(start, end) {
@@ -118,7 +118,7 @@
     var columns = [
       { key: 'n', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
       { key: 'iv', label: tr('How often'), render: function (r) { return write ? intervalSelect(r) : ivLabel(r.n.interval); } },
-      { key: 'off', label: tr('Starts at minute'), render: function (r) {
+      { key: 'off', label: tr('Start offset (minutes)'), render: function (r) {
         if (!write) return String(shownOffset(r));
         return h('div', { style: 'width:90px' }, U.input(shownOffset(r), function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: shownInterval(r) - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
           if (!real) { ST.emit('data'); return; }

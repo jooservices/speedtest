@@ -10,7 +10,7 @@
     submitted: { label: 'Submitted to service', kind: 'warn' },
     sent: { label: 'Sent', kind: 'good' },
     failed: { label: 'Failed', kind: 'crit' },
-    uncertain: { label: 'Outcome uncertain', kind: 'warn' }
+    uncertain: { label: 'Delivery not confirmed', kind: 'warn' }
   };
 
   // The selection lives outside mount(): the settings page is redrawn on every data refresh, and the owner's filters and page must survive that.
@@ -54,7 +54,7 @@
       { value: '', label: tr('All statuses') }, { value: 'pending', label: tr('Pending') },
       { value: 'submitted', label: tr('Submitted to service') },
       { value: 'sent', label: tr('Sent') }, { value: 'failed', label: tr('Failed') },
-      { value: 'uncertain', label: tr('Outcome uncertain') }
+      { value: 'uncertain', label: tr('Delivery not confirmed') }
     ], state.status, changeStatus);
     var channelSelect = U.select([
       { value: '', label: tr('All channels') }, { value: 'email', label: tr('Email') },
