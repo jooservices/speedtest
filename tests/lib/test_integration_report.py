@@ -75,6 +75,29 @@ FAILING = "".join([
 ])
 
 
+PHASE_PACKAGE = "github.com/jooservices/speedtest/cmd/center"
+PHASE_TEST = "TestAC2ConfiguredSignInAfterFirstReadinessIntegration"
+PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown")
+
+
+def phase_line(phase, line=42):
+    return f"    staging_seed_integration_test.go:{line}: integration-phase failed={phase}\n"
+
+
+def phase_entry(phase):
+    return f"{phase} {PHASE_PACKAGE} {PHASE_TEST}"
+
+
+def attempt(test, outputs=(), result="fail", package=PHASE_PACKAGE):
+    """One run of one test: its run event, its output lines and its result."""
+    parts = [event("run", package, test)] + [event("output", package, test, Output=text) for text in outputs]
+    return "".join(parts + [event(result, package, test)])
+
+
+def phase_stream(*attempts, package=PHASE_PACKAGE, result="fail"):
+    return event("start", package) + "".join(attempts) + event(result, package)
+
+
 class IntegrationReportTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -438,6 +461,128 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn("tests: 1 passed, 4 failed, 0 skipped", summary)
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "case_", "/deep")
+
+    def phases(self, summary):
+        return re.findall(r"^phase (.+)$", summary, re.M)
+
+    def test_each_failed_phase_is_reported_once_without_leaking_output(self):
+        seen = set()
+        for phase in PHASES:
+            with self.subTest(phase):
+                outputs = [SENTINEL + "\n", phase_line(phase), SENTINEL + "\n"]
+                code, out, err = self.run_report(phase_stream(attempt(PHASE_TEST, outputs)), exit_code=1,
+                                                 FAKE_GO_STDERR=SENTINEL + "\n")
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.phases(summary), [phase_entry(phase)])
+                self.assertLess(summary.index("\nphase "), summary.index(f"\nfail {PHASE_PACKAGE} {PHASE_TEST}\n"))
+                self.assertIn("tests: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "integration-phase", "staging_seed_integration_test.go")
+                seen.update(self.phases(summary))
+        self.assertEqual(len(seen), len(PHASES))
+
+    def test_phase_marker_outside_instrumented_root_test_is_ignored(self):
+        marker = [phase_line("bootstrap")]
+        unmarked = phase_stream(attempt(PHASE_TEST))
+        cases = {f"package {other}": phase_stream(attempt(PHASE_TEST, marker, package=other), package=other) + unmarked
+                 for other in ("example.com/center", PHASE_PACKAGE + "/sub", PHASE_PACKAGE + "x")}
+        cases.update({
+            "other test": phase_stream(attempt("TestOther", marker), attempt(PHASE_TEST)),
+            "test prefix": phase_stream(attempt(PHASE_TEST + "Extra", marker), attempt(PHASE_TEST)),
+            "subtest": phase_stream(event("run", PHASE_PACKAGE, PHASE_TEST) + attempt(PHASE_TEST + "/" + SENTINEL, marker)
+                                    + event("fail", PHASE_PACKAGE, PHASE_TEST)),
+            "package output": phase_stream(event("output", PHASE_PACKAGE, Output=marker[0]), attempt(PHASE_TEST)),
+        })
+        for name, events in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.phases(summary), [])
+                self.assertIn(f"fail {PHASE_PACKAGE} {PHASE_TEST}", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "integration-phase")
+
+    def test_invalid_phase_markers_are_ignored(self):
+        valid = phase_line("seed")
+        cases = {
+            "unknown label": phase_line("teardown"),
+            "label suffix": phase_line("seed-" + SENTINEL),
+            "label case": phase_line("SEED"),
+            "empty label": phase_line(""),
+            "trailing text": valid[:-1] + " " + SENTINEL + "\n",
+            "leading text": SENTINEL + valid,
+            "wrong file": valid.replace("staging_seed_integration_test.go", "other_test.go"),
+            "short indent": valid[1:],
+            "tab indent": "\t" + valid.lstrip(" "),
+            "long line number": phase_line("seed", 1234567),
+            "no line number": valid.replace(":42:", "::"),
+            "missing newline": valid[:-1],
+            "carriage return": valid[:-1] + "\r\n",
+            "two markers": valid + valid,
+            "other verb": valid.replace("failed=", "passed="),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(phase_stream(attempt(PHASE_TEST, [text])), exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.phases(summary), [])
+                self.assertIn(f"fail {PHASE_PACKAGE} {PHASE_TEST}", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "integration-phase")
+
+    def test_phase_is_scoped_to_one_attempt_and_one_run(self):
+        seed, shutdown = phase_line("seed"), phase_line("shutdown")
+        cases = {
+            "pass then unmarked fail": ([attempt(PHASE_TEST, [seed], "pass"), attempt(PHASE_TEST)], [], "1 passed, 1 failed, 0 skipped"),
+            "pass then marked fail": ([attempt(PHASE_TEST, [seed], "pass"), attempt(PHASE_TEST, [shutdown])],
+                                      ["shutdown"], "1 passed, 1 failed, 0 skipped"),
+            "skip then unmarked fail": ([attempt(PHASE_TEST, [seed], "skip"), attempt(PHASE_TEST)], [], "0 passed, 1 failed, 1 skipped"),
+            "fail then marked fail": ([attempt(PHASE_TEST, [seed]), attempt(PHASE_TEST, [shutdown])],
+                                      ["seed", "shutdown"], "0 passed, 2 failed, 0 skipped"),
+            "first marker wins": ([attempt(PHASE_TEST, [phase_line("readiness"), phase_line("bootstrap")])],
+                                  ["readiness"], "0 passed, 1 failed, 0 skipped"),
+        }
+        for name, (attempts, expected, counts) in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(phase_stream(*attempts), exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.phases(summary), [phase_entry(phase) for phase in expected])
+                self.assertIn("tests: " + counts, summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, "integration-phase")
+        code, out, _ = self.run_report(phase_stream(attempt(PHASE_TEST, [seed], "pass"), result="pass"))
+        self.assertEqual(code, 0)
+        summary = self.summary(out)
+        self.assertEqual(self.phases(summary), [])
+        self.assertIn("result: PASS (exit 0)", summary)
+
+    def test_phase_keeps_child_status_and_summary_bound(self):
+        marked = phase_stream(attempt(PHASE_TEST, [phase_line("configured-signin")]))
+        for exit_code, status, expected in ((1, "FAIL", 1), (3, "FAIL", 3), (0, "FAIL: failures reported despite exit 0", 1)):
+            with self.subTest(exit_code=exit_code):
+                code, out, _ = self.run_report(marked, exit_code=exit_code)
+                self.assertEqual(code, expected)
+                summary = self.summary(out)
+                self.assertIn(f"result: {status} (exit {expected})", summary)
+                self.assertEqual(self.phases(summary), [phase_entry("configured-signin")])
+        count = 5000
+        many = [attempt(f"TestCase{index:05d}") for index in range(count)]
+        events = phase_stream(attempt(PHASE_TEST, [phase_line("default-rejection")]), *many)
+        code, out, _ = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        summary = self.summary(out)
+        self.assertEqual(self.phases(summary), [phase_entry("default-rejection")])
+        shown = len(re.findall(r"^(?:phase|fail) ", summary, re.M))
+        omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+        self.assertGreater(omitted, 0)
+        self.assertEqual(shown + omitted, count + 3)
+        self.assertIn(f"tests: 0 passed, {count + 1} failed, 0 skipped", summary)
+        self.assertIn("result: FAIL (exit 1)", summary)
 
 
 if __name__ == "__main__":
