@@ -760,6 +760,14 @@ Use structured access logs (path, request ID, status, duration) with `/readyz` t
 distinguish authentication/rate limits (401/429), rejected input (item 422/409),
 and storage failures (500). An item failure contains only a safe generic problem.
 
+## Slot coverage CSV export
+
+`GET /api/results/slots.csv` reconciles every expected scheduled slot of one node and engine over the half-open UTC window `[from, to)`. It requires exactly the query parameters `node` (UUID), `engine` (`ookla` or `librespeed`), `from` and `to` (RFC 3339; offsets are converted to UTC), each exactly once. Missing, repeated or extra parameters, unparsable times, sub-microsecond precision, `from` before `1970-01-01T00:01:00Z`, `to` not after `from`, a window longer than 31 days, or `to` after the server's current time return 422. An unknown node, or a store without slot support, returns 404.
+
+The report is read in one repeatable-read, read-only transaction (30 s timeout) and is never partial: any failure, including a configured `test.overdue` grace threshold that is not an integral JSON number in range, returns 500 before any CSV is written. Without a setting or key the catalog default of 10 minutes applies.
+
+The response is `text/csv; charset=utf-8` with `Content-Disposition: attachment; filename="speedtest-slots-<node>-<engine>.csv"` and `Cache-Control: no-store`. Columns, in order: `record`, `node`, `engine`, `window_from`, `window_to`, `grace_minutes`, `history_complete` (`true`/`false`), `expected`, one count column per category in the order received success, received failure, explained exclusion, pending grace, missing, insufficient history (headed by the state names), then `due`, `revision`, `category`. The first record after the header is `summary`, with `expected` and the six totals and empty `due`, `revision` and `category`. Each following `slot` record is one expected slot in walk order, with empty `expected` and count cells, its `due` time, schedule `revision` and `category`. Rows carry no result identifiers. Times are RFC 3339 UTC and keep stored microseconds. A write failure after the status line aborts the connection.
+
 ## Results CSV export
 
 `GET /api/results` and the filtered CSV accept an optional exact `failureClass`: `rate_limited`, `no_network`, `server_unreachable`, `engine_missing`, `timeout`, or `other`. Omission leaves the class unfiltered; empty, repeated, or unknown values return 422. Combining a class with `status=ok` returns no rows. Full-data exports ignore this filter.

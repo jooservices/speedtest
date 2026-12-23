@@ -86,18 +86,21 @@
     }
     return result;
   };
-  API.resultsCSV = async function (query, options) {
+  // Shared CSV download for fixed same-origin export paths; callers pass only a validated query, never a URL.
+  var csvBlob = async function (path, query, options, message) {
     var response;
     try {
-      response = await fetch('/api/results/export.csv?' + query, { credentials: 'same-origin', cache: 'no-store', signal: options && options.signal });
+      response = await fetch(path + '?' + query, { credentials: 'same-origin', cache: 'no-store', signal: options && options.signal });
       if (response.status === 401) API.signIn();
       if (!response.ok || !/^text\/csv(?:;|$)/i.test(response.headers.get('Content-Type') || '')) throw new Error('Invalid CSV response');
       return await response.blob();
     } catch (error) {
       if (error.name === 'AbortError') throw error;
-      throw problem(0, tr('Could not export results. Please retry.'));
+      throw problem(0, message);
     }
   };
+  API.resultsCSV = function (query, options) { return csvBlob('/api/results/export.csv', query, options, tr('Could not export results. Please retry.')); };
+  API.slotsCSV = function (query, options) { return csvBlob('/api/results/slots.csv', query, options, tr('Could not export slot coverage. Please retry.')); };
   API.session = function (options) { return API.request('/api/auth/me', options); };
   API.list = async function (path, options) {
     var rows = [], page = 1, last = 1;

@@ -123,18 +123,19 @@ var resultColumns = [...]string{
 	"id", "node_id", "ts", "status", "down_mbps", "up_mbps", "ping_ms", "jitter_ms", "down_latency_ms", "up_latency_ms",
 	"loss_percent", "server_id", "ip", "threads", "bytes_down", "bytes_up", "duration_seconds", "error", "manual", "raw",
 	"loaded_down", "loaded_up", "server", "engine_isp", "engine_result_id", "engine_result_url", "engine_ip", "warnings", "engine",
-	"pinned_server_id_at_test", "server_selection_known", "failure_class",
+	"pinned_server_id_at_test", "server_selection_known", "failure_class", "slot_revision", "slot_minute",
 }
 
-const resultInsertQuery = `INSERT INTO results (
-	id,node_id,ts,status,down_mbps,up_mbps,ping_ms,jitter_ms,down_latency_ms,up_latency_ms,
-	loss_percent,server_id,ip,threads,bytes_down,bytes_up,duration_seconds,error,manual,raw,
-	loaded_down,loaded_up,server,engine_isp,engine_result_id,engine_result_url,engine_ip,warnings,engine,
-	pinned_server_id_at_test,server_selection_known,failure_class
-) VALUES (
-	$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
-	$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32
-) ON CONFLICT(id) DO NOTHING`
+// resultInsertQuery stamps received_at with the server clock only at the real
+// insert. Replays never compare it, so a retry keeps the original arrival time.
+var resultInsertQuery = func() string {
+	placeholders := make([]string, len(resultColumns))
+	for i := range placeholders {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+	}
+	return "INSERT INTO results (" + strings.Join(resultColumns[:], ",") + ",received_at) VALUES (" +
+		strings.Join(placeholders, ",") + ",clock_timestamp()) ON CONFLICT(id) DO NOTHING"
+}()
 
 func (r Result) values(node string) []any {
 	ts, _ := time.Parse(time.RFC3339Nano, r.TS)
@@ -142,7 +143,13 @@ func (r Result) values(node string) []any {
 	if class == "" {
 		class = "other"
 	}
-	return []any{r.ID, node, ts, r.Status, r.Down, r.Up, r.Ping, r.Jitter, r.DLat, r.ULat, r.Loss, r.ServerID, r.IP, r.Threads, r.BytesDown, r.BytesUp, r.Duration, r.Error, r.Manual, jsonValue(r.Raw), jsonValue(r.LoadedDown), jsonValue(r.LoadedUp), jsonValue(r.Server), r.EngineISP, r.EngineResultID, r.EngineResultURL, r.EngineIP, jsonValue(r.Warnings), resultEngine(r.Engine), r.PinnedServerID, r.ServerSelectionKnown, class}
+	// Slot evidence is stored for failures too; parsing already rejected manual slots.
+	var slotRevision *string
+	var slotMinute *int64
+	if r.Slot != nil {
+		slotRevision, slotMinute = &r.Slot.Revision, &r.Slot.Minute
+	}
+	return []any{r.ID, node, ts, r.Status, r.Down, r.Up, r.Ping, r.Jitter, r.DLat, r.ULat, r.Loss, r.ServerID, r.IP, r.Threads, r.BytesDown, r.BytesUp, r.Duration, r.Error, r.Manual, jsonValue(r.Raw), jsonValue(r.LoadedDown), jsonValue(r.LoadedUp), jsonValue(r.Server), r.EngineISP, r.EngineResultID, r.EngineResultURL, r.EngineIP, jsonValue(r.Warnings), resultEngine(r.Engine), r.PinnedServerID, r.ServerSelectionKnown, class, slotRevision, slotMinute}
 }
 
 // The nested Server is replaced with a modified copy and never mutated in
@@ -226,7 +233,7 @@ func resultReplayMatches(ctx context.Context, tx pgx.Tx, node string, result *Re
 		parameter := fmt.Sprintf("$%d", i+1)
 		comparisons[i] = column + " IS NOT DISTINCT FROM " + parameter
 		if column == "failure_class" && result.classOmitted {
-			comparisons[i] = "(" + comparisons[i] + " OR (failure_class = 'other' AND $33::boolean))"
+			comparisons[i] = "(" + comparisons[i] + fmt.Sprintf(" OR (failure_class = 'other' AND $%d::boolean))", len(resultColumns)+1)
 		}
 	}
 	var identical bool
@@ -373,7 +380,7 @@ func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, err
 	if server != nil {
 		serverValue = *server
 	}
-	return map[string]any{"revision": fmt.Sprintf("%d.%d", revision, scheduleRevision), "schedules": json.RawMessage(engineSchedules), "serverSelectionSnapshots": true, "name": name, "expectedDown": down, "expectedUp": up,
+	return map[string]any{"revision": fmt.Sprintf("%d.%d", revision, scheduleRevision), "schedules": json.RawMessage(engineSchedules), "serverSelectionSnapshots": true, "slotEvidence": true, "name": name, "expectedDown": down, "expectedUp": up,
 		"schedule": map[string]any{"interval": interval, "offset": offset, "enabled": enabled},
 		"quiet":    map[string]any{"quietStart": defaults["quietStart"], "quietEnd": defaults["quietEnd"], "timezone": defaults["timezone"]},
 		"engine":   primary, "threads": threads, "server": serverValue, "binding": map[string]any{"iface": iface, "sourceIp": source}, "autoUpdate": autoUpdate, "release": defaults["agentRelease"]}, nil
@@ -393,10 +400,55 @@ func (s *Postgres) Heartbeat(ctx context.Context, node string, h Heartbeat) (tim
 	if err != nil {
 		return received, err
 	}
+	if err := recordSlotEvidence(ctx, tx, node, received, h); err != nil {
+		return time.Time{}, err
+	}
 	if err := s.publishReleaseEvents(ctx, tx, node, h.Agent); err != nil {
 		return time.Time{}, err
 	}
 	return received, tx.Commit(ctx)
+}
+
+// recordSlotEvidence runs under the node row lock taken by the heartbeat update
+// and writes only rows of that node; old agents send no evidence and change
+// nothing. The revision ack confirms the open segment of that exact revision
+// once, at the returned last_seen_at and never before the segment began. Skips
+// of any revision are stored raw when a segment of that revision overlaps the
+// span, so a reader clips them by revision. Future spans and unknown engines or
+// revisions are ignored. Validation bounds the skips to slotevidence.MaxSkips.
+func recordSlotEvidence(ctx context.Context, tx pgx.Tx, node string, received time.Time, h Heartbeat) error {
+	evidence := h.SlotEvidence
+	if evidence == nil {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE measurement_slot_segments SET first_confirmed_at=$3
+WHERE node_id=$1 AND effective_to IS NULL AND config_revision=$2 AND first_confirmed_at IS NULL AND effective_from<=$3`, node, evidence.Revision, received); err != nil {
+		return err
+	}
+	if len(evidence.Skips) == 0 {
+		return nil
+	}
+	engines := make([]string, 0, len(evidence.Skips))
+	revisions := make([]string, 0, len(evidence.Skips))
+	froms := make([]int64, 0, len(evidence.Skips))
+	throughs := make([]int64, 0, len(evidence.Skips))
+	for _, skip := range evidence.Skips {
+		engines = append(engines, skip.Engine)
+		revisions = append(revisions, skip.Revision)
+		froms = append(froms, skip.From)
+		throughs = append(throughs, skip.Through)
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO measurement_slot_skips(node_id,engine,revision,from_minute,through_minute)
+SELECT DISTINCT $1::uuid,s.engine,s.revision,s.from_minute,s.through_minute
+FROM unnest($2::text[],$3::text[],$4::bigint[],$5::bigint[]) AS s(engine,revision,from_minute,through_minute)
+WHERE to_timestamp(s.through_minute*60)<=$6::timestamptz AND EXISTS (
+	SELECT 1 FROM measurement_slot_segments g
+	WHERE g.node_id=$1::uuid AND g.engine=s.engine AND g.config_revision=s.revision
+	AND g.effective_from<to_timestamp((s.through_minute+1)*60)
+	AND (g.effective_to IS NULL OR g.effective_to>to_timestamp(s.from_minute*60))
+)
+ON CONFLICT DO NOTHING`, node, engines, revisions, froms, throughs, received)
+	return err
 }
 
 func (s *Postgres) publishReleaseEvents(ctx context.Context, tx pgx.Tx, node, agent string) error {

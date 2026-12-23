@@ -14,6 +14,26 @@
   }
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt;
   var tr = ST.i18n.t;
+  // JOOST-219: test.overdue and test.on_schedule alerts may carry schedule metadata; rows without valid metadata keep their stored title and detail.
+  var SCHEDULE_ENGINES = { ookla: 'Ookla', librespeed: 'LibreSpeed' }, RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+  function scheduleMs(v) { return typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : v instanceof Date ? v.getTime() : NaN; }
+  function scheduleCopy(e) {
+    var s = e && e.schedule;
+    if (!s || typeof s !== 'object' || (s.event !== 'test.overdue' && s.event !== 'test.on_schedule') || (e.event != null && e.event !== s.event)) return null;
+    if (!Object.prototype.hasOwnProperty.call(SCHEDULE_ENGINES, s.engine) || (s.kind !== 'never_measured' && s.kind !== 'late')) return null;
+    var due = typeof s.dueAt === 'string' && RFC3339_UTC.test(s.dueAt) ? Date.parse(s.dueAt) : NaN;
+    var back = s.event === 'test.on_schedule', ongoing = !back && !e.resolvedAt;
+    // Ongoing counts to now, a resolved overdue to its resolution, a return to schedule to its own time; clock offsets never show as negative.
+    var end = ongoing ? Date.now() : scheduleMs(back ? e.ts : e.resolvedAt);
+    if (!isFinite(due) || !isFinite(end)) return null;
+    var first = s.kind === 'never_measured', v = { engine: SCHEDULE_ENGINES[s.engine], due: F.date(due, 'full'), age: F.dur(Math.max(0, end - due)) };
+    return {
+      title: back ? tr('{engine} tests back on schedule', v) : tr('{engine} test overdue', v),
+      detail: ongoing
+        ? (first ? tr('The first {engine} test was due {due} and has not run yet ({age} overdue).', v) : tr('The next {engine} test was due {due} and has not run yet ({age} overdue).', v))
+        : (first ? tr('The first {engine} test was due {due} and ran {age} late.', v) : tr('The next {engine} test was due {due} and ran {age} late.', v))
+    };
+  }
   var q = { tab: 'events', ongoing: '', unacked: 'true', sev: 'all', ispId: '', page: 1, cursors: [] };
   // Activity pages newest first; each later page continues after the last alert shown (q.cursors[page]), so alerts that
   // arrive, are acknowledged or resolve elsewhere never shift a page. A newer request discards older answers.
@@ -308,13 +328,13 @@
       var unackedOnly = q.unacked === 'true';
       if (!list.items.length) card.appendChild(U.empty(unackedOnly ? tr('All clear') : tr('No alerts'), unackedOnly ? tr('No unacknowledged alerts match. Choose “Acknowledged or not” to see past ones.') : tr('No alerts match these filters.')));
       list.items.forEach(function (e) {
-        var si = ST.sevInfo(e.severity), n = ST.node(e.nodeId);
+        var si = ST.sevInfo(e.severity), n = ST.node(e.nodeId), sched = scheduleCopy(e);
         card.appendChild(h('div', { class: 'list-row' },
           h('div', { class: 'ev-ico ' + si.cls }, U.icon(si.icon, 15)),
           h('div', { class: 'grow' },
-            h('div', { class: 'row wrap', style: 'gap:8px' }, h('b', null, e.title), U.chip(si.label, si.cls), e.resolvedAt ? U.chip(tr('Resolved'), 'good', 'check') : (e.severity !== 'info' ? U.chip(tr('Ongoing'), 'warn') : null)),
+            h('div', { class: 'row wrap', style: 'gap:8px' }, h('b', null, sched ? sched.title : e.title), U.chip(si.label, si.cls), e.resolvedAt ? U.chip(tr('Resolved'), 'good', 'check') : (e.severity !== 'info' ? U.chip(tr('Ongoing'), 'warn') : null)),
             h('div', { class: 'muted' }, (function () { var when = F.date(e.ts, 'full'); if (n && e.resolvedAt) return tr('{name} · {time} · lasted {duration}', { name: n.name, time: when, duration: F.dur(e.resolvedAt - e.ts) }); if (n) return tr('{name} · {time}', { name: n.name, time: when }); if (e.resolvedAt) return tr('{time} · lasted {duration}', { time: when, duration: F.dur(e.resolvedAt - e.ts) }); return when; })()),
-            h('div', { class: 'text-2' }, e.detail)),
+            h('div', { class: 'text-2' }, sched ? sched.detail : e.detail)),
           write ? (e.acked ? U.btn(tr('Reopen'), { size: 'sm', onClick: function () { settle(ST.ack(e.id, false), function () {}); } }) : U.btn(tr('Acknowledge'), { size: 'sm', icon: 'check', onClick: function () { settle(ST.ack(e.id), function () { U.toast(tr('Alert acknowledged')); }); } })) : null));
       });
       if (list.total) card.appendChild(pager(list));

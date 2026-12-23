@@ -1,0 +1,342 @@
+//go:build integration
+
+package alerts_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/speedtest/internal/center/alerts"
+	"github.com/jooservices/speedtest/internal/center/catalog"
+)
+
+// JOOST-219: slot overdue lifecycle over historical segments, UTC baseline, injected clock.
+// Segments start one minute after the baseline so the first due slot is overdueDue (01:00Z).
+var (
+	overdueBase  = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	overdueDue   = overdueBase.Add(time.Hour)
+	overdueGrace = time.Duration(catalog.OverdueGraceDefault * float64(time.Minute))
+)
+
+const overdueRevision = "1.1"
+
+type overdueSegment struct {
+	engine, quietStart, quietEnd string
+	scheduleOn, nodeOn           bool
+	confirmed                    *time.Time
+}
+
+func overdueEligible(engine string) overdueSegment {
+	confirmed := overdueBase.Add(2 * time.Minute)
+	return overdueSegment{engine: engine, scheduleOn: true, nodeOn: true, confirmed: &confirmed}
+}
+
+func overdueNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, name string, segs ...overdueSegment) string {
+	t.Helper()
+	var id string
+	if err := pool.QueryRow(ctx, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps,last_seen_at)
+		VALUES (gen_random_uuid(),$1,100,50,$2) RETURNING id::text`, name, overdueDue.Add(overdueGrace)).Scan(&id); err != nil {
+		t.Fatalf("create overdue node: %v", err)
+	}
+	for _, s := range segs {
+		if _, err := pool.Exec(ctx, `INSERT INTO measurement_slot_segments(node_id,engine,schedule_revision,config_revision,
+			interval_minutes,offset_minutes,schedule_enabled,node_enabled,quiet_start,quiet_end,timezone,effective_from,first_confirmed_at)
+			VALUES ($1,$2,1,$3,60,0,$4,$5,$6,$7,'UTC',$8,$9)`, id, s.engine, overdueRevision, s.scheduleOn, s.nodeOn,
+			s.quietStart, s.quietEnd, overdueBase.Add(time.Minute), s.confirmed); err != nil {
+			t.Fatalf("create overdue segment: %v", err)
+		}
+	}
+	return id
+}
+
+// overdueResult stores a failed result (nonempty error, NULL ip): failures count as received.
+func overdueResult(t *testing.T, ctx context.Context, pool *pgxpool.Pool, node, engine string, slot *time.Time, received time.Time, manual bool) string {
+	t.Helper()
+	var minute, revision any
+	if slot != nil {
+		minute, revision = slot.Unix()/60, overdueRevision
+	}
+	var id string
+	if err := pool.QueryRow(ctx, `INSERT INTO results(id,node_id,engine,ts,status,error,ip,threads,manual,slot_revision,slot_minute,received_at)
+		VALUES (gen_random_uuid(),$1,$2,$3,'failed','engine timeout',NULL,4,$4,$5,$6,$3) RETURNING id::text`,
+		node, engine, received, manual, revision, minute).Scan(&id); err != nil {
+		t.Fatalf("create overdue result: %v", err)
+	}
+	return id
+}
+
+func enableOverdueEvent(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_settings(event_key,enabled,severity,channels)
+		VALUES ('test.overdue',true,'warn',ARRAY['telegram'])`); err != nil {
+		t.Fatalf("enable test.overdue: %v", err)
+	}
+}
+
+func overdueStore(t *testing.T, pool *pgxpool.Pool, at time.Time) *alerts.Store {
+	t.Helper()
+	store, _ := integrationAlertStores(t, pool, []string{"telegram"}, nil)
+	store.Now = func() time.Time { return at }
+	return store
+}
+
+// evaluateOverdue builds a fresh store each call, so every call is also a restart.
+func evaluateOverdue(t *testing.T, ctx context.Context, pool *pgxpool.Pool, at time.Time) {
+	t.Helper()
+	if err := overdueStore(t, pool, at).EvaluateSlotOverdue(ctx); err != nil {
+		t.Fatalf("evaluate overdue at %s: %v", at.Format(time.RFC3339), err)
+	}
+}
+
+func overdueCount(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(ctx, query, args...).Scan(&n); err != nil {
+		t.Fatalf("overdue count: %v", err)
+	}
+	return n
+}
+
+func overdueWant(t *testing.T, label string, got, want int) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s = %d, want %d", label, got, want)
+	}
+}
+
+const (
+	overdueEpisodesSQL = `SELECT count(*) FROM measurement_slot_episodes WHERE ($1::uuid IS NULL OR node_id=$1::uuid)`
+	overdueEventsSQL   = `SELECT count(*) FROM alert_events WHERE ($1::uuid IS NULL OR node_id=$1::uuid) AND event_key=$2`
+	overdueOutboxSQL   = `SELECT count(*) FROM alert_notification_outbox o JOIN alert_events e ON e.id=o.event_id
+		WHERE ($1::uuid IS NULL OR e.node_id=$1::uuid) AND e.event_key=$2`
+	overdueTelegramSQL = overdueOutboxSQL + ` AND o.channels=ARRAY['telegram']::text[]`
+)
+
+func TestSlotOverdueOpensOnceAtGraceAC1Integration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	a := overdueNode(t, ctx, pool, "overdue-a", overdueEligible("ookla"), overdueEligible("librespeed"))
+	b := overdueNode(t, ctx, pool, "overdue-b", overdueEligible("ookla"))
+	due := overdueDue
+	overdueResult(t, ctx, pool, a, "librespeed", &due, due.Add(time.Minute), false)
+	overdueResult(t, ctx, pool, b, "ookla", &due, due.Add(time.Minute), false)
+
+	evaluateOverdue(t, ctx, pool, due.Add(overdueGrace-time.Second))
+	overdueWant(t, "episodes just before grace", overdueCount(t, ctx, pool, overdueEpisodesSQL, nil), 0)
+
+	at := due.Add(overdueGrace)
+	evaluateOverdue(t, ctx, pool, at)
+	evaluateOverdue(t, ctx, pool, at.Add(time.Minute)) // restart
+	stores := make([]*alerts.Store, 8)
+	for i := range stores {
+		stores[i] = overdueStore(t, pool, at.Add(2*time.Minute))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(stores))
+	for _, s := range stores {
+		wg.Add(1)
+		go func(s *alerts.Store) {
+			defer wg.Done()
+			errs <- s.EvaluateSlotOverdue(ctx)
+		}(s)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent evaluate: %v", err)
+		}
+	}
+
+	overdueWant(t, "all episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, nil), 1)
+	var engine, kind string
+	var minute int64
+	var telegramOnly bool
+	if err := pool.QueryRow(ctx, `SELECT engine,kind,due_minute,notified_channels=ARRAY['telegram']::text[]
+		FROM measurement_slot_episodes WHERE node_id=$1 AND closed_at IS NULL`, a).Scan(&engine, &kind, &minute, &telegramOnly); err != nil {
+		t.Fatalf("load node A episode: %v", err)
+	}
+	if engine != "ookla" || kind != "never_measured" || minute != due.Unix()/60 || !telegramOnly {
+		t.Fatalf("episode = %s/%s/%d telegram=%v", engine, kind, minute, telegramOnly)
+	}
+	overdueWant(t, "node A overdue events", overdueCount(t, ctx, pool, overdueEventsSQL, a, "test.overdue"), 1)
+	overdueWant(t, "node B overdue events", overdueCount(t, ctx, pool, overdueEventsSQL, b, "test.overdue"), 0)
+	overdueWant(t, "overdue outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, nil, "test.overdue"), 1)
+	overdueWant(t, "overdue telegram outbox", overdueCount(t, ctx, pool, overdueTelegramSQL, a, "test.overdue"), 1)
+}
+
+func TestSlotOverdueExcludedSlotsAC2Integration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	paused, disabled, quiet := overdueEligible("ookla"), overdueEligible("ookla"), overdueEligible("ookla")
+	paused.scheduleOn, disabled.nodeOn = false, false
+	quiet.quietStart, quiet.quietEnd = "00:30", "01:30"
+	deferredAt := overdueDue.Add(time.Minute)
+	deferred, unconfirmed := overdueEligible("ookla"), overdueEligible("ookla")
+	deferred.confirmed, unconfirmed.confirmed = &deferredAt, nil
+	segs := map[string]overdueSegment{"paused": paused, "disabled": disabled, "quiet": quiet,
+		"deferred": deferred, "unconfirmed": unconfirmed, "skipped": overdueEligible("ookla")}
+	nodes := make(map[string]string, len(segs))
+	for name, seg := range segs {
+		nodes[name] = overdueNode(t, ctx, pool, "overdue-"+name, seg)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE nodes SET enabled=false WHERE id=$1`, nodes["disabled"]); err != nil {
+		t.Fatalf("disable node: %v", err)
+	}
+	minute := overdueDue.Unix() / 60
+	if _, err := pool.Exec(ctx, `INSERT INTO measurement_slot_skips(node_id,engine,revision,from_minute,through_minute)
+		VALUES ($1,'ookla',$2,$3,$3)`, nodes["skipped"], overdueRevision, minute); err != nil {
+		t.Fatalf("create skip: %v", err)
+	}
+
+	at := overdueDue.Add(overdueGrace)
+	evaluateOverdue(t, ctx, pool, at)
+	evaluateOverdue(t, ctx, pool, at.Add(time.Minute)) // restart
+	old := overdueBase
+	for _, node := range nodes {
+		overdueResult(t, ctx, pool, node, "ookla", &old, at.Add(2*time.Minute), false)
+	}
+	evaluateOverdue(t, ctx, pool, at.Add(3*time.Minute))
+
+	overdueWant(t, "episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, nil), 0)
+	for _, key := range []string{"test.overdue", "test.on_schedule"} {
+		overdueWant(t, key+" events", overdueCount(t, ctx, pool, overdueEventsSQL, nil, key), 0)
+		overdueWant(t, key+" outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, nil, key), 0)
+	}
+}
+
+func TestSlotOverdueDefaultDisabledEventDeliversNothingIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	node := overdueNode(t, ctx, pool, "overdue-optin", overdueEligible("ookla"))
+	at := overdueDue.Add(overdueGrace)
+	evaluateOverdue(t, ctx, pool, at)
+	evaluateOverdue(t, ctx, pool, at.Add(time.Minute))
+
+	overdueWant(t, "overdue events", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.overdue"), 0)
+	overdueWant(t, "overdue outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.overdue"), 0)
+}
+
+func TestSlotOverdueRecoversOnceOnFreshFailureAC2Integration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	node := overdueNode(t, ctx, pool, "overdue-recover", overdueEligible("ookla"))
+	at := overdueDue.Add(overdueGrace)
+	evaluateOverdue(t, ctx, pool, at)
+	overdueWant(t, "open episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NULL`, node), 1)
+
+	// Older replay, its duplicate and a manual run arrive late: none recovers.
+	old := overdueBase
+	overdueResult(t, ctx, pool, node, "ookla", &old, at.Add(time.Minute), false)
+	overdueResult(t, ctx, pool, node, "ookla", &old, at.Add(time.Minute), false)
+	overdueResult(t, ctx, pool, node, "ookla", nil, at.Add(time.Minute), true)
+	evaluateOverdue(t, ctx, pool, at.Add(2*time.Minute))
+	overdueWant(t, "open after replay", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NULL`, node), 1)
+	overdueWant(t, "recoveries after replay", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 0)
+
+	// The next eligible slot's failure counts as received and recovers exactly once.
+	next := overdueDue.Add(time.Hour)
+	fresh := overdueResult(t, ctx, pool, node, "ookla", &next, next.Add(time.Minute), false)
+	evaluateOverdue(t, ctx, pool, next.Add(2*time.Minute))
+	overdueResult(t, ctx, pool, node, "ookla", &next, next.Add(3*time.Minute), false)
+	evaluateOverdue(t, ctx, pool, next.Add(4*time.Minute))
+	evaluateOverdue(t, ctx, pool, next.Add(5*time.Minute)) // restart
+
+	var reason, recovery string
+	if err := pool.QueryRow(ctx, `SELECT closed_reason,recovery_result_id::text FROM measurement_slot_episodes
+		WHERE node_id=$1 AND closed_at IS NOT NULL`, node).Scan(&reason, &recovery); err != nil {
+		t.Fatalf("load closed episode: %v", err)
+	}
+	if reason != "recovered" || recovery != fresh {
+		t.Fatalf("closed episode = %s/%s, want recovered/%s", reason, recovery, fresh)
+	}
+	overdueWant(t, "episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, node), 1)
+	overdueWant(t, "unresolved overdue events", overdueCount(t, ctx, pool, overdueEventsSQL+` AND resolved_at IS NULL`, node, "test.overdue"), 0)
+	overdueWant(t, "recovery events", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 1)
+	overdueWant(t, "recovery trigger", overdueCount(t, ctx, pool, overdueEventsSQL+` AND trigger_result_id=$3::uuid`, node, "test.on_schedule", fresh), 1)
+	overdueWant(t, "overdue outbox", overdueCount(t, ctx, pool, overdueTelegramSQL, node, "test.overdue"), 1)
+	overdueWant(t, "recovery outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.on_schedule"), 1)
+	overdueWant(t, "recovery telegram outbox", overdueCount(t, ctx, pool, overdueTelegramSQL, node, "test.on_schedule"), 1)
+}
+
+func TestSlotOverdueDelayedSkipExcusesAfterCadenceAdvanceIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	node := overdueNode(t, ctx, pool, "overdue-late-skip", overdueEligible("ookla"))
+	openSQL := overdueEpisodesSQL + ` AND closed_at IS NULL`
+	evaluateOverdue(t, ctx, pool, overdueDue.Add(overdueGrace))
+	next := overdueDue.Add(time.Hour)
+	evaluateOverdue(t, ctx, pool, next.Add(overdueGrace)) // D advanced past the episode slot
+	overdueWant(t, "open after cadence advance", overdueCount(t, ctx, pool, openSQL, node), 1)
+
+	// The skip arrives after D advanced and covers the original due slot and the latest due slot.
+	if _, err := pool.Exec(ctx, `INSERT INTO measurement_slot_skips(node_id,engine,revision,from_minute,through_minute)
+		VALUES ($1,'ookla',$2,$3,$4)`, node, overdueRevision, overdueDue.Unix()/60, next.Unix()/60); err != nil {
+		t.Fatalf("create skip: %v", err)
+	}
+	evaluateOverdue(t, ctx, pool, next.Add(overdueGrace+time.Minute))
+	evaluateOverdue(t, ctx, pool, next.Add(overdueGrace+2*time.Minute)) // restart
+	overdueWant(t, "episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, node), 1)
+	overdueWant(t, "excused closes", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_reason='excused'`, node), 1)
+	overdueWant(t, "unresolved overdue events", overdueCount(t, ctx, pool, overdueEventsSQL+` AND resolved_at IS NULL`, node, "test.overdue"), 0)
+	overdueWant(t, "recovery events", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 0)
+	overdueWant(t, "recovery outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.on_schedule"), 0)
+	overdueWant(t, "overdue outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.overdue"), 1)
+
+	// A genuinely later missing slot outside the skip may open a new episode.
+	later := next.Add(time.Hour)
+	evaluateOverdue(t, ctx, pool, later.Add(overdueGrace))
+	overdueWant(t, "episodes after later slot", overdueCount(t, ctx, pool, overdueEpisodesSQL, node), 2)
+	overdueWant(t, "later open episode", overdueCount(t, ctx, pool, openSQL+` AND due_minute=$2`, node, later.Unix()/60), 1)
+}
+
+func TestSlotOverdueNodeDisabledEventGetsNoActivityIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	off := overdueNode(t, ctx, pool, "overdue-node-off", overdueEligible("ookla"))
+	on := overdueNode(t, ctx, pool, "overdue-node-on", overdueEligible("ookla"))
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_event_node_settings(event_key,node_id,enabled)
+		VALUES ('test.overdue',$1,false)`, off); err != nil {
+		t.Fatalf("disable node event: %v", err)
+	}
+	at := overdueDue.Add(overdueGrace)
+	evaluateOverdue(t, ctx, pool, at)
+	evaluateOverdue(t, ctx, pool, at.Add(time.Minute)) // restart
+	evaluateOverdue(t, ctx, pool, at.Add(time.Hour))   // next due slot
+
+	overdueWant(t, "enabled node episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, on), 1)
+	overdueWant(t, "disabled node episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, off), 0)
+	for _, key := range []string{"test.overdue", "test.on_schedule"} {
+		overdueWant(t, "disabled node "+key+" events", overdueCount(t, ctx, pool, overdueEventsSQL, off, key), 0)
+		overdueWant(t, "disabled node "+key+" outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, off, key), 0)
+	}
+}
+
+func TestSlotOverdueOffGridAndSkippedResultsDoNotRecoverIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	node := overdueNode(t, ctx, pool, "overdue-no-recover", overdueEligible("ookla"))
+	openSQL := overdueEpisodesSQL + ` AND closed_at IS NULL`
+	evaluateOverdue(t, ctx, pool, overdueDue.Add(overdueGrace))
+	overdueWant(t, "open episodes", overdueCount(t, ctx, pool, openSQL, node), 1)
+
+	// The next slot is skipped (not the episode slot), and a fresh result lands off the hourly grid.
+	next := overdueDue.Add(time.Hour)
+	if _, err := pool.Exec(ctx, `INSERT INTO measurement_slot_skips(node_id,engine,revision,from_minute,through_minute)
+		VALUES ($1,'ookla',$2,$3,$3)`, node, overdueRevision, next.Unix()/60); err != nil {
+		t.Fatalf("create skip: %v", err)
+	}
+	offGrid := next.Add(30 * time.Minute)
+	overdueResult(t, ctx, pool, node, "ookla", &next, next.Add(time.Minute), false)
+	overdueResult(t, ctx, pool, node, "ookla", &offGrid, offGrid.Add(time.Minute), false)
+	evaluateOverdue(t, ctx, pool, offGrid.Add(2*time.Minute))
+	evaluateOverdue(t, ctx, pool, offGrid.Add(3*time.Minute)) // restart
+
+	overdueWant(t, "episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, node), 1)
+	overdueWant(t, "open episodes after results", overdueCount(t, ctx, pool, openSQL, node), 1)
+	overdueWant(t, "unresolved overdue events", overdueCount(t, ctx, pool, overdueEventsSQL+` AND resolved_at IS NULL`, node, "test.overdue"), 1)
+	overdueWant(t, "recovery events", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 0)
+	overdueWant(t, "recovery outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.on_schedule"), 0)
+}

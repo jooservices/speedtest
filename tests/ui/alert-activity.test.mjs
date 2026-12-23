@@ -96,6 +96,60 @@ test('JOOST-225 viewer pages tied history without duplicates and filters ongoing
   assert.deepEqual(sent, []);
 });
 
+// JOOST-219: overdue and back-on-schedule alerts with valid schedule metadata show engine, due date and age; anything else keeps its stored text.
+test('JOOST-219 schedule alerts show engine, due date and age in English and Vietnamese', async () => {
+  const base = Date.now(), H = 3600e3, iso = ms => new Date(ms).toISOString();
+  const due = { first: base - 3.5 * H - 10e3, resolved: base - 6 * H, back: base - 4 * H - 15 * 60e3, ahead: base + 5 * 60e3 };
+  const row = (id, ts, extra) => ({ id, ruleId: 'rule-fixture', nodeId: 'node-contract', ispId: null, severity: 'warn', ts: iso(ts), resolvedAt: null,
+    title: 'Stored title', detail: 'Stored detail', acked: false, ...extra });
+  const schedule = (event, engine, kind, dueAt) => ({ schedule: { event, engine, kind, dueAt } });
+  const source = [
+    // Due five minutes ahead of the browser clock, like the center: the age is clamped to zero.
+    row('sched-ahead', base - 60e3, schedule('test.overdue', 'librespeed', 'late', iso(due.ahead))),
+    row('sched-first', base - H, schedule('test.overdue', 'ookla', 'never_measured', iso(due.first))),
+    row('sched-back', base - 3 * H, { severity: 'info', ...schedule('test.on_schedule', 'ookla', 'late', iso(due.back)) }),
+    row('sched-resolved', base - 4.5 * H, { resolvedAt: iso(due.resolved + 2 * H), ...schedule('test.overdue', 'librespeed', 'never_measured', iso(due.resolved)) }),
+    row('sched-bad-due', base - 5 * H, { title: '<img src=x onerror="window.__injected = 1">', detail: 'Kept <b>as text</b>', ...schedule('test.overdue', 'ookla', 'late', '2026-12-01T10:00:00+07:00') }),
+    row('other-event', base - 6 * H, { title: 'Download slow', detail: 'Below 50 Mbps', ...schedule('speed.low', 'ookla', 'late', iso(base - 7 * H)) }),
+  ];
+  const sent = await open('viewer', source);
+  const rows = () => page.locator('.list-row').evaluateAll(list => list.map(r => `${r.querySelector('.grow b').textContent} | ${r.querySelector('.text-2').textContent}`));
+  // Expected dates and durations come from the page's own formatters in the active language; rendering happens well within the minute.
+  const formats = () => page.evaluate(d => {
+    const F = window.ST.fmt;
+    return { first: F.date(d.first, 'full'), resolved: F.date(d.resolved, 'full'), back: F.date(d.back, 'full'), ahead: F.date(d.ahead, 'full'),
+      firstAge: F.dur(3.5 * 3600e3 + 10e3), resolvedAge: F.dur(2 * 3600e3), backAge: F.dur(75 * 60e3), aheadAge: F.dur(0) };
+  }, due);
+
+  await page.getByText('Ookla test overdue', { exact: true }).waitFor();
+  let f = await formats();
+  assert.deepEqual([f.firstAge, f.resolvedAge, f.backAge, f.aheadAge], ['3h 30m', '2h 0m', '1h 15m', '0s']);
+  assert.deepEqual(await rows(), [
+    `LibreSpeed test overdue | The next LibreSpeed test was due ${f.ahead} and has not run yet (0s overdue).`,
+    `Ookla test overdue | The first Ookla test was due ${f.first} and has not run yet (3h 30m overdue).`,
+    `Ookla tests back on schedule | The next Ookla test was due ${f.back} and ran 1h 15m late.`,
+    `LibreSpeed test overdue | The first LibreSpeed test was due ${f.resolved} and ran 2h 0m late.`,
+    '<img src=x onerror="window.__injected = 1"> | Kept <b>as text</b>',
+    'Download slow | Below 50 Mbps',
+  ]);
+  assert.equal(await page.locator('.list-row img').count(), 0, 'stored text is never parsed as HTML');
+  assert.equal(await page.evaluate(() => window.__injected), undefined);
+
+  await page.evaluate(() => { window.ST.i18n.setLanguage('vi'); window.ST.refresh(); });
+  await page.getByText('Kiểm tra Ookla quá hạn', { exact: true }).waitFor();
+  f = await formats();
+  assert.deepEqual(await rows(), [
+    `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed tiếp theo đến hạn lúc ${f.ahead} nhưng chưa chạy (quá hạn ${f.aheadAge}).`,
+    `Kiểm tra Ookla quá hạn | Lần kiểm tra Ookla đầu tiên đến hạn lúc ${f.first} nhưng chưa chạy (quá hạn ${f.firstAge}).`,
+    `Kiểm tra Ookla đã đúng lịch trở lại | Lần kiểm tra Ookla tiếp theo đến hạn lúc ${f.back} và đã chạy trễ ${f.backAge}.`,
+    `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed đầu tiên đến hạn lúc ${f.resolved} và đã chạy trễ ${f.resolvedAge}.`,
+    '<img src=x onerror="window.__injected = 1"> | Kept <b>as text</b>',
+    'Download slow | Below 50 Mbps',
+  ]);
+  assert.equal(await page.locator('.list-row img').count(), 0);
+  assert.deepEqual(sent, []);
+});
+
 test('JOOST-225 cancelled and refused bulk acknowledgement leave history unchanged', async () => {
   const sent = await open('owner');
   await status('Page 1 of 5 · 120 alerts');
