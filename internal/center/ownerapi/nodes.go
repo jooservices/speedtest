@@ -171,7 +171,12 @@ func (s *Store) loadExtras(ctx context.Context, q interface {
 		dest  map[string]map[string]any
 		where string
 	}{{ex.latest, ""}, {ex.latestGood, " AND r.status <> 'failed'"}} {
-		rows, err := q.Query(ctx, `SELECT DISTINCT ON (r.node_id) `+ResultColumns+` FROM results r JOIN nodes n ON n.id=r.node_id WHERE r.engine=n.primary_engine AND r.node_id = ANY($1::uuid[])`+spec.where+` ORDER BY r.node_id, r.ts DESC, r.id DESC`, ids)
+		rows, err := q.Query(ctx, `SELECT `+ResultColumns+`
+			FROM nodes n CROSS JOIN LATERAL (
+				SELECT r.* FROM results r
+				WHERE r.node_id = n.id AND r.engine = n.primary_engine`+spec.where+`
+				ORDER BY r.ts DESC, r.id DESC LIMIT 1
+			) r WHERE n.id = ANY($1::uuid[]) ORDER BY r.node_id`, ids)
 		if err != nil {
 			return ex, err
 		}
@@ -188,12 +193,16 @@ func (s *Store) loadExtras(ctx context.Context, q interface {
 			return ex, err
 		}
 	}
-	rows, err := q.Query(ctx, `SELECT DISTINCT ON (r.node_id) r.node_id::text, host(r.ip), a.source, a.geo,
+	rows, err := q.Query(ctx, `SELECT r.node_id::text, host(r.ip), a.source, a.geo,
 		i.id::text, i.asn, i.organisation, i.name
-		FROM results r
+		FROM nodes n CROSS JOIN LATERAL (
+			SELECT r.node_id, r.ip, r.isp_id FROM results r
+			WHERE r.node_id = n.id AND r.ip IS NOT NULL
+			ORDER BY r.ts DESC, r.id DESC LIMIT 1
+		) r
 		LEFT JOIN ip_addresses a ON a.ip = r.ip
 		LEFT JOIN isps i ON i.id = COALESCE(r.isp_id, a.isp_id)
-		WHERE r.node_id = ANY($1::uuid[]) AND r.ip IS NOT NULL ORDER BY r.node_id, r.ts DESC, r.id DESC`, ids)
+		WHERE n.id = ANY($1::uuid[]) ORDER BY r.node_id`, ids)
 	if err != nil {
 		return ex, err
 	}
