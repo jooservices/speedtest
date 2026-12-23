@@ -256,7 +256,7 @@ export function historySettings({ T, page, assert }) {
 			await deliveryHistory.results().getByText('Submitted to service', { exact: true }).waitFor();
 			assert.equal(await deliveryHistory.rows().count(), 2, 'accepted receipt is shown as submitted, not sent');
 			await deliveryHistory.status('uncertain');
-			await deliveryHistory.results().getByText('Outcome uncertain', { exact: true }).waitFor();
+			await deliveryHistory.results().getByText('Delivery not confirmed', { exact: true }).waitFor();
 			assert.equal(await deliveryHistory.rows().count(), 2, 'uncertain outcome has a separate filter');
 			assert.ok(!(await page.content()).includes('private message canary'), 'service payload remains absent from the delivery UI');
       } catch (error) {

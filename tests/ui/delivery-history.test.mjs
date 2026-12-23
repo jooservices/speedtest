@@ -56,7 +56,7 @@ test('AC3 shared Telegram service states never claim accepted is sent', () => {
   assert.equal(submitted.statusKind, 'warn');
   assert.equal(submitted.detail, '—');
   const uncertain = rowView({ channel: 'telegram', status: 'uncertain', error: 'shared notification delivery outcome uncertain' });
-  assert.equal(uncertain.statusLabel, 'Outcome uncertain');
+  assert.equal(uncertain.statusLabel, 'Delivery not confirmed');
   assert.equal(uncertain.detail, 'shared notification delivery outcome uncertain');
 });
 

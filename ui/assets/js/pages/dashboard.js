@@ -202,6 +202,8 @@
 
     /* ---- node cards ---- */
     var cards = h('div', { class: 'grid cols-3 mb' });
+    // Stable per-node keys let the app's refresh restore focus to the same card or Run button after a data redraw.
+    var focusMark = function (el, key) { el.setAttribute('data-dashboard-focus', key); return el; };
     nodes.forEach(function (n) {
       var last = freshest(n, n.latest, ST.latest(n.id)), ok = freshest(n, n.latestGood, ST.latestOk(n.id)), sum = S.nodeSummary(n.id, from, now), color = ST.nodeColor(n);
       var down24 = ST.results({ nodeIds: [n.id], from: now - 24 * ST.HOUR }).map(function (r) { return r.down; });
@@ -209,7 +211,7 @@
       var seriesList = readings(n, ok);
       var isCurrent = !!(ok && last && ok.id === last.id && ok.ts === last.ts) && n.enabled && n.status !== 'paused' && n.status !== 'offline';
       var statusChip = connectivityChip(n, last), speedChips = isCurrent ? belowChips(n, ok, seriesList) : [];
-      var card = h('article', { class: 'card node-card', tabindex: 0, role: 'link', onClick: function (e) { if (e.target.closest('button')) return; location.hash = '#/nodes/' + n.id; },
+      var card = h('article', { class: 'card node-card', tabindex: 0, role: 'link', 'data-dashboard-focus': 'card:' + n.id, onClick: function (e) { if (e.target.closest('button')) return; location.hash = '#/nodes/' + n.id; },
         onKeydown: function (e) { if (e.key === 'Enter' && e.target === e.currentTarget) location.hash = '#/nodes/' + n.id; } },
         h('div', { class: 'node-top' },
           h('div', null, h('div', { class: 'node-name' }, U.dot(color), n.name, h('span', { style: 'font-weight:500' }, n.label)), h('div', { class: 'node-meta' }, tr('Expected {down} down · {up} up', { down: F.speed(n.expectedDown), up: F.speed(n.expectedUp) }))),
@@ -225,7 +227,7 @@
         h('div', { class: 'node-foot' },
           h('span', { class: 'row', style: 'gap:5px;min-width:0' }, U.icon('pin', 13), h('span', { class: 'mono', style: 'overflow:hidden;text-overflow:ellipsis' }, last ? last.ip : '—'), geo ? h('span', { class: 'muted' }, geo.city) : null),
           h('span', { class: 'row', style: 'gap:6px' }, h('span', { class: 'muted' }, last ? F.rel(last.ts) : tr('never')),
-            ST.can.write() ? U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: n.name }), onClick: function () { U.runTestDialog([n.id]); } }) : null)));
+            ST.can.write() ? focusMark(U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: n.name }), onClick: function () { U.runTestDialog([n.id]); } }), 'run:' + n.id) : null)));
       cards.appendChild(card);
     });
     if (ST.can.write()) cards.appendChild(h('a', { class: 'card node-card', href: '#/nodes', style: 'place-items:center;align-content:center;text-align:center;color:var(--text-2);text-decoration:none;min-height:220px;border-style:dashed' },
@@ -234,8 +236,6 @@
     // One credit for the node-card city; the speed-test server's city is unrelated to it.
     var cityCredit = nodes.map(function (n) { var l = ST.latest(n.id); return l ? U.dbipCredit(ST.geo(l.ip), ['city']) : null; }).filter(Boolean)[0];
     if (cityCredit) root.appendChild(h('p', { class: 'hint' }, cityCredit));
-
-    ST.bandwidth.panel(root);
 
     /* ---- comparison chart ---- */
     var chartHost = h('div'), sparseHost = h('div'), legendHost = h('div'), tableMode = false;
@@ -315,6 +315,9 @@
     root.appendChild(h('div', { class: 'grid cols-main mt' },
       U.card(tr('Latest results'), null, h('div', { style: 'margin:-8px -18px -18px' }, resTable), [h('a', { class: 'btn sm', href: '#/history' }, tr('All results'))]),
       U.card(tr('Open alerts'), null, evList, [h('a', { class: 'btn sm', href: '#/alerts' }, tr('Manage'))])));
+
+    // The usage ledger stays on the dashboard, after the comparison chart and latest results.
+    ST.bandwidth.panel(root);
   };
 
   function C_spark(values, color) { return h('div', { 'aria-hidden': 'true' }, ST.charts.spark(values, color)); }
@@ -345,7 +348,7 @@
         [tr('Data used'), tr('{down} down · {up} up · {total} total', { down: F.bytes(r.bytesDown), up: F.bytes(r.bytesUp), total: F.bytes(F.bytesTotal(r.bytesDown, r.bytesUp)) })], [tr('Duration'), F.num(r.duration, 0) + ' s'], [tr('Connections'), r.threads],
         [tr('Test server'), srv.name + ', ' + srv.city + ' (#' + srv.id + ')'], [tr('Public IP'), h('span', { class: 'mono' }, r.ip)],
         [tr('Location'), geo ? h('div', null, geo.city + ', ' + geo.country + ' · ' + geo.isp + ' (AS' + geo.asn + ')', locationCredit(geo)) : tr('Unknown')], [tr('Started by'), r.manual ? tr('You (manual test)') : tr('Schedule')]]),
-      h('div', null, h('div', { class: 'label', style: 'margin-bottom:6px' }, tr('Raw result')), U.code(json)));
+      h('details', { class: 'raw-result' }, h('summary', { class: 'label', style: 'margin-bottom:6px;cursor:pointer' }, tr('Raw result')), U.code(json)));
     U.drawer({ title: tr('Result details'), body: body });
   };
 })();
