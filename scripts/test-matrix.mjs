@@ -205,12 +205,14 @@ function openBody(text, i, arrow) {
   const brace = !arrow || BLOCK_BODY.test(text) ? text.indexOf('{', i) : -1;
   if (brace >= 0) return brace + 1 + callArgs(text, brace + 1, '{', '}').length >= text.length;
   if (!arrow) return true;
-  for (let depth = 0, j = i; j < text.length; j++) {
+  let depth = 0, j = i;
+  while (j < text.length) {
     const c = text[j];
-    if (QUOTES.includes(c)) { j = skipString(text, j) - 1; continue; }
+    if (QUOTES.includes(c)) { j = skipString(text, j); continue; }
     if ('([{'.includes(c)) depth++;
     else if (')]}'.includes(c) && --depth < 0) return false;
     else if (!depth && (c === ',' || c === ';' || (c === '\n' && asiEnds(text, i, j)))) return false;
+    j++;
   }
   return true;
 }
