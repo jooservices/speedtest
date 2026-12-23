@@ -113,6 +113,10 @@
   function validIp(v) { return /^(\d{1,3}\.){3}\d{1,3}$/.test(v) && v.split('.').every(function (p) { return +p <= 255; }); }
   function validHost(v) { return validIp(v) || /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v); }
 
+  function shellArgument(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
+  }
+
   function openWizard() {
     var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '', ack: false, createKey: null, createSig: null };
     var step = 0, body = h('div'), steps = h('div', { class: 'steps', 'aria-hidden': 'true' }, [0, 1, 2, 3].map(function () { return h('span'); }));
@@ -172,7 +176,10 @@
           sshForm.appendChild(d.auth === 'password' ? U.field(tr('Password'), U.input(d.secret, function (v) { d.secret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Password') }), tr('Used once for the installation and never stored.'))
             : U.field(tr('Private key'), h('textarea', { class: 'input', rows: 4, placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----', 'aria-label': tr('Private key'), onInput: function (e) { d.secret = e.target.value; } }), tr('Used once for the installation and never stored.')));
         } else {
-          var cmd = 'curl -fsSL ' + (ST.settings().centerUrl || location.origin) + '/install.sh | sudo sh -s -- \\\n  --token ' + token + ' \\\n  --name "' + (d.name || 'node') + '"';
+          var center = ST.settings().centerUrl || location.origin;
+          var name = created ? created.name : d.name.trim() || 'node';
+          var cmd = 'curl -fsSL -- ' + shellArgument(center + '/install.sh') + ' | sudo sh -s -- \\\n  --token '
+            + shellArgument(token) + ' \\\n  --name ' + shellArgument(name);
           var commandHost = h('div', { class: 'stack' });
           function drawCommand() {
             U.clear(commandHost);

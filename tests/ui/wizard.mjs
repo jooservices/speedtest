@@ -73,6 +73,17 @@ try {
   await dialog.getByText('Enter a valid IP address or host name for the machine.').waitFor();
   await page.keyboard.press('Escape');
 
+  // Manual installation preserves the server's canonical name as one literal shell argument.
+  const manualName = `Hà Nội's "Lab"`;
+  dialog = await describeNode(' ' + manualName + ' ');
+  await dialog.getByRole('button', { name: /I will run a command/ }).click();
+  const installCommand = dialog.locator('pre').filter({ hasText: 'curl -fsSL' });
+  assert.equal(await installCommand.isVisible(), false, 'the command stays hidden before consent');
+  await dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' }).check();
+  const command = await installCommand.textContent();
+  assert.equal(command.split(' --name ')[1], `'Hà Nội'\\''s "Lab"'`, 'the canonical label is a literal shell word');
+  await page.keyboard.press('Escape');
+
   // Removing a node: uninstall the program first, then delete the node, only after the machine confirms.
   server.control.installFails = false;
   const deletes = () => server.control.requests.filter(r => r.method === 'DELETE' && r.path.startsWith('/api/nodes/'));
