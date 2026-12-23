@@ -37,7 +37,13 @@ from `auth/me` without storing its plaintext. Expired sessions are pruned when a
 new anonymous session is created. Login limits each remote client IP
 and normalized account email to 5 attempts per 15-minute sliding window by
 default (`SPEEDTEST_LOGIN_MAX_ATTEMPTS`, `SPEEDTEST_LOGIN_WINDOW`). The limit is
-in process memory. By default, the direct TCP peer is the client IP. Configure
+in process memory. Sign-in and throttled settings actions share this limiter
+and its cap of 10,000 keys. When the cap is reached, keys for active limits are
+kept and a refused request adds no key. A sign-in attempt that cannot be fully
+counted gets HTTP 429 with `Retry-After`. This deliberate saturation policy can
+also refuse new identities and settings actions that use the same limiter, and
+waiting for `Retry-After` does not reserve a slot for the retry. By default, the
+direct TCP peer is the client IP. Configure
 `SPEEDTEST_TRUSTED_PROXY_CIDRS` to accept forwarded client and HTTPS scheme headers
 from explicitly trusted reverse proxies; forwarded headers from other peers are ignored.
 Login failures use the same 401 problem for an unknown email

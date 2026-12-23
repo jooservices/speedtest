@@ -13,6 +13,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 repo="$work/repo"
 mkdir -p "$repo/deploy/docker" "$repo/scripts" "$work/bin"
 cp "$here/deploy/docker/stg-deploy.sh" "$repo/deploy/docker/stg-deploy.sh"
+cp "$here/deploy/docker/staging-endpoint.py" "$repo/deploy/docker/staging-endpoint.py"
 git -C "$repo" init -q && git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
 # shellcheck disable=SC2016 # the fakes' bodies must expand when the fakes run
 {

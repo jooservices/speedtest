@@ -65,6 +65,20 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	return principal, ok && principal.TokenID != "" && principal.UserID != ""
 }
 
+type sessionAuthorityKey struct{}
+
+// WithSessionAuthority records the session-token hash observed when the request was authorized.
+// The hash identifies a session row. It is not evidence that the row still exists.
+func WithSessionAuthority(ctx context.Context, tokenHash string) context.Context {
+	return context.WithValue(ctx, sessionAuthorityKey{}, tokenHash)
+}
+
+// SessionAuthorityFromContext returns that lookup key. An empty hash is not authority.
+func SessionAuthorityFromContext(ctx context.Context) (string, bool) {
+	hash, ok := ctx.Value(sessionAuthorityKey{}).(string)
+	return hash, ok && hash != ""
+}
+
 func validateInput(input CreateInput, now time.Time) CreateInput {
 	input.Name = strings.TrimSpace(input.Name)
 	if input.ExpiresAt != nil {

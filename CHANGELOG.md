@@ -16,6 +16,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-227: group Settings browser tests by feature and check the local webhook receiver before running them.
 - JOOST-278: show the five Statistics alert timings for each filter group with the revision and run attempt, preserving threshold failures.
 - JOOST-211: `make lint-repo`, run by `make lint` and by the CI lint job, lints the default build and the `integration` build with the same configuration, then runs fixture checks proving that tagged tests get `funlen`, that only `gocyclo` is relaxed for integration flows and that docs/quality.md matches the configuration. Two unchecked errors and a formatting defect in integration-tagged tests are fixed; no product change.
 - JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
@@ -69,13 +70,16 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-204: retire test-only `setSessionCookie` → `serverAuth.setCookie`, `usageFilters` → `usageFilterConditions`, `metricMatches` → `metricObservation`, `newSecret` → `Service.secret`, `newUUID` → `Service.uuid`, `runWithServerFallback` and `runWithServerFallbackTimeout` → `runWithServerFallbackForEngine`, and `catalogEnabled` → `resolveEventSettings`; unknown event keys stay enabled by the live emitter fallback so catalog membership does not block delivery.
 - JOOST-265: the shutdown test waits for the measurement engine to start before sending SIGTERM or SIGINT. Both cases check that the interrupted result survives even with a one-byte spool limit in the parent environment.
 - JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
+- JOOST-201: a login lockout stays in force when the limiter is full, and a refused attempt no longer takes a key.
 - JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 - JOOST-176: a mutation baseline failure writes its log beside the repository rather than inside the stage's temporary checkout, so the evidence the message points at still exists after the stage is cleaned up.
 - JOOST-198: a public address the center has not seen is resolved before the ingest transaction opens, so a slow or failed geolocation provider no longer holds the node row lock; the address is still recorded and resolved on a later attempt.
 
 ### Security
+- JOOST-193: seed staging with its configured owner password before listening and bind to loopback by default.
 - JOOST-192: password changes, `reset-owner-password` and `disable-2fa` revoke active account API access tokens, end the account's sessions, and record both counts in one audit entry without storing token values or hashes.
+- JOOST-214: reject token creation if a credential reset revoked the session or the requested token expired while waiting for the account lock.
 
 ## [1.1.0] - 2026-12-16
 

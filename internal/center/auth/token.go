@@ -28,6 +28,12 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// SessionTokenHash is the stored form of a session cookie. It identifies the session row; it is not
+// evidence that the row still exists. Callers that need the current authority re-read that row.
+func SessionTokenHash(token string) string {
+	return tokenHash(token)
+}
+
 // csrfForSession derives a per-session synchronizer token. The browser cannot
 // read the HttpOnly session cookie; the server can re-issue this token on GET
 // /me without storing its plaintext.

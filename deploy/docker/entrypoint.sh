@@ -22,9 +22,14 @@ esac
 NODES="${STAGING_NODES:-VM1:0 VM2:$((INTERVAL / 3)) VM3:$((INTERVAL * 2 / 3))}"
 EXPECTED_DOWN="${STAGING_EXPECTED_DOWN_MBPS:-500}"
 EXPECTED_UP="${STAGING_EXPECTED_UP_MBPS:-500}"
-CENTER="http://127.0.0.1:${PORT}"
-BIND="${STAGING_BIND:-0.0.0.0}"
-export APP_ENV="${APP_ENV:-local}" SPEEDTEST_HTTP_ADDR="${BIND}:${PORT}"
+BIND="${STAGING_BIND:-127.0.0.1}"
+# The port and bind end up in URLs and the listen address, so staging-endpoint.py (installed next to this script)
+# accepts only a port number and a literal IP and prints the client host and listen address; any failure stops here.
+endpoint="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/staging-endpoint.py" "$BIND" "$PORT" 2>&1)" || die "${endpoint:-staging-endpoint.py failed}"
+read -r HOST LISTEN <<<"$endpoint"
+[ -n "$LISTEN" ] || die "staging-endpoint.py returned no endpoint"
+CENTER="http://${HOST}:${PORT}"
+export APP_ENV="${APP_ENV:-local}" SPEEDTEST_HTTP_ADDR="$LISTEN"
 
 for spec in $NODES; do
   if [ ! -f "$STATE/agents/${spec%%:*}/enrolled" ] && ! type -P "$binary" >/dev/null; then
@@ -49,12 +54,13 @@ log "applying migrations"
 : > "$STATE/.env"
 (cd "$STATE" && speedtest-migrate up)
 
-log "starting the command center on ${CENTER}"
-speedtest-center seed-admin
+log "starting the command center"
+speedtest-center seed-admin --password-env STAGING_OWNER_PASSWORD
 speedtest-center &
 center_pid=$!
 for _ in $(seq 1 60); do curl -fsS "${CENTER}/healthz" >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS "${CENTER}/healthz" >/dev/null 2>&1 || die "the command center did not become healthy"
+log "bound address ${SPEEDTEST_HTTP_ADDR}"
 
 jar="$STATE/.jar"
 api() { # method path [json] -> body on stdout; uses jar, csrf, same-origin header
@@ -72,19 +78,7 @@ login() { # email password
   [ -n "$csrf" ]
 }
 
-if [ ! -f "$STATE/owner-ready" ]; then
-  log "setting the owner password"
-  if login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" 2>/dev/null; then
-    log "owner password already set"
-  else
-    login "$STAGING_OWNER_EMAIL" "password" || die "cannot sign in with the default owner account"
-    out="$(api POST /api/auth/password "$(jq -nc --arg c password --arg n "$STAGING_OWNER_PASSWORD" '{currentPassword:$c,newPassword:$n}')")"
-    login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" || die "password change failed: $(printf '%s' "$out" | head -c 200)"
-  fi
-  touch "$STATE/owner-ready"
-else
-  login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" || die "cannot sign in as the owner"
-fi
+login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" || die "cannot sign in as the owner"
 
 agent_pids=()
 for spec in $NODES; do
