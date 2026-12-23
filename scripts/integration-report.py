@@ -34,7 +34,8 @@ IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Only this exact package and root test emit a phase marker; only these static labels are reported.
 PHASE_PACKAGE = "github.com/jooservices/speedtest/cmd/center"
 PHASE_TEST = "TestAC2ConfiguredSignInAfterFirstReadinessIntegration"
-PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown")
+PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown",
+          "shutdown-timeout", "shutdown-error", "output-check", "cleanup")
 PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
                         + "|".join(map(re.escape, PHASES)) + r")\n")
 
