@@ -246,7 +246,14 @@ func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOpt
 	return lister.ListServers(ctx, options)
 }
 
-func runWithServerFallbackForEngine(ctx context.Context, runner *netpath.Runner, serverID int64, timeout time.Duration, resolveServerID bool) (netpath.RunResult, error) {
+// serverFallbackRunner is the measurement path used by the pinned-server
+// fallback. *netpath.Runner satisfies it; tests inject path resolution failures.
+type serverFallbackRunner interface {
+	Run(context.Context, engine.Options) (netpath.RunResult, error)
+	ListServers(context.Context) ([]engine.ServerOption, error)
+}
+
+func runWithServerFallbackForEngine(ctx context.Context, runner serverFallbackRunner, serverID int64, timeout time.Duration, resolveServerID bool) (netpath.RunResult, error) {
 	out, err := runner.Run(ctx, engine.Options{ServerID: serverID})
 	if !retryAutomaticServer(ctx, err, serverID) {
 		return out, err
@@ -259,6 +266,12 @@ func runWithServerFallbackForEngine(ctx context.Context, runner *netpath.Runner,
 	defer cancel()
 	firstClass := firstAttemptClass(err)
 	out, err = runner.Run(fallbackCtx, engine.Options{})
+	// A fallback that failed network path resolution never started a second
+	// engine measurement, so it carries no retry annotation and no
+	// automatic-selection warning.
+	if isNetworkPathError(err) {
+		return out, err
+	}
 	out.RetryFrom = firstClass
 	identifyFallbackServer(&out, servers)
 	out.Warnings = append(out.Warnings, "Pinned server was unreachable; the engine selected a server automatically.")

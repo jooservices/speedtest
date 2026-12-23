@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	agentconfig "github.com/jooservices/speedtest/internal/agent/config"
 	"github.com/jooservices/speedtest/internal/agent/engine"
+	"github.com/jooservices/speedtest/internal/agent/netpath"
 	"github.com/jooservices/speedtest/internal/agent/report"
 )
 
@@ -182,8 +185,11 @@ func assertReplayDiagnosticFields(t *testing.T, rec map[string]any) {
 
 func assertReplayRetry(t *testing.T, rec map[string]any, wantCount int, wantFirst string) {
 	t.Helper()
-	if got, _ := rec["retryCount"].(float64); int(got) != wantCount {
-		t.Fatalf("retryCount = %v, want %d", rec["retryCount"], wantCount)
+	// JSON numbers decode as float64; a missing field, another type, or a
+	// fractional value fails the exact comparison instead of being truncated.
+	got, ok := rec["retryCount"].(float64)
+	if !ok || got != float64(wantCount) {
+		t.Fatalf("retryCount = %v (%T), want integer %d", rec["retryCount"], rec["retryCount"], wantCount)
 	}
 	first, has := rec["firstFailureClass"]
 	if wantFirst == "" && has {
@@ -235,12 +241,9 @@ func TestScheduledPinnedFailureFallsBackOnce(t *testing.T) {
 }
 
 func TestScheduledProviderLimitSkipsNextRunWithoutDuplicate(t *testing.T) {
-	cfg := bootstrap(t)
-	t.Setenv("SPEEDTEST_RATE_LIMIT_BACKOFF_INITIAL", "2s")
-	t.Setenv("SPEEDTEST_RATE_LIMIT_BACKOFF_MAX", "2s")
-	t.Setenv("SPEEDTEST_RATE_LIMIT_BACKOFF_FACTOR", "2")
-	t.Setenv("SPEEDTEST_RATE_LIMIT_BACKOFF_JITTER", "0")
-	l, logs := startReplayLoop(t, cfg)
+	l, logs := startReplayLoop(t, bootstrap(t))
+	fixed := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	l.rateLimits = report.NewRateLimitGate(report.RateLimitBackoffConfig{Initial: time.Minute, Max: time.Minute, Factor: 2}, func() time.Time { return fixed })
 	script := &replayEngine{steps: []replayStep{limitedStep}}
 	l.cfg.engine = script.fake()
 	if err := l.Run(t.Context()); err == nil {
@@ -248,6 +251,9 @@ func TestScheduledProviderLimitSkipsNextRunWithoutDuplicate(t *testing.T) {
 	}
 	if !l.rateLimits.Blocked("ookla") {
 		t.Fatal("provider limit did not open a backoff window")
+	}
+	if deadline, ok := l.rateLimits.Deadline("ookla"); !ok || !deadline.After(fixed) {
+		t.Fatalf("backoff deadline = %v (recorded=%v), want after fixed clock %v", deadline, ok, fixed)
 	}
 	if err := l.Run(t.Context()); err != nil {
 		t.Fatalf("skipped run returned error: %v", err)
@@ -263,5 +269,124 @@ func TestScheduledProviderLimitSkipsNextRunWithoutDuplicate(t *testing.T) {
 	rows, err := l.spool.Peek(10)
 	if err != nil || len(rows) != 1 || string(rows[0].FailureClass) != "rate_limited" {
 		t.Fatalf("rate-limited result = %+v err=%v", rows, err)
+	}
+}
+
+// fallbackPathRunner fakes netpath path resolution per call and forwards
+// resolved calls to the scripted engine, so real engine attempts stay countable.
+type fallbackPathRunner struct {
+	mu       sync.Mutex
+	script   *replayEngine
+	pathFail []bool
+	calls    int
+}
+
+func (f *fallbackPathRunner) Run(ctx context.Context, o engine.Options) (netpath.RunResult, error) {
+	f.mu.Lock()
+	n := f.calls
+	f.calls++
+	f.mu.Unlock()
+	if n < len(f.pathFail) && f.pathFail[n] {
+		return netpath.RunResult{}, &netpath.PathError{Err: errors.New("fake resolver: binding unavailable")}
+	}
+	m, err := f.script.next(ctx, o)
+	return netpath.RunResult{Measurement: m, PublicIP: "203.0.113.7"}, err
+}
+
+func (f *fallbackPathRunner) ListServers(context.Context) ([]engine.ServerOption, error) {
+	return nil, nil
+}
+
+type fallbackPathOutcome struct {
+	out      netpath.RunResult
+	err      error
+	attempts []engine.Options
+	diag     map[string]any
+}
+
+// runFallbackPath drives the pinned-server fallback against a fake resolver and
+// returns the run outcome, the engine attempts and the emitted diagnostic record.
+func runFallbackPath(t *testing.T, pathFail []bool, steps ...replayStep) fallbackPathOutcome {
+	t.Helper()
+	script := &replayEngine{steps: steps}
+	runner := &fallbackPathRunner{script: script, pathFail: pathFail}
+	out, err := runWithServerFallbackForEngine(t.Context(), runner, 4242, time.Second, false)
+	diag, finalErr := finishMeasurementRun(&out, err)
+	if (finalErr == nil) != (err == nil) {
+		t.Fatal("diagnostic normalization changed the run outcome")
+	}
+	logs := &replayLogs{}
+	slog.New(slog.NewJSONHandler(logs, nil)).Info(diagMessage, measurementDiagnosticAttrs("fallback-path", out.RetryFrom, diag)...)
+	records := logs.records(t, replayDiagnosticMessage)
+	if len(records) != 1 {
+		t.Fatalf("diagnostics = %d, want 1", len(records))
+	}
+	assertReplayDiagnosticFields(t, records[0])
+	return fallbackPathOutcome{out: out, err: err, attempts: script.attempts(), diag: records[0]}
+}
+
+func assertFallbackPathUncounted(t *testing.T, got fallbackPathOutcome) {
+	t.Helper()
+	if !isNetworkPathError(got.err) {
+		t.Fatal("run error is not the typed network path error")
+	}
+	if got.out.RetryFrom != "" {
+		t.Fatalf("RetryFrom = %q, want empty", got.out.RetryFrom)
+	}
+	if got.diag["stage"] != diagStageNetworkPath || got.diag["exitFamily"] != diagFamilyPathUnavailable {
+		t.Fatalf("diagnostic stage/family = %v/%v, want network path", got.diag["stage"], got.diag["exitFamily"])
+	}
+	if hasFallbackAutoSelectionWarning(got.out.Warnings) {
+		t.Fatalf("Warnings = %q, want no automatic-selection warning", got.out.Warnings)
+	}
+	assertReplayRetry(t, got.diag, 0, "")
+}
+
+const fallbackAutoSelectionWarning = "Pinned server was unreachable; the engine selected a server automatically."
+
+func hasFallbackAutoSelectionWarning(warnings []string) bool {
+	for _, w := range warnings {
+		if w == fallbackAutoSelectionWarning {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFallbackPathFirstResolutionFailureSkipsEngine(t *testing.T) {
+	got := runFallbackPath(t, []bool{true})
+	if n := len(got.attempts); n != 0 {
+		t.Fatalf("engine attempts = %d, want 0", n)
+	}
+	assertFallbackPathUncounted(t, got)
+}
+
+func TestFallbackPathResolutionFailureDoesNotCountRetry(t *testing.T) {
+	got := runFallbackPath(t, []bool{false, true}, failStep(engine.ServerUnavailable))
+	if len(got.attempts) != 1 || got.attempts[0].ServerID != 4242 {
+		t.Fatalf("engine attempts = %+v, want only the pinned attempt", got.attempts)
+	}
+	assertFallbackPathUncounted(t, got)
+}
+
+func TestFallbackPathEngineRetryKeepsRetryCount(t *testing.T) {
+	okStep := func(context.Context, engine.Options) (engine.Result, error) { return engine.Result{}, nil }
+	for name, second := range map[string]replayStep{"success": okStep, "engine_failure": failStep(engine.Execution)} {
+		t.Run(name, func(t *testing.T) {
+			got := runFallbackPath(t, nil, failStep(engine.ServerUnavailable), second)
+			if (got.err == nil) != (name == "success") || isNetworkPathError(got.err) {
+				t.Fatal("fallback outcome does not match the scripted engine attempt")
+			}
+			if len(got.attempts) != 2 || got.attempts[0].ServerID != 4242 || got.attempts[1].ServerID != 0 {
+				t.Fatalf("engine attempts = %+v, want pinned then automatic", got.attempts)
+			}
+			if got.out.RetryFrom != engine.ServerUnavailable {
+				t.Fatalf("RetryFrom = %q, want %q", got.out.RetryFrom, engine.ServerUnavailable)
+			}
+			if !hasFallbackAutoSelectionWarning(got.out.Warnings) {
+				t.Fatalf("Warnings = %q, want automatic-selection warning", got.out.Warnings)
+			}
+			assertReplayRetry(t, got.diag, 1, string(engine.ServerUnavailable))
+		})
 	}
 }
