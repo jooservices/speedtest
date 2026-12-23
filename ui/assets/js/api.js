@@ -100,7 +100,7 @@
     }
   };
   API.resultsCSV = function (query, options) { return csvBlob('/api/results/export.csv', query, options, tr('Could not export results. Please retry.')); };
-  API.slotsCSV = function (query, options) { return csvBlob('/api/results/slots.csv', query, options, tr('Could not export slot coverage. Please retry.')); };
+  API.slotsCSV = function (query, options) { return csvBlob('/api/results/slots', query, options, tr('Could not export slot coverage. Please retry.')); };
   API.session = function (options) { return API.request('/api/auth/me', options); };
   API.list = async function (path, options) {
     var rows = [], page = 1, last = 1;

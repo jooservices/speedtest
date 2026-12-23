@@ -150,6 +150,7 @@ Each finding has one row below with a decision:
 | `plural /api/agent/config` | exception | Singleton: the caller's own effective configuration. |
 | `list-page GET /api/agent/commands` | exception | Returns at most 100 pending commands by design; the agent polls its own queue. |
 | `plural /api/agent/ip` | exception | Singleton: the caller's observed public IP. |
+| `list-page GET /api/results/slots` | exception | The CSV returns the complete reconciliation for its bounded time window. Pagination would make the exported totals incomplete. |
 | `path-charset /api/results/export.csv` | exception | Download; the extension names the file format for the client. |
 | `plural /api/results/export.csv` | exception | Download of a file, not a collection. |
 | `path-charset /api/export/results.csv` | exception | Full export download; the extension names the file format. |

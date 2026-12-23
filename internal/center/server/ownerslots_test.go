@@ -43,14 +43,14 @@ func slotRecords(t *testing.T, body string) [][]string {
 
 func TestOwnerSlotsNeedASession(t *testing.T) {
 	store := &fakeOwnerSlots{}
-	rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots.csv?node="+nodeID+"&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", nil)
+	rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots?node="+nodeID+"&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", nil)
 	if rec.Code != http.StatusUnauthorized || store.calls != 0 {
 		t.Fatalf("no session = %d, calls %d", rec.Code, store.calls)
 	}
 }
 
 func TestOwnerSlotsWithoutOptionalStore(t *testing.T) {
-	rec := do(resultsHandlerFor(&fakeOwnerResults{}), http.MethodGet, "/api/results/slots.csv?node="+nodeID+"&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", ownerRead)
+	rec := do(resultsHandlerFor(&fakeOwnerResults{}), http.MethodGet, "/api/results/slots?node="+nodeID+"&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", ownerRead)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("store without slots = %d", rec.Code)
 	}
@@ -59,16 +59,16 @@ func TestOwnerSlotsWithoutOptionalStore(t *testing.T) {
 func TestOwnerSlotsRejectQueriesStrictly(t *testing.T) {
 	const window = "&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z"
 	for _, path := range []string{
-		"/api/results/slots.csv",
-		"/api/results/slots.csv?node=" + nodeID + "&node=" + nodeID + "&engine=ookla" + window,
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&engine=librespeed" + window,
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&extra=1" + window,
-		"/api/results/slots.csv?node=" + nodeID + "&extra=ookla" + window,
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00Z",
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&from=2026-01-01&to=2026-01-02",
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&from=yesterday&to=2026-01-01T01:00:00Z",
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&from=2026-01-01T07:00:00+07:00&to=2026-01-01T01:00:00Z",
-		"/api/results/slots.csv?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00Z&to=%zz",
+		"/api/results/slots",
+		"/api/results/slots?node=" + nodeID + "&node=" + nodeID + "&engine=ookla" + window,
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&engine=librespeed" + window,
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&extra=1" + window,
+		"/api/results/slots?node=" + nodeID + "&extra=ookla" + window,
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00Z",
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01&to=2026-01-02",
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=yesterday&to=2026-01-01T01:00:00Z",
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T07:00:00+07:00&to=2026-01-01T01:00:00Z",
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00Z&to=%zz",
 	} {
 		store := &fakeOwnerSlots{}
 		rec := do(resultsHandlerFor(store), http.MethodGet, path, "", ownerRead)
@@ -88,7 +88,7 @@ func TestOwnerSlotsStoreErrorsBeforeCSV(t *testing.T) {
 		{errors.New("pg secret detail"), http.StatusInternalServerError},
 	} {
 		store := &fakeOwnerSlots{err: tc.err}
-		rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots.csv?node="+nodeID+"&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", ownerRead)
+		rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots?node="+nodeID+"&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", ownerRead)
 		body := rec.Body.String()
 		if rec.Code != tc.code || store.calls != 1 || strings.Contains(body, "pg secret") || strings.Contains(body, "record,node") ||
 			strings.HasPrefix(rec.Header().Get("Content-Type"), "text/csv") || rec.Header().Get("Content-Disposition") != "" {
@@ -109,7 +109,7 @@ func TestOwnerSlotsCSV(t *testing.T) {
 			{Due: time.Date(2026, 1, 1, 7, 30, 0, 1000, ict), Revision: "1.0", Category: ownerapi.SlotCategories[4]},
 		},
 	}}
-	rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots.csv?node="+nodeID+"&engine=ookla&from=2026-01-01T07:00:00.123456%2B07:00&to=2026-01-01T01:00:00Z", "", ownerRead)
+	rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots?node="+nodeID+"&engine=ookla&from=2026-01-01T07:00:00.123456%2B07:00&to=2026-01-01T01:00:00Z", "", ownerRead)
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/csv; charset=utf-8" || !strings.Contains(rec.Header().Get("Content-Disposition"), nodeID) {
 		t.Fatalf("export = %d %v", rec.Code, rec.Header())
 	}
@@ -144,7 +144,7 @@ func checkSlotCSVRecords(t *testing.T, recs [][]string, rows []ownerapi.SlotRow)
 func TestOwnerSlotsCSVWithoutSchedule(t *testing.T) {
 	store := &fakeOwnerSlots{rep: ownerapi.SlotReport{Node: nodeID, Engine: "librespeed", GraceMinutes: 10,
 		From: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)}}
-	rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots.csv?node="+nodeID+"&engine=librespeed&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", ownerRead)
+	rec := do(resultsHandlerFor(store), http.MethodGet, "/api/results/slots?node="+nodeID+"&engine=librespeed&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z", "", ownerRead)
 	recs := slotRecords(t, rec.Body.String())
 	if rec.Code != http.StatusOK || len(recs) != 2 || recs[1][0] != "summary" || recs[1][6] != "false" || recs[1][7] != "0" {
 		t.Fatalf("empty export = %d %q", rec.Code, recs)

@@ -1669,13 +1669,13 @@ paths:
           description: Resource identifier.
           schema:
             $ref: "#/components/schemas/ID"
-  /api/results/slots.csv:
+  /api/results/slots:
     get:
       x-rest-exception:
-        - "path-charset /api/results/slots.csv: Download; the extension names the file format for the client."
+        - "list-page GET /api/results/slots: The CSV contains the complete reconciliation for a bounded time window."
       operationId: exportSlotCoverage
       deprecated: true
-      x-canonical-path: "/api/v1/results/slots.csv"
+      x-canonical-path: "/api/v1/results/slots"
       x-access-token-scope: read
       tags:
         - Results

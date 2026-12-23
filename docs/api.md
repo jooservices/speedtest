@@ -762,7 +762,7 @@ and storage failures (500). An item failure contains only a safe generic problem
 
 ## Slot coverage CSV export
 
-`GET /api/results/slots.csv` reconciles every expected scheduled slot of one node and engine over the half-open UTC window `[from, to)`. It requires exactly the query parameters `node` (UUID), `engine` (`ookla` or `librespeed`), `from` and `to` (RFC 3339; offsets are converted to UTC), each exactly once. Missing, repeated or extra parameters, unparsable times, sub-microsecond precision, `from` before `1970-01-01T00:01:00Z`, `to` not after `from`, a window longer than 31 days, or `to` after the server's current time return 422. An unknown node, or a store without slot support, returns 404.
+`GET /api/results/slots` reconciles every expected scheduled slot of one node and engine over the half-open UTC window `[from, to)`. It requires exactly the query parameters `node` (UUID), `engine` (`ookla` or `librespeed`), `from` and `to` (RFC 3339; offsets are converted to UTC), each exactly once. Missing, repeated or extra parameters, unparsable times, sub-microsecond precision, `from` before `1970-01-01T00:01:00Z`, `to` not after `from`, a window longer than 31 days, or `to` after the server's current time return 422. An unknown node, or a store without slot support, returns 404.
 
 The report is read in one repeatable-read, read-only transaction (30 s timeout) and is never partial: any failure, including a configured `test.overdue` grace threshold that is not an integral JSON number in range, returns 500 before any CSV is written. Without a setting or key the catalog default of 10 minutes applies.
 
