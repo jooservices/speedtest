@@ -97,6 +97,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
     async notificationEventCatalog() {
       await T.open('#/settings', 'Settings');
       await T.tab('Notifications');
+      console.log(`PHASE SC-SET-09 webhook-config t=${Date.now()}`);
       // Each save redraws the page before its toast appears, so waiting for this save's own toast (toasts cleared first) means no redraw is pending.
       await T.clearToasts();
       await T.fillAndLeave('URL for Webhook', receiver.url);
@@ -105,6 +106,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await page.getByLabel('Enable Webhook').check({ force: true });
       await T.toast('Saved').waitFor();
       await T.eventually(async () => (await T.api('/api/settings')).body.data.notify.webhook.on, 'the webhook channel is stored as enabled');
+      console.log(`PHASE SC-SET-09 quality-threshold t=${Date.now()}`);
       await T.see('Events and message templates');
       const quality = page.locator('[data-event-key="quality.ping_high"]');
       await quality.waitFor();
@@ -118,6 +120,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await T.press('Save event settings', quality);
       await T.toast('Event settings saved').waitFor();
 
+      console.log(`PHASE SC-SET-09 template-load t=${Date.now()}`);
       const card = page.locator('[data-event-key="test.success"]');
       await card.waitFor();
       const editor = card.locator('textarea');
@@ -127,11 +130,13 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await T.eventually(async () => (await editor.inputValue()).includes('{node}'), 'the default template loads');
       const original = await editor.inputValue();
       assert.ok(original.includes('{node}'), 'the default template loads');
+      console.log(`PHASE SC-SET-09 route-save t=${Date.now()}`);
       await card.locator('details > summary').click();
       await card.getByLabel('Route Test success to webhook').check({ force: true });
       await T.press('Save event settings', card);
       await T.toast('Event settings saved').waitFor();
       assert.equal(T.db("select enabled::text from notification_event_settings where event_key='test.success'"), 'true', 'saving channels preserves the event default');
+      console.log(`PHASE SC-SET-09 template-edit-preview-save t=${Date.now()}`);
       await card.getByLabel('Template channel for Test success').selectOption('webhook');
       await T.eventually(async () => (await editor.inputValue()).includes('{node}'), 'the webhook template loads');
       await editor.fill('{"event":"{event}","text":"E2E preview for {node} download {download}"}');
@@ -139,6 +144,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await T.press('Save template', card);
       await T.toast('Template saved').waitFor();
       assert.ok(T.db("select body from notification_templates where event_key='test.success' and channel='webhook'").includes('E2E preview'), 'custom webhook template is stored');
+      console.log(`PHASE SC-SET-09 send-test t=${Date.now()}`);
       const deliveredBefore = receiver.bodies.length;
       await T.press('Send test', card);
       await T.eventually(() => {
@@ -148,16 +154,20 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       }, 'the template test delivery reaches the configured webhook', 30000);
       await T.toast('Test message delivered').waitFor({ timeout: 30000 });
       await T.eventually(() => receiver.bodies.slice(deliveredBefore).some(body => body.text === 'E2E preview for Viettel Fast 50 download 180 Mbps'), 'the configured webhook receives the exact edited event template');
+      console.log(`PHASE SC-SET-09 activity t=${Date.now()}`);
       const activity = await T.api('/api/alerts/events?state=all');
       const sampleEvent = activity.body.data.find(event => event.title === 'Test success');
       assert.ok(sampleEvent, 'the template test is recorded in alert activity');
       assert.equal(sampleEvent.nodeId, null, 'system template tests have no node relationship');
+      console.log(`PHASE SC-SET-09 reset t=${Date.now()}`);
       await T.press('Reset to default', card);
       await T.toast('Template reset').waitFor();
       assert.equal(Number(T.db("select count(*) from notification_templates where event_key='test.success' and channel='webhook'")), 0, 'reset removes the override');
+      console.log(`PHASE SC-SET-09 unroute t=${Date.now()}`);
       await card.getByLabel('Route Test success to webhook').uncheck({ force: true });
       await T.press('Save event settings', card);
       await T.toast('Event settings saved').waitFor();
+      console.log(`PHASE SC-SET-09 global-toggle t=${Date.now()}`);
       const globalToggle = card.getByRole('checkbox', { name: 'Enable Test success', exact: true });
       await globalToggle.evaluate(input => input.scrollIntoView({ block: 'center' }));
       assert.equal(await globalToggle.isChecked(), true, 'test success is enabled by default');
@@ -170,6 +180,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await globalToggle.check();
       await T.toast('Saved').waitFor();
       await T.eventually(() => T.db("select enabled::text from notification_event_settings where event_key='test.success'") === 'true', 'event toggle is restored');
+      console.log(`PHASE SC-SET-09 node-toggle t=${Date.now()}`);
       // The page keeps the per-node toggle disabled while it loads the stored value, and a disabled box ignores a click.
       const nodeToggle = card.getByLabel('Enable Test success for VM1');
       await nodeToggle.waitFor();
@@ -178,6 +189,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await nodeToggle.uncheck({ force: true });
       await T.toast('Saved').waitFor();
       await T.eventually(() => T.db("select ns.enabled::text from notification_event_node_settings ns join nodes n on n.id=ns.node_id where ns.event_key='test.success' and n.name='VM1'") === 'false', 'per-node event setting is stored');
+      console.log(`PHASE SC-SET-09 reload t=${Date.now()}`);
       // Reload while the per-node setting is disabled, so the reloaded UI proves the stored state.
       await page.reload();
       await T.tab('Notifications');
@@ -185,6 +197,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await card.locator('details > summary').click();
       await nodeToggle.waitFor();
       await T.eventually(() => nodeToggle.isEnabled(), 'the per-node setting has loaded after reload');
+      console.log(`PHASE SC-SET-09 reload-checks t=${Date.now()}`);
       assert.equal(await nodeToggle.isChecked(), false, 'the disabled per-node setting survives a reload');
       assert.equal(T.db("select ns.enabled::text from notification_event_node_settings ns join nodes n on n.id=ns.node_id where ns.event_key='test.success' and n.name='VM1'"), 'false', 'the reload did not rewrite the per-node setting');
       await T.clearToasts();
