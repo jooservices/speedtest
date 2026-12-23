@@ -36,6 +36,10 @@ const (
 	phaseDefaultRejection = "default-rejection"
 	phaseConfiguredSignIn = "configured-signin"
 	phaseShutdown         = "shutdown"
+	phaseShutdownTimeout  = "shutdown-timeout"
+	phaseShutdownError    = "shutdown-error"
+	phaseOutputCheck      = "output-check"
+	phaseCleanup          = "cleanup"
 )
 
 // phaseT is the part of testing.TB the phase tracker uses, so a fake can drive it in isolation.
@@ -191,6 +195,8 @@ type fixtureCenter struct {
 	readyAfter  time.Duration
 	readyStatus int
 	stop        func() string
+	// outcome reports stop's result once it ran: "", phaseShutdownError or phaseShutdownTimeout.
+	outcome func() string
 	// phases, when set, attributes signIn's session bootstrap to phaseBootstrap.
 	phases *phaseTracker
 }
@@ -214,26 +220,28 @@ func startFixtureCenter(t *testing.T) fixtureCenter {
 	t.Setenv("SPEEDTEST_RELEASE_DIR", "")
 	t.Setenv("SPEEDTEST_GEO_DBIP_AUTO_UPDATE", "false")
 
-	// Written only by the run goroutine; read only after it has returned.
+	// Written by the run goroutine and anything it leaves running; out serializes every write and read.
 	var logs, stderr bytes.Buffer
+	var out syncOutput
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	started := time.Now()
-	go func() { done <- runWithDatabase(ctx, nil, slog.New(slog.NewJSONHandler(&logs, nil)), &stderr) }()
+	go func() {
+		done <- runWithDatabase(ctx, nil, slog.New(slog.NewJSONHandler(out.writer(&logs), nil)), out.writer(&stderr))
+	}()
 
 	var once sync.Once
-	var captured string
+	var captured, outcome string
 	stop := func() string {
 		once.Do(func() {
-			cancel()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Error("center shutdown:", err)
-				}
-				captured = logs.String() + stderr.String()
-			case <-time.After(5 * time.Second):
+			switch outcome = awaitShutdown(cancel, done, fixtureShutdownWait); outcome {
+			case phaseShutdownError:
+				t.Error("center shutdown returned an error")
+			case phaseShutdownTimeout:
 				t.Error("center shutdown timeout")
+			}
+			if outcome != phaseShutdownTimeout {
+				captured = out.String(&logs, &stderr)
 			}
 		})
 		return captured
@@ -250,7 +258,7 @@ func startFixtureCenter(t *testing.T) fixtureCenter {
 			status := response.StatusCode
 			_ = response.Body.Close()
 			if status == http.StatusOK {
-				return fixtureCenter{base: base, client: client, readyAfter: time.Since(started), readyStatus: status, stop: stop}
+				return fixtureCenter{base: base, client: client, readyAfter: time.Since(started), readyStatus: status, stop: stop, outcome: func() string { return outcome }}
 			}
 		}
 		select {
@@ -427,7 +435,10 @@ func TestAC2ConfiguredSignInAfterFirstReadinessIntegration(t *testing.T) {
 
 	phases.enter(phaseShutdown)
 	startupOutput := center.stop()
+	phases.stick(center.outcome())
+	phases.enter(phaseOutputCheck)
 	assertSecretsAbsent(t, "startup output", startupOutput, password, auth.DefaultAdminPassword, hash)
+	phases.enter(phaseCleanup)
 	t.Logf("evidence: ready_status=%d ready_after=%s default_status=%d signin_status=%d signin_after=%s", center.readyStatus, center.readyAfter.Round(time.Millisecond), defaultStatus, status, signInAfter.Round(time.Millisecond))
 }
 
