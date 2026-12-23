@@ -14,12 +14,13 @@
 // Residual: a bare helper whose unresolved target is followed by a path-shaped string body credits that path. A binding ends at its value; a plain literal reassignment
 // (x = '...') rebinds it, compound (+=), multi-name or non-literal assignment drop it, and a parameter of the same name
 // shadows it only inside that function's block or expression body (a newline ends one only where JS would insert a
-// semicolon). A call in the route argument or its binding (stub('/x'), '/x/' + f()) is opaque and proves nothing,
+// semicolon, never at a comma inside a regex literal). A call in the route argument or its binding (stub('/x'), '/x/' + f()) is opaque and proves nothing,
 // except fmt.Sprintf, a Go segment formatter (strconv.Itoa/FormatInt/FormatUint, url.PathEscape) filling one whole
 // segment after a literal ending in '/' ("/x/" + strconv.Itoa(id)), or any call after a literal '?' (query, cut anyway);
 // an allowed call's own arguments must be route-free (fmt.Sprintf: after its format). A bare identifier or binding
 // after '/' is assumed to fill one segment, unchecked. const/let collection receivers (x = new Map()) are scoped to
-// their block; bare-assigned or var ones to the whole file.
+// their whole block from its opening brace (TDZ: a helper defined before the declaration sees them); bare-assigned or
+// var ones to the whole file.
 // Braces scope bindings: a block's own declarations and any write inside a nested function body end with that block;
 // other writes inside a block (an if/loop body may not run) drop the binding after the block.
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
@@ -194,11 +195,23 @@ function* bindingMatches(text) {
 const BLOCK_BODY = /\s*\{/y;
 // A newline at j ends the expression body started at i only after some body text not ending in an operator and before
 // a line not opening with an operator, '.', '(', '[', '`', in or instanceof; doubtful cases keep the body open.
-const CONTINUED = /[-+*\/%&|^!~=<>?:.]\s*$/, CONTINUES = /\s*(?:[-+*\/%&|^=<>?:.([`]|(?:in|instanceof)\b)/y;
+// A trailing prefix keyword (await, new, typeof, void, delete) or in/instanceof also continues the line.
+const CONTINUED = /(?:[-+*\/%&|^!~=<>?:.]|(?<![\w$.])(?:await|new|typeof|void|delete|in|instanceof))\s*$/, CONTINUES = /\s*(?:[-+*\/%&|^=<>?:.([`]|(?:in|instanceof)\b)/y;
 function asiEnds(text, i, j) {
   const body = text.slice(i, j);
   CONTINUES.lastIndex = j + 1;
   return body.trim() !== '' && !CONTINUED.test(body) && !CONTINUES.test(text);
+}
+// A '/' in operand position (body start, after an operator, opening bracket or prefix keyword) opens a regex literal,
+// which never spans lines; its commas and brackets are skipped. A misread division only keeps the body open longer.
+const REGEX_LITERAL = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^\/\\\n\[])+\/[A-Za-z]*/y;
+const OPERAND_NEXT = /(?:^|[-+*%&|^!~=<>?:,;(\[{]|(?<![\w$.])(?:await|new|typeof|void|delete|in|instanceof|return|yield|case))\s*$/;
+// Index after the string or regex literal opening at j inside the expression body started at i, else -1.
+function literalEnd(text, i, j) {
+  if (QUOTES.includes(text[j])) return skipString(text, j);
+  if (text[j] !== '/' || !OPERAND_NEXT.test(text.slice(i, j))) return -1;
+  REGEX_LITERAL.lastIndex = j;
+  return REGEX_LITERAL.test(text) ? REGEX_LITERAL.lastIndex : -1;
 }
 function openBody(text, i, arrow) {
   BLOCK_BODY.lastIndex = i;
@@ -207,8 +220,8 @@ function openBody(text, i, arrow) {
   if (!arrow) return true;
   let depth = 0, j = i;
   while (j < text.length) {
-    const c = text[j];
-    if (QUOTES.includes(c)) { j = skipString(text, j); continue; }
+    const c = text[j], skip = literalEnd(text, i, j);
+    if (skip >= 0) { j = skip; continue; }
     if ('([{'.includes(c)) depth++;
     else if (')]}'.includes(c) && --depth < 0) return false;
     else if (!depth && (c === ',' || c === ';' || (c === '\n' && asiEnds(text, i, j)))) return false;
@@ -281,7 +294,16 @@ function argRoutes(bound, candidates) {
   }
   return [];
 }
-// Collection names with their visible span [name, from, to]: a const/let declaration to the end of its enclosing
+// Opening brace of the block enclosing at (0 at top level): a const/let binding is visible from there (TDZ).
+function blockStart(masked, at) {
+  let depth = 0, i = at;
+  while (i > 0 && depth >= 0) {
+    i--;
+    depth += masked[i] === '}' ? 1 : masked[i] === '{' ? -1 : 0;
+  }
+  return depth < 0 ? i : 0;
+}
+// Collection names with their visible span [name, from, to]: a const/let declaration over the whole of its enclosing
 // block, so a collection in one test never hides a same-named request receiver in another; a bare assignment or var
 // (which may outlive its block) covers the whole file.
 function collections(masked) {
@@ -289,7 +311,7 @@ function collections(masked) {
     if (!c[1]) return [c[2], 0, masked.length];
     let depth = 0, i = c.index;
     for (; i < masked.length && depth >= 0; i++) depth += masked[i] === '{' ? 1 : masked[i] === '}' ? -1 : 0;
-    return [c[2], c.index, i];
+    return [c[2], blockStart(masked, c.index), i];
   });
 }
 // Operation IDs with executable request evidence in one test source.
@@ -395,6 +417,10 @@ const CONTROLS = [
   ['do(h, http.MethodGet, "/api/a/" + strconv.Itoa(id) + "x", "", nil)', ''],
   ['do(h, http.MethodGet, "/api/b/" + strconv.Itoa(n("/api/a/1")), "", nil)', ''],
   ["let request;\nbeforeEach(() => { request = new Map(); });\ntest('x', () => { request.get('/api/a/1'); });", ''],
+  ["const url = '/api/a/1';\nconst hit = async (url) =>\n  await\n    fetch(url);\nawait hit('/api/health');", ''],
+  ["const url = '/api/a/1';\nconst hit = url => /a,b/.test(url) && fetch(url);\nawait hit('/api/health');", ''],
+  ["const u = '/api/a/1';\nconst ok = u => /a,b/.test(u);\nawait fetch(u);", 'getA'],
+  ["test('x', async () => {\n  const go = () => request.get('/api/a/1');\n  const request = new Map();\n  go();\n});", ''],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {

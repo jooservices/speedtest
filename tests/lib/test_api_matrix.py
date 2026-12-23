@@ -232,6 +232,12 @@ class ApiMatrixTest(unittest.TestCase):
             ('slash then opaque call', 'tests/sc.mjs', False,
              "const other = () => '/api/health';\nawait fetch('/api/a/' + other());\n"),
             ('go strconv segment', 'f_test.go', True, go % 'do(h, http.MethodGet, "/api/a/"+strconv.Itoa(id), "", nil)'),
+            ('prefix keyword ends line in concise arrow', 'tests/pk.mjs', False,
+             "const url = '/api/a/1';\nconst hit = async (url) =>\n  await\n    fetch(url);\nawait hit('/api/health');\n"),
+            ('regex comma in concise arrow', 'tests/rc.mjs', False,
+             "const url = '/api/a/1';\nconst hit = url => /a,b/.test(url) && fetch(url);\nawait hit('/api/health');\n"),
+            ('same-block request binding before declaration', 'tests/lb.mjs', False,
+             "test('local', async () => {\n  const go = () => request.get('/api/a/1');\n  const request = new Map();\n  go();\n});\n"),
         ]
         for name, rel, credited, src in cases:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
