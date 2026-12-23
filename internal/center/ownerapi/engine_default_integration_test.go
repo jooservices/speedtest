@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/agentapi"
 	"github.com/jooservices/speedtest/internal/center/nodes"
+	"github.com/jooservices/speedtest/internal/center/schedules"
 	"github.com/jooservices/speedtest/internal/center/settings"
 )
 
@@ -303,14 +305,38 @@ func engineDefaultOoklaOnlyScenario(t *testing.T, f *engineDefaultFixture) {
 	f.assertOneSchedulePerEngine(t, id, got)
 }
 
+func (f *engineDefaultFixture) pendingDefaultEngine(t *testing.T, id string) *string {
+	t.Helper()
+	var pending *string
+	if err := f.agent.Pool.QueryRow(f.ctx, `SELECT pending_default_engine FROM nodes WHERE id=$1`, id).Scan(&pending); err != nil {
+		t.Fatalf("read pending default engine: %v", err)
+	}
+	return pending
+}
+
 func engineDefaultOwnerEditScenario(t *testing.T, f *engineDefaultFixture) {
 	f.saveEngine(t, "librespeed")
 	id := f.createNode(t, "joost194-owner-edit", "joost194-owner-edit-create", nil)
+	if f.pendingDefaultEngine(t, id) == nil {
+		t.Fatal("new node has no pending default engine marker before the owner edit")
+	}
 	f.editOoklaSchedule(t, id, 90, 30)
+	if pending := f.pendingDefaultEngine(t, id); pending != nil {
+		t.Fatalf("owner schedule edit kept pending marker %q", *pending)
+	}
 	f.heartbeat(t, id, engineDefaultBothEngines)
 	got := f.config(t, id)
+	if got.Engine != "ookla" || f.primaryEngine(t, id) != "ookla" {
+		t.Fatalf("confirmation moved owner-edited node off ookla: %s", got.summary())
+	}
+	if _, stored := got.entry("librespeed"); stored {
+		t.Fatalf("confirmation stored a librespeed schedule for an owner-edited node: %s", got.summary())
+	}
+	if pending := f.pendingDefaultEngine(t, id); pending != nil {
+		t.Fatalf("confirmation restored pending marker %q", *pending)
+	}
 	want := engineDefaultSchedule{Interval: 90, Offset: 30, Enabled: true}
-	entry, ok := got.entry(got.Engine)
+	entry, ok := got.entry("ookla")
 	if got.Schedule != want || !ok || entry.engineDefaultSchedule != want {
 		t.Fatalf("owner schedule edit lost after confirmation: got %s, want 90/30/true", got.summary())
 	}
@@ -342,6 +368,133 @@ func TestFleetEngineDefaultOnlyAffectsNewConfirmedNodesIntegration(t *testing.T)
 	t.Run("first ookla-only report establishes fallback", func(t *testing.T) { engineDefaultOoklaOnlyScenario(t, f) })
 	t.Run("owner schedule edit before confirmation wins", func(t *testing.T) { engineDefaultOwnerEditScenario(t, f) })
 	t.Run("new disabled node switches and stays disabled", func(t *testing.T) { engineDefaultDisabledNewNodeScenario(t, f) })
+}
+
+var errEvaluationLockProbe = errors.New("evaluation lock probe")
+
+// budgetFirstProbeHook takes the budget evaluation lock in the first hook phase ingestion offers
+// and then aborts, so the probe needs no valid stored result.
+type budgetFirstProbeHook struct{}
+
+func (budgetFirstProbeHook) LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	if err := schedules.LockBudgetEvaluation(ctx, tx); err != nil {
+		return ctx, err
+	}
+	return ctx, errEvaluationLockProbe
+}
+
+func (budgetFirstProbeHook) AfterResultStored(ctx context.Context, tx pgx.Tx, _ string, _ agentapi.Result) error {
+	if err := schedules.LockBudgetEvaluation(ctx, tx); err != nil {
+		return err
+	}
+	return errEvaluationLockProbe
+}
+
+// waitForLockWaiter returns once any other backend queues on a lock. It fails fast when the writer
+// finishes first or never queues.
+func (f *engineDefaultFixture) waitForLockWaiter(t *testing.T, ctx context.Context, holderPID int, done <-chan error) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var waiting bool
+		if err := f.agent.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND $1=ANY(pg_blocking_pids(pid)))`, holderPID).Scan(&waiting); err != nil {
+			t.Fatalf("read pg_locks: %v", err)
+		}
+		if waiting {
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("writer finished without waiting for the held budget lock: %v", err)
+		case <-deadline.C:
+			t.Fatal("writer never queued on the held budget lock")
+		case <-tick.C:
+		}
+	}
+}
+
+// assertBudgetBeforeNode holds the budget lock in another transaction, waits until write queues on
+// it and proves with NOWAIT that write does not hold the node row. Old node-then-budget ingestion
+// fails here immediately instead of deadlocking.
+func (f *engineDefaultFixture) assertBudgetBeforeNode(t *testing.T, id string, write func(context.Context) error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
+	defer cancel()
+	holder, err := f.agent.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin budget holder: %v", err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if err := schedules.LockBudgetEvaluation(ctx, holder); err != nil {
+		t.Fatalf("hold budget lock: %v", err)
+	}
+	var holderPID int
+	if err := holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		t.Fatalf("read budget holder PID: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- write(ctx) }()
+	f.waitForLockWaiter(t, ctx, holderPID, done)
+	if _, err := holder.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE NOWAIT`, id); err != nil {
+		t.Fatalf("writer holds the node row while waiting for the budget lock: %v", err)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatalf("release budget holder: %v", err)
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		t.Fatal("writer did not finish after the budget lock was released")
+	}
+	return nil
+}
+
+func TestEvaluationLockOrderBudgetBeforeNodeIntegration(t *testing.T) {
+	f := newEngineDefaultFixture(t)
+	t.Run("result ingestion", func(t *testing.T) {
+		id := f.createNode(t, "joost194-lock-ingest", "joost194-lock-ingest-create", nil)
+		ingest := &agentapi.Postgres{Pool: f.agent.Pool, Hook: agentapi.ResultHookChain{budgetFirstProbeHook{}}}
+		message := "synthetic connection failure"
+		result := agentapi.Result{
+			ID:       "00000000-0000-4000-8000-000000000194",
+			TS:       time.Now().UTC().Format(time.RFC3339Nano),
+			Engine:   "ookla",
+			Status:   "failed",
+			Threads:  1,
+			Error:    &message,
+			Raw:      json.RawMessage("{}"),
+			Warnings: []string{},
+		}
+		err := f.assertBudgetBeforeNode(t, id, func(ctx context.Context) error {
+			_, err := ingest.SaveResult(ctx, id, result)
+			return err
+		})
+		if !errors.Is(err, errEvaluationLockProbe) {
+			t.Fatalf("ingestion = %v, want the pre-node probe abort", err)
+		}
+	})
+	t.Run("pending heartbeat", func(t *testing.T) {
+		f.saveEngine(t, "librespeed")
+		id := f.createNode(t, "joost194-lock-heartbeat", "joost194-lock-heartbeat-create", nil)
+		if f.pendingDefaultEngine(t, id) == nil {
+			t.Fatal("new node has no pending marker")
+		}
+		beat := agentapi.Heartbeat{Engines: engineDefaultBothEngines, Agent: "1.4.0", Uptime: 60}
+		err := f.assertBudgetBeforeNode(t, id, func(ctx context.Context) error {
+			_, err := f.agent.Heartbeat(ctx, id, beat)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("pending heartbeat: %v", err)
+		}
+		if pending := f.pendingDefaultEngine(t, id); pending != nil {
+			t.Fatalf("pending heartbeat kept marker %q", *pending)
+		}
+	})
 }
 
 const nodeOoklaRevisionsSQL = `SELECT s.revision::bigint, e.revision::bigint

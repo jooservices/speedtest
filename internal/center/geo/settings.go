@@ -20,11 +20,19 @@ type UpdaterSettings interface {
 	Read(context.Context) (UpdaterConfig, error)
 }
 
+const licenseKeyEnv = "SPEEDTEST_GEOLITE2_LICENSE_KEY"
+
 // EnvironmentSettings reads current environment values on every update run.
 type EnvironmentSettings struct{}
 
+// ReadLicenseKey returns only the environment key, so a saved update switch
+// never depends on SPEEDTEST_GEOLITE2_AUTO_UPDATE being valid.
+func (EnvironmentSettings) ReadLicenseKey(context.Context) (string, error) {
+	return os.Getenv(licenseKeyEnv), nil
+}
+
 func (EnvironmentSettings) Read(context.Context) (UpdaterConfig, error) {
-	config := UpdaterConfig{LicenseKey: os.Getenv("SPEEDTEST_GEOLITE2_LICENSE_KEY"), AutoUpdate: true}
+	config := UpdaterConfig{LicenseKey: os.Getenv(licenseKeyEnv), AutoUpdate: true}
 	raw := os.Getenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE")
 	if raw == "" {
 		return config, nil
@@ -61,11 +69,10 @@ func (s StoredSettings) Read(ctx context.Context) (UpdaterConfig, error) {
 	}
 	if hasSettings {
 		if key == "" {
-			fallback, err := s.fallback(ctx)
-			if err != nil {
+			// The saved switch wins, so only the fallback key is read here.
+			if key, err = s.fallbackKey(ctx); err != nil {
 				return UpdaterConfig{}, err
 			}
-			key = fallback.LicenseKey
 		}
 		return UpdaterConfig{LicenseKey: key, AutoUpdate: enabled}, nil
 	}
@@ -99,6 +106,20 @@ func settingsChanges(settings UpdaterSettings) <-chan struct{} {
 		return stored.changes()
 	}
 	return nil
+}
+
+// licenseKeySource is implemented by fallbacks that can supply the licence key
+// without validating their own update switch. Other fallbacks use Read.
+type licenseKeySource interface {
+	ReadLicenseKey(context.Context) (string, error)
+}
+
+func (s StoredSettings) fallbackKey(ctx context.Context) (string, error) {
+	if source, ok := s.Fallback.(licenseKeySource); ok {
+		return source.ReadLicenseKey(ctx)
+	}
+	fallback, err := s.fallback(ctx)
+	return fallback.LicenseKey, err
 }
 
 func (s StoredSettings) fallback(ctx context.Context) (UpdaterConfig, error) {

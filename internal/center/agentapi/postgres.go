@@ -79,6 +79,19 @@ func (hooks ResultHookChain) PrepareResultBatch(ctx context.Context, node string
 	return ctx, nil
 }
 
+func (hooks ResultHookChain) LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	for _, hook := range hooks {
+		if locker, ok := hook.(ResultLocker); ok {
+			prepared, err := locker.LockResultEvaluation(ctx, tx)
+			if err != nil {
+				return ctx, err
+			}
+			ctx = prepared
+		}
+	}
+	return ctx, nil
+}
+
 func (hooks ResultHookChain) LookupAddress(ctx context.Context, db QueryRower, resultID, ip string) (context.Context, func(), error) {
 	for _, hook := range hooks {
 		lookup, ok := hook.(AddressLookup)
@@ -267,6 +280,27 @@ func (s *Postgres) lookupAddress(ctx context.Context, id string, ip *string) (co
 	return ctx, release, err
 }
 
+// ResultLocker is implemented by result hooks whose AfterResultStored takes
+// transaction-wide locks. It runs inside the ingest transaction before the node
+// row lock, so ingestion takes locks in the order shared with budget changes,
+// owner schedule writers and pending heartbeats: results table, budget
+// evaluation, node row. The returned context is passed to AfterResultStored.
+type ResultLocker interface {
+	LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error)
+}
+
+func (s *Postgres) lockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	locker, ok := s.Hook.(ResultLocker)
+	if !ok {
+		return ctx, nil
+	}
+	next, err := locker.LockResultEvaluation(ctx, tx)
+	if next == nil {
+		next = ctx
+	}
+	return next, err
+}
+
 func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bool, error) {
 	// Captured before server resolution mutates r, so a replay compares the original identity.
 	original := r
@@ -276,6 +310,10 @@ func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bo
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Hook locks precede the node row lock: results, budget evaluation, node.
+	if ctx, err = s.lockResultEvaluation(ctx, tx); err != nil {
+		return false, err
+	}
 	inserted, err := insertResult(ctx, tx, node, &r)
 	if err != nil || !inserted {
 		return duplicatedResult(ctx, tx, node, &original, serverIdentityMissing, err)
@@ -288,7 +326,8 @@ func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bo
 
 func insertResult(ctx context.Context, tx pgx.Tx, node string, r *Result) (bool, error) {
 	// Serialize all per-node evaluation, including failures whose IP is unknown.
-	// The lock also precedes address locks to avoid ingestion deadlocks.
+	// The lock follows the hook's ResultLocker locks and precedes address locks
+	// to avoid ingestion deadlocks.
 	if _, err := tx.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`, node); err != nil {
 		return false, err
 	}
@@ -424,7 +463,8 @@ func recordHeartbeat(ctx context.Context, tx pgx.Tx, node string, h Heartbeat) (
 	return received, err
 }
 
-// pendingHeartbeat takes the budget lock before the node row lock. Only a non-empty capability list
+// pendingHeartbeat takes the budget lock before the node row lock, the order shared with owner
+// schedule writers and result ingestion (see ResultLocker). Only a non-empty capability list
 // consumes the marker; a nil or empty list keeps it.
 func pendingHeartbeat(ctx context.Context, tx pgx.Tx, node string, h Heartbeat) (time.Time, error) {
 	if err := schedules.LockBudgetEvaluation(ctx, tx); err != nil {
