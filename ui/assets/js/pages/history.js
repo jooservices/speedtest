@@ -142,7 +142,7 @@
 
     var slotLayer = null, slotController = null;
     function utcValue(ms) { return new Date(ms).toISOString().slice(0, 16); }
-    function utcTime(value) { return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value || '') ? Date.parse(value + ':00Z') : NaN; }
+    function utcTime(value) { return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value || '') ? Date.parse(value + ':00Z') : Number.NaN; }
     // Slot coverage is a separate export: one node, one engine and an explicit UTC window, independent of the result filters.
     function openSlots() {
       if (slotLayer) return;

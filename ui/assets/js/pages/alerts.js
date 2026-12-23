@@ -16,12 +16,12 @@
   var tr = ST.i18n.t;
   // JOOST-219: test.overdue and test.on_schedule alerts may carry schedule metadata; rows without valid metadata keep their stored title and detail.
   var SCHEDULE_ENGINES = { ookla: 'Ookla', librespeed: 'LibreSpeed' }, RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-  function scheduleMs(v) { return typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : v instanceof Date ? v.getTime() : NaN; }
+  function scheduleMs(v) { return typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : v instanceof Date ? v.getTime() : Number.NaN; }
   function scheduleCopy(e) {
     var s = e && e.schedule;
     if (!s || typeof s !== 'object' || (s.event !== 'test.overdue' && s.event !== 'test.on_schedule') || (e.event != null && e.event !== s.event)) return null;
     if (!Object.prototype.hasOwnProperty.call(SCHEDULE_ENGINES, s.engine) || (s.kind !== 'never_measured' && s.kind !== 'late')) return null;
-    var due = typeof s.dueAt === 'string' && RFC3339_UTC.test(s.dueAt) ? Date.parse(s.dueAt) : NaN;
+    var due = typeof s.dueAt === 'string' && RFC3339_UTC.test(s.dueAt) ? Date.parse(s.dueAt) : Number.NaN;
     var back = s.event === 'test.on_schedule', ongoing = !back && !e.resolvedAt;
     // Ongoing counts to now, a resolved overdue to its resolution, a return to schedule to its own time; clock offsets never show as negative.
     var end = ongoing ? Date.now() : scheduleMs(back ? e.ts : e.resolvedAt);
