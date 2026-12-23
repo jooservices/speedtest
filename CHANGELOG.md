@@ -33,6 +33,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-195: a node card joins on a typed identifier and the dashboard request fails when that identifier is missing, instead of rendering an empty card; notification rendering, the IP API and the dashboard no longer import a neighbouring package for one helper each.
 
 ### Fixed
+- JOOST-178: synchronize notification toggles in the browser test and verify the per-node state after reload.
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
 - JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
 - JOOST-210: keep the last validated agent update available when a release refresh fails, and report the time since the first failed check.
