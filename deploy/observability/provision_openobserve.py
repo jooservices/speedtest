@@ -43,6 +43,18 @@ def read_env_file(path: str | None) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
+# Fixed names for the kind of resource a route addresses. Only these values ever reach an error message.
+_RESOURCES = {("alerts", "templates"): "templates", ("alerts", "destinations"): "destinations",
+              ("alerts",): "alerts", ("dashboards",): "dashboards", ("streams",): "streams"}
+
+
+def _resource(path: str) -> str:
+    """The fixed category of the route after the org; nothing from the path itself is returned."""
+    parts = [part for part in path.split("?", 1)[0].split("/") if part]
+    rest = parts[3:] if parts[1:2] == ["v2"] else parts[2:]
+    return _RESOURCES.get(tuple(rest[:2])) or _RESOURCES.get(tuple(rest[:1]), "resource")
+
+
 class Client:
     def __init__(self, url: str, org: str, user: str, password: str):
         self.url, self.org = url.rstrip("/"), org
@@ -58,7 +70,7 @@ class Client:
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
-            raise SystemExit(f"OpenObserve {method} failed: HTTP {status}") from None
+            raise SystemExit(f"OpenObserve {method} failed: HTTP {status} ({_resource(path)})") from None
         except OSError:
             raise SystemExit(f"OpenObserve is not reachable ({method} request failed)") from None
         return json.loads(raw) if raw else None
@@ -398,6 +410,18 @@ def _by_name(rows: list) -> tuple[dict, set]:
     return current, twice
 
 
+def _streams(c: "Client") -> dict | None:
+    """Stream names per type. None, after saying which list failed, when a list cannot be trusted."""
+    streams = {}
+    for kind in ("logs", "metrics"):
+        rows = _named_rows(c.call("GET", f"/api/{c.org}/streams?type={kind}"))
+        if rows is None:
+            print(f"alerts kept: the {kind} stream list could not be read, so no alert was created or changed")
+            return None
+        streams[kind] = {row["name"] for row in rows}
+    return streams
+
+
 def reconcile_alerts(c: "Client", destinations: list[str]) -> bool:
     """Reconcile every defined alert. False when one was kept or skipped; alerts waiting for a stream do not count."""
     rows = _named_rows(c.call("GET", f"/api/v2/{c.org}/alerts"))
@@ -405,7 +429,9 @@ def reconcile_alerts(c: "Client", destinations: list[str]) -> bool:
         print("alerts kept: the alert list could not be read, so no alert was created or changed")
         return False
     current, twice = _by_name(rows)
-    streams = {t: {x["name"] for x in (c.call("GET", f"/api/{c.org}/streams?type={t}") or {}).get("list", [])} for t in ("logs", "metrics")}
+    streams = _streams(c)
+    if streams is None:
+        return False
     pending, ok = [], True
     for a in ALERTS:
         if a["name"] in twice:

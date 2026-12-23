@@ -79,14 +79,36 @@ class ClientAndGuardTests(unittest.TestCase):
         self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(caught.exception.__suppress_context__)
 
-    def test_http_400_reports_method_and_status_only_and_closes_the_error(self):
+    def test_http_400_reports_method_status_and_category_only_and_closes_the_error(self):
         body = io.BytesIO(json.dumps({"error": _CANARY, "key": _CANARY}).encode())
         error = urllib.error.HTTPError(f"http://{_CANARY}.invalid/api/{_CANARY}", 400, "Bad Request", {}, body)
         with mock.patch("urllib.request.urlopen", side_effect=error):
             with self.assertRaises(SystemExit) as caught:
                 self.client().call("POST", f"/api/{_CANARY}/alerts", {"key": _CANARY})
-        self.assert_masked(caught, "OpenObserve POST failed: HTTP 400")
+        self.assert_masked(caught, "OpenObserve POST failed: HTTP 400 (alerts)")
         self.assertTrue(body.closed)
+
+    def test_http_error_names_only_a_fixed_resource_category(self):
+        cases = [("POST", f"/api/{_CANARY}/alerts/templates", "templates"),
+                 ("PUT", f"/api/{_CANARY}/alerts/templates/{_CANARY}", "templates"),
+                 ("PUT", f"/api/{_CANARY}/alerts/destinations/{_CANARY}", "destinations"),
+                 ("GET", f"/api/v2/{_CANARY}/alerts", "alerts"),
+                 ("PUT", f"/api/v2/{_CANARY}/alerts/{_CANARY}", "alerts"),
+                 ("DELETE", f"/api/{_CANARY}/dashboards/{_CANARY}?folder={_CANARY}", "dashboards"),
+                 ("GET", f"/api/{_CANARY}/streams?type={_CANARY}", "streams"),
+                 ("GET", "/api/streams/dashboards", "dashboards"),
+                 ("GET", f"/api/alerts/{_CANARY}", "resource"),
+                 ("GET", f"/api/{_CANARY}/{_CANARY}/alerts", "resource"),
+                 ("GET", "/", "resource")]
+        for method, path, category in cases:
+            with self.subTest(path=path):
+                body = io.BytesIO(json.dumps({"error": _CANARY}).encode())
+                error = urllib.error.HTTPError(f"http://{_CANARY}.invalid{path}", 404, _CANARY, {}, body)
+                with mock.patch("urllib.request.urlopen", side_effect=error):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.client().call(method, path, {"key": _CANARY})
+                self.assert_masked(caught, f"OpenObserve {method} failed: HTTP 404 ({category})")
+                self.assertTrue(body.closed)
 
     def test_transport_error_hides_url_path_and_exception(self):
         error = OSError(f"connection refused for {_CANARY}")
@@ -94,6 +116,19 @@ class ClientAndGuardTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 self.client().call("GET", f"/api/{_CANARY}/alerts")
         self.assert_masked(caught, "OpenObserve is not reachable (GET request failed)")
+
+    def test_an_empty_stream_response_keeps_every_alert(self):
+        for responses, kind in (({"logs": None, "metrics": []}, "logs"), ({"logs": [], "metrics": None}, "metrics")):
+            with self.subTest(kind=kind):
+                client = mock.Mock(org="org")
+                client.call.side_effect = lambda method, path, body=None, r=responses: (
+                    {"list": []} if path == "/api/v2/org/alerts" else r[path.rsplit("=", 1)[1]])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertFalse(provision.reconcile_alerts(client, ["destination"]))
+                self.assertEqual({call.args[0] for call in client.call.call_args_list}, {"GET"})
+                self.assertIn(f"the {kind} stream list could not be read, so no alert was created", out.getvalue())
+                self.assertNotIn("waiting for data", out.getvalue())
 
     def test_env_file_readable_by_others_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -317,6 +352,7 @@ class FakeOpenObserve:
         self.detail_bodies = {}
         self.dashboards = []
         self.streams = {"logs": [], "metrics": []}
+        self.streams_bodies = {}
         self.requests = []
         self.alerts_body = _GENERATED
         self.destinations_body = _GENERATED
@@ -394,6 +430,8 @@ class FakeOpenObserve:
             return self._destinations(method, rest[2:], body)
         if rest == ["streams"] and method == "GET":
             kind = (query.get("type") or ["logs"])[0]
+            if kind in self.streams_bodies:
+                return 200, self.streams_bodies[kind]
             return 200, {"list": [{"name": name} for name in self.streams.get(kind, [])]}
         return 404, {"error": "not found", "rest": rest, "method": method}
 
@@ -953,6 +991,39 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("the alert list could not be read", out)
         self.assertEqual(self.writes(), [])
+
+    def test_apply_writes_no_alert_from_a_malformed_stream_list(self):
+        self._installed()
+        self.fake.alerts.clear()
+        bodies = ({"error": "fixture"}, {"list": None}, {"list": {}}, "fixture", [None], [{}], [{"name": ""}], [{"name": 7}],
+                  {"list": [{"type": "logs"}]})
+        for kind in ("logs", "metrics"):
+            for body in bodies:
+                with self.subTest(kind=kind, body=body):
+                    self.fake.streams_bodies = {kind: body}
+                    self.fake.requests.clear()
+                    code, out = self.cli("--apply")
+                    self.fake.streams_bodies = {}
+                    self.assertEqual((code, self.writes()), (1, []))
+                    self.assertIn(f"alerts kept: the {kind} stream list could not be read", out)
+                    self.assertNotIn("waiting for data", out)
+                    self.assertEqual(self.fake.alerts, [])
+
+    def test_apply_waits_on_valid_empty_stream_lists_in_both_shapes(self):
+        self._installed()
+        self.fake.alerts.clear()
+        for body in ([], {"list": []}):
+            with self.subTest(body=body):
+                self.fake.streams_bodies = {"logs": body, "metrics": body}
+                self.fake.requests.clear()
+                code, out = self.cli("--apply")
+                self.fake.streams_bodies = {}
+                self.assertEqual((code, self.writes()), (0, []))
+                self.assertNotIn("stream list could not be read", out)
+                self.assertIn("waiting for data", out)
+                for alert in provision.ALERTS:
+                    self.assertIn(alert["name"], out)
+                self.assertEqual(self.fake.alerts, [])
 
     def test_apply_accepts_an_empty_alert_list_in_both_shapes(self):
         self.env()
