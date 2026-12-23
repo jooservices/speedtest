@@ -77,7 +77,8 @@ FAILING = "".join([
 
 PHASE_PACKAGE = "github.com/jooservices/speedtest/cmd/center"
 PHASE_TEST = "TestAC2ConfiguredSignInAfterFirstReadinessIntegration"
-PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown")
+PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown",
+          "shutdown-timeout", "shutdown-error", "output-check", "cleanup")
 
 
 def phase_line(phase, line=42):
@@ -509,6 +510,8 @@ class IntegrationReportTest(unittest.TestCase):
         cases = {
             "unknown label": phase_line("teardown"),
             "label suffix": phase_line("seed-" + SENTINEL),
+            **{f"{label} suffix": phase_line(label + "-" + SENTINEL)
+               for label in ("shutdown-timeout", "shutdown-error", "output-check", "cleanup")},
             "label case": phase_line("SEED"),
             "empty label": phase_line(""),
             "trailing text": valid[:-1] + " " + SENTINEL + "\n",
