@@ -77,7 +77,7 @@ func New(cfg agentconfig.Config, center *url.URL, credential, version string, lo
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if !enginecap.Fleet(cfg.Engine) {
+	if !engine.SupportsManaged(cfg.Engine) {
 		err := errors.New("managed agents require ookla or librespeed; speedtestcli is local only")
 		logger.Error(err.Error())
 		return nil, err
@@ -214,7 +214,7 @@ func (l *Loop) updateAgent(cmd control.Command, cfg control.AgentConfig) control
 }
 
 func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOption, error) {
-	if !enginecap.Fleet(name) {
+	if !engine.SupportsManaged(name) {
 		return nil, errors.New("unsupported engine")
 	}
 	l.mu.Lock()
@@ -248,7 +248,7 @@ func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOpt
 
 func runWithServerFallbackForEngine(ctx context.Context, runner *netpath.Runner, serverID int64, timeout time.Duration, resolveServerID bool) (netpath.RunResult, error) {
 	out, err := runner.Run(ctx, engine.Options{ServerID: serverID})
-	if !retryAutomaticServer(ctx, err, serverID) {
+	if !engine.AllowServerFallback || !retryAutomaticServer(ctx, err, serverID) {
 		return out, err
 	}
 	var servers []engine.ServerOption
@@ -852,7 +852,7 @@ func configuredEngines(inputs []control.ScheduleInput, cfg measurementConfig, sc
 	var engineSchedules []sched.Schedule
 	seen := map[string]bool{}
 	for _, input := range inputs {
-		if seen[input.Engine] || !enginecap.Fleet(input.Engine) {
+		if seen[input.Engine] || !engine.SupportsManaged(input.Engine) {
 			return nil, nil, errors.New("invalid engine schedule")
 		}
 		seen[input.Engine] = true

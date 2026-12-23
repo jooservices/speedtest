@@ -112,12 +112,12 @@ func Installed(name string) bool {
 		return false
 	}
 	var binary string
-	switch e := runner.(type) {
-	case *Ookla:
+	if e, ok := runner.(*LibreSpeed); ok {
 		binary = e.config.Binary
-	case *LibreSpeed:
-		binary = e.config.Binary
-	default:
+	} else {
+		binary = privateManagedBinary(runner)
+	}
+	if binary == "" {
 		return false
 	}
 	_, err = exec.LookPath(binary)

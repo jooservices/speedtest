@@ -28,6 +28,7 @@ import (
 	"github.com/jooservices/speedtest/internal/shared/agentid"
 
 	agentconfig "github.com/jooservices/speedtest/internal/agent/config"
+	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/enroll"
 	"github.com/jooservices/speedtest/internal/agent/netpath"
 	"github.com/jooservices/speedtest/internal/agent/runloop"
@@ -233,6 +234,10 @@ func runAgent(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	cfg, centerURL, credential, path := in.cfg, in.centerURL, in.credential, in.path
 
 	loop, err := runloop.New(cfg, centerURL, credential, version, logger)
+	if errors.Is(err, engine.ErrPublicLibreSpeedCatalog) {
+		logger.Error("agent initialization failed", "error", err.Error())
+		return 1
+	}
 	if err != nil {
 		logger.Error("agent initialization failed")
 		return 1
