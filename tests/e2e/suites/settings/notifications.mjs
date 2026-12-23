@@ -75,7 +75,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
 				};
 				await page.route('**/api/notifications/test/telegram', intercept);
 				await T.press('Send a test', setting('Telegram'));
-				await T.toast('Test outcome uncertain. Check Delivery history before retrying.').waitFor();
+				await T.toast('Delivery of the test was not confirmed. Check Delivery history for the latest status.').waitFor();
 				assert.equal(T.db(`SELECT status FROM notification_deliveries WHERE id='${testID}'`), 'uncertain', 'the real center stores the uncertain result');
 			} catch (error) {
 				await T.evidence?.captureFailure(page);
@@ -114,7 +114,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       await T.see('Events and message templates');
       const quality = page.locator('[data-event-key="quality.ping_high"]');
       await quality.waitFor();
-      await quality.locator('details > summary').click();
+      await quality.getByText('Severity, delivery and rule settings', { selector: 'summary', exact: true }).click();
       const consecutive = quality.getByLabel('Threshold for tests for Ping above limit');
       await consecutive.fill('3');
       await T.press('Save event settings', quality);
@@ -127,13 +127,17 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       const card = page.locator('[data-event-key="test.success"]');
       await card.waitFor();
       const editor = card.locator('textarea');
+      const templateDisclosure = card.getByText('Template for Test success', { selector: 'summary', exact: true });
+      assert.equal(await editor.isVisible(), false, 'the template is collapsed initially');
+      await templateDisclosure.focus();
+      await page.keyboard.press('Enter');
       await editor.waitFor();
       assert.equal(await editor.isDisabled(), true, 'template content is loaded on request');
       await T.press('Load', card);
       await T.eventually(async () => (await editor.inputValue()).includes('{node}'), 'the default template loads');
       const original = await editor.inputValue();
       assert.ok(original.includes('{node}'), 'the default template loads');
-      await card.locator('details > summary').click();
+      await card.getByText('Severity, delivery and rule settings', { selector: 'summary', exact: true }).click();
       await card.getByLabel('Route Test success to webhook').check({ force: true });
       await T.press('Save event settings', card);
       await T.toast('Event settings saved').waitFor();

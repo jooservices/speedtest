@@ -127,9 +127,15 @@
     return scroll;
   }
 
-  function settingsFocusTarget(focusKey) {
-    return Array.from(document.getElementById('view').querySelectorAll('button, select')).find(function (control) {
-      return control.getAttribute('data-settings-focus') === focusKey;
+  // Per-page focus markers. Marker values are compared as strings and never built into selectors.
+  var FOCUS_MARKS = {
+    settings: { attr: 'data-settings-focus', controls: 'button, select' },
+    dashboard: { attr: 'data-dashboard-focus', controls: '.node-card, button' }
+  };
+
+  function focusTarget(mark, focusKey) {
+    return Array.from(document.getElementById('view').querySelectorAll(mark.controls)).find(function (control) {
+      return control.getAttribute(mark.attr) === focusKey;
     });
   }
 
@@ -140,32 +146,32 @@
     tabs.scrollLeft += item.left < frame.left ? item.left - frame.left : Math.max(0, item.right - frame.right);
   }
 
-  function restoreSettingsFocus(focusKey) {
-    if (!focusKey || document.activeElement !== document.body) return;
-    var target = settingsFocusTarget(focusKey);
+  function restoreFocus(mark, focusKey) {
+    if (!mark || !focusKey || document.activeElement !== document.body) return;
+    var target = focusTarget(mark, focusKey);
     if (target instanceof HTMLElement) target.focus({ preventScroll: true });
     revealInTabs(target);
   }
 
   var lastPageKey = '';
-  // Settings focus key carried across interim loading placeholders, which lack the marked controls.
-  var pendingFocusKey = null;
+  // Focus key carried across interim loading placeholders, which lack the marked controls; tied to its page's marker.
+  var pendingFocus = null;
   // Any actual focus entry is newer than the carried key, even if focus later falls back to body.
-  window.addEventListener('focusin', function () { pendingFocusKey = null; }, true);
+  window.addEventListener('focusin', function () { pendingFocus = null; }, true);
 
-  // Settings only: read the marked control that owns focus, or resume a carried key while nothing newer owns focus.
-  function settingsFocusKey(samePage) {
-    if (!samePage) return null;
+  // Same page only: read the marked control that owns focus, or resume a carried key while nothing newer owns focus.
+  function pageFocusKey(mark) {
+    if (!mark) return null;
     var active = document.activeElement;
-    var focused = active?.closest('#view [data-settings-focus]');
-    var key = focused?.getAttribute('data-settings-focus');
-    if (!key && active === document.body) key = pendingFocusKey;
+    var focused = active?.closest('#view [' + mark.attr + ']');
+    var key = focused?.getAttribute(mark.attr);
+    if (!key && active === document.body && pendingFocus?.mark === mark) key = pendingFocus.key;
     return key || null;
   }
 
-  // Carry the key across a Settings loading placeholder; ST.remote is undefined in demo mode.
-  function carrySettingsFocus(focusKey) {
-    pendingFocusKey = focusKey && ST.remote?.status === 'loading' && document.activeElement === document.body ? focusKey : null;
+  // Carry the key across a loading placeholder; ST.remote is undefined in demo mode.
+  function carryFocus(mark, focusKey) {
+    pendingFocus = mark && focusKey && ST.remote?.status === 'loading' && document.activeElement === document.body ? { mark: mark, key: focusKey } : null;
   }
 
   function refresh(keepScroll) {
@@ -173,10 +179,11 @@
     var y = window.scrollY;
     var sameKey = keepScroll && key === lastPageKey;
     // Read focus immediately before redraw so a late save cannot restore an earlier target.
-    var focusKey = settingsFocusKey(sameKey && r.page === 'settings');
+    var mark = sameKey && Object.prototype.hasOwnProperty.call(FOCUS_MARKS, r.page) ? FOCUS_MARKS[r.page] : null;
+    var focusKey = pageFocusKey(mark);
     renderPage();
-    restoreSettingsFocus(focusKey);
-    carrySettingsFocus(focusKey);
+    restoreFocus(mark, focusKey);
+    carryFocus(mark, focusKey);
     if (sameKey) window.scrollTo(0, y); else window.scrollTo(0, 0);
     lastPageKey = key;
   }
