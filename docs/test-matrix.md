@@ -27,7 +27,7 @@ Operations: 108. Without a test: 0.
 | getNode | GET | `/api/nodes/{id}` | `internal/center/server/audit_test.go`<br>`internal/center/server/ownernodes_integration_test.go`<br>`internal/center/server/ownernodes_test.go` |
 | updateNode | PATCH | `/api/nodes/{id}` | `internal/center/server/audit_test.go`<br>`internal/center/server/ownernodes_integration_test.go`<br>`internal/center/server/ownernodes_test.go` |
 | deleteNode | DELETE | `/api/nodes/{id}` | `internal/center/server/ownernodes_integration_test.go`<br>`internal/center/server/ownernodes_test.go` |
-| runNode | POST | `/api/nodes/{id}/run` | `internal/center/server/access_token_auth_test.go`<br>`internal/center/server/ownernodes_integration_test.go`<br>`internal/center/server/ownernodes_test.go`<br>`tests/e2e/suites/settings.mjs` |
+| runNode | POST | `/api/nodes/{id}/run` | `internal/center/server/access_token_auth_test.go`<br>`internal/center/server/ownernodes_integration_test.go`<br>`internal/center/server/ownernodes_test.go`<br>`tests/e2e/suites/settings/access.mjs` |
 | getNodeServerCatalog | GET | `/api/nodes/{id}/servers` | `internal/center/server/api_versioning_test.go`<br>`internal/center/server/ownerservers_test.go` |
 | refreshNodeServerCatalog | POST | `/api/nodes/{id}/servers` | `internal/center/server/ownerservers_test.go` |
 | setNodeServerSelection | PUT | `/api/nodes/{id}/server-selection` | `internal/center/server/ownerservers_test.go` |
@@ -47,12 +47,12 @@ Operations: 108. Without a test: 0.
 | exportAllCSV | GET | `/api/export/results.csv` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | exportAllJSON | GET | `/api/export/results.json` | `internal/center/server/ownerresults_integration_test.go`<br>`internal/center/server/ownerresults_test.go` |
 | getMonthlyReport | GET | `/api/reports/monthly` | `internal/center/server/ownerreport_test.go`<br>`internal/center/server/plan_export_test.go` |
-| listISPs | GET | `/api/isps` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs` |
+| listISPs | GET | `/api/isps` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings/access.mjs` |
 | compareISPs | GET | `/api/isps/compare` | `internal/center/server/ownerisp_test.go` |
 | getISP | GET | `/api/isps/{id}` | `internal/center/server/ownerisp_test.go` |
 | getISPTrend | GET | `/api/isps/{id}/trend` | `internal/center/server/ownerisp_test.go` |
 | listISPPlans | GET | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go` |
-| createISPPlan | POST | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings.mjs` |
+| createISPPlan | POST | `/api/isps/{id}/plans` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/settings/access.mjs` |
 | updateISPPlan | PUT | `/api/isps/{id}/plans/{planId}` | `internal/center/server/ownerisp_test.go`<br>`tests/e2e/suites/isps.mjs` |
 | deleteISPPlan | DELETE | `/api/isps/{id}/plans/{planId}` | `internal/center/server/ownerisp_test.go` |
 | getSummary | GET | `/api/stats/summary` | `internal/center/server/ownerstats_integration_test.go`<br>`internal/center/server/ownerstats_test.go` |
@@ -111,6 +111,6 @@ Operations: 108. Without a test: 0.
 | probeSSH | POST | `/api/installer/probes` | `internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go` |
 | installAgent | POST | `/api/nodes/{id}/installations` | `internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go` |
 | getInstallation | GET | `/api/installations/{id}` | `internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go` |
-| streamInstallEvents | GET | `/api/installations/{id}/events` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go`<br>`tests/e2e/suites/settings.mjs` |
+| streamInstallEvents | GET | `/api/installations/{id}/events` | `internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/installer_integration_test.go`<br>`internal/center/server/installer_test.go`<br>`tests/e2e/suites/settings/access.mjs` |
 | uninstallAgent | POST | `/api/nodes/{id}/uninstallations` | `internal/center/server/installer_test.go` |
 | getInstallScript | GET | `/install.sh` | `internal/center/install/install_test.go` |
