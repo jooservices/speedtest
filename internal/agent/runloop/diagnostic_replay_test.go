@@ -240,6 +240,16 @@ func TestScheduledPinnedFailureFallsBackOnce(t *testing.T) {
 	assertReplayRetry(t, replayDiagnostics(t, logs, ids)[0], 1, string(engine.ServerUnavailable))
 }
 
+func assertRateLimitWindowOpen(t *testing.T, l *Loop, fixed time.Time) {
+	t.Helper()
+	if !l.rateLimits.Blocked("ookla") {
+		t.Fatal("provider limit did not open a backoff window")
+	}
+	if deadline, ok := l.rateLimits.Deadline("ookla"); !ok || !deadline.After(fixed) {
+		t.Fatalf("backoff deadline = %v (recorded=%v), want after fixed clock %v", deadline, ok, fixed)
+	}
+}
+
 func TestScheduledProviderLimitSkipsNextRunWithoutDuplicate(t *testing.T) {
 	l, logs := startReplayLoop(t, bootstrap(t))
 	fixed := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
@@ -249,12 +259,7 @@ func TestScheduledProviderLimitSkipsNextRunWithoutDuplicate(t *testing.T) {
 	if err := l.Run(t.Context()); err == nil {
 		t.Fatal("rate-limited engine error was lost")
 	}
-	if !l.rateLimits.Blocked("ookla") {
-		t.Fatal("provider limit did not open a backoff window")
-	}
-	if deadline, ok := l.rateLimits.Deadline("ookla"); !ok || !deadline.After(fixed) {
-		t.Fatalf("backoff deadline = %v (recorded=%v), want after fixed clock %v", deadline, ok, fixed)
-	}
+	assertRateLimitWindowOpen(t, l, fixed)
 	if err := l.Run(t.Context()); err != nil {
 		t.Fatalf("skipped run returned error: %v", err)
 	}
