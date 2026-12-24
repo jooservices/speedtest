@@ -90,6 +90,27 @@ func NewLibreSpeed(c LibreSpeedConfig) (*LibreSpeed, error) {
 	return &LibreSpeed{config: c, local: local}, nil
 }
 
+// runArgs builds the librespeed-cli argv for a run. It reports false when a
+// requested server is not in the local catalog.
+func (e *LibreSpeed) runArgs(opts Options) ([]string, bool) {
+	args := []string{"--json", "--concurrent", strconv.Itoa(e.config.Concurrent)}
+	if len(e.local.options) > 0 {
+		if opts.ServerID > 0 && !slices.ContainsFunc(e.local.options, func(server ServerOption) bool { return server.ID == opts.ServerID }) {
+			return nil, false
+		}
+		args = append(args, "--local-json", "-", "--no-icmp")
+	} else if e.config.ServerJSON != "" {
+		args = append(args, "--server-json", e.config.ServerJSON)
+	}
+	if opts.ServerID > 0 {
+		args = append(args, "--server", strconv.FormatInt(opts.ServerID, 10))
+	}
+	if opts.SourceIP != "" {
+		args = append(args, "--source", opts.SourceIP)
+	}
+	return args, true
+}
+
 func (e *LibreSpeed) Run(ctx context.Context, opts Options) (Result, error) {
 	// Refuse interface binding; librespeed-cli supports only a source address.
 	if opts.ServerID < 0 || opts.Timeout < 0 || opts.InterfaceName != "" || !validNetworkOptions(opts) {
@@ -102,20 +123,9 @@ func (e *LibreSpeed) Run(ctx context.Context, opts Options) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := []string{"--json", "--concurrent", strconv.Itoa(e.config.Concurrent)}
-	if len(e.local.options) > 0 {
-		if opts.ServerID > 0 && !slices.ContainsFunc(e.local.options, func(server ServerOption) bool { return server.ID == opts.ServerID }) {
-			return failed(Result{}, ServerUnavailable, nil)
-		}
-		args = append(args, "--local-json", "-", "--no-icmp")
-	} else if e.config.ServerJSON != "" {
-		args = append(args, "--server-json", e.config.ServerJSON)
-	}
-	if opts.ServerID > 0 {
-		args = append(args, "--server", strconv.FormatInt(opts.ServerID, 10))
-	}
-	if opts.SourceIP != "" {
-		args = append(args, "--source", opts.SourceIP)
+	args, ok := e.runArgs(opts)
+	if !ok {
+		return failed(Result{}, ServerUnavailable, nil)
 	}
 	cmd := exec.CommandContext(ctx, e.config.Binary, args...)
 	if len(e.local.payload) > 0 {

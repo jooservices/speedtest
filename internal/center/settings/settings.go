@@ -232,27 +232,7 @@ func Validate(input SettingsInput) error {
 	}
 
 	validateDisplay(input, add)
-	switch input.GeoProvider {
-	case "geolite2", "ipinfo", "ip-api":
-	default:
-		add("geoProvider", "must be one of geolite2, ipinfo, ip-api")
-	}
-	switch input.GeoFallback {
-	case "none", "ip-api", "ipinfo":
-	default:
-		add("geoFallback", "must be one of none, ip-api, ipinfo")
-	}
-	if enginecap.PublicProfile {
-		if input.Engine != enginecap.DefaultFleet {
-			add("engine", "must be librespeed")
-		}
-	} else {
-		switch input.Engine {
-		case "ookla", "librespeed", "cloudflare":
-		default:
-			add("engine", "must be one of ookla, librespeed, cloudflare")
-		}
-	}
+	validateGeoEngine(input, add)
 	if input.DefaultThreads < 1 || input.DefaultThreads > 64 {
 		add("defaultThreads", "must be between 1 and 64")
 	}
@@ -290,6 +270,32 @@ func Validate(input SettingsInput) error {
 		return &ValidationError{Fields: fields}
 	}
 	return nil
+}
+
+// validateGeoEngine checks the geolocation provider, its fallback and the
+// speed-test engine.
+func validateGeoEngine(input SettingsInput, add func(string, string)) {
+	switch input.GeoProvider {
+	case "geolite2", "ipinfo", "ip-api":
+	default:
+		add("geoProvider", "must be one of geolite2, ipinfo, ip-api")
+	}
+	switch input.GeoFallback {
+	case "none", "ip-api", "ipinfo":
+	default:
+		add("geoFallback", "must be one of none, ip-api, ipinfo")
+	}
+	if enginecap.PublicProfile {
+		if input.Engine != enginecap.DefaultFleet {
+			add("engine", "must be librespeed")
+		}
+	} else {
+		switch input.Engine {
+		case "ookla", "librespeed", "cloudflare":
+		default:
+			add("engine", "must be one of ookla, librespeed, cloudflare")
+		}
+	}
 }
 
 // channelKind describes how a notification destination is validated.
