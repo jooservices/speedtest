@@ -238,6 +238,18 @@ class ApiMatrixTest(unittest.TestCase):
              "const url = '/api/a/1';\nconst hit = url => /a,b/.test(url) && fetch(url);\nawait hit('/api/health');\n"),
             ('same-block request binding before declaration', 'tests/lb.mjs', False,
              "test('local', async () => {\n  const go = () => request.get('/api/a/1');\n  const request = new Map();\n  go();\n});\n"),
+            ('regex ungrouped comma in concise arrow', 'tests/rg.mjs', False,
+             "const url = '/api/a/1';\nconst hit = url => /health|,/.test(url) && fetch(url);\nawait hit('/api/health');\n"),
+            ('await newline fetch in unparenthesised async arrow', 'tests/aw.mjs', False,
+             "const url = '/api/a/1';\nconst hit = async url =>\n  await\n  fetch(url);\nawait hit('/api/health');\n"),
+            ('later same-block const shadows outer url in closure', 'tests/ls.mjs', False,
+             "const url = '/api/a/1';\nconst run = async () => {\n  const go = () => fetch(url);\n  const url = '/api/health';\n  await go();\n};\nawait run();\n"),
+            ('later const shadows across nested block', 'tests/ln.mjs', False,
+             "const url = '/api/a/1';\nconst run = async () => {\n  if (ok) {\n    await fetch(url);\n  }\n  const url = '/api/health';\n};\nawait run();\n"),
+            ('later const of another name keeps binding', 'tests/lo.mjs', True,
+             "const url = '/api/a/1';\nconst run = async () => {\n  await fetch(url);\n  const other = '/api/health';\n};\nawait run();\n"),
+            ('later const in nested block keeps binding', 'tests/lk.mjs', True,
+             "const url = '/api/a/1';\nconst run = async () => {\n  await fetch(url);\n  { const url = '/api/health'; }\n};\nawait run();\n"),
         ]
         for name, rel, credited, src in cases:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:

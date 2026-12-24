@@ -23,6 +23,8 @@
 // var ones to the whole file.
 // Braces scope bindings: a block's own declarations and any write inside a nested function body end with that block;
 // other writes inside a block (an if/loop body may not run) drop the binding after the block.
+// A const/let declared later at the own level of a block still open at the call site shadows (TDZ) an outer binding of
+// that name across the whole block, closures included (var/function/class hoisting is not modelled; an inner rebinding is dropped too).
 // Skips: .skip/.todo/.fixme, {skip|todo: true|'reason'}, Go tests starting with t.Skip. Not proven (needs reachability):
 // that a helper is called, that a conditional skip is not taken, that a request is served, or its status.
 // Verb-named methods count only on a request/api/client receiver: nock(...).get, http.get, router.get and mock.get
@@ -264,7 +266,27 @@ function bindings(code, masked, at) {
       for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) { touch(n); out.delete(n); }
     }
   }
+  for (const n of lateLexical(masked, at)) out.delete(n);
   return out;
+}
+// A const/let declared after the call at the own level of an enclosing block shadows (TDZ) outer bindings of that
+// name across the whole block, closures included; hoisted var, function and class declarations are not modelled.
+const LEXICAL = /(?<![\w$.])(?:const|let)\s+(\w+)/y;
+function lateLexical(masked, at) {
+  const names = new Set();
+  for (let open = blockStart(masked, at), prev = at; masked[open] === '{' && open < prev; prev = open, open = blockStart(masked, open)) {
+    const end = open + 1 + callArgs(masked, open + 1, '{', '}').length;
+    for (let i = open + 1, depth = 0; i < end; i++) {
+      if (masked[i] === '{') depth++;
+      else if (masked[i] === '}') depth--;
+      else if (!depth && i > at) {
+        LEXICAL.lastIndex = i;
+        const d = LEXICAL.exec(masked);
+        if (d) names.add(d[1]);
+      }
+    }
+  }
+  return names;
 }
 // A call in a route argument or binding value is opaque (its result may be any route) unless it is fmt.Sprintf, a
 // SEGMENT_CALL filling one whole segment (after a literal ending in '/', before the end or a literal starting with
@@ -421,6 +443,9 @@ const CONTROLS = [
   ["const url = '/api/a/1';\nconst hit = url => /a,b/.test(url) && fetch(url);\nawait hit('/api/health');", ''],
   ["const u = '/api/a/1';\nconst ok = u => /a,b/.test(u);\nawait fetch(u);", 'getA'],
   ["test('x', async () => {\n  const go = () => request.get('/api/a/1');\n  const request = new Map();\n  go();\n});", ''],
+  ["const url = '/api/a/1';\nconst hit = url => /health|,/.test(url) && fetch(url);\nawait hit('/api/health');", ''],
+  ["const url = '/api/a/1';\nconst run = async () => {\n  const go = () => fetch(url);\n  const url = '/api/health';\n  await go();\n};", ''],
+  ["const url = '/api/a/1';\nconst run = async () => {\n  await fetch(url);\n  const other = '/api/health';\n};", 'getA'],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
