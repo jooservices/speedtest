@@ -1031,30 +1031,47 @@
     ST.updateAgent = function (id, version) {
       return mutation('/api/nodes/' + encodeURIComponent(id) + '/commands', 'POST', { type: 'update_agent', version: version }, { idempotencyKey: API.key() });
     };
-    // A manual test is a command the node picks up; poll its progress, then read the result it produced.
-    ST.runTest = function (id, onProgress) {
-      var base = '/api/nodes/' + encodeURIComponent(id);
-      return API.request(base + '/run', { method: 'POST', idempotencyKey: API.key() }).then(function (queued) {
-        var command = queued.data, started = Date.now();
-        return new Promise(function (resolve, reject) {
-          (function poll() {
-            API.request(base + '/commands/' + encodeURIComponent(command.id)).then(function (reply) {
-              var c = reply.data;
-              if (onProgress) onProgress({ phase: c.phase || (c.status === 'pending' ? tr('Waiting for the node to pick this up') : tr('Running the test')), pct: c.pct || 0, value: null, unit: 'speed', index: 0 });
-              if (c.status === 'succeeded' || c.status === 'failed') {
-                ST.load();
-                if (c.status === 'succeeded' && c.resultId) {
-                  // The result travels from the node after the command is acknowledged, so reload once more when it is in.
-                  API.request('/api/results/' + encodeURIComponent(c.resultId)).then(function (r) { ST.load(); resolve(result(r.data)); }, reject);
-                } else resolve({ status: 'failed', error: c.error || tr('The test did not finish.') });
-                return;
-              }
-              if (Date.now() - started > 5 * 60 * 1000) { resolve({ status: 'failed', error: tr('The node did not answer in time. Check that it is online.') }); return; }
-              setTimeout(poll, 1500);
-            }, reject);
-          })();
-        });
+    ST.queueTest = function (id, commandID) {
+      return API.request('/api/nodes/' + encodeURIComponent(id) + '/run', {
+        method: 'POST', idempotencyKey: commandID
+      }).then(function (reply) { return reply.data; });
+    };
+    // The command can be followed after the initiating dialog has closed.
+    ST.followTest = function (id, commandID, onProgress, signal) {
+      var base = '/api/nodes/' + encodeURIComponent(id), started = Date.now();
+      return new Promise(function (resolve, reject) {
+        function wait(message) {
+          if (Date.now() - started > 5 * 60 * 1000) {
+            if (message) { reject(new Error(message)); return; }
+            resolve({ status: 'failed', error: tr('The node did not answer in time. Check that it is online.') });
+            return;
+          }
+          setTimeout(poll, 1500);
+        }
+        function poll() {
+          if (signal && signal.aborted) { reject(new Error('Test progress observation ended')); return; }
+          API.request(base + '/commands/' + encodeURIComponent(commandID), { signal: signal }).then(function (reply) {
+            var command = reply.data;
+            if (onProgress) onProgress({ phase: command.phase || (command.status === 'pending' ? tr('Waiting for the node to pick this up') : tr('Running the test')), pct: command.pct || 0, value: null, unit: 'speed', index: 0 });
+            if (command.status === 'failed') {
+              ST.load();
+              resolve({ status: 'failed', error: command.error || tr('The test did not finish.') });
+            } else if (command.status === 'succeeded') {
+              if (!command.resultId) { wait(tr('The result has not arrived yet. Check the node page.')); return; }
+              API.request('/api/results/' + encodeURIComponent(command.resultId), { signal: signal }).then(function (response) {
+                ST.load(); resolve(result(response.data));
+              }, function (failure) {
+                if (failure.status === 404) wait(tr('The result has not arrived yet. Check the node page.'));
+                else reject(failure);
+              });
+            } else wait();
+          }, reject);
+        }
+        poll();
       });
+    };
+    ST.runTest = function (id, onProgress) {
+      return ST.queueTest(id, API.key()).then(function (command) { return ST.followTest(id, command.id, onProgress); });
     };
   }
 

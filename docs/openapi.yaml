@@ -949,8 +949,12 @@ paths:
       tags:
         - Nodes
       summary: Queue manual run
-      description: Queues run_now. Poll Location (/api/nodes/{id}/commands/{commandId}). 409 when paused
-        or already running. Never overlaps tests on this node.
+      description: >-
+        Queues a manual test and returns its command in Location. With a UUID
+        Idempotency-Key, the UUID is the command ID. Replaying the UUID on the same
+        node returns that command. Keys of other forms retain generated command
+        IDs. New commands return 409 when the node is paused or another test is
+        pending or running.
       security:
         - SessionCookie: []
         - OwnerBearer: []

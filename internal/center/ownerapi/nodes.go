@@ -553,6 +553,19 @@ func scanCommand(row pgx.Row) (map[string]any, error) {
 // the node's effective configuration revision; run_now is refused while the node is paused or
 // another run is already pending.
 func (s *Store) QueueCommand(ctx context.Context, id, typ, version string) (map[string]any, error) {
+	return s.queueCommand(ctx, id, typ, version, "")
+}
+
+// QueueRun binds a manual run to the optional client-generated command UUID.
+// Retries on the same node return the existing command, including terminal runs.
+func (s *Store) QueueRun(ctx context.Context, id, commandID string) (map[string]any, error) {
+	if commandID != "" && !validUUID(commandID) {
+		return nil, ErrInvalid
+	}
+	return s.queueCommand(ctx, id, "run_now", "", commandID)
+}
+
+func (s *Store) queueCommand(ctx context.Context, id, typ, version, commandID string) (map[string]any, error) {
 	if !commandTypes[typ] || (typ == "update_agent" && (strings.TrimSpace(version) == "" || len(version) > 64)) || (typ != "update_agent" && version != "") {
 		return nil, ErrInvalid
 	}
@@ -564,6 +577,12 @@ func (s *Store) QueueCommand(ctx context.Context, id, typ, version string) (map[
 	_, n, err := s.one(ctx, tx, id, true)
 	if err != nil {
 		return nil, err
+	}
+	if commandID != "" {
+		cmd, err := scanCommand(tx.QueryRow(ctx, `SELECT `+commandColumns+` FROM agent_commands WHERE id=$1 AND node_id=$2 AND type='run_now'`, commandID, id))
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return cmd, err
+		}
 	}
 	switch typ {
 	case "run_now":
@@ -586,9 +605,11 @@ func (s *Store) QueueCommand(ctx context.Context, id, typ, version string) (map[
 			return nil, err
 		}
 	}
-	commandID, err := newUUID()
-	if err != nil {
-		return nil, err
+	if commandID == "" {
+		commandID, err = newUUID()
+		if err != nil {
+			return nil, err
+		}
 	}
 	var v *string
 	if version != "" {
@@ -596,6 +617,10 @@ func (s *Store) QueueCommand(ctx context.Context, id, typ, version string) (map[
 	}
 	cmd, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO agent_commands (id,node_id,type,version) VALUES ($1,$2,$3,$4) RETURNING `+commandColumns, commandID, id, typ, v))
 	if err != nil {
+		var duplicate *pgconn.PgError
+		if errors.As(err, &duplicate) && duplicate.Code == "23505" && duplicate.ConstraintName == "agent_commands_pkey" {
+			return nil, ErrConflict
+		}
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

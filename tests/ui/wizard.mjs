@@ -10,12 +10,34 @@ const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect
 const page = await browser.newPage();
 const coverage = await trackCoverage(page);
 const problems = [];
-let activated = false;
+let activated = false, queuedID, resumeReady = false, delayedResult = false;
+await page.route('**/api/nodes/node-contract/run', async route => {
+  const response = await route.fetch();
+  assert.equal(response.status(), 202);
+  queuedID = route.request().headers()['idempotency-key'];
+  await route.abort();
+});
+await page.route('**/api/nodes/node-contract/commands/*', async route => {
+  const response = await route.fetch();
+  const json = await response.json();
+  assert.equal(new URL(route.request().url()).pathname.split('/').at(-1), queuedID);
+  json.data.id = queuedID;
+  if (!resumeReady) {
+    json.data.status = 'pending';
+    json.data.resultId = null;
+  } else if (!delayedResult) {
+    json.data.status = 'succeeded';
+    json.data.resultId = null;
+    delayedResult = true;
+  }
+  await route.fulfill({ response, json });
+});
 await page.route('**/api/nodes/node-contract', async route => {
   const response = await route.fetch();
   if (route.request().method() !== 'GET') return route.fulfill({ response });
   const json = await response.json();
-  Object.assign(json.data, { enabled: activated, engines: ['ookla', 'librespeed'] });
+  const created = server.control.requests.findLast(r => r.method === 'POST' && r.path === '/api/nodes');
+  Object.assign(json.data, { name: created?.body.name || json.data.name, enabled: activated, engines: ['ookla', 'librespeed'] });
   await route.fulfill({ response, json });
 });
 await page.route('**/api/schedules/node-contract', async route => {
@@ -29,7 +51,13 @@ await page.route('**/api/schedules/node-contract', async route => {
   await route.fulfill({ response, json });
 });
 page.on('pageerror', e => problems.push(e.message));
-page.on('console', m => { if (['error', 'warning'].includes(m.type())) problems.push(m.text()); });
+let expectedDroppedResponse = 0;
+page.on('console', m => {
+  if (m.type() === 'error' && m.text() === 'Failed to load resource: net::ERR_FAILED' &&
+      m.location().url === server.origin + '/api/nodes/node-contract/run') {
+    expectedDroppedResponse++;
+  } else if (['error', 'warning'].includes(m.type())) problems.push(m.text());
+});
 
 async function describeNode(name) {
   await page.goto(`${server.origin}/#/nodes`);
@@ -68,8 +96,17 @@ try {
   await measurementConsent.focus();
   await page.keyboard.press('Space');
   assert.equal(await measurementConsent.isChecked(), true);
+  const observing = page.waitForResponse(r => r.url().includes('/api/nodes/node-contract/commands/') && r.request().method() === 'GET');
   await startFirst.click();
-  await dialog.getByText(/First result:/).waitFor();
+  await observing;
+  const snapshot = await page.evaluate(() => {
+    const key = Object.keys(sessionStorage).find(k => k.startsWith('speedtest.node-setup.'));
+    return key && JSON.parse(sessionStorage.getItem(key));
+  });
+  assert.deepEqual(Object.keys(snapshot).sort(), ['commandId', 'nodeId', 'startedAt']);
+  assert.equal(snapshot.commandId, queuedID);
+  assert.equal(snapshot.nodeId, 'node-contract');
+  assert.equal(typeof snapshot.startedAt, 'number');
   const activation = server.control.requests.find(r => r.method === 'PUT' && r.body?.activate);
   const run = server.control.requests.find(r => r.path.endsWith('/run'));
   assert.deepEqual(activation.body.engines, [{ engine: 'librespeed', interval: 30, offset: 0, enabled: true }]);
@@ -80,6 +117,22 @@ try {
   assert.equal(install.probeId, 'c0ffee00-0000-4000-8000-000000000001');
   assert.deepEqual({ ...install.ssh, secret: '(hidden)' }, { host: '192.0.2.7', port: 22, user: 'ubuntu', auth: 'password', secret: '(hidden)' });
   assert.ok(!(await page.content()).includes('correct horse battery'), 'the password never stays in the page');
+
+  const trackedWrites = () => server.control.requests.filter(r =>
+    r.path.endsWith('/run') || r.path.endsWith('/installations') || r.body?.activate || (r.method === 'POST' && r.path === '/api/nodes'));
+  assert.equal(trackedWrites().length, 4);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  await page.getByRole('button', { name: 'Add a node' }).first().click();
+  dialog = page.getByRole('dialog', { name: 'Add a node' });
+  resumeReady = true;
+  await dialog.getByRole('button', { name: 'Resume existing setup' }).click();
+  await dialog.getByText(/First result:/).waitFor();
+  assert.equal(delayedResult, true, 'verified result can arrive after the command succeeds');
+  assert.equal(trackedWrites().length, 4, 'resuming does not create, install, activate or run again');
+  assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(k => k.startsWith('speedtest.node-setup.'))), false);
   await dialog.getByRole('button', { name: 'Open node' }).click();
 
   // Failure path: a plain-language reason, nothing left half installed, and a way back.
@@ -155,6 +208,7 @@ try {
   await removal.getByRole('button', { name: /^Remove Contract node/ }).click();
   await page.waitForFunction(() => location.hash === '#/nodes');
   assert.equal(deletes().length, 3);
+  assert.equal(expectedDroppedResponse, 1, 'the requested fixture abort was observed');
   assert.deepEqual(problems, [], 'no console problems');
   console.log('PASS wizard: SSH install with confirmation, live progress, failure and validation; node removal with uninstall');
 } finally {

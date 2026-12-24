@@ -123,6 +123,16 @@
     var errBox = h('div');
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
+    var startedAt = Date.now(), resumedCommand = '', recovering = real && ST.session.nodeSetup();
+    function rememberSetup(commandID) {
+      if (real) ST.session.saveNodeSetup({ nodeId: created.id, commandId: commandID, startedAt: startedAt });
+    }
+    function resumeSetup() {
+      created = { id: recovering.nodeId };
+      startedAt = recovering.startedAt;
+      resumedCommand = recovering.commandId;
+      step = 3; render();
+    }
 
     function setSteps() { Array.prototype.forEach.call(steps.children, function (s, i) { s.className = i <= step ? 'done' : ''; }); }
     function error(msg) { U.clear(errBox); if (msg) errBox.appendChild(U.callout(msg, 'crit', 'alert')); }
@@ -133,6 +143,7 @@
       var down = U.input(d.down, function (v) { d.down = v; }, { type: 'number', min: 1, placeholder: '1000', inputmode: 'decimal', 'aria-label': tr('Expected download') });
       var up = U.input(d.up, function (v) { d.up = v; }, { type: 'number', min: 1, placeholder: '1000', inputmode: 'decimal', 'aria-label': tr('Expected upload') });
       return h('div', { class: 'stack' },
+        recovering ? U.btn(tr('Resume existing setup'), { onClick: resumeSetup }) : null,
         U.field(tr('Node name'), name, tr('A short name you will recognise.')),
         U.field(tr('What does it measure?'), label, tr('Optional. For example the provider and plan, or “All connections”.')),
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(down, 'Mbps')), U.field(tr('Expected upload'), U.suffix(up, 'Mbps'))),
@@ -275,7 +286,12 @@
         ST.api.request('/api/nodes/' + encodeURIComponent(created.id)).then(function (reply) {
           if (!panel.isConnected) return;
           var node = reply.data;
+          created.name = node.name || created.name;
           heading.textContent = node.lastSeen ? tr('{name} is online', { name: created.name }) : '';
+          if (resumedCommand) {
+            showRun(resumedCommand, false);
+            return;
+          }
           if (node.enabled) {
             U.clear(content);
             content.appendChild(h('p', null, tr('Speed tests are already enabled. Open the node to see its results.')));
@@ -303,6 +319,35 @@
       function showFailure() {
         if (panel.isConnected) showRetry(tr('Check the node and its schedules before trying again.'));
       }
+      function showRun(commandID, queue) {
+        U.clear(content);
+        rememberSetup(commandID);
+        var controller = new AbortController();
+        timers.push(function () { controller.abort(); });
+        var status = h('p', null, tr('Checking the first speed test…'));
+        content.appendChild(status);
+        var ready = queue ? ST.queueTest(created.id, commandID).then(function (command) {
+          commandID = command.id;
+          rememberSetup(commandID);
+          return commandID;
+        }) : Promise.resolve(commandID);
+        ready.catch(function () { return commandID; }).then(function (id) {
+          if (!panel.isConnected) return;
+          return ST.followTest(created.id, id, function (progress) { status.textContent = progress.phase; }, controller.signal);
+        }).then(function (result) {
+          if (!result || !panel.isConnected) return;
+          status.textContent = resultMessage(result);
+          if (firstResult(result)) ST.session.saveNodeSetup(null);
+        }, function (failure) {
+          if (!panel.isConnected) return;
+          status.textContent = tr('Check the node page for updates on the first test.');
+          if (failure.status === 404) {
+            content.appendChild(U.btn(tr('Retry the first test'), { onClick: function () { showRun(commandID, true); } }));
+          } else {
+            content.appendChild(U.btn(tr('Refresh'), { onClick: function () { showRun(commandID, false); } }));
+          }
+        });
+      }
       function showChoice(engines, schedule) {
         U.clear(content);
         var chosen = engines.length === 1 ? engines[0].value : '';
@@ -320,14 +365,7 @@
           var requested = { engine: chosen, interval: schedule.config.interval, offset: schedule.config.offset || 0, enabled: true };
           ST.saveSchedule(created.id, { engines: [requested], activate: true }, schedule.reviewed).then(function () {
             if (!panel.isConnected) return;
-            U.clear(content);
-            var status = h('p', null, tr('Running the first speed test…'));
-            content.appendChild(status);
-            ST.runTest(created.id).then(function (result) {
-              status.textContent = resultMessage(result);
-            }, function () {
-              status.textContent = tr('Check the node page for updates on the first test.');
-            });
+            showRun(ST.api.key(), true);
           }, showFailure);
         }
         content.appendChild(h('p', null, tr('The node stays paused until you enable tests.')));
@@ -372,6 +410,7 @@
       if (d.createSig !== sig) { d.createSig = sig; d.createKey = ST.api && typeof ST.api.key === 'function' ? ST.api.key() : null; }
       ST.addNode(payload, d.createKey || undefined).then(function (data) {
         enrolled = data; created = data.node; token = data.token;
+        rememberSetup('');
         step++; render();
       }, function (failure) {
         button.disabled = false;
