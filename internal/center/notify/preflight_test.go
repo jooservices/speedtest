@@ -50,16 +50,10 @@ func probeRelayTLS(t *testing.T, replies map[string]string, cert *tls.Certificat
 func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certificate) string {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	reply := func(key, fallback string) string {
-		if r, ok := replies[key]; ok {
-			return r
-		}
-		return fallback
-	}
-	var commands []string
-	if _, err := io.WriteString(conn, reply("greeting", "220 fixture\r\n")); err != nil {
+	if _, err := io.WriteString(conn, probeReply("greeting", "220 fixture\r\n", replies)); err != nil {
 		return ""
 	}
+	var commands []string
 	reader := bufio.NewReader(conn)
 	secure := false
 	for {
@@ -70,31 +64,55 @@ func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certifica
 		verb, _, _ := strings.Cut(strings.TrimSpace(line), " ")
 		verb = strings.ToUpper(verb)
 		commands = append(commands, verb)
-		answer := reply(verb, probeFallback(verb))
-		if secure && verb == "EHLO" {
-			answer = probeFallback(verb)
-		}
-		switch answer {
-		case probeHangUp:
-			return strings.Join(commands, " ")
-		case probeSilent:
-			_, _ = io.Copy(io.Discard, conn)
-			return strings.Join(commands, " ")
-		}
-		if _, err := io.WriteString(conn, answer); err != nil || verb == "QUIT" {
+		answer := probeCommandReply(verb, secure, replies)
+		if !writeProbeAnswer(conn, verb, answer) {
 			return strings.Join(commands, " ")
 		}
 		if verb == "STARTTLS" && strings.HasPrefix(answer, "220 ") {
-			if cert == nil {
+			upgraded := upgradeProbeConn(conn, cert)
+			if upgraded == nil {
 				return strings.Join(commands, " ")
 			}
-			tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12})
-			if tlsConn.Handshake() != nil {
-				return strings.Join(commands, " ")
-			}
-			conn, reader, secure = tlsConn, bufio.NewReader(tlsConn), true
+			conn, reader, secure = upgraded, bufio.NewReader(upgraded), true
 		}
 	}
+}
+
+func probeReply(key, fallback string, replies map[string]string) string {
+	if answer, ok := replies[key]; ok {
+		return answer
+	}
+	return fallback
+}
+
+func probeCommandReply(verb string, secure bool, replies map[string]string) string {
+	if secure && verb == "EHLO" {
+		return probeFallback(verb)
+	}
+	return probeReply(verb, probeFallback(verb), replies)
+}
+
+func writeProbeAnswer(conn net.Conn, verb, answer string) bool {
+	switch answer {
+	case probeHangUp:
+		return false
+	case probeSilent:
+		_, _ = io.Copy(io.Discard, conn)
+		return false
+	}
+	_, err := io.WriteString(conn, answer)
+	return err == nil && verb != "QUIT"
+}
+
+func upgradeProbeConn(conn net.Conn, cert *tls.Certificate) net.Conn {
+	if cert == nil {
+		return nil
+	}
+	upgraded := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12})
+	if upgraded.Handshake() != nil {
+		return nil
+	}
+	return upgraded
 }
 
 // probeFallback returns the default reply for an upper-cased verb when no override is set.
