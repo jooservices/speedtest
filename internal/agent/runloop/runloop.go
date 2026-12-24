@@ -23,6 +23,7 @@ import (
 	"github.com/jooservices/speedtest/internal/shared/agentid"
 	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
+	"github.com/jooservices/speedtest/internal/shared/slotevidence"
 )
 
 // restartDelay lets the acknowledgement of an update command reach the center before the process exits.
@@ -67,6 +68,7 @@ type Loop struct {
 	cfg           measurementConfig
 	engineConfigs map[string]measurementConfig
 	engineHeld    bool
+	revision      string
 	commands      map[string]commandState
 	notify        chan struct{}
 	fatal         chan error
@@ -125,6 +127,7 @@ func New(cfg agentconfig.Config, center *url.URL, credential, version string, lo
 	l.Controller.RunCommand = l.command
 	l.Controller.CommandState = l.journaledCommand
 	l.Controller.ListServers = l.listServers
+	l.Controller.SlotEvidence = l.slotEvidence
 	l.Updater = &update.Agent{Paths: update.DefaultPaths(), Version: version, Logger: logger, Restart: l.restartSoon}
 	l.Controller.UpdateResult = l.Updater.Result
 	l.Controller.HeartbeatOK = l.Updater.Confirm
@@ -369,14 +372,14 @@ func (l *Loop) RunEngine(ctx context.Context, name string) error {
 func (l *Loop) measureEngine(ctx context.Context, id, name string) error {
 	l.measurementMu.Lock()
 	defer l.measurementMu.Unlock()
-	return l.measureEngineLocked(ctx, id, name)
-}
-
-func (l *Loop) measureEngineLocked(ctx context.Context, id, name string) error {
 	cfg, engineName, start, err := l.admit(id, name)
 	if !start {
 		return err
 	}
+	return l.measureEngineLocked(ctx, id, cfg, engineName, nil)
+}
+
+func (l *Loop) measureEngineLocked(ctx context.Context, id string, cfg measurementConfig, engineName string, slot *slotevidence.Slot) error {
 	runner, err := netpath.NewRunner(cfg.engine, l.center, l.credential, cfg.binding)
 	if err != nil {
 		l.fail(errors.New("invalid measurement coordinator"))
@@ -390,7 +393,7 @@ func (l *Loop) measureEngineLocked(ctx context.Context, id, name string) error {
 		return err
 	}
 	applyMeasurementMetadata(&res, out, cfg)
-	spooled, err := l.spoolMeasurementResult(engineName, id, res)
+	spooled, err := l.spoolSlotResult(engineName, id, res, slot)
 	if err != nil {
 		return err
 	}
@@ -461,6 +464,10 @@ func (l *Loop) spoolResult(id string, res report.Result, update *report.RateLimi
 func (l *Loop) admit(id, name string) (measurementConfig, string, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.admitLocked(id, name)
+}
+
+func (l *Loop) admitLocked(id, name string) (measurementConfig, string, bool, error) {
 	if l.engineHeld {
 		l.holdMeasurement(id)
 		return measurementConfig{}, "", false, nil
@@ -775,11 +782,13 @@ func (l *Loop) applyConfig(remote control.AgentConfig, schedule sched.Schedule) 
 		return err
 	}
 	cfg.engine = runner
+	schedule.Revision = slotRevision(remote, inputs)
 	configs, engineSchedules, err := configuredEngines(inputs, cfg, schedule)
 	if err != nil {
 		return err
 	}
 	l.cfg = cfg
+	l.revision = schedule.Revision
 	l.engineConfigs = configs
 	l.engineHeld = false
 	l.Scheduler.SetSchedule(schedule)
@@ -840,6 +849,7 @@ func (l *Loop) runnableSchedules(primary string, inputs []control.ScheduleInput,
 		// Never substitute the previous provider for a missing primary.
 		l.engineConfigs = nil
 		l.engineHeld = true
+		l.revision = ""
 		l.Scheduler.SetSchedule(sched.Schedule{})
 		l.Scheduler.SetEngines(nil)
 		return nil, control.ErrEngineUnavailable

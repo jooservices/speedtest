@@ -143,7 +143,7 @@ function settings(response, { lang = 'en' } = {}) {
   const realTabs = U.tabs;
   U.tabs = (items, active, onChange) => { select = onChange; return realTabs.call(U, items, active, onChange); };
   U.pageHead = () => new FakeNode('div');
-  Object.assign(ST, { settings: () => ({ language: 'en', geoProvider: 'geolite2', geoFallback: 'none' }), refresh() {}, can: { write: () => true },
+  Object.assign(ST, { settings: () => ({ language: 'en', geoAutoUpdate: true }), refresh() {}, can: { write: () => true },
     setSettings: async () => {}, fmt: { num: String }, timezone: () => 'UTC', session: ST.session });
   vm.runInContext(load('pages/settings.js'), context);
   const root = new FakeNode('main');

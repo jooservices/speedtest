@@ -4,8 +4,8 @@
 Usage: python3 scripts/integration-report.py GO test [flags] [packages]
 
 Test output, malformed lines and stderr are discarded. Only the summary is written.
-The summary holds only valid Go import paths, root test identifiers and counts. It never
-holds raw output, subtest names or stderr. No state is kept between runs.
+The summary holds only valid Go import paths, root test identifiers, fixed phase labels and
+counts. It never holds raw output, subtest names or stderr. No state is kept between runs.
 """
 import json
 import os
@@ -31,6 +31,13 @@ TEXT_FIELDS = ("Package", "Test", "Output", "ImportPath", "FailedBuild")
 ACTIONS = RESULTS + ("start", "run", "pause", "cont", "output", "bench", "build-output", "build-fail")
 IMPORT_PATH = re.compile(r"[A-Za-z0-9_.~+-]+(?:/[A-Za-z0-9_.~+-]+)*")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Only this exact package and root test emit a phase marker; only these static labels are reported.
+PHASE_PACKAGE = "github.com/jooservices/speedtest/cmd/center"
+PHASE_TEST = "TestAC2ConfiguredSignInAfterFirstReadinessIntegration"
+PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown",
+          "shutdown-timeout", "shutdown-error", "output-check", "cleanup")
+PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
+                        + "|".join(map(re.escape, PHASES)) + r")\n")
 
 
 def sanitize(name):
@@ -90,6 +97,7 @@ class Report:
         self.dropped = 0
         self.malformed = 0
         self.open = set()
+        self.phase = None
 
     def add(self, bucket, line):
         """Count one event for line. Repeats share an entry. Overflow is counted as dropped."""
@@ -132,6 +140,7 @@ class Report:
         if action == "fail":
             self.fail(package, test)
         if test:
+            self.settle_phase(action, package, test)
             return
         self.open.discard(package)
         if failed_build:
@@ -151,6 +160,27 @@ class Report:
                 self.diagnose("race " + path + " (package)")
         self.add(self.failures, "fail " + name + ("" if test else " (package)"))
 
+    def test_output(self, package, test, text):
+        """Note a race line, or the whole-line phase marker of the one instrumented root test.
+
+        Subtests, other tests and other packages never match. The stored label is taken from
+        PHASES, so no event text reaches the summary.
+        """
+        if RACE_TEST.fullmatch(text):
+            self.note_race(label(package, test))
+            return
+        match = PHASE_LINE.fullmatch(text)
+        if match and package == PHASE_PACKAGE and test == PHASE_TEST and self.phase is None:
+            self.phase = PHASES[PHASES.index(match.group(1))]
+
+    def settle_phase(self, action, package, test):
+        """Pair a marker with its own root test result, then forget it. A pass never shows a phase."""
+        if package != PHASE_PACKAGE or test != PHASE_TEST:
+            return
+        if action == "fail" and self.phase:
+            self.diagnose(f"phase {self.phase} {PHASE_PACKAGE} {PHASE_TEST}")
+        self.phase = None
+
     def remember(self, bucket, name):
         if len(bucket) < MAX_DETAILS:
             bucket.add(name)
@@ -162,9 +192,9 @@ class Report:
         """Match exact Go lines only. test2json may attribute a race report to another test."""
         if text == RACE_LINE:
             self.remember(self.race_packages, package_path(package))
-        elif test and RACE_TEST.fullmatch(text):
-            self.note_race(label(package, test))
-        elif not test:
+        elif test:
+            self.test_output(package, test, text)
+        else:
             match = BUILD_LINE.fullmatch(text)
             if match and match.group(1) == package:
                 self.remember(self.build_packages, package_path(package))

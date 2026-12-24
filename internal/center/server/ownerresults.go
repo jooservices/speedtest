@@ -62,6 +62,8 @@ func (h *ownerResults) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.exportCSV(w, r, filter)
+	case "/api/results/slots":
+		h.slotsCSV(w, r)
 	default:
 		id := strings.TrimPrefix(r.URL.Path, "/api/results/")
 		if !uuidPattern.MatchString(id) {
