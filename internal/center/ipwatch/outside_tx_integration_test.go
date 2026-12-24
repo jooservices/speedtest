@@ -583,3 +583,46 @@ func TestAC3WarmAddressSkipsProviderAndExtraQueryIntegration(t *testing.T) {
 	}
 	assertWarmSQL(t, ingestSQL(trace.take()))
 }
+
+// TestSameAddressPredecessorSkipsHistoryDeleteIntegration is the statement-count control: a warm result whose
+// predecessor has the same address issues no node_ip_history statement. The old code issued a no-op DELETE.
+func TestSameAddressPredecessorSkipsHistoryDeleteIntegration(t *testing.T) {
+	_, store, _ := setup(t)
+	trace := &statementTrace{}
+	pool := openTracedPool(t, trace)
+	store.Pool = pool
+	seedWarmAddress(t, pool)
+	store.Hook = &ipwatch.Watcher{Offline: &locator{}, Fallbacks: []geo.Fallback{&countingFallback{}}, Logger: discardLogger()}
+	save(t, store, nodeA, result(7, 7, "203.0.113.50"))
+	trace.take()
+	save(t, store, nodeA, result(8, 8, "203.0.113.50"))
+	sqls := ingestSQL(trace.take())
+	if n := countContains(sqls, "DELETE FROM node_ip_history"); n != 0 || len(sqls) != 7 {
+		t.Fatalf("history deletes=%d, total statements=%d, want 0 and 7: %#v", n, len(sqls), sqls)
+	}
+}
+
+// TestSameAddressPredecessorStillDeletesExistingHistoryIntegration is the semantic control: an existing history
+// record for the new result is still deleted when the predecessor has the same address.
+func TestSameAddressPredecessorStillDeletesExistingHistoryIntegration(t *testing.T) {
+	_, store, _ := setup(t)
+	trace := &statementTrace{}
+	pool := openTracedPool(t, trace)
+	store.Pool = pool
+	seedWarmAddress(t, pool)
+	store.Hook = &ipwatch.Watcher{Offline: &locator{}, Fallbacks: []geo.Fallback{&countingFallback{}}, Logger: discardLogger()}
+	save(t, store, nodeA, result(7, 7, "203.0.113.50"))
+	sample := result(8, 8, "203.0.113.50")
+	if _, err := pool.Exec(t.Context(), `INSERT INTO node_ip_history(id,node_id,ts,to_ip) VALUES ($1,$2,now(),'203.0.113.50')`, sample.ID, nodeA); err != nil {
+		t.Fatal(err)
+	}
+	trace.take()
+	save(t, store, nodeA, sample)
+	sqls := ingestSQL(trace.take())
+	if n := countContains(sqls, "DELETE FROM node_ip_history"); n != 1 {
+		t.Fatalf("history deletes = %d, want 1: %#v", n, sqls)
+	}
+	if scalar(t, pool, `SELECT count(*) FROM node_ip_history WHERE id=$1`, sample.ID) != 0 {
+		t.Fatal("history record for same-address result was kept")
+	}
+}
