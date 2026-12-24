@@ -79,7 +79,20 @@ function checkSelection(group, active) {
 
 const en = ['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'];
 const vi = ['Chung', 'Kiểm tra tốc độ', 'Vị trí', 'Thông báo', 'Dữ liệu', 'Băng thông', 'Truy cập', 'Nhật ký hoạt động', 'Lịch sử gửi'];
-for (const [language, labels, theme] of [['en', en, ['Dark', 'Light']], ['vi', vi, ['Tối', 'Sáng']]]) {
+const enEngineHint = 'Applies to nodes added after saving. Existing nodes keep their engine. New nodes switch to LibreSpeed only after their agent confirms support.';
+const viEngineHint = 'Áp dụng cho node thêm sau khi lưu. Node hiện có giữ nguyên chương trình. Node mới chỉ chuyển sang LibreSpeed khi agent xác nhận hỗ trợ.';
+const retiredEngineHints = ['The tool each node runs to measure speed.', 'Công cụ mỗi node chạy để đo tốc độ.'];
+for (const [language, labels, theme, engineHint] of [['en', en, ['Dark', 'Light'], enEngineHint], ['vi', vi, ['Tối', 'Sáng'], viEngineHint]]) {
+  test(`Speed test program shows the localized new-node engine hint (${language})`, () => {
+    const page = settingsPage(language);
+    page.root.children[1].children[0].children[1].click();
+    const text = page.root.textContent;
+    assert.ok(text.includes(page.ST.i18n.t('Speed test program')));
+    assert.ok(text.includes(engineHint), `missing ${language} engine hint`);
+    for (const retired of retiredEngineHints) assert.ok(!text.includes(retired), `retired hint still shown: ${retired}`);
+    if (language === 'vi') assert.ok(!text.includes(enEngineHint), 'English hint shown in Vietnamese');
+  });
+
   test(`AC1 AC2 Settings tabs expose exactly one selected tab on mount, activation and redraw (${language})`, () => {
     const page = settingsPage(language);
     const tabs = () => page.root.children[1].children[0];
