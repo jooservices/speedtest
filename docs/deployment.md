@@ -320,25 +320,82 @@ idempotency records, reporting their count. Pre-rotation installation retries ar
 new requests without replay; node/alert ciphertext replays remain valid. See the
 operations runbook for backup, failure recovery and retry semantics.
 
-## Production (speedtest.soulevil.com)
+## Production (speedtest.jooservices.com)
 
-Live since 2026-11-06 (release 1.0.0). All values below are names or addresses; no secret is stored in the repository.
+The service was previously published as speedtest.soulevil.com (historical hostname, plain text).
+
+### Verified state
+
+| Item | Observation | Read (UTC) |
+| --- | --- | --- |
+| Public host | `/healthz` and `/readyz` answered 200. `/metrics` answered 404 | 2026-12-24T12:46:34Z |
+| Runtime container | status `running`, image tag `v1.1.0`, started 2026-12-15T20:02Z | 2026-12-24T12:40:59Z |
+| Build identity | The container inspection confirmed the image tag. Build revision and digest remain unverified. | 2026-12-24T12:40:59Z |
+| OpenObserve (default) | 0 alerts, 0 alerts with a route | 2026-12-24T03:50:26Z |
+| Prometheus discovery | 19 rule groups, 183 alert rules, none with a Speedtest name or series definition; Alertmanager reachable | 2026-12-24 11:08 |
+
+Alert routing, delivery and scrape coverage require verification in an approved monitoring environment.
+
+### Layout (documented in the repository)
+
+The repository documents the following deployment layout. The table above records dated runtime observations.
 
 | Part | Where |
 | --- | --- |
-| Command center | container `speedtest-center` on the monitor VM `192.168.10.10`, host network, port `18090`, `--restart unless-stopped` |
-| Settings | `/etc/speedtest/center.env` on that VM (root, mode 0600): `SPEEDTEST_DB_*`, `APP_KEY`, `SPEEDTEST_TRUSTED_PROXY_CIDRS=192.168.10.4/32`, `SPEEDTEST_PUBLIC_URL` |
-| Database | `speedtest` database and role on the shared PostgreSQL `192.168.10.12`, `sslmode=require` |
+| Command center | container `speedtest-center` on the monitor VM, host network, port `18090`, `--restart unless-stopped` |
+| Settings | `/etc/speedtest/center.env` on that VM (root, mode 0600): `SPEEDTEST_DB_*`, `APP_KEY`, `SPEEDTEST_TRUSTED_PROXY_CIDRS` (the edge proxy), `SPEEDTEST_PUBLIC_URL` |
+| Database | dedicated `speedtest` database and role on the shared PostgreSQL, `sslmode=require` |
 | Agent downloads | `/opt/speedtest/release` on the VM (agent binaries, `release.json`), mounted read-only into the container |
-| Edge | HAProxy on gatekeeper `192.168.10.4`: vhost `speedtest.soulevil.com` (backend `speedtest-web`, health check `/readyz`, `/metrics` answers 404), Let's Encrypt certificate renewed by certbot with the standard deploy hook |
-| Error tracking | Sentry project `speedtest` in organization `jooservices` on `192.168.10.17`; the DSN is in `center.env` (`SPEEDTEST_SENTRY_DSN`, environment `production`) |
-| Geolocation | DB-IP Lite City and ASN databases in `/opt/speedtest/geoip` (CC BY 4.0, attribution: IP Geolocation by DB-IP). The center refreshes them itself (built-in monthly updater, see docs/geolocation.md); `prod.sh` gives the container user write access to that directory |
-| Logs and metrics | `speedtest-vector` and `speedtest-probe` containers on the monitor VM (files in `/opt/speedtest/observability`, settings in `vector.env`, root 0600) ship the center logs (stream `speedtest_logs`), its `/metrics` and the uptime probe to OpenObserve `192.168.10.18` with the dedicated account `speedtest@jooservices.com` (the XCrawler pattern: application telemetry in OpenObserve, Loki only for system logs). Dashboard `Speedtest overview` is created by `provision_openobserve.py --apply --dashboard-only`; production alerts stay in Prometheus/Alertmanager |
-| System monitoring | Prometheus on the monitor VM scrapes `127.0.0.1:18090/metrics` (job `speedtest`) and probes `https://speedtest.soulevil.com/readyz`; 9 system-level rules in `/etc/prometheus/rules/16-speedtest.yml` (center down, edge down, certificate, 5xx, slow requests, database pool, background jobs, retention, notification backlog) go through the existing Alertmanager. The Prometheus, Alertmanager, Loki and Grafana stack watches the system only |
-| Application alerts | Speedtest alerts about the product itself (node offline, failed tests, IP change, later speed and bandwidth rules) are Speedtest's own alert rules and are sent by Speedtest straight to Telegram (Settings > Notifications); they never go through Alertmanager |
+| Edge | HAProxy on gatekeeper: vhost for the public host, backend `speedtest-web`, health check `/readyz`, `/metrics` answers 404; Let's Encrypt certificate renewed by certbot with the standard deploy hook |
+| Error tracking | Sentry project `speedtest`; the DSN is in `center.env` (`SPEEDTEST_SENTRY_DSN`, environment `production`) |
+| Geolocation | DB-IP Lite City and ASN databases in `/opt/speedtest/geoip` (CC BY 4.0, attribution: IP Geolocation by DB-IP). The center refreshes them with its built-in monthly updater (see docs/geolocation.md); `prod.sh` gives the container user write access to that directory |
+| Logs and metrics | `speedtest-vector` and `speedtest-probe` containers on the monitor VM (files in `/opt/speedtest/observability`, settings in `vector.env`, root 0600) ship the center logs (stream `speedtest_logs`), its `/metrics` and the uptime probe to OpenObserve with a dedicated account. The `Speedtest overview` dashboard is created by `provision_openobserve.py --apply --dashboard-only` |
 
-Deploy and roll back from the repository root with `deploy/prod/prod.sh deploy|rollback|status|logs`. A deploy builds the
-release, ships the image, applies pending migrations when the container starts and waits for `/readyz`; the previous image stays
-as `speedtest-center:previous`. Back up `APP_KEY` separately from the database dumps: without it stored integration secrets
-cannot be decrypted. Rotate it with `speedtest-center rotate-app-key`.
-Backups: take `pg_dump -Fc speedtest` of the database before each deploy that migrates (see [Backup and restore](#backup-and-restore)).
+### Monitoring configuration and observed state
+
+- **Manifest.** The checked-in OpenObserve manifest defines 14 alert rules. The default tenant returned zero rules and zero routed alerts in the dated read.
+- **System rules.** The dated Prometheus discovery found zero rules matching Speedtest across the returned groups. The monitor operator owns verification of system rule provisioning and receiver delivery.
+- **Product alerts.** Speedtest evaluates product alerts and dispatches them through the enabled channels in Settings > Notifications. System rule delivery is configured separately in the approved monitoring environment.
+- **Pending decision.** The owner decision on the production monitor plane is open in JOOST-190. Use the dated observations when triaging current monitoring coverage.
+
+See [Monitoring](operations.md#monitoring) for the full alert and runbook mapping.
+
+### Signals and thresholds
+
+| Signal | Source | Threshold | Scope |
+| --- | --- | --- | --- |
+| Built-in node offline alert | node status in the center | latest eligible observation plus 3 schedule intervals | enabled scheduled nodes |
+| `speedtest_nodes_offline` | exporter | no heartbeat for 5 minutes by default (collector `OfflineAfter`) | enabled nodes |
+| `speedtest_last_result_age_seconds` | exporter, rule `speedtest-no-results` | `> 7200` seconds (twice the default interval) | fleet-wide newest result; `-1` when no sample |
+
+The built-in alert and the exporter metric use different clocks (schedule intervals and heartbeat) and can disagree for the same node.
+
+The baseline query is `speedtest_last_result_age_seconds > 7200`. The value `-1` is below 7200, so a fleet with no stored result never matches it. To verify:
+
+1. Read `speedtest_last_result_age_seconds` directly and cross-check `speedtest_results_total`; `-1` together with 0 results means no result was ever stored.
+2. For empty-fleet triage, compare the stored-result count and enabled-node metric, then inspect the configured schedules.
+3. Confirm the rule exists in the live Prometheus or OpenObserve; the 2026-12-24 discovery found no Speedtest rule.
+
+### Edge, probe and metrics
+
+- HAProxy health check: backend `speedtest-web` is checked on `/readyz`.
+- Uptime probe: `speedtest-probe` checks the public `/readyz` and ships the result to OpenObserve.
+- Metrics: the center serves `/metrics` on port `18090` inside the network; the edge answers 404 for `/metrics`.
+
+### Deploy and roll back
+
+Deploy and roll back from the repository root with `deploy/prod/prod.sh deploy|rollback|status|logs`. A deploy builds the release, ships the image, applies pending migrations when the container starts and waits for `/readyz`; the previous image stays as `speedtest-center:previous`.
+
+Back up `APP_KEY` separately from the database dumps: without it stored integration secrets cannot be decrypted. Rotate it with `speedtest-center rotate-app-key`.
+
+Backups: take `pg_dump -Fc speedtest` of the database before each deploy that migrates (see [Backup and restore](operations.md#backup-and-restore)).
+
+### Operator resolution
+
+| Situation | Check | Action | Owner |
+| --- | --- | --- | --- |
+| Rollback | `/readyz` failing or server errors after a deploy ([readyz-failing](operations.md#readyz-failing)) | `deploy/prod/prod.sh rollback` restores `speedtest-center:previous`; run `status` and confirm `/readyz` returns 200. If the deploy applied a migration, follow [Backup and restore](operations.md#backup-and-restore) | Release operator |
+| Genuinely empty results | `speedtest_last_result_age_seconds` is `-1` and `speedtest_results_total` is 0 | Confirm nodes are enabled and scheduled, then follow [no-results](operations.md#no-results). `-1` does not match the 7200-second rule | Speedtest maintainer |
+| Heartbeat fallback | Results are stale and node liveness is unknown | Compare `speedtest_nodes_offline` (5-minute heartbeat) with the built-in status (3 schedule intervals). A fresh heartbeat with stale results points at the test run; a stale heartbeat follows [nodes-offline](operations.md#nodes-offline) | Speedtest maintainer, node owner |
+| Failed notification | `speedtest_notification_outbox_pending` rising or deliveries failing ([notifications-stuck](operations.md#notifications-stuck)) | Inspect the recorded delivery state, failure reason and channel settings. Recheck delivery using the runbook and an authorized receiver. | Speedtest maintainer, channel owner |
+| Missing release manifest | Missing `release.json` or a manifest entry whose artifact is missing | Inspect the mounted manifest and referenced artifacts through authorized read access. Confirm the last good bundle before requesting an approved restore or deployment. | Release operator |
