@@ -86,6 +86,15 @@ func successBody() string {
 	return "Download {download} ({pct}% of expected; limit {download_limit}, ok={download_ok}); upload {upload} (limit {upload_limit}, ok={upload_ok}); ping {ping} ms (limit {ping_limit}, ok={ping_ok}); jitter {jitter} ms (limit {jitter_limit}, ok={jitter_ok}); loss {loss}% (limit {loss_limit}, ok={loss_ok}). Server {server}; ISP {isp}. {failure_reason}"
 }
 
+// Overdue schedule threshold: whole minutes after a due run before test.overdue opens.
+// The maximum matches the longest supported schedule period (one day).
+const (
+	OverdueGraceKey     = "grace_minutes"
+	OverdueGraceDefault = 10
+	OverdueGraceMin     = 1
+	OverdueGraceMax     = 1440
+)
+
 var events = []Event{
 	{
 		Key: "node.offline", Category: "availability", Title: "Node offline",
@@ -134,6 +143,19 @@ var events = []Event{
 		Description: "First success after failures.", Enabled: true, Severity: "info",
 		Channels: []string{"telegram"}, Placeholders: basePlaceholders(),
 		Templates: defaultTemplates("Tests recovered", "Tests recovered after {duration}."),
+	},
+	{
+		Key: "test.overdue", Category: "tests", Title: "Test overdue",
+		Description: "No scheduled test result within the grace minutes after it was due.", Enabled: false, Severity: "warn",
+		Channels: []string{"telegram"}, Thresholds: map[string]float64{OverdueGraceKey: OverdueGraceDefault}, RecoveryKey: "test.on_schedule",
+		NodeScoped: true, Placeholders: basePlaceholders("kind", "due", "grace_minutes"),
+		Templates: defaultTemplates("Test overdue", "{kind} test due {due} has no result after {grace_minutes} min. Engine {engine}."),
+	},
+	{
+		Key: "test.on_schedule", Category: "tests", Title: "Tests back on schedule",
+		Description: "A result arrived after an overdue alert.", Enabled: true, Severity: "info",
+		Channels: []string{"telegram"}, NodeScoped: true, Placeholders: basePlaceholders("kind", "due", "grace_minutes"),
+		Templates: defaultTemplates("Tests back on schedule", "{kind} test due {due} is back on schedule. Engine {engine}."),
 	},
 	{
 		Key: "test.success", Category: "tests", Title: "Test success",
