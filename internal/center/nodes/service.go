@@ -258,8 +258,8 @@ func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID, primary string,
 			RETURNING node_id
 		), pin AS (
 			INSERT INTO node_engine_servers(node_id,engine,pinned_server_id)
-			SELECT n.id,n.primary_engine,$2::bigint FROM nodes n
-			WHERE n.id=$1 AND $2::bigint IS NOT NULL
+			SELECT n.id,n.primary_engine,$3::bigint FROM nodes n
+			WHERE n.id=$1 AND $3::bigint IS NOT NULL
 			RETURNING node_id
 		)
 		SELECT legacy.interval_minutes, legacy.offset_minutes
