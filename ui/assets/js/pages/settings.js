@@ -189,7 +189,7 @@
       body.appendChild(catalog);
       ST.notificationEvents().then(function (events) {
         U.clear(catalog); catalog.removeAttribute('aria-busy');
-        // The center names its events in English; the card shows and labels each one with the title in the language of the page.
+        // The center names and describes its events in English; the card shows and labels each one in the language of the page.
         events.forEach(function (ev) { catalog.appendChild(eventCard(Object.assign({}, ev, { title: tr(ev.title) }))); });
       }, function (error) {
         U.clear(catalog); catalog.removeAttribute('aria-busy');
@@ -198,6 +198,7 @@
     }
     function eventCard(ev) {
       var channel = 'telegram';
+      var description = ev.key === 'test.overdue' ? tr('No scheduled test result within the grace minutes after it was due.') : ev.key === 'test.on_schedule' ? tr('A result arrived after an overdue alert.') : '';
       var loadSequence = 0, previewSequence = 0, previewTimer = 0;
       var nodeSelect, nodeInput, nodeHint, nodeRequest = 0, nodeLoading = false, nodeLoaded = false;
       var editor = h('textarea', { class: 'input', rows: 6, style: 'width:100%;font-family:var(--mono,monospace)', 'aria-label': tr('Template for {title}', { title: ev.title }), placeholder: tr('Load a template to edit it.'), disabled: true, value: '' });
@@ -279,11 +280,21 @@
         var control = h('input', { type: 'checkbox', checked: ev.channels.indexOf(name) >= 0, 'aria-label': tr('Route {title} to {channel}', { title: ev.title, channel: name }) });
         return { name: name, control: control, label: h('label', { class: 'check' }, control, tr(name.charAt(0).toUpperCase() + name.slice(1))) };
       });
-      var thresholdInputs = {};
+      var thresholdInputs = {}, thresholdRules = {};
+      function thresholdRule(name) {
+        var words = name.replaceAll('_', ' ');
+        // Whole-number thresholds name their own range and wording; every other threshold keeps the numeric default.
+        var rules = {
+          for_tests: { min: 1, max: 100, step: 1 },
+          grace_minutes: { min: 1, max: 1440, step: 1, label: tr('Grace minutes'), ariaLabel: tr('Grace minutes for {title}', { title: ev.title }), error: tr('Enter whole grace minutes from 1 to 1440.') }
+        };
+        return Object.assign({ min: 0, max: name.indexOf('_pct') >= 0 ? 100 : null, step: 'any', label: tr('Threshold {name}', { name: words }), ariaLabel: tr('Threshold {name} for {title}', { name: words, title: ev.title }), error: tr('Enter a valid value for every threshold.') }, rules[name]);
+      }
       var thresholdFields = Object.keys(ev.thresholds || {}).map(function (name) {
-        var input = U.input(ev.thresholds[name], null, { type: 'number', min: name === 'for_tests' ? 1 : 0, max: name === 'for_tests' ? 100 : name.indexOf('_pct') >= 0 ? 100 : null, step: name === 'for_tests' ? 1 : 'any', 'aria-label': tr('Threshold {name} for {title}', { name: name.replaceAll('_', ' '), title: ev.title }) });
+        var rule = thresholdRules[name] = thresholdRule(name);
+        var input = U.input(ev.thresholds[name], null, { type: 'number', min: rule.min, max: rule.max, step: rule.step, 'aria-label': rule.ariaLabel });
         thresholdInputs[name] = input;
-        return U.field(tr('Threshold {name}', { name: name.replaceAll('_', ' ') }), input);
+        return U.field(rule.label, input);
       });
       var cooldownInput = U.input(ev.cooldownSeconds || 0, null, { type: 'number', min: 0, max: 604800, step: 1, 'aria-label': tr('Cooldown seconds for {title}', { title: ev.title }) });
       var repeatInput = U.input(ev.repeatSeconds || 0, null, { type: 'number', min: 0, max: 604800, step: 1, 'aria-label': tr('Repeat interval seconds for {title}', { title: ev.title }) });
@@ -296,14 +307,13 @@
         var selected = channelToggles.filter(function (item) { return item.control.checked; }).map(function (item) { return item.name; });
         if (!selected.length) { U.toast(tr('Select at least one delivery channel.'), 'error'); return; }
         var thresholds = {};
-        var invalidThreshold = Object.keys(thresholdInputs).some(function (name) {
-          var raw = thresholdInputs[name].value;
-          if (!raw || !Number.isFinite(Number(raw))) return true;
+        var invalidThreshold = Object.keys(thresholdInputs).map(function (name) {
+          var rule = thresholdRules[name], raw = String(thresholdInputs[name].value).trim();
           thresholds[name] = Number(raw);
-          if (name === 'for_tests' && !Number.isInteger(thresholds[name])) return true;
-          return false;
-        });
-        if (invalidThreshold) { U.toast(tr('Enter a valid value for every threshold.'), 'error'); return; }
+          var valid = raw !== '' && Number.isFinite(thresholds[name]) && thresholds[name] >= rule.min && (rule.max === null || thresholds[name] <= rule.max) && (rule.step !== 1 || Number.isInteger(thresholds[name]));
+          return valid ? '' : rule.error;
+        }).filter(Boolean)[0];
+        if (invalidThreshold) { U.toast(invalidThreshold, 'error'); return; }
         var body = {
           severity: severitySelect.value, channels: selected, thresholds: thresholds,
           cooldownSeconds: Number(cooldownInput.value), repeatSeconds: Number(repeatInput.value),
@@ -337,7 +347,7 @@
       }, tr('Enable {title}', { title: ev.title }));
       var box = h('div', { class: 'stack', style: 'gap:8px;padding-top:8px;border-top:1px solid var(--border)', 'data-event-key': ev.key },
         h('div', { class: 'row', style: 'justify-content:space-between;gap:12px;align-items:center' },
-          h('div', null, h('div', { style: 'font-weight:600' }, ev.title), h('div', { class: 'hint' }, ev.key + ' · ' + ev.category)),
+          h('div', null, h('div', { style: 'font-weight:600' }, ev.title), description ? h('div', { class: 'hint' }, description) : null, h('div', { class: 'hint' }, ev.key + ' · ' + ev.category)),
           globalToggle), nodeOverrides(),
         editorFields,
         h('details', { class: 'stack', style: 'gap:8px' }, h('summary', null, tr('Template for {title}', { title: ev.title })),

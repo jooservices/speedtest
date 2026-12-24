@@ -5,6 +5,7 @@ package agentapi
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,7 +81,7 @@ func TestLegacyFailureReplayAfterMigrationAndOldBinaryWrite(t *testing.T) {
 					t.Fatal("could not simulate old-binary insert")
 				}
 			} else {
-				args[len(args)-1] = "other"
+				args[slices.Index(resultColumns[:], "failure_class")] = "other"
 				if _, err := pool.Exec(ctx, resultInsertQuery, args...); err != nil {
 					t.Fatal("could not create migrated legacy row")
 				}

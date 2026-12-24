@@ -73,11 +73,31 @@ func scanRule(row rowScanner) (Rule, error) {
 	return r, nil
 }
 
-const eventColumns = `id::text,rule_id::text,node_id::text,isp_id::text,severity,ts,resolved_at,title,detail,acked`
+// eventBaseColumns are the stored event fields in scanEvent order; the schedule projection follows them.
+var eventBaseColumns = []string{"id::text", "rule_id::text", "node_id::text", "isp_id::text", "severity", "ts", "resolved_at", "title", "detail", "acked"}
+
+// eventColumns reads an unaliased alert_events row. It is built from the same list as qualifyEventColumns so GET,
+// acknowledgement and list reads all scan identical columns.
+var eventColumns = eventColumnList("")
 
 func qualifyEventColumns(alias string) string {
-	return alias + `.id::text,` + alias + `.rule_id::text,` + alias + `.node_id::text,` + alias + `.isp_id::text,` +
-		alias + `.severity,` + alias + `.ts,` + alias + `.resolved_at,` + alias + `.title,` + alias + `.detail,` + alias + `.acked`
+	return eventColumnList(alias + ".")
+}
+
+// eventColumnList prefixes every column with a code-defined alias (never request input).
+func eventColumnList(prefix string) string {
+	cols := make([]string, 0, len(eventBaseColumns)+1)
+	for _, column := range eventBaseColumns {
+		cols = append(cols, prefix+column)
+	}
+	return strings.Join(append(cols, scheduleColumn(prefix)), ",")
+}
+
+// scheduleColumn reads only the schedule keys of test.overdue and test.on_schedule payloads in the same row query;
+// every other event yields NULL, so no other payload content reaches the client.
+func scheduleColumn(p string) string {
+	return `CASE WHEN ` + p + `event_key IN ('test.overdue','test.on_schedule') THEN jsonb_build_object('event',` + p +
+		`event_key,'engine',` + p + `payload->>'engine','dueAt',` + p + `payload->>'due_at_utc','kind',` + p + `payload->>'kind') END`
 }
 
 func scanEvent(row rowScanner) (Event, error) {
@@ -87,12 +107,14 @@ func scanEvent(row rowScanner) (Event, error) {
 	var ispID *string
 	var ts time.Time
 	var resolved *time.Time
-	if err := row.Scan(&e.ID, &ruleID, &nodeID, &ispID, &e.Severity, &ts, &resolved, &e.Title, &e.Detail, &e.Acked); err != nil {
+	var schedule []byte
+	if err := row.Scan(&e.ID, &ruleID, &nodeID, &ispID, &e.Severity, &ts, &resolved, &e.Title, &e.Detail, &e.Acked, &schedule); err != nil {
 		return Event{}, err
 	}
 	e.RuleID = ruleID
 	e.NodeID = nodeID
 	e.ISPID = ispID
+	e.Schedule = scheduleProjection(schedule)
 	e.TS = ts.UTC().Format(time.RFC3339Nano)
 	if resolved != nil {
 		value := resolved.UTC().Format(time.RFC3339Nano)
