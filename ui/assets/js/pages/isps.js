@@ -124,7 +124,12 @@
     }
     U.clear(root);
     root.appendChild(ST.engineSelector());
-    root.appendChild(U.pageHead(tr('ISPs'), tr('Providers inferred from ASN data, with speed and reliability in the selected range.')));
+    var reportHeading = ST.demo ? null : h('h2', { class: 'section-title', tabindex: '-1' }, tr('Monthly report'));
+    var reportJump = reportHeading && U.btn(tr('Monthly report'), { size: 'sm', onClick: function () {
+      reportHeading.scrollIntoView({ block: 'start' });
+      reportHeading.focus({ preventScroll: true });
+    } });
+    root.appendChild(U.pageHead(tr('ISPs'), tr('Providers inferred from ASN data, with speed and reliability in the selected range.'), reportJump));
     root.appendChild(h('div', { class: 'card' }, U.table({
       columns: [
         { key: 'pick', label: tr('Compare'), render: function (r) {
@@ -152,7 +157,7 @@
     if (state.selected) selectedStatus.textContent = tr('Selected ISP: {name} (AS{asn})', { name: state.selected.name, asn: state.selected.asn });
     drawTrend(trendHost, state.selected);
     redrawCompare();
-    if (!ST.demo) root.appendChild(reportCard());
+    if (reportHeading) root.appendChild(reportCard(reportHeading));
   }
 
 
@@ -333,7 +338,7 @@
     return section;
   }
 
-  function reportCard() {
+  function reportCard(heading) {
     var months = lastMonths(12), month = months[1], host = h('div', { 'data-report-preview': '' });
     var csv = h('a', { class: 'btn', download: '', 'data-report-download': 'csv' }, tr('Download CSV'));
     var pdf = h('a', { class: 'btn', download: '', 'data-report-download': 'pdf' }, tr('Download PDF'));
@@ -374,7 +379,7 @@
     var picker = U.select(monthOptions, month, function (v) { month = v; load(); }, 'report-month');
     load();
     return h('div', { class: 'card', style: 'margin-top:16px' },
-      h('h2', { class: 'section-title' }, tr('Monthly report')),
+      heading,
       h('p', { class: 'muted' }, tr('Compare speeds against the plan and review failed tests, measurement gaps and IP changes by ISP and node.')),
       h('div', { class: 'row', style: 'gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px' }, U.field(tr('Month'), picker), csv, pdf, evidenceCsv, periodsCsv),
       h('p', { class: 'muted', style: 'overflow-wrap:anywhere' }, tr('Evidence CSV is redacted to an allowlist and can be shared. Plan periods CSV contains private plan and target details; do not share it.')),
