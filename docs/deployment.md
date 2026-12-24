@@ -322,17 +322,17 @@ operations runbook for backup, failure recovery and retry semantics.
 
 ## Production (speedtest.jooservices.com)
 
-The service was previously published as speedtest.soulevil.com (historical hostname, plain text).
+Earlier deployment instructions listed speedtest.soulevil.com. Use the current public host shown below.
 
 ### Verified state
 
 | Item | Observation | Read (UTC) |
 | --- | --- | --- |
-| Public host | `/healthz` and `/readyz` answered 200. `/metrics` answered 404 | 2026-12-24T12:46:34Z |
+| Public host | On `speedtest.jooservices.com`, `/healthz` and `/readyz` answered 200. `/metrics` answered 404. | 2026-12-24T12:54:57Z |
 | Runtime container | status `running`, image tag `v1.1.0`, started 2026-12-15T20:02Z | 2026-12-24T12:40:59Z |
 | Build identity | The container inspection confirmed the image tag. Build revision and digest remain unverified. | 2026-12-24T12:40:59Z |
 | OpenObserve (default) | 0 alerts, 0 alerts with a route | 2026-12-24T03:50:26Z |
-| Prometheus discovery | 19 rule groups, 183 alert rules, none with a Speedtest name or series definition; Alertmanager reachable | 2026-12-24 11:08 |
+| Prometheus discovery | 19 alert groups with 183 rules. The Speedtest match returned zero rules. | 2026-12-24T11:09:11Z |
 
 Alert routing, delivery and scrape coverage require verification in an approved monitoring environment.
 
@@ -364,6 +364,7 @@ See [Monitoring](operations.md#monitoring) for the full alert and runbook mappin
 
 | Signal | Source | Threshold | Scope |
 | --- | --- | --- | --- |
+| Center readiness | public `/readyz` and the internal center probe | HTTP 200 indicates readiness. Check an absent response separately from an HTTP error. | command center |
 | Built-in node offline alert | node status in the center | latest eligible observation plus 3 schedule intervals | enabled scheduled nodes |
 | `speedtest_nodes_offline` | exporter | no heartbeat for 5 minutes by default (collector `OfflineAfter`) | enabled nodes |
 | `speedtest_last_result_age_seconds` | exporter, rule `speedtest-no-results` | `> 7200` seconds (twice the default interval) | fleet-wide newest result; `-1` when no sample |
@@ -386,9 +387,9 @@ The baseline query is `speedtest_last_result_age_seconds > 7200`. The value `-1`
 
 Deploy and roll back from the repository root with `deploy/prod/prod.sh deploy|rollback|status|logs`. A deploy builds the release, ships the image, applies pending migrations when the container starts and waits for `/readyz`; the previous image stays as `speedtest-center:previous`.
 
-Back up `APP_KEY` separately from the database dumps: without it stored integration secrets cannot be decrypted. Rotate it with `speedtest-center rotate-app-key`.
+Back up `APP_KEY` separately from the database dumps: without it stored integration secrets cannot be decrypted. Rotate it from the center's authorized runtime environment using [Rotate APP_KEY](operations.md#rotate-app_key).
 
-Backups: take `pg_dump -Fc speedtest` of the database before each deploy that migrates (see [Backup and restore](operations.md#backup-and-restore)).
+Before a deploy that migrates PostgreSQL, take and verify a database dump using the approved database connection from the [Backup and restore runbook](operations.md#backup-and-restore).
 
 ### Operator resolution
 
