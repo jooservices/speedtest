@@ -47,14 +47,22 @@ async function checkLocationSettingsLayout(T) {
 
 export function locationSettings({ T, page, assert, setting }) {
   return {
-    // The speed-test and location tabs keep their choices; the licence key is write-only.
+    // The speed-test tab offers only the supported engines and keeps its choice; retired settings stay gone; the licence key is write-only.
     async engineAndLocation() {
+      const retired = ['geoProvider', 'geoFallback', 'defaultThreads', 'serverMode'];
+      const before = (await T.api('/api/settings')).body.data;
+      assert.deepEqual(retired.filter(key => Object.hasOwn(before, key)), [], 'the settings API no longer returns retired settings');
+      const priorEngine = before.engine;
+      assert.ok(['ookla', 'librespeed'].includes(priorEngine), 'the stored engine is a supported choice');
       await T.open('#/settings', 'Settings');
       await T.tab('Speed test');
-      await T.choose(setting('Parallel connections').locator('select'), '8');
-      await T.eventually(async () => (await T.api('/api/settings')).body.data.defaultThreads === 8, 'parallel connections are stored');
-      await T.choose(setting('Server choice').locator('select'), 'pinned');
-      await T.eventually(async () => (await T.api('/api/settings')).body.data.serverMode === 'pinned', 'server choice is stored');
+      assert.equal(await setting('Parallel connections').count(), 0, 'the parallel connections control is retired');
+      assert.equal(await setting('Server choice').count(), 0, 'the server choice control is retired');
+      const engine = setting('Speed test program').locator('select');
+      assert.deepEqual(await engine.locator('option').evaluateAll(options => options.map(o => o.value)), ['ookla', 'librespeed'], 'only the supported engines are offered');
+      assert.equal(await engine.inputValue(), priorEngine, 'the stored engine is selected');
+      await T.choose(engine, 'librespeed');
+      await T.eventually(async () => (await T.api('/api/settings')).body.data.engine === 'librespeed', 'the default engine is stored');
       await T.tab('Location');
       await T.see('Provider budgets');
       await setting('Provider budgets').getByText('IPinfo Lite', { exact: true }).waitFor();
@@ -71,11 +79,13 @@ export function locationSettings({ T, page, assert, setting }) {
       assert.ok(!read.includes('e2e-licence-key-123'), 'the licence key is never returned');
       await page.reload();
       await T.tab('Speed test');
-      assert.equal(await setting('Parallel connections').locator('select').inputValue(), '8');
-      await T.choose(setting('Parallel connections').locator('select'), '4');
-      await T.eventually(async () => (await T.api('/api/settings')).body.data.defaultThreads === 4, 'default parallel connections are restored');
-      await T.choose(setting('Server choice').locator('select'), 'auto');
-      await T.eventually(async () => (await T.api('/api/settings')).body.data.serverMode === 'auto', 'automatic server choice is restored');
+      assert.equal(await setting('Speed test program').locator('select').inputValue(), 'librespeed', 'the default engine survives a reload');
+      assert.equal(await setting('Parallel connections').count(), 0, 'parallel connections stay retired after a reload');
+      assert.equal(await setting('Server choice').count(), 0, 'server choice stays retired after a reload');
+      const after = (await T.api('/api/settings')).body.data;
+      assert.deepEqual(retired.filter(key => Object.hasOwn(after, key)), [], 'saving does not bring back retired settings');
+      await T.choose(setting('Speed test program').locator('select'), priorEngine);
+      await T.eventually(async () => (await T.api('/api/settings')).body.data.engine === priorEngine, 'the prior default engine is restored');
     },
   };
 }

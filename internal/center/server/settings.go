@@ -116,7 +116,7 @@ func handlePutSettings(w http.ResponseWriter, r *http.Request, store settings.St
 	}
 	var input settings.SettingsInput
 	if err := decodeSettingsInput(body, &input); err != nil {
-		writeMalformedSettingsProblem(w, r)
+		writeSettingsDecodeProblem(w, r, body)
 		return
 	}
 	var presence struct {
@@ -188,7 +188,7 @@ func handlePatchSettings(w http.ResponseWriter, r *http.Request, store settings.
 	}
 	var input settings.SettingsInput
 	if err := decodeSettingsInput(encoded, &input); err != nil {
-		writeMalformedSettingsProblem(w, r)
+		writeSettingsDecodeProblem(w, r, body)
 		return
 	}
 	saveSettings(w, r, store, input)
@@ -269,6 +269,54 @@ func writeMalformedSettingsProblem(w http.ResponseWriter, r *http.Request) {
 		Title:   "Malformed request",
 		Status:  http.StatusBadRequest,
 		Detail:  "The request body is not valid JSON or contains unknown fields.",
+		TraceID: requestIDFromContext(r.Context()),
+	})
+}
+
+// retiredSettingsFields are the top-level keys that JOOST-194 removed from the settings model. Clients written
+// before the removal may still send them; they are rejected with a specific problem instead of being dropped.
+var retiredSettingsFields = [...]string{"geoProvider", "geoFallback", "defaultThreads", "serverMode"}
+
+const (
+	retiredSettingsTitle   = "Retired settings fields"
+	retiredSettingsDetail  = "The settings fields geoProvider, geoFallback, defaultThreads and serverMode are retired. Omit them and reload Settings before saving again."
+	retiredSettingsMessage = "retired; omit this field and reload Settings"
+)
+
+// writeSettingsDecodeProblem answers a settings body that failed to decode. A JSON object that still carries a
+// retired top-level key gets the retired-fields problem; every other failure keeps the generic malformed problem.
+func writeSettingsDecodeProblem(w http.ResponseWriter, r *http.Request, body []byte) {
+	if fields := retiredSettingsFieldsIn(body); len(fields) > 0 {
+		writeRetiredSettingsProblem(w, r, fields)
+		return
+	}
+	writeMalformedSettingsProblem(w, r)
+}
+
+// retiredSettingsFieldsIn maps each retired top-level key present in body to a fixed message. It never copies a
+// value or any other key from body, and reports nothing when body is not a JSON object.
+func retiredSettingsFieldsIn(body []byte) map[string][]string {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &keys); err != nil {
+		return nil
+	}
+	found := map[string][]string{}
+	for _, key := range retiredSettingsFields {
+		if _, ok := keys[key]; ok {
+			found[key] = []string{retiredSettingsMessage}
+		}
+	}
+	return found
+}
+
+// writeRetiredSettingsProblem keeps the 400 of a malformed body but tells the client which retired fields to omit.
+func writeRetiredSettingsProblem(w http.ResponseWriter, r *http.Request, fields map[string][]string) {
+	writeProblemResponse(w, http.StatusBadRequest, problemResponse{
+		Type:    "/problems/badrequest",
+		Title:   retiredSettingsTitle,
+		Status:  http.StatusBadRequest,
+		Detail:  retiredSettingsDetail,
+		Errors:  fields,
 		TraceID: requestIDFromContext(r.Context()),
 	})
 }

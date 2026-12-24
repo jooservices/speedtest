@@ -26,10 +26,27 @@ type testSettings struct {
 	autoErr, keyErr error
 }
 
-func (s testSettings) AutoUpdate(context.Context) (bool, error)   { return s.enabled, s.autoErr }
-func (s testSettings) LicenseKey(context.Context) (string, error) { return s.key, s.keyErr }
+func (s testSettings) Read(context.Context) (UpdaterConfig, error) {
+	if s.autoErr != nil {
+		return UpdaterConfig{}, s.autoErr
+	}
+	if s.keyErr != nil {
+		return UpdaterConfig{}, s.keyErr
+	}
+	return UpdaterConfig{LicenseKey: s.key, AutoUpdate: s.enabled}, nil
+}
 
 var enabledSettings = testSettings{enabled: true, key: "test-secret"}
+
+type mutableGeoSettings struct {
+	key         string
+	enabled     bool
+	hasSettings bool
+}
+
+func (s *mutableGeoSettings) ReadGeoUpdaterSettings(context.Context) (string, bool, bool, error) {
+	return s.key, s.enabled, s.hasSettings, nil
+}
 
 func archiveFor(t *testing.T, filename string, data []byte) []byte {
 	t.Helper()
@@ -153,6 +170,76 @@ func TestUpdateSuccessAndConcurrentLookup(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAC2StoredGeoLiteSettingsDriveEachRunWithoutEnvironment(t *testing.T) {
+	t.Setenv("SPEEDTEST_GEOLITE2_LICENSE_KEY", "")
+	t.Setenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE", "")
+	r, _ := reader(t, false)
+	r.cfg.AccountID = ""
+	archives := map[string][]byte{
+		"GeoLite2-City": archiveFor(t, "GeoLite2-City.mmdb", fixture(t, "City")),
+		"GeoLite2-ASN":  archiveFor(t, "GeoLite2-ASN.mmdb", fixture(t, "ASN")),
+	}
+	var keys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		keys = append(keys, req.URL.Query().Get("license_key"))
+		data := archives[req.URL.Query().Get("edition_id")]
+		if req.URL.Query().Get("suffix") == "tar.gz.sha256" {
+			_, _ = fmt.Fprintf(w, "%x  release.tar.gz\n", sha256.Sum256(data))
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	r.cfg.DownloadURL = server.URL
+
+	store := &mutableGeoSettings{key: "stored-first", enabled: true, hasSettings: true}
+	settings := StoredSettings{Source: store, Fallback: EnvironmentSettings{}}
+	if err := r.Update(context.Background(), settings); err != nil {
+		t.Fatal(err)
+	}
+	store.key = "stored-second"
+	if err := r.Update(context.Background(), settings); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 8 {
+		t.Fatalf("download requests = %d, want 8", len(keys))
+	}
+	for i, key := range keys {
+		want := "stored-first"
+		if i >= 4 {
+			want = "stored-second"
+		}
+		if key != want {
+			t.Errorf("request %d licence key = %q, want %q", i, key, want)
+		}
+	}
+}
+
+func TestAC2StoredGeoLiteSettingsKeepEnvironmentFallback(t *testing.T) {
+	t.Setenv("SPEEDTEST_GEOLITE2_LICENSE_KEY", "environment-key")
+	t.Setenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE", "false")
+	settings := StoredSettings{
+		Source:   &mutableGeoSettings{hasSettings: false},
+		Fallback: EnvironmentSettings{},
+	}
+	current, err := settings.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.LicenseKey != "environment-key" || current.AutoUpdate {
+		t.Fatalf("fallback settings = %+v, want environment values", current)
+	}
+
+	settings.Source = &mutableGeoSettings{enabled: true, hasSettings: true}
+	current, err = settings.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.LicenseKey != "environment-key" || !current.AutoUpdate {
+		t.Fatalf("saved switch with environment key fallback = %+v, want environment key and saved switch", current)
 	}
 }
 

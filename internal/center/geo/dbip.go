@@ -31,6 +31,8 @@ const (
 type DBIPConfig struct {
 	Enabled bool
 	URL     string
+	// MaxMind supplies current settings so DB-IP yields whenever GeoLite2 has a key.
+	MaxMind UpdaterSettings
 	// Now is the clock; nil uses time.Now. Tests set it.
 	Now func() time.Time
 }
@@ -56,15 +58,39 @@ func (r *Reader) RunDBIP(ctx context.Context, cfg DBIPConfig) {
 }
 
 func (r *Reader) runDBIP(ctx context.Context, cfg DBIPConfig, interval time.Duration) {
-	if !cfg.Enabled || strings.TrimSpace(os.Getenv("SPEEDTEST_GEOLITE2_LICENSE_KEY")) != "" || ctx.Err() != nil {
+	if !cfg.Enabled || ctx.Err() != nil {
 		return
 	}
-	check := func() {
+	settings := cfg.MaxMind
+	if settings == nil {
+		settings = EnvironmentSettings{}
+	}
+	// A GeoLite2 key already configured at start makes this loop pointless, so the call RETURNS at once
+	// rather than ticking: RunDBIP is documented to return in that case and runs on the caller's goroutine.
+	// A key saved later does NOT end the loop. Each tick reads the settings again and only skips its
+	// update while a key is configured, so removing the key later resumes updates without a restart.
+	licensed := func() (bool, bool) {
+		current, err := settings.Read(ctx)
+		if err != nil {
+			r.log.Error("DB-IP update skipped because GeoLite2 settings could not be read")
+			return false, false
+		}
+		return strings.TrimSpace(current.LicenseKey) != "", true
+	}
+	keyed, readable := licensed()
+	if keyed {
+		return
+	}
+	update := func() {
 		if err := r.UpdateDBIP(ctx, cfg); err != nil && ctx.Err() == nil {
 			r.log.Error("DB-IP update failed; failed editions retain previous databases", "error", err)
 		}
 	}
-	check()
+	// The startup read above also decides the first update, so settings are read once at start. An
+	// unreadable read skips that update like any tick and keeps the loop.
+	if readable {
+		update()
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -72,7 +98,11 @@ func (r *Reader) runDBIP(ctx context.Context, cfg DBIPConfig, interval time.Dura
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			check()
+			// Both an unreadable read and a configured key skip only this tick and keep the loop: a
+			// transient database error must not stop the updater until the next restart.
+			if keyed, ok := licensed(); !keyed && ok {
+				update()
+			}
 		}
 	}
 }

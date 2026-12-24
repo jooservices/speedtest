@@ -120,10 +120,11 @@ func TestEnvironment(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	settings := EnvironmentSettings{}
-	if key, err := settings.LicenseKey(context.Background()); err != nil || key != "" {
+	config, err := settings.Read(context.Background())
+	if err != nil || config.LicenseKey != "" {
 		t.Fatal("default key")
 	}
-	if enabled, err := settings.AutoUpdate(context.Background()); err != nil || !enabled {
+	if !config.AutoUpdate {
 		t.Fatal("default enabled")
 	}
 	cfg := ConfigFromEnv()
@@ -139,15 +140,17 @@ func TestEnvironment(t *testing.T) {
 		t.Fatal(cfg)
 	}
 	t.Setenv("SPEEDTEST_GEOLITE2_LICENSE_KEY", "test-key")
-	if key, _ := settings.LicenseKey(context.Background()); key != "test-key" {
+	config, err = settings.Read(context.Background())
+	if err != nil || config.LicenseKey != "test-key" {
 		t.Fatal("key not reloaded")
 	}
 	t.Setenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE", "false")
-	if enabled, err := settings.AutoUpdate(context.Background()); enabled || err != nil {
+	config, err = settings.Read(context.Background())
+	if config.AutoUpdate || err != nil {
 		t.Fatal("disabled")
 	}
 	t.Setenv("SPEEDTEST_GEOLITE2_AUTO_UPDATE", "secret-invalid")
-	if _, err := settings.AutoUpdate(context.Background()); err == nil || strings.Contains(err.Error(), "secret-invalid") {
+	if _, err := settings.Read(context.Background()); err == nil || strings.Contains(err.Error(), "secret-invalid") {
 		t.Fatal("invalid boolean")
 	}
 }

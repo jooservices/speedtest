@@ -183,15 +183,17 @@ func (s *Service) createNodeTx(ctx context.Context, tx pgx.Tx, input Input) (any
 	}
 	var createdAt, expiresAt time.Time
 	err = tx.QueryRow(ctx, `
-		INSERT INTO nodes (id,name,label,provider,plan,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,threads,server_id,color_slot,enabled,auto_update,binding_interface,binding_source_ip,note,primary_engine)
-		VALUES ($1,$2,$3,$4,$5,$6::uuid,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+		INSERT INTO nodes (id,name,label,provider,plan,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,threads,server_id,color_slot,enabled,auto_update,binding_interface,binding_source_ip,note,primary_engine,pending_default_engine)
+		VALUES ($1,$2,$3,$4,$5,$6::uuid,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$20,
+			(SELECT value#>>'{}' FROM settings WHERE key='engine' AND $12::integer IS NULL
+				AND value#>>'{}'<>$20::text AND value#>>'{}'=ANY($19::text[])))
 		RETURNING created_at`, nodeID, input.Name, input.Label, input.Provider, input.Plan, input.ISPPlanID,
 		input.ExpectedDown, input.ExpectedUp, input.ExpectedDownPlanDefault, input.ExpectedUpPlanDefault, input.Threads, input.ServerID, colorSlot,
-		input.Enabled, input.AutoUpdate, input.Binding.Iface, input.Binding.SourceIP, input.Note, enginecap.DefaultFleet).Scan(&createdAt)
+		input.Enabled, input.AutoUpdate, input.Binding.Iface, input.Binding.SourceIP, input.Note, enginecap.FleetNames(), enginecap.DefaultFleet).Scan(&createdAt)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
-	interval, offset, err := insertNodeSchedules(ctx, tx, nodeID, enginecap.DefaultFleet)
+	interval, offset, err := insertNodeSchedules(ctx, tx, nodeID, enginecap.DefaultFleet, input.ServerID)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +241,12 @@ func applyCreatePlanDefaults(ctx context.Context, tx interface {
 	return nil
 }
 
-func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID, primary string) (int, int, error) {
+// insertNodeSchedules creates the default schedules for the node's primary
+// engine and, for an explicit server, the primary-engine pin in the same
+// statement, so the legacy server_id and the per-engine pin agree before any
+// agent config is read. Only the newly inserted node is touched; a nil server
+// leaves the engine on auto selection.
+func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID, primary string, serverID *int) (int, int, error) {
 	var interval, offset int
 	err := tx.QueryRow(ctx, `
 		WITH legacy AS (
@@ -249,9 +256,14 @@ func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID, primary string)
 			INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
 			SELECT node_id,$2,interval_minutes,offset_minutes,enabled,revision FROM legacy
 			RETURNING node_id
+		), pin AS (
+			INSERT INTO node_engine_servers(node_id,engine,pinned_server_id)
+			SELECT n.id,n.primary_engine,$2::bigint FROM nodes n
+			WHERE n.id=$1 AND $2::bigint IS NOT NULL
+			RETURNING node_id
 		)
 		SELECT legacy.interval_minutes, legacy.offset_minutes
-		FROM legacy JOIN engine USING (node_id)`, nodeID, primary).Scan(&interval, &offset)
+		FROM legacy JOIN engine USING (node_id)`, nodeID, primary, serverID).Scan(&interval, &offset)
 	if err != nil {
 		return 0, 0, translateDBError(err)
 	}

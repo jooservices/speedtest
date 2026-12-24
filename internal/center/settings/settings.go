@@ -75,12 +75,8 @@ type Settings struct {
 	Hour12              bool                 `json:"hour12"`
 	Decimals            int                  `json:"decimals"`
 	RetentionDays       int                  `json:"retentionDays"`
-	GeoProvider         string               `json:"geoProvider"`
-	GeoFallback         string               `json:"geoFallback"`
 	GeoAutoUpdate       bool                 `json:"geoAutoUpdate"`
 	Engine              string               `json:"engine"`
-	DefaultThreads      int                  `json:"defaultThreads"`
-	ServerMode          string               `json:"serverMode"`
 	MaxConcurrent       int                  `json:"maxConcurrent"`
 	Stagger             bool                 `json:"stagger"`
 	QuietStart          string               `json:"quietStart"`
@@ -122,12 +118,8 @@ type SettingsInput struct {
 	Hour12              bool                      `json:"hour12"`
 	Decimals            int                       `json:"decimals"`
 	RetentionDays       int                       `json:"retentionDays"`
-	GeoProvider         string                    `json:"geoProvider"`
-	GeoFallback         string                    `json:"geoFallback"`
 	GeoAutoUpdate       bool                      `json:"geoAutoUpdate"`
 	Engine              string                    `json:"engine"`
-	DefaultThreads      int                       `json:"defaultThreads"`
-	ServerMode          string                    `json:"serverMode"`
 	MaxConcurrent       int                       `json:"maxConcurrent"`
 	Stagger             bool                      `json:"stagger"`
 	QuietStart          string                    `json:"quietStart"`
@@ -153,12 +145,8 @@ func InputOf(view Settings) SettingsInput {
 		Hour12:              view.Hour12,
 		Decimals:            view.Decimals,
 		RetentionDays:       view.RetentionDays,
-		GeoProvider:         view.GeoProvider,
-		GeoFallback:         view.GeoFallback,
 		GeoAutoUpdate:       view.GeoAutoUpdate,
 		Engine:              view.Engine,
-		DefaultThreads:      view.DefaultThreads,
-		ServerMode:          view.ServerMode,
 		MaxConcurrent:       view.MaxConcurrent,
 		Stagger:             view.Stagger,
 		QuietStart:          view.QuietStart,
@@ -195,12 +183,8 @@ func Defaults(centerURL string) Settings {
 		Hour12:              false,
 		Decimals:            1,
 		RetentionDays:       365,
-		GeoProvider:         "geolite2",
-		GeoFallback:         "ip-api",
 		GeoAutoUpdate:       true,
 		Engine:              enginecap.DefaultFleet,
-		DefaultThreads:      4,
-		ServerMode:          "auto",
 		MaxConcurrent:       1,
 		Stagger:             true,
 		QuietStart:          "",
@@ -232,14 +216,12 @@ func Validate(input SettingsInput) error {
 	}
 
 	validateDisplay(input, add)
-	validateGeoEngine(input, add)
-	if input.DefaultThreads < 1 || input.DefaultThreads > 64 {
-		add("defaultThreads", "must be between 1 and 64")
-	}
-	switch input.ServerMode {
-	case "auto", "pinned":
-	default:
-		add("serverMode", "must be auto or pinned")
+	if enginecap.PublicProfile {
+		if input.Engine != enginecap.DefaultFleet {
+			add("engine", "must be librespeed")
+		}
+	} else if !enginecap.Fleet(input.Engine) {
+		add("engine", "must be one of "+strings.Join(enginecap.FleetNames(), " or "))
 	}
 	if input.MaxConcurrent < 1 || input.MaxConcurrent > 5 {
 		add("maxConcurrent", "must be between 1 and 5")
@@ -270,32 +252,6 @@ func Validate(input SettingsInput) error {
 		return &ValidationError{Fields: fields}
 	}
 	return nil
-}
-
-// validateGeoEngine checks the geolocation provider, its fallback and the
-// speed-test engine.
-func validateGeoEngine(input SettingsInput, add func(string, string)) {
-	switch input.GeoProvider {
-	case "geolite2", "ipinfo", "ip-api":
-	default:
-		add("geoProvider", "must be one of geolite2, ipinfo, ip-api")
-	}
-	switch input.GeoFallback {
-	case "none", "ip-api", "ipinfo":
-	default:
-		add("geoFallback", "must be one of none, ip-api, ipinfo")
-	}
-	if enginecap.PublicProfile {
-		if input.Engine != enginecap.DefaultFleet {
-			add("engine", "must be librespeed")
-		}
-	} else {
-		switch input.Engine {
-		case "ookla", "librespeed", "cloudflare":
-		default:
-			add("engine", "must be one of ookla, librespeed, cloudflare")
-		}
-	}
 }
 
 // channelKind describes how a notification destination is validated.
@@ -462,5 +418,4 @@ func validateDisplay(input SettingsInput, add func(string, string)) {
 	default:
 		add("retentionDays", "must be one of 0, 30, 90, 365, 1095")
 	}
-
 }
