@@ -15,7 +15,7 @@ type geoDisplaySettings struct {
 func (s *PostgresStore) ReadGeoUpdaterSettings(ctx context.Context) (string, bool, bool, error) {
 	var display, encrypted []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT display.value, licence.secret_ciphertext
+		SELECT CASE WHEN `+savedPreferencesSQL+` THEN display.value END, licence.secret_ciphertext
 		FROM (SELECT 1) AS seed
 		LEFT JOIN settings AS display ON display.key = $1 AND display.value IS NOT NULL
 		LEFT JOIN settings AS licence ON licence.key = $2 AND licence.secret_ciphertext IS NOT NULL`, keyDisplay, keyGeoSecret).Scan(&display, &encrypted)

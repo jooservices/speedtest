@@ -291,18 +291,21 @@ func enrolmentPresent(ctx context.Context, d db) (bool, error) {
 	return exists, err
 }
 
-// displayState is the pre-save display row seen inside the replace
-// transaction: its revision, whether it holds a document, and the raw stored
-// automatic-update switch. Credential columns are never selected.
+// savedPreferencesSQL distinguishes Settings saves from the display row created
+// during enrollment-key rotation. Settings saves have always written the
+// shared engine preference in the same transaction as the display document.
+const savedPreferencesSQL = `EXISTS(SELECT 1 FROM settings WHERE key='engine' AND value IS NOT NULL)`
+
+// displayState tracks the display revision and the last saved updater switch.
 type displayState struct {
 	revision   int64
-	stored     bool
+	saved      bool
 	autoUpdate []byte
 }
 
 func displayRevision(ctx context.Context, d db) (displayState, error) {
 	var state displayState
-	err := d.QueryRow(ctx, `SELECT revision, value IS NOT NULL, value->'geoAutoUpdate' FROM settings WHERE key = 'display'`).Scan(&state.revision, &state.stored, &state.autoUpdate)
+	err := d.QueryRow(ctx, `SELECT revision, value IS NOT NULL AND `+savedPreferencesSQL+`, value->'geoAutoUpdate' FROM settings WHERE key = 'display'`).Scan(&state.revision, &state.saved, &state.autoUpdate)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return displayState{}, nil
 	}
@@ -314,7 +317,7 @@ func displayRevision(ctx context.Context, d db) (displayState, error) {
 // supplied, the first document replaces the environment configuration, or the
 // stored automatic-update switch changes. Keys are never read or compared.
 func (s *PostgresStore) geoUpdaterChanged(before displayState, input SettingsInput) bool {
-	if input.GeoKey != nil || !before.stored {
+	if input.GeoKey != nil || !before.saved {
 		return true
 	}
 	previous, ok := s.storedGeoAutoUpdate(before.autoUpdate)
