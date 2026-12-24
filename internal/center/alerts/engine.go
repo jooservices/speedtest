@@ -126,10 +126,11 @@ func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, r
 // re-checks the committed row. No streak is written for a replaced configuration. The shared rule-set lock taken
 // first also makes it wait for a replacement of a rule its snapshot would not match (see ruleSetLockKey).
 func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
-	if err := lockRuleSetShared(ctx, tx); err != nil {
-		return err
-	}
-	rows, err := tx.Query(ctx, `SELECT r.id::text,r.name,r.metric,r.op,
+	// The shared lock and the rule read are pipelined in one round trip but stay two ordered statements: the server
+	// runs the read only after the lock is granted, so it takes its own READ COMMITTED snapshot after the lock.
+	pending := &pgx.Batch{}
+	pending.Queue(`SELECT pg_advisory_xact_lock_shared($1)`, ruleSetLockKey)
+	pending.Queue(`SELECT r.id::text,r.name,r.metric,r.op,
 		CASE WHEN r.node_ids IS NULL AND r.engine IS NULL AND es.thresholds_updated_at>r.updated_at
 			THEN COALESCE((es.thresholds->>CASE WHEN r.metric='failed' THEN 'for_tests' ELSE r.metric END)::float8,r.value)
 			ELSE r.value END,
@@ -145,7 +146,14 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 		WHERE r.enabled AND COALESCE(r.engine,n.primary_engine)=$2 AND r.metric NOT IN ('ip_changed','offline')
 		AND (r.node_ids IS NULL OR $1=ANY(r.node_ids))
 		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id FOR SHARE OF r`, node, measurementEngine(result.Engine))
+	results := tx.SendBatch(ctx, pending)
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return err
+	}
+	rows, err := results.Query()
 	if err != nil {
+		_ = results.Close()
 		return err
 	}
 	var rules []ruleForEvaluation
@@ -156,6 +164,7 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 			&current.ForTests, &all, &current.NodeIDs, &current.Severity, &current.Channels,
 			&current.Enabled, &current.Revision, &current.ExpectedDown, &current.ExpectedUp); err != nil {
 			rows.Close()
+			_ = results.Close()
 			return err
 		}
 		current.AllNodes = all
@@ -163,9 +172,13 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
+		_ = results.Close()
 		return err
 	}
 	rows.Close()
+	if err := results.Close(); err != nil {
+		return err
+	}
 	batch, _ := ctx.Value(ruleEvaluationBatchKey{}).(*ruleEvaluationBatch)
 	for _, rule := range rules {
 		if batch != nil && !batch.accept(rule.ID, ts) {
