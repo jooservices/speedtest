@@ -191,11 +191,16 @@ func UniqueCatalogServerID(ctx context.Context, tx pgx.Tx, node, engine, endpoin
 	return id, err
 }
 
+// serverIDLookupNeeded is the single predicate for "may resolveMissingServerID query the catalog".
+func serverIDLookupNeeded(result *Result) bool {
+	return result.ServerID == nil &&
+		result.Server != nil &&
+		result.Server.Host != "" &&
+		result.Server.ID == nil
+}
+
 func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
-	if result.ServerID != nil ||
-		result.Server == nil ||
-		result.Server.Host == "" ||
-		result.Server.ID != nil {
+	if !serverIDLookupNeeded(result) {
 		return nil
 	}
 	id, err := UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)
@@ -324,11 +329,20 @@ func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bo
 	return false, tx.Commit(ctx)
 }
 
+const (
+	nodeLockQuery      = `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`
+	resultAddressQuery = `INSERT INTO ip_addresses(ip) VALUES ($1) ON CONFLICT DO NOTHING`
+)
+
 func insertResult(ctx context.Context, tx pgx.Tx, node string, r *Result) (bool, error) {
+	// No catalog lookup can occur, so the statements are fixed: lock, optional IP ensure, INSERT.
+	if !serverIDLookupNeeded(r) {
+		return insertResultPipelined(ctx, tx, node, r)
+	}
 	// Serialize all per-node evaluation, including failures whose IP is unknown.
 	// The lock follows the hook's ResultLocker locks and precedes address locks
 	// to avoid ingestion deadlocks.
-	if _, err := tx.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`, node); err != nil {
+	if _, err := tx.Exec(ctx, nodeLockQuery, node); err != nil {
 		return false, err
 	}
 	if err := ensureResultAddress(ctx, tx, r.IP); err != nil {
@@ -344,11 +358,40 @@ func insertResult(ctx context.Context, tx pgx.Tx, node string, r *Result) (bool,
 	return tag.RowsAffected() > 0, nil
 }
 
+// insertResultPipelined sends the same statements, in the same order, in one pgx.Batch.
+// The server executes them in order and skips the rest after the first error, which
+// aborts the tx exactly as the sequential path does. The batch is always drained
+// and closed before returning so duplicatedResult and Rollback can use the connection.
+func insertResultPipelined(ctx context.Context, tx pgx.Tx, node string, r *Result) (inserted bool, err error) {
+	batch := &pgx.Batch{}
+	batch.Queue(nodeLockQuery, node)
+	if r.IP != nil {
+		batch.Queue(resultAddressQuery, r.IP)
+	}
+	batch.Queue(resultInsertQuery, r.values(node)...)
+	results := tx.SendBatch(ctx, batch)
+	defer func() {
+		if closeErr := results.Close(); err == nil && closeErr != nil {
+			inserted, err = false, closeErr
+		}
+	}()
+	for i := 1; i < batch.Len(); i++ {
+		if _, err = results.Exec(); err != nil {
+			return false, err
+		}
+	}
+	tag, err := results.Exec()
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 func ensureResultAddress(ctx context.Context, tx pgx.Tx, ip *string) error {
 	if ip == nil {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ($1) ON CONFLICT DO NOTHING`, ip)
+	_, err := tx.Exec(ctx, resultAddressQuery, ip)
 	return err
 }
 
