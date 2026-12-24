@@ -374,7 +374,7 @@ Direct routes never enter this state and do not get shared receipts.
 5. Do not send a new test message until the channel owner authorizes it.
 
 ### notification-metrics-upgrade
-1) Apply migration 00043 before starting the new center. It adds `notification_deliveries.submitted_at` and the table
+1) Apply migration 00047 before starting the new center. It adds `notification_deliveries.submitted_at` and the table
 `notification_delivery_transitions`, with `failed` and `uncertain` seeded at 0. 2) While an older worker still runs after the
 migration, it does not update the counters or `submitted_at`: transitions in that interval are not counted and new submissions
 are missing from the receipt age. Keep that interval short and check `speedtest_notification_deliveries_failed` for it.

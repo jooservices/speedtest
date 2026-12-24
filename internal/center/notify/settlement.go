@@ -30,7 +30,7 @@ WHERE id = $1
   AND status = $10`
 
 	// transitionIncrementSQL bumps a durable counter that is independent of surviving rows.
-	// The upsert is atomic and self-healing: a missing row (migration 00043 seed) is recreated
+	// The upsert is atomic and self-healing: a missing row (migration 00047 seed) is recreated
 	// at 1 instead of failing, so a terminal outcome is never rolled back for a seed problem.
 	// Real SQL errors (overflow, CHECK violation, connection loss) still propagate.
 	transitionIncrementSQL = `

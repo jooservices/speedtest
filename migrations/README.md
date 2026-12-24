@@ -99,7 +99,7 @@ whose primary engine is not Ookla, it rejects (SQLSTATE 23514) any mirror tuple
 that differs from the primary engine row or has no primary engine row. Revision-only
 updates and Ookla-primary nodes are not affected. Current writers update engine
 rows first and then mirror them. See Version 41 rollback.
-Migration 00043 adds the nullable `notification_deliveries.submitted_at` column
+Migration 00047 adds the nullable `notification_deliveries.submitted_at` column
 and the `notification_delivery_transitions` table keyed by outcome, with
 `failed` and `uncertain` seeded at 0. Rows already submitted get the migration
 time as `submitted_at`, which is a lower bound. Its down migration drops the

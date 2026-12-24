@@ -78,7 +78,7 @@ scrape time and retain their existing missing-value conventions.
 | `speedtest_notification_deliveries_failed` | Stored deliveries with status failed, from exhausted retries or terminal rejections. | Failed notification transport. |
 | `speedtest_notification_oldest_pending_age_seconds` | Oldest pending delivery age, 0 if none. | Delivery latency. |
 | `speedtest_notification_deliveries_overdue` | Pending deliveries whose next attempt is more than the delivery grace (default 10 min) in the past; held messages and future retries do not count. | Notifier stuck. |
-| `speedtest_notification_oldest_submitted_age_seconds` | Seconds since the earliest first submission among submitted deliveries, 0 if none; a lower bound for rows submitted before migration 00043. | Delayed delivery receipts. |
+| `speedtest_notification_oldest_submitted_age_seconds` | Seconds since the earliest first submission among submitted deliveries, 0 if none; a lower bound for rows submitted before migration 00047. | Delayed delivery receipts. |
 | `speedtest_notification_delivery_failures_total` | Counter of transitions into failed; deleting failed rows does not lower it. | Failed notification transport. |
 | `speedtest_notification_delivery_uncertain_total` | Counter of transitions into uncertain. | Outcome unknown at the provider. |
 | `speedtest_alerts_open` | Currently active rule/node alert states. | Unresolved fleet alerts. |
