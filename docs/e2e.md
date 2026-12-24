@@ -78,6 +78,9 @@ The SSH install wizard (host-key confirmation, live progress, failure) is covere
 
 Set `E2E_ONLY=SC-NODE-03,stats` (scenario IDs, areas or words of a title, comma separated) to run some scenarios (sign-in always runs first) and `E2E_TRACE=1` to print every write the browser makes. A filtered run records only the recognized pages it visits and marks its evidence `partial`.
 
+For the JOOST-216 seeded order check, run `E2E_SHUFFLE_SEED=1 make ui-coverage` on a guarded worktree. An odd seed swaps the adjacent Results/Statistics and IP groups. An even seed leaves the groups in their usual order. Both modes keep the sign-in and node setup before the groups, keep later changes in order and log the seed and all scenario IDs. Use the default unseeded command for the regular gate.
+
+
 ### Replaying a stale primary dashboard snapshot
 
 From a guarded E2E worktree, run `E2E_ONLY=SC-DASH-07 E2E_DASH_STALE_PRIMARY=1 node tests/e2e/main.mjs`.
