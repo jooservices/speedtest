@@ -1,3 +1,5 @@
+//go:build !speedtest_public
+
 package install
 
 import (
