@@ -231,6 +231,7 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertEqual(code, 1)
         summary = self.summary(out)
         self.assertRegex(summary, re.compile(r"^build-fail example\.com/b$", re.M))
+        self.assertNotIn("reported build-fail", summary)
         self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "syntax error", "[build failed]", "example.com/b.test")
@@ -398,7 +399,7 @@ class IntegrationReportTest(unittest.TestCase):
         code, out, err = self.run_report(events, exit_code=1)
         self.assertEqual(code, 1)
         summary = self.summary(out)
-        self.assertEqual(summary.count("race example.com/a (package)"), 1)
+        self.assertEqual(summary.count("reported race example.com/a"), 1)
         self.assertNotIn("race example.com/a TestB", summary)
         self.assertNotIn("race example.com/a TestC", summary)
         self.assertNotIn("race example.com/e", summary)
@@ -428,7 +429,7 @@ class IntegrationReportTest(unittest.TestCase):
         code, out, err = self.run_report(events, exit_code=1)
         self.assertEqual(code, 1)
         summary = self.summary(out)
-        self.assertRegex(summary, re.compile(r"^build-fail example\.com/s$", re.M))
+        self.assertRegex(summary, re.compile(r"^reported build-fail example\.com/s$", re.M))
         self.assertEqual(summary.count("build-fail example.com/s"), 1)
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "[setup failed]")
@@ -465,6 +466,69 @@ class IntegrationReportTest(unittest.TestCase):
 
     def reasons(self, summary):
         return re.findall(r"^reported reason (.+)$", summary, re.M)
+
+    def test_raw_package_only_race_and_build_are_labelled_reported_once(self):
+        cases = {
+            "race": (["WARNING: DATA RACE\n", "Write by goroutine 7: " + SENTINEL + "\n"],
+                     "reported race example.com/a", "race example.com/a"),
+            "build failed": (["# example.com/a\n", "FAIL\texample.com/a [build failed]\n"],
+                             "reported build-fail example.com/a", "build-fail example.com/a"),
+            "setup failed": (["FAIL\texample.com/a [setup failed]\n"],
+                             "reported build-fail example.com/a", "build-fail example.com/a"),
+        }
+        for name, (outputs, expected, signature) in cases.items():
+            with self.subTest(name):
+                events = self.package_only("example.com/a", *outputs, "signal: killed\n")
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertRegex(summary, re.compile("^" + re.escape(expected) + "$", re.M))
+                self.assertEqual(summary.count(signature), 1)
+                self.assertEqual(self.reasons(summary), [])
+                self.assertLess(summary.index("\n" + expected + "\n"),
+                                summary.index("\nfail example.com/a (package)\n"))
+                self.assertNotIn("(package)\nreported", summary)
+                self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "DATA RACE", "[build failed]", "[setup failed]")
+
+    def test_structured_build_fail_keeps_authoritative_label_without_duplicate(self):
+        target = "example.com/b [example.com/b.test]"
+        cases = {
+            "event only": (event("build-fail", ImportPath=target), {}),
+            "failed build only": ("", {"FailedBuild": target}),
+            "event and failed build": (event("build-fail", ImportPath=target), {"FailedBuild": target}),
+        }
+        for name, (structured, fields) in cases.items():
+            with self.subTest(name):
+                events = structured + self.package_only("example.com/b", "FAIL\texample.com/b [build failed]\n",
+                                                        **fields)
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertRegex(summary, re.compile(r"^build-fail example\.com/b$", re.M))
+                self.assertEqual(summary.count("build-fail example.com/b"), 1)
+                self.assertNotIn("reported", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, "[build failed]", "example.com/b.test")
+
+    def test_named_race_keeps_existing_label_and_raw_package_race_is_not_added(self):
+        events = "".join([
+            event("start", "example.com/a"),
+            event("run", "example.com/a", "TestRace"),
+            event("output", "example.com/a", "TestRace", Output="WARNING: DATA RACE\n"),
+            event("output", "example.com/a", Output="WARNING: DATA RACE\n"),
+            event("output", "example.com/a", "TestRace", Output="    testing.go:1490: race detected during execution of test\n"),
+            event("fail", "example.com/a", "TestRace"),
+            event("fail", "example.com/a"),
+        ])
+        code, out, err = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertRegex(summary, re.compile(r"^race example\.com/a TestRace$", re.M))
+        self.assertNotIn("reported", summary)
+        self.assertIn("tests: 0 passed, 1 failed, 0 skipped", summary)
+        self.assert_private(out, err, "DATA RACE", "testing.go:1490")
 
     def package_only(self, package, *outputs, **fields):
         """One package that starts, prints package-owned lines and fails with no named test failure."""
@@ -503,7 +567,7 @@ class IntegrationReportTest(unittest.TestCase):
             "build failure": (self.package_only("example.com/a", "FAIL\texample.com/a [build failed]\n", killed,
                                                 FailedBuild="example.com/a"), "build-fail example.com/a"),
             "race report": (self.package_only("example.com/a", "WARNING: DATA RACE\n", killed),
-                            "race example.com/a (package)"),
+                            "reported race example.com/a"),
         }
         for name, (events, expected) in cases.items():
             with self.subTest(name):

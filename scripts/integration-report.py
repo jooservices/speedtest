@@ -152,14 +152,14 @@ class Report:
 
     def result(self, action, package, test, failed_build):
         self.counts["tests" if test else "packages"][action] += 1
+        if not test and failed_build:
+            self.diagnose("build-fail " + package_path(failed_build))
         if action == "fail":
             self.fail(package, test)
         if test:
             self.settle_phase(action, package, test)
             return
         self.open.discard(package)
-        if failed_build:
-            self.diagnose("build-fail " + package_path(failed_build))
         self.finish(package, action, failed_build)
 
     def finish(self, package, action, failed_build):
@@ -182,10 +182,12 @@ class Report:
             self.diagnose("race " + name)
             self.remember(self.named_races, path)
         elif not test:
-            if path in self.build_packages:
-                self.diagnose("build-fail " + path)
+            # Package-only signatures come from raw tool output, so they are labelled "reported".
+            # Structured build evidence was already diagnosed as an authoritative "build-fail".
+            if path in self.build_packages and "build-fail " + path not in self.decisive:
+                self.diagnose("reported build-fail " + path)
             if path in self.race_packages and path not in self.named_races:
-                self.diagnose("race " + path + " (package)")
+                self.diagnose("reported race " + path)
         self.add(self.failures, "fail " + name + ("" if test else " (package)"))
 
     def test_output(self, package, test, text):
