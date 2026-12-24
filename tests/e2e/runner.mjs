@@ -1,3 +1,5 @@
+import { describeFailure, kindOf } from './diagnostics.mjs';
+
 // The documented default viewport: the browser context is created with it and every scenario boundary restores it.
 export const DEFAULT_VIEWPORT = { width: 1440, height: 900 };
 
@@ -23,7 +25,7 @@ export async function runScenarios({ scenarios, page, problems, evidence, select
       await resetBoundary(page);
     } catch (error) {
       failed++;
-      log(`INFRASTRUCTURE the viewport could not be reset before ${scenario.id}: ${error?.name || 'Error'}`);
+      log(`INFRASTRUCTURE the viewport could not be reset before ${scenario.id}: ${kindOf(error)}`);
       for (const skipped of queue.slice(index)) log(`UNEXECUTED ${skipped.id} ${skipped.title}`);
       return { results, failed, unexecuted: queue.slice(index).map(item => item.id) };
     }
@@ -39,8 +41,9 @@ export async function runScenarios({ scenarios, page, problems, evidence, select
       let capture;
       try { capture = await evidence?.captureFailure(page); }
       catch { capture = { diagnostic: 'recorder-failed' }; }
-      const errorType = /^(Error|[A-Za-z]+Error)$/.test(error?.name || '') ? error.name : 'ScenarioError';
-      log(`FAIL ${scenario.id} ${scenario.title}: ${errorType}${capture?.file ? ` image=${capture.file}` : ''}`);
+      // Never throws and never echoes live data: accepted kind, reviewed checkpoint, project assertion site, fixed message.
+      const described = describeFailure(error);
+      log(`FAIL ${scenario.id} ${scenario.title}: ${described}${capture?.file ? ` image=${capture.file}` : ''}`);
       if (capture?.diagnostic) log(`EVIDENCE ${scenario.id} capture ${capture.diagnostic}`);
       results.push({ ...scenario, ok: false, error });
     } finally {
@@ -48,7 +51,7 @@ export async function runScenarios({ scenarios, page, problems, evidence, select
         await page.setViewportSize(DEFAULT_VIEWPORT);
       } catch (error) {
         failed++;
-        log(`CLEANUP ${scenario.id} could not restore the default viewport: ${error?.name || 'Error'}`);
+        log(`CLEANUP ${scenario.id} could not restore the default viewport: ${kindOf(error)}`);
       }
     }
   }
