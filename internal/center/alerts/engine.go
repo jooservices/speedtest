@@ -146,37 +146,8 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 		WHERE r.enabled AND COALESCE(r.engine,n.primary_engine)=$2 AND r.metric NOT IN ('ip_changed','offline')
 		AND (r.node_ids IS NULL OR $1=ANY(r.node_ids))
 		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id FOR SHARE OF r`, node, measurementEngine(result.Engine))
-	results := tx.SendBatch(ctx, pending)
-	if _, err := results.Exec(); err != nil {
-		_ = results.Close()
-		return err
-	}
-	rows, err := results.Query()
+	rules, err := readEvaluationRules(tx.SendBatch(ctx, pending))
 	if err != nil {
-		_ = results.Close()
-		return err
-	}
-	var rules []ruleForEvaluation
-	for rows.Next() {
-		var current ruleForEvaluation
-		var all bool
-		if err := rows.Scan(&current.ID, &current.Name, &current.Metric, &current.Op, &current.Value,
-			&current.ForTests, &all, &current.NodeIDs, &current.Severity, &current.Channels,
-			&current.Enabled, &current.Revision, &current.ExpectedDown, &current.ExpectedUp); err != nil {
-			rows.Close()
-			_ = results.Close()
-			return err
-		}
-		current.AllNodes = all
-		rules = append(rules, current)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		_ = results.Close()
-		return err
-	}
-	rows.Close()
-	if err := results.Close(); err != nil {
 		return err
 	}
 	batch, _ := ctx.Value(ruleEvaluationBatchKey{}).(*ruleEvaluationBatch)
@@ -190,6 +161,46 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 		}
 	}
 	return nil
+}
+
+// readEvaluationRules consumes the lock statement and the rule read of the batch, then closes it.
+func readEvaluationRules(results pgx.BatchResults) ([]ruleForEvaluation, error) {
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	rows, err := results.Query()
+	if err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	rules, err := scanEvaluationRules(rows)
+	if err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	if err := results.Close(); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+// scanEvaluationRules reads every rule row and always closes rows before returning.
+func scanEvaluationRules(rows pgx.Rows) ([]ruleForEvaluation, error) {
+	defer rows.Close()
+	var rules []ruleForEvaluation
+	for rows.Next() {
+		var current ruleForEvaluation
+		var all bool
+		if err := rows.Scan(&current.ID, &current.Name, &current.Metric, &current.Op, &current.Value,
+			&current.ForTests, &all, &current.NodeIDs, &current.Severity, &current.Channels,
+			&current.Enabled, &current.Revision, &current.ExpectedDown, &current.ExpectedUp); err != nil {
+			return nil, err
+		}
+		current.AllNodes = all
+		rules = append(rules, current)
+	}
+	return rules, rows.Err()
 }
 
 func metricObservation(rule Rule, result agentapi.Result, expectedDown, expectedUp float64) (hit, observed bool) {
