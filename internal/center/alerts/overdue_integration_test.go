@@ -4,10 +4,12 @@ package alerts_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/speedtest/internal/center/alerts"
 	"github.com/jooservices/speedtest/internal/center/catalog"
@@ -428,6 +430,42 @@ func TestSlotOverdueSkipsWriterLockedNodeIntegration(t *testing.T) {
 	evaluateOverdueWithin(t, ctx, pool, first.Add(time.Minute), 5*time.Second)
 	overdueWantActivity(t, ctx, pool, "after commit: locked node", locked, 0, 0, 0)
 	overdueWantActivity(t, ctx, pool, "after commit: genuinely overdue node", overdue, 1, 1, 1)
+}
+
+type slotNodeLockTrace func()
+
+func (commit slotNodeLockTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "FOR NO KEY UPDATE SKIP LOCKED") {
+		commit()
+	}
+	return ctx
+}
+
+func (slotNodeLockTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestSlotOverdueClassifiesEarlierResultCommittedBeforeLockIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	node := overdueNode(t, ctx, pool, "earlier-result-committed-before-lock", overdueEligible("ookla"))
+	commit := holdOverdueWriter(t, ctx, pool, node, overdueDue)
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = slotNodeLockTrace(sync.OnceFunc(commit))
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+
+	later := overdueDue.Add(time.Hour)
+	evaluateOverdueWithin(t, ctx, traced, later.Add(overdueGrace), 5*time.Second)
+	overdueWantActivity(t, ctx, pool, "later slot", node, 1, 1, 1)
+	var kind string
+	if err := pool.QueryRow(ctx, `SELECT kind FROM measurement_slot_episodes WHERE node_id=$1`, node).Scan(&kind); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "late" {
+		t.Fatalf("episode kind = %s, want late after the earlier result committed", kind)
+	}
 }
 
 // Control: a committed on-time result never opens an episode or alert at the same evaluation time.

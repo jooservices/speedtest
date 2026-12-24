@@ -39,18 +39,13 @@ const slotEligibleSQL = `
 
 // slotFleetSQL reads every current segment that is confirmed or has an open episode, together with that
 // episode, the earliest fresh eligible recovery result and whether a skip of the episode revision covers the
-// episode slot. measured counts only results received by the evaluation time that are eligible for the
-// historical segment their slot fell in. Recovery needs a result eligible for the current segment, after
+// episode slot. Recovery needs a result eligible for the current segment, after
 // the episode slot, received after the episode opened, within grace of its slot and not after the
 // evaluation time. $1 is the grace in seconds and $2 the evaluation time. Every probe is index backed.
 const slotFleetSQL = `WITH ` + slotSegmentCTE + `
 SELECT g.node_id::text, g.engine, g.config_revision, g.interval_minutes, g.offset_minutes,
 	g.quiet_start, g.quiet_end, g.timezone, g.effective_from, g.first_confirmed_at,
 	(g.schedule_enabled AND g.node_enabled AND n.enabled),
-	EXISTS (SELECT 1 FROM results r JOIN seg s ON s.node_id = r.node_id AND s.engine = r.engine
-		WHERE r.node_id = g.node_id AND r.engine = g.engine AND r.slot_minute IS NOT NULL
-			AND r.slot_minute <= floor(extract(epoch FROM $2::timestamptz) / 60)::bigint
-			AND r.received_at <= $2::timestamptz` + slotEligibleSQL + `),
 	e.due_minute, COALESCE(e.revision, ''), rec.id::text,
 	EXISTS (SELECT 1 FROM measurement_slot_skips k WHERE k.node_id = e.node_id AND k.engine = e.engine
 		AND k.revision = e.revision AND k.from_minute <= e.due_minute AND k.through_minute >= e.due_minute)
@@ -67,17 +62,22 @@ LEFT JOIN LATERAL (SELECT r.id FROM results r
 	ORDER BY r.slot_minute, r.received_at, r.id LIMIT 1) rec ON true
 WHERE g.effective_to IS NULL AND (g.first_confirmed_at IS NOT NULL OR e.node_id IS NOT NULL)`
 
-// slotOpenSQL opens one episode per candidate, stamped opened_at = $6 (the evaluation time), only while the
+// slotOpenSQL opens one episode per candidate, stamped opened_at = $5 (the evaluation time), only while the
 // current segment still has the candidate revision, is enabled, confirmed at or before the due slot and has
 // the slot on its grid, so a candidate made stale by a schedule edit never opens. It is still skipped when a
-// result eligible for the current segment for the due slot or a later slot was received by $6, or a skip
-// explains the slot. The untargeted DO NOTHING absorbs both the key and the open-episode index, so only the
+// result eligible for the current segment for the due slot or a later slot was received by $5, or a skip
+// explains the slot. The kind uses eligible history from this locked snapshot. The untargeted DO NOTHING absorbs both the key and the open-episode index, so only the
 // RETURNed rows are winners.
 const slotOpenSQL = `WITH ` + slotSegmentCTE + `,
-c (node_id, engine, due_minute, revision, kind) AS (
-	SELECT * FROM unnest($1::text[]::uuid[], $2::text[], $3::bigint[], $4::text[], $5::text[]))
+c (node_id, engine, due_minute, revision) AS (
+	SELECT * FROM unnest($1::text[]::uuid[], $2::text[], $3::bigint[], $4::text[]))
 INSERT INTO measurement_slot_episodes (node_id, engine, due_minute, revision, kind, opened_at)
-SELECT c.node_id, c.engine, c.due_minute, c.revision, c.kind, $6::timestamptz FROM c
+SELECT c.node_id, c.engine, c.due_minute, c.revision,
+	CASE WHEN EXISTS (SELECT 1 FROM results r JOIN seg s ON s.node_id = r.node_id AND s.engine = r.engine
+		WHERE r.node_id = c.node_id AND r.engine = c.engine AND r.slot_minute < c.due_minute
+			AND r.received_at <= $5::timestamptz` + slotEligibleSQL + `)
+		THEN 'late' ELSE 'never_measured' END,
+	$5::timestamptz FROM c
 JOIN measurement_slot_segments g ON g.node_id = c.node_id AND g.engine = c.engine AND g.effective_to IS NULL
 	AND g.config_revision = c.revision AND g.schedule_enabled AND g.node_enabled
 	AND g.first_confirmed_at IS NOT NULL AND c.due_minute * 60 >= extract(epoch FROM g.first_confirmed_at)
@@ -86,8 +86,8 @@ JOIN nodes n ON n.id = c.node_id AND n.enabled
 WHERE NOT EXISTS (SELECT 1 FROM results r
 		JOIN seg s ON s.node_id = r.node_id AND s.engine = r.engine AND s.effective_to IS NULL
 		WHERE r.node_id = c.node_id AND r.engine = c.engine AND r.slot_minute >= c.due_minute
-			AND r.slot_minute <= floor(extract(epoch FROM $6::timestamptz) / 60)::bigint
-			AND r.received_at <= $6::timestamptz` + slotEligibleSQL + `)
+			AND r.slot_minute <= floor(extract(epoch FROM $5::timestamptz) / 60)::bigint
+			AND r.received_at <= $5::timestamptz` + slotEligibleSQL + `)
 	AND NOT EXISTS (SELECT 1 FROM measurement_slot_skips k WHERE k.node_id = c.node_id AND k.engine = c.engine
 		AND k.revision = c.revision AND k.from_minute <= c.due_minute AND k.through_minute >= c.due_minute)
 ON CONFLICT DO NOTHING
@@ -112,17 +112,17 @@ WHERE event_key = $1 AND node_id = ANY($2::text[]::uuid[]) AND NOT enabled`
 
 // slotRow is one current segment with its open episode, as read by slotFleetSQL, plus the due slot D.
 type slotRow struct {
-	node, engine, revision    string
-	interval, offset          int
-	quietStart, quietEnd, tz  string
-	from                      time.Time
-	confirmed                 *time.Time
-	active, measured, excused bool
-	epDue                     *int64
-	epRevision                string
-	recID                     *string
-	nodeOn, hasDue, quiet     bool
-	due                       int64
+	node, engine, revision   string
+	interval, offset         int
+	quietStart, quietEnd, tz string
+	from                     time.Time
+	confirmed                *time.Time
+	active, excused          bool
+	epDue                    *int64
+	epRevision               string
+	recID                    *string
+	nodeOn, hasDue, quiet    bool
+	due                      int64
 }
 
 // slotCandidate is one episode to open, or one that was opened.
@@ -147,7 +147,7 @@ func loadSlotRows(ctx context.Context, tx pgx.Tx, now time.Time, grace time.Dura
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (slotRow, error) {
 		var r slotRow
 		err := row.Scan(&r.node, &r.engine, &r.revision, &r.interval, &r.offset, &r.quietStart, &r.quietEnd, &r.tz,
-			&r.from, &r.confirmed, &r.active, &r.measured, &r.epDue, &r.epRevision, &r.recID, &r.excused)
+			&r.from, &r.confirmed, &r.active, &r.epDue, &r.epRevision, &r.recID, &r.excused)
 		return r, err
 	})
 }
@@ -202,12 +202,12 @@ func suppressEpisodes(ctx context.Context, tx pgx.Tx, now time.Time, all bool) (
 // insertEpisodes runs slotOpenSQL for all candidates and returns only the rows this transaction inserted.
 func insertEpisodes(ctx context.Context, tx pgx.Tx, cands []slotCandidate, now time.Time) ([]slotCandidate, error) {
 	n := len(cands)
-	nodes, engines, revisions, kinds := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+	nodes, engines, revisions := make([]string, n), make([]string, n), make([]string, n)
 	dues := make([]int64, n)
 	for i, c := range cands {
-		nodes[i], engines[i], dues[i], revisions[i], kinds[i] = c.node, c.engine, c.due, c.revision, c.kind
+		nodes[i], engines[i], dues[i], revisions[i] = c.node, c.engine, c.due, c.revision
 	}
-	rows, err := tx.Query(ctx, slotOpenSQL, nodes, engines, dues, revisions, kinds, now)
+	rows, err := tx.Query(ctx, slotOpenSQL, nodes, engines, dues, revisions, now)
 	if err != nil {
 		return nil, err
 	}

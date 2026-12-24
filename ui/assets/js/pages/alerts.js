@@ -31,7 +31,7 @@
     if (ongoing) {
       detail = first ? tr('The first {engine} test was due {due} and has not run yet ({age} overdue).', v) : tr('The next {engine} test was due {due} and has not run yet ({age} overdue).', v);
     } else if (back) {
-      detail = first ? tr('The first {engine} test was due {due} and ran {age} late.', v) : tr('The next {engine} test was due {due} and ran {age} late.', v);
+      detail = tr('The {engine} schedule resumed after {age} overdue. The affected slot was due {due}.', v);
     } else {
       detail = tr('The {engine} test was due {due}.', v);
     }

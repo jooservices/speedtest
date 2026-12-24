@@ -143,11 +143,7 @@ func (row *slotRow) candidate() (slotCandidate, bool) {
 		minuteTime(row.due).Before(*row.confirmed) {
 		return slotCandidate{}, false
 	}
-	kind := "late"
-	if !row.measured {
-		kind = "never_measured"
-	}
-	return slotCandidate{node: row.node, engine: row.engine, revision: row.revision, kind: kind, due: row.due}, true
+	return slotCandidate{node: row.node, engine: row.engine, revision: row.revision, due: row.due}, true
 }
 
 // openEpisodes inserts all candidates atomically and raises the alert only for rows this transaction won.
@@ -155,8 +151,8 @@ func (row *slotRow) candidate() (slotCandidate, bool) {
 // JOOST-219: before slotOpenSQL runs, the candidates' node rows are write-locked with SKIP LOCKED in this
 // same transaction. A node whose lock is held by an in-flight result writer is dropped for this pass, so the
 // evaluator never opens an episode against an on-time result it cannot see yet. The node is retried on the
-// next evaluation. slotOpenSQL itself is unchanged and, running as a later READ COMMITTED statement,
-// revalidates eligible results with a fresh snapshot after the locks are held.
+// next evaluation. slotOpenSQL uses a fresh READ COMMITTED snapshot after locking to revalidate the due
+// slot and classify the episode from eligible history.
 func (s *Store) openEpisodes(ctx context.Context, tx pgx.Tx, cands []slotCandidate, settings effectiveEventSettings, now time.Time, grace time.Duration) error {
 	if len(cands) == 0 {
 		return nil
