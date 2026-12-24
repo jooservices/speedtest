@@ -457,7 +457,8 @@ func validateRuntimeThresholds(event catalog.Event, thresholds map[string]float6
 
 func validRuntimeThreshold(event catalog.Event, key string, value float64) bool {
 	return allowedThreshold(event, key) && validThresholdNumber(value) &&
-		(!strings.HasSuffix(key, "_pct") || value <= 100) && validIntegerCountThreshold(key, value)
+		(!strings.HasSuffix(key, "_pct") || value <= 100) && validIntegerCountThreshold(key, value) &&
+		validOverdueGraceThreshold(key, value)
 }
 
 func validThresholdNumber(value float64) bool {
@@ -469,6 +470,14 @@ func validIntegerCountThreshold(key string, value float64) bool {
 		return true
 	}
 	return value >= 1 && value <= 100 && math.Trunc(value) == value
+}
+
+// validOverdueGraceThreshold keeps grace_minutes whole and within the supported schedule period.
+func validOverdueGraceThreshold(key string, value float64) bool {
+	if key != catalog.OverdueGraceKey {
+		return true
+	}
+	return value >= catalog.OverdueGraceMin && value <= catalog.OverdueGraceMax && math.Trunc(value) == value
 }
 
 func validRuntimeSeconds(value *int) bool {

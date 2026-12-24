@@ -805,6 +805,11 @@ func (s *Store) Loop(ctx context.Context) {
 			s.logger().ErrorContext(ctx, "alert offline check failed", "error", err)
 			errtrack.CaptureError(err, map[string]string{"loop": "alerts", "step": "offline-check"})
 		}
+		if err := s.EvaluateSlotOverdue(ctx); err != nil {
+			ok = false
+			s.logger().ErrorContext(ctx, "alert slot overdue check failed", "error", err)
+			errtrack.CaptureError(err, map[string]string{"loop": "alerts", "step": "slot-overdue"})
+		}
 		if s.ObserveRun != nil {
 			s.ObserveRun(ok)
 		}
