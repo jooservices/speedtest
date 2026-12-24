@@ -112,13 +112,14 @@ type placement struct {
 	ts            time.Time
 	ip            string
 	before, after *position
+	hasHistory    bool
 }
 
 // placementQuery reads the stored row (PostgreSQL microsecond ts, canonical host(ip)) and both neighbours in one
 // statement. $1 is the result and $2 the node in every probe. Each LATERAL probe is a strict (ts,id) row comparison,
 // so equal timestamps are ordered by UUID, and it can use the partial (node_id,ts,id) timeline index; the planner
 // still chooses the actual plan.
-const placementQuery = `SELECT r.ts,host(r.ip),b.id::text,host(b.ip),a.id::text,host(a.ip) FROM results r
+const placementQuery = `SELECT r.ts,host(r.ip),b.id::text,host(b.ip),a.id::text,host(a.ip),EXISTS(SELECT 1 FROM node_ip_history h WHERE h.id=r.id) FROM results r
  LEFT JOIN LATERAL (SELECT x.id,x.ip FROM results x WHERE x.node_id=$2 AND x.ip IS NOT NULL AND (x.ts,x.id)<(r.ts,r.id)
 	ORDER BY x.ts DESC,x.id DESC LIMIT 1) b ON true
  LEFT JOIN LATERAL (SELECT x.id,x.ip FROM results x WHERE x.node_id=$2 AND x.ip IS NOT NULL AND (x.ts,x.id)>(r.ts,r.id)
@@ -130,7 +131,7 @@ const placementQuery = `SELECT r.ts,host(r.ip),b.id::text,host(b.ip),a.id::text,
 func locate(ctx context.Context, tx pgx.Tx, node, id string) (placement, error) {
 	var p placement
 	var beforeID, beforeIP, afterID, afterIP *string
-	if err := tx.QueryRow(ctx, placementQuery, id, node).Scan(&p.ts, &p.ip, &beforeID, &beforeIP, &afterID, &afterIP); err != nil {
+	if err := tx.QueryRow(ctx, placementQuery, id, node).Scan(&p.ts, &p.ip, &beforeID, &beforeIP, &afterID, &afterIP, &p.hasHistory); err != nil {
 		return placement{}, err
 	}
 	p.before, p.after = optionalPosition(beforeID, beforeIP), optionalPosition(afterID, afterIP)
@@ -187,8 +188,14 @@ func (w *Watcher) AfterResultStored(ctx context.Context, tx pgx.Tx, node string,
 
 // repairBoundaries rewrites the inserted sample's boundary and, for a late arrival, its successor's.
 func repairBoundaries(ctx context.Context, tx pgx.Tx, node, id string, stored placement) error {
-	if err := setBoundary(ctx, tx, node, id, stored.ip, stored.before); err != nil || stored.after == nil {
-		return err
+	// A predecessor with the same address and no history row for this result makes the delete a no-op.
+	if stored.before == nil || stored.before.ip != stored.ip || stored.hasHistory {
+		if err := setBoundary(ctx, tx, node, id, stored.ip, stored.before); err != nil {
+			return err
+		}
+	}
+	if stored.after == nil {
+		return nil
 	}
 	return setBoundary(ctx, tx, node, stored.after.id, stored.after.ip, &position{id: id, ip: stored.ip})
 }
