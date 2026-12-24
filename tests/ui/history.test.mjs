@@ -76,8 +76,10 @@ test('JOOST-219 slot coverage sends one node, engine and a default 7-day UTC win
   assert.equal(Date.parse(query.get('to')) - Date.parse(query.get('from')), 7 * 86400000);
   assert.ok(Date.parse(query.get('to')) <= Date.now());
   assert.equal(p.modals[0].foot[1].disabled, true);
+  p.controls['select ookla']('ookla');
+  p.controls['From (UTC)'](utcMinute(Date.parse(query.get('from')) - 86400000));
   p.slotCalls[0].resolve('slots'); await flush();
-  assert.deepEqual(p.downloads.map(d => d[1]), ['slots']);
+  assert.deepEqual(p.downloads, [[`speedtest-slot-coverage-librespeed-${query.get('from').slice(0, 10)}.csv`, 'slots', 'text/csv']]);
   assert.equal(p.modals[0].open, false);
 });
 

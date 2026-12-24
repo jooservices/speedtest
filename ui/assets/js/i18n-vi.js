@@ -1366,6 +1366,7 @@
     '{engine} tests back on schedule': 'Kiểm tra {engine} đã đúng lịch trở lại',
     'The first {engine} test was due {due} and has not run yet ({age} overdue).': 'Lần kiểm tra {engine} đầu tiên đến hạn lúc {due} nhưng chưa chạy (quá hạn {age}).',
     'The next {engine} test was due {due} and has not run yet ({age} overdue).': 'Lần kiểm tra {engine} tiếp theo đến hạn lúc {due} nhưng chưa chạy (quá hạn {age}).',
+    'The {engine} test was due {due}.': 'Lần kiểm tra {engine} đến hạn lúc {due}.',
     'The first {engine} test was due {due} and ran {age} late.': 'Lần kiểm tra {engine} đầu tiên đến hạn lúc {due} và đã chạy trễ {age}.',
     'The next {engine} test was due {due} and ran {age} late.': 'Lần kiểm tra {engine} tiếp theo đến hạn lúc {due} và đã chạy trễ {age}.',
     'A result arrived after an overdue alert.': 'Đã có kết quả sau cảnh báo quá hạn.',

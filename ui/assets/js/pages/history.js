@@ -163,10 +163,11 @@
         var current = slotController = new AbortController();
         submit.disabled = true;
         var query = new URLSearchParams({ node: s.node, engine: s.engine, from: new Date(from).toISOString(), to: new Date(to).toISOString() });
+        var filename = 'speedtest-slot-coverage-' + s.engine + '-' + s.from.slice(0, 10) + '.csv';
         ST.api.slotsCSV(query, { signal: current.signal }).then(function (blob) {
           if (slotController !== current) return;
           slotController = null;
-          U.download('speedtest-slot-coverage-' + s.engine + '-' + s.from.slice(0, 10) + '.csv', blob, 'text/csv');
+          U.download(filename, blob, 'text/csv');
           layer.close();
         }, function () {
           if (slotController !== current) return;

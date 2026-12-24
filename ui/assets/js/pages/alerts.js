@@ -27,12 +27,15 @@
     var end = ongoing ? Date.now() : scheduleMs(back ? e.ts : e.resolvedAt);
     if (!isFinite(due) || !isFinite(end)) return null;
     var first = s.kind === 'never_measured', v = { engine: SCHEDULE_ENGINES[s.engine], due: F.date(due, 'full'), age: F.dur(Math.max(0, end - due)) };
-    return {
-      title: back ? tr('{engine} tests back on schedule', v) : tr('{engine} test overdue', v),
-      detail: ongoing
-        ? (first ? tr('The first {engine} test was due {due} and has not run yet ({age} overdue).', v) : tr('The next {engine} test was due {due} and has not run yet ({age} overdue).', v))
-        : (first ? tr('The first {engine} test was due {due} and ran {age} late.', v) : tr('The next {engine} test was due {due} and ran {age} late.', v))
-    };
+    var detail;
+    if (ongoing) {
+      detail = first ? tr('The first {engine} test was due {due} and has not run yet ({age} overdue).', v) : tr('The next {engine} test was due {due} and has not run yet ({age} overdue).', v);
+    } else if (back) {
+      detail = first ? tr('The first {engine} test was due {due} and ran {age} late.', v) : tr('The next {engine} test was due {due} and ran {age} late.', v);
+    } else {
+      detail = tr('The {engine} test was due {due}.', v);
+    }
+    return { title: back ? tr('{engine} tests back on schedule', v) : tr('{engine} test overdue', v), detail: detail };
   }
   var q = { tab: 'events', ongoing: '', unacked: 'true', sev: 'all', ispId: '', page: 1, cursors: [] };
   // Activity pages newest first; each later page continues after the last alert shown (q.cursors[page]), so alerts that

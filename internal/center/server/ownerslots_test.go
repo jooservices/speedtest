@@ -69,6 +69,8 @@ func TestOwnerSlotsRejectQueriesStrictly(t *testing.T) {
 		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=yesterday&to=2026-01-01T01:00:00Z",
 		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T07:00:00+07:00&to=2026-01-01T01:00:00Z",
 		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00Z&to=%zz",
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00.0000000001Z&to=2026-01-01T01:00:00Z",
+		"/api/results/slots?node=" + nodeID + "&engine=ookla&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00.0000000001Z",
 	} {
 		store := &fakeOwnerSlots{}
 		rec := do(resultsHandlerFor(store), http.MethodGet, path, "", ownerRead)

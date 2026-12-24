@@ -128,7 +128,7 @@ test('JOOST-219 schedule alerts show engine, due date and age in English and Vie
     `LibreSpeed test overdue | The next LibreSpeed test was due ${f.ahead} and has not run yet (0s overdue).`,
     `Ookla test overdue | The first Ookla test was due ${f.first} and has not run yet (3h 30m overdue).`,
     `Ookla tests back on schedule | The next Ookla test was due ${f.back} and ran 1h 15m late.`,
-    `LibreSpeed test overdue | The first LibreSpeed test was due ${f.resolved} and ran 2h 0m late.`,
+    `LibreSpeed test overdue | The LibreSpeed test was due ${f.resolved}.`,
     '<img src=x onerror="window.__injected = 1"> | Kept <b>as text</b>',
     'Download slow | Below 50 Mbps',
   ]);
@@ -142,7 +142,7 @@ test('JOOST-219 schedule alerts show engine, due date and age in English and Vie
     `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed tiếp theo đến hạn lúc ${f.ahead} nhưng chưa chạy (quá hạn ${f.aheadAge}).`,
     `Kiểm tra Ookla quá hạn | Lần kiểm tra Ookla đầu tiên đến hạn lúc ${f.first} nhưng chưa chạy (quá hạn ${f.firstAge}).`,
     `Kiểm tra Ookla đã đúng lịch trở lại | Lần kiểm tra Ookla tiếp theo đến hạn lúc ${f.back} và đã chạy trễ ${f.backAge}.`,
-    `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed đầu tiên đến hạn lúc ${f.resolved} và đã chạy trễ ${f.resolvedAge}.`,
+    `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed đến hạn lúc ${f.resolved}.`,
     '<img src=x onerror="window.__injected = 1"> | Kept <b>as text</b>',
     'Download slow | Below 50 Mbps',
   ]);

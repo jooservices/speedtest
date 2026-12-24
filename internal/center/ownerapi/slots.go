@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	slotTimeout  = 30 * time.Second
-	maxSlotRows  = int(measurements.MaxWindow / time.Minute)
-	overdueEvent = "test.overdue"
+	slotTimeout         = 30 * time.Second
+	slotRollbackTimeout = 5 * time.Second
+	maxSlotRows         = int(measurements.MaxWindow / time.Minute)
+	overdueEvent        = "test.overdue"
 )
 
 // SlotCategories names the six reconciliation categories in export order, derived from slotStates.
@@ -99,7 +100,11 @@ func (s *Store) SlotReconciliation(ctx context.Context, q SlotQuery) (SlotReport
 	if err != nil {
 		return SlotReport{}, err
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), slotRollbackTimeout)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
 	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
 		return SlotReport{}, err
 	}

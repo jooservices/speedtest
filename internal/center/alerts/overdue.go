@@ -23,10 +23,11 @@ func (s *Store) EvaluateSlotOverdue(ctx context.Context) error {
 		return err
 	}
 	now, grace := s.now(), overdueGrace(settings)
+	if err := s.suppressOpenEpisodes(ctx, tx, now, grace, !settings.Enabled); err != nil {
+		return err
+	}
 	if settings.Enabled {
 		err = s.evaluateSlotFleet(ctx, tx, settings, now, grace)
-	} else {
-		err = s.suppressOpenEpisodes(ctx, tx, now, grace)
 	}
 	if err != nil {
 		return err
@@ -45,8 +46,8 @@ func overdueGrace(settings effectiveEventSettings) time.Duration {
 
 func minuteTime(m int64) time.Time { return time.Unix(m*60, 0).UTC() }
 
-func (s *Store) suppressOpenEpisodes(ctx context.Context, tx pgx.Tx, now time.Time, grace time.Duration) error {
-	episodes, err := suppressAllEpisodes(ctx, tx, now)
+func (s *Store) suppressOpenEpisodes(ctx context.Context, tx pgx.Tx, now time.Time, grace time.Duration, all bool) error {
+	episodes, err := suppressEpisodes(ctx, tx, now, all)
 	if err != nil {
 		return err
 	}

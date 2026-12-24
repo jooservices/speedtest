@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jooservices/speedtest/internal/center/ownerapi"
@@ -54,12 +55,22 @@ func slotQuery(raw string) (ownerapi.SlotQuery, error) {
 			return ownerapi.SlotQuery{}, ownerapi.ErrInvalid
 		}
 	}
-	from, errFrom := time.Parse(time.RFC3339, values.Get("from"))
-	to, errTo := time.Parse(time.RFC3339, values.Get("to"))
+	from, errFrom := parseSlotBound(values.Get("from"))
+	to, errTo := parseSlotBound(values.Get("to"))
 	if errFrom != nil || errTo != nil {
 		return ownerapi.SlotQuery{}, ownerapi.ErrInvalid
 	}
 	return ownerapi.SlotQuery{Node: values.Get("node"), Engine: values.Get("engine"), From: from, To: to}, nil
+}
+
+// parseSlotBound checks the original fractional seconds before time.Parse truncates them.
+func parseSlotBound(value string) (time.Time, error) {
+	if fraction := strings.IndexAny(value, ".,"); fraction >= 0 {
+		if zone := strings.IndexAny(value[fraction+1:], "Z+-"); zone > 6 {
+			return time.Time{}, ownerapi.ErrInvalid
+		}
+	}
+	return time.Parse(time.RFC3339, value)
 }
 
 // writeSlotCSV writes a report the store has fully read and committed.

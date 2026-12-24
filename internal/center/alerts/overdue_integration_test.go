@@ -261,6 +261,25 @@ func TestSlotOverdueRecoversOnceOnFreshFailureAC2Integration(t *testing.T) {
 	overdueWant(t, "recovery telegram outbox", overdueCount(t, ctx, pool, overdueTelegramSQL, node, "test.on_schedule"), 1)
 }
 
+func TestSlotOverdueSuppressesRemovedScheduleIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	enableOverdueEvent(t, ctx, pool)
+	removed := overdueNode(t, ctx, pool, "removed-overdue", overdueEligible("librespeed"))
+	retained := overdueNode(t, ctx, pool, "retained-overdue", overdueEligible("ookla"))
+	at := overdueDue.Add(overdueGrace)
+	evaluateOverdue(t, ctx, pool, at)
+	overdueWant(t, "both open", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NULL`, nil), 2)
+	if _, err := pool.Exec(ctx, `UPDATE measurement_slot_segments SET effective_to=$2 WHERE node_id=$1 AND effective_to IS NULL`, removed, at.Add(time.Minute)); err != nil {
+		t.Fatalf("close removed schedule segment: %v", err)
+	}
+	evaluateOverdue(t, ctx, pool, at.Add(2*time.Minute))
+	evaluateOverdue(t, ctx, pool, at.Add(3*time.Minute))
+	overdueWant(t, "removed episode suppressed", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NOT NULL AND closed_reason='suppressed' AND recovery_result_id IS NULL`, removed), 1)
+	overdueWant(t, "removed alert resolved", overdueCount(t, ctx, pool, overdueEventsSQL+` AND resolved_at IS NOT NULL`, removed, "test.overdue"), 1)
+	overdueWant(t, "no recovery event", overdueCount(t, ctx, pool, overdueEventsSQL, removed, "test.on_schedule"), 0)
+	overdueWant(t, "retained episode still open", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NULL`, retained), 1)
+}
+
 func TestSlotOverdueDelayedSkipExcusesAfterCadenceAdvanceIntegration(t *testing.T) {
 	pool, ctx := integrationDB(t)
 	enableOverdueEvent(t, ctx, pool)

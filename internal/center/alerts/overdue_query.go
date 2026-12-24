@@ -99,11 +99,13 @@ SET closed_at = GREATEST($5::timestamptz, opened_at), closed_reason = $6, recove
 WHERE node_id = $1::text::uuid AND engine = $2 AND due_minute = $3 AND revision = $4 AND closed_at IS NULL
 RETURNING kind, opened_at, COALESCE(alert_event_id::text, ''), notified_channels`
 
-// slotSuppressAllSQL silently closes every open episode once the event is disabled fleet wide.
-const slotSuppressAllSQL = `UPDATE measurement_slot_episodes
-SET closed_at = GREATEST($1::timestamptz, opened_at), closed_reason = 'suppressed'
-WHERE closed_at IS NULL
-RETURNING node_id::text, engine, kind, due_minute, opened_at, COALESCE(alert_event_id::text, ''), notified_channels`
+// slotSuppressSQL closes episodes whose schedules were removed, or all episodes when the fleet event is disabled.
+const slotSuppressSQL = `UPDATE measurement_slot_episodes e
+SET closed_at = GREATEST($1::timestamptz, e.opened_at), closed_reason = 'suppressed'
+WHERE e.closed_at IS NULL AND ($2::boolean OR NOT EXISTS (
+	SELECT 1 FROM measurement_slot_segments g
+	WHERE g.node_id = e.node_id AND g.engine = e.engine AND g.effective_to IS NULL))
+RETURNING e.node_id::text, e.engine, e.kind, e.due_minute, e.opened_at, COALESCE(e.alert_event_id::text, ''), e.notified_channels`
 
 const slotNodeOffSQL = `SELECT node_id::text FROM notification_event_node_settings
 WHERE event_key = $1 AND node_id = ANY($2::text[]::uuid[]) AND NOT enabled`
@@ -185,8 +187,8 @@ func closeEpisode(ctx context.Context, tx pgx.Tx, row *slotRow, reason, resultID
 	return ep, err == nil, err
 }
 
-func suppressAllEpisodes(ctx context.Context, tx pgx.Tx, now time.Time) ([]closedEpisode, error) {
-	rows, err := tx.Query(ctx, slotSuppressAllSQL, now)
+func suppressEpisodes(ctx context.Context, tx pgx.Tx, now time.Time, all bool) ([]closedEpisode, error) {
+	rows, err := tx.Query(ctx, slotSuppressSQL, now, all)
 	if err != nil {
 		return nil, err
 	}
