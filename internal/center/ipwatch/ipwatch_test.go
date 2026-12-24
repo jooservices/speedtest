@@ -92,7 +92,7 @@ func (l *lookup) Lookup(context.Context, string) (geo.Location, error) {
 
 // placementRow is the single stored-row-and-neighbours read; absent neighbours scan as SQL NULL.
 func placementRow(before, after *position) row {
-	values := []any{time.Unix(1, 0), "203.0.113.2", nil, nil, nil, nil}
+	values := []any{time.Unix(1, 0), "203.0.113.2", nil, nil, nil, nil, false}
 	for i, p := range []*position{before, after} {
 		if p != nil {
 			values[2+2*i], values[3+2*i] = &p.id, &p.ip
@@ -211,6 +211,23 @@ func TestTimelineBranches(t *testing.T) {
 		})
 	}
 }
+
+// TestSameAddressDeleteOnlyWithHistory: a same-address predecessor skips the no-op delete unless a history row exists.
+func TestSameAddressDeleteOnlyWithHistory(t *testing.T) {
+	same := &position{id: "same", ip: "203.0.113.2"}
+	for _, history := range []bool{false, true} {
+		tx := testTransaction(same, nil, true)
+		tx.rows[0].values[6] = history
+		if err := (&Watcher{}).AfterResultStored(t.Context(), tx, "node", hookResult()); err != nil {
+			t.Fatal(err)
+		}
+		deletes := strings.Count(strings.Join(tx.execs, "\n"), "DELETE FROM node_ip_history")
+		if (deletes == 1) != history || deletes > 1 {
+			t.Fatalf("history=%v deletes=%d execs=%v", history, deletes, tx.execs)
+		}
+	}
+}
+
 func TestTransactionFailures(t *testing.T) {
 	different := &position{id: "previous", ip: "203.0.113.1"}
 	// Inject a failure at every read in the newest-change path: the placement read and the location-cache read.
