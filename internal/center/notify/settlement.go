@@ -12,9 +12,6 @@ import (
 // the status the worker read. Nothing is persisted; the caller rolls back.
 var ErrStaleSettlement = errors.New("delivery settlement is stale")
 
-// errTransitionUnseeded reports a missing notification_delivery_transitions row (migration 00043).
-var errTransitionUnseeded = errors.New("delivery transition counter is not seeded")
-
 const (
 	// settleUpdateSQL only matches the status read under FOR UPDATE ($10). submitted_at keeps
 	// the first observed submission and survives later polls and terminal states.
@@ -33,10 +30,14 @@ WHERE id = $1
   AND status = $10`
 
 	// transitionIncrementSQL bumps a durable counter that is independent of surviving rows.
+	// The upsert is atomic and self-healing: a missing row (migration 00043 seed) is recreated
+	// at 1 instead of failing, so a terminal outcome is never rolled back for a seed problem.
+	// Real SQL errors (overflow, CHECK violation, connection loss) still propagate.
 	transitionIncrementSQL = `
-UPDATE notification_delivery_transitions
-SET total = total + 1
-WHERE outcome = $1`
+INSERT INTO notification_delivery_transitions (outcome, total)
+VALUES ($1, 1)
+ON CONFLICT (outcome) DO UPDATE
+SET total = notification_delivery_transitions.total + 1`
 )
 
 // persistSettlement records o on the claimed pending or submitted row and, when it moves into
@@ -55,12 +56,6 @@ func persistSettlement(ctx context.Context, tx pgx.Tx, d Delivery, o settleOutco
 	if o.status != "failed" && o.status != "uncertain" {
 		return nil
 	}
-	tag, err = tx.Exec(ctx, transitionIncrementSQL, o.status)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return errTransitionUnseeded
-	}
-	return nil
+	_, err = tx.Exec(ctx, transitionIncrementSQL, o.status)
+	return err
 }

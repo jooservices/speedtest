@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -160,19 +161,37 @@ func TestAC3FailureCounterDurableAfterFailedRowDeleted(t *testing.T) {
 	}
 }
 
-func TestAC3CounterErrorRollsBackSettlementAndRecovers(t *testing.T) {
+// A genuine SQL error in the counter statement (bigint overflow, SQLSTATE 22003) still rolls
+// back the settlement, and the delivery settles once the fault is cleared.
+func TestAC3GenuineCounterSQLErrorRollsBackSettlementAndRecovers(t *testing.T) {
 	p, ctx := database(t)
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	worker := trExpiryWorker(t, p, &now)
 	trInsertExpired(t, p, trFirstFailID, now)
-	execute(t, p, `DELETE FROM notification_delivery_transitions WHERE outcome='failed'`)
-	if _, err := worker.Dispatch(ctx); !errors.Is(err, errTransitionUnseeded) {
-		t.Fatalf("unseeded counter error=%v", err)
+	execute(t, p, `UPDATE notification_delivery_transitions SET total=9223372036854775807 WHERE outcome='failed'`)
+	_, err := worker.Dispatch(ctx)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "22003" {
+		t.Fatalf("counter overflow error=%v, want SQLSTATE 22003", err)
 	}
 	if got := trStatus(t, p, trFirstFailID); got != "pending" {
 		t.Fatalf("settlement not rolled back: status=%s", got)
 	}
-	execute(t, p, `INSERT INTO notification_delivery_transitions(outcome,total) VALUES('failed',0)`)
+	execute(t, p, `UPDATE notification_delivery_transitions SET total=0 WHERE outcome='failed'`)
 	trDispatchOnce(t, worker)
 	trExpectFailures(t, p, 1, 1)
+}
+
+// A missing seed row no longer blocks the terminal outcome; the transition is still counted.
+func TestAC3MissingFailedCounterRowIsRecreatedAndCounted(t *testing.T) {
+	p, ctx := database(t)
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	worker := trExpiryWorker(t, p, &now)
+	trInsertExpired(t, p, trFirstFailID, now)
+	execute(t, p, `DELETE FROM notification_delivery_transitions WHERE outcome='failed'`)
+	trDispatchOnce(t, worker)
+	trExpectFailures(t, p, 1, 1)
+	if ok, err := worker.Dispatch(ctx); ok || err != nil {
+		t.Fatalf("failed delivery redispatched: %t %v", ok, err)
+	}
 }
