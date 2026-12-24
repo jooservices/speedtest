@@ -725,15 +725,11 @@
     }
 
     if (tab === 'engine') {
-      body.appendChild(row(tr('Speed test program'), tr('The tool each node runs to measure speed.'), U.select([{ value: 'ookla', label: tr('Ookla Speedtest') }, { value: 'librespeed', label: tr('LibreSpeed (self-hosted servers)') }, { value: 'cloudflare', label: tr('Cloudflare speed test') }], s.engine, function (v) { set({ engine: v }, true); saved(); })));
-      body.appendChild(row(tr('Server choice'), tr('Automatic picks the closest server for each test.'), U.select([{ value: 'auto', label: tr('Closest automatically') }, { value: 'pinned', label: tr('Use the server set on each node') }], s.serverMode, function (v) { set({ serverMode: v }, true); saved(); })));
-      body.appendChild(row(tr('Parallel connections'), tr('More connections fill very fast links. Applies to new nodes.'), U.select([1, 2, 4, 6, 8, 16].map(function (x) { return { value: x, label: String(x) }; }), s.defaultThreads, function (v) { set({ defaultThreads: +v }, true); saved(); })));
+      body.appendChild(row(tr('Speed test program'), tr('Applies to nodes added after saving. Existing nodes keep their engine. New nodes switch to LibreSpeed only after their agent confirms support.'), U.select([{ value: 'ookla', label: tr('Ookla Speedtest') }, { value: 'librespeed', label: tr('LibreSpeed (self-hosted servers)') }], s.engine, function (v) { set({ engine: v }, true); saved(); })));
       body.appendChild(U.callout(tr('Tests use real bandwidth. On a connection with a data cap, lengthen the interval on the Schedules page.'), null, 'info'));
     }
 
     if (tab === 'geo') {
-      body.appendChild(row(tr('Location database'), tr('Looks up addresses on the server itself — free, private and fast.'), U.select([{ value: 'geolite2', label: tr('MaxMind GeoLite2 (recommended)') }, { value: 'ipinfo', label: tr('IPinfo Lite') }, { value: 'ip-api', label: tr('ip-api.com') }], s.geoProvider, function (v) { set({ geoProvider: v }, true); saved(); })));
-      body.appendChild(row(tr('Backup service'), tr('Used when the database has no answer.'), U.select([{ value: 'none', label: tr('None') }, { value: 'ip-api', label: tr('ip-api.com (free)') }, { value: 'ipinfo', label: tr('IPinfo (free tier)') }], s.geoFallback, function (v) { set({ geoFallback: v }, true); saved(); })));
       body.appendChild(row(tr('MaxMind license key'), tr('Free to get from maxmind.com. Needed to download database updates.'), U.input(s.geoKey, function (v) { set({ geoKey: v }, true); }, { type: 'password', placeholder: tr('Paste key'), autocomplete: 'off', 'aria-label': tr('MaxMind license key') })));
       body.appendChild(row(tr('Update the database weekly'), null, U.toggle(s.geoAutoUpdate, function (v) { set({ geoAutoUpdate: v }, true); saved(); }, tr('Weekly update'))));
       body.appendChild(row(tr('Provider budgets'), tr('Shows which online sources are enabled and their persisted UTC-day usage. Keys are never returned.'), geoProvidersView()));

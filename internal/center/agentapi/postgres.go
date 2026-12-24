@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jooservices/speedtest/internal/center/release"
+	"github.com/jooservices/speedtest/internal/center/schedules"
 )
 
 // ResultHook runs after insertion in the same transaction. Implementations must
@@ -68,6 +70,19 @@ func (hooks ResultHookChain) PrepareResultBatch(ctx context.Context, node string
 	for _, hook := range hooks {
 		if preparer, ok := hook.(ResultBatchPreparer); ok {
 			prepared, err := preparer.PrepareResultBatch(ctx, node, results)
+			if err != nil {
+				return ctx, err
+			}
+			ctx = prepared
+		}
+	}
+	return ctx, nil
+}
+
+func (hooks ResultHookChain) LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	for _, hook := range hooks {
+		if locker, ok := hook.(ResultLocker); ok {
+			prepared, err := locker.LockResultEvaluation(ctx, tx)
 			if err != nil {
 				return ctx, err
 			}
@@ -176,11 +191,16 @@ func UniqueCatalogServerID(ctx context.Context, tx pgx.Tx, node, engine, endpoin
 	return id, err
 }
 
+// serverIDLookupNeeded is the single predicate for "may resolveMissingServerID query the catalog".
+func serverIDLookupNeeded(result *Result) bool {
+	return result.ServerID == nil &&
+		result.Server != nil &&
+		result.Server.Host != "" &&
+		result.Server.ID == nil
+}
+
 func resolveMissingServerID(ctx context.Context, tx pgx.Tx, node string, result *Result) error {
-	if result.ServerID != nil ||
-		result.Server == nil ||
-		result.Server.Host == "" ||
-		result.Server.ID != nil {
+	if !serverIDLookupNeeded(result) {
 		return nil
 	}
 	id, err := UniqueCatalogServerID(ctx, tx, node, result.Engine, result.Server.Endpoint, result.Server.Host)
@@ -265,6 +285,27 @@ func (s *Postgres) lookupAddress(ctx context.Context, id string, ip *string) (co
 	return ctx, release, err
 }
 
+// ResultLocker is implemented by result hooks whose AfterResultStored takes
+// transaction-wide locks. It runs inside the ingest transaction before the node
+// row lock, so ingestion takes locks in the order shared with budget changes,
+// owner schedule writers and pending heartbeats: results table, budget
+// evaluation, node row. The returned context is passed to AfterResultStored.
+type ResultLocker interface {
+	LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error)
+}
+
+func (s *Postgres) lockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	locker, ok := s.Hook.(ResultLocker)
+	if !ok {
+		return ctx, nil
+	}
+	next, err := locker.LockResultEvaluation(ctx, tx)
+	if next == nil {
+		next = ctx
+	}
+	return next, err
+}
+
 func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bool, error) {
 	// Captured before server resolution mutates r, so a replay compares the original identity.
 	original := r
@@ -274,6 +315,10 @@ func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bo
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Hook locks precede the node row lock: results, budget evaluation, node.
+	if ctx, err = s.lockResultEvaluation(ctx, tx); err != nil {
+		return false, err
+	}
 	inserted, err := insertResult(ctx, tx, node, &r)
 	if err != nil || !inserted {
 		return duplicatedResult(ctx, tx, node, &original, serverIdentityMissing, err)
@@ -284,10 +329,20 @@ func (s *Postgres) saveNewResult(ctx context.Context, node string, r Result) (bo
 	return false, tx.Commit(ctx)
 }
 
+const (
+	nodeLockQuery      = `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`
+	resultAddressQuery = `INSERT INTO ip_addresses(ip) VALUES ($1) ON CONFLICT DO NOTHING`
+)
+
 func insertResult(ctx context.Context, tx pgx.Tx, node string, r *Result) (bool, error) {
+	// No catalog lookup can occur, so the statements are fixed: lock, optional IP ensure, INSERT.
+	if !serverIDLookupNeeded(r) {
+		return insertResultPipelined(ctx, tx, node, r)
+	}
 	// Serialize all per-node evaluation, including failures whose IP is unknown.
-	// The lock also precedes address locks to avoid ingestion deadlocks.
-	if _, err := tx.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`, node); err != nil {
+	// The lock follows the hook's ResultLocker locks and precedes address locks
+	// to avoid ingestion deadlocks.
+	if _, err := tx.Exec(ctx, nodeLockQuery, node); err != nil {
 		return false, err
 	}
 	if err := ensureResultAddress(ctx, tx, r.IP); err != nil {
@@ -303,11 +358,40 @@ func insertResult(ctx context.Context, tx pgx.Tx, node string, r *Result) (bool,
 	return tag.RowsAffected() > 0, nil
 }
 
+// insertResultPipelined sends the same statements, in the same order, in one pgx.Batch.
+// The server executes them in order and skips the rest after the first error, which
+// aborts the tx exactly as the sequential path does. The batch is always drained
+// and closed before returning so duplicatedResult and Rollback can use the connection.
+func insertResultPipelined(ctx context.Context, tx pgx.Tx, node string, r *Result) (inserted bool, err error) {
+	batch := &pgx.Batch{}
+	batch.Queue(nodeLockQuery, node)
+	if r.IP != nil {
+		batch.Queue(resultAddressQuery, r.IP)
+	}
+	batch.Queue(resultInsertQuery, r.values(node)...)
+	results := tx.SendBatch(ctx, batch)
+	defer func() {
+		if closeErr := results.Close(); err == nil && closeErr != nil {
+			inserted, err = false, closeErr
+		}
+	}()
+	for i := 1; i < batch.Len(); i++ {
+		if _, err = results.Exec(); err != nil {
+			return false, err
+		}
+	}
+	tag, err := results.Exec()
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 func ensureResultAddress(ctx context.Context, tx pgx.Tx, ip *string) error {
 	if ip == nil {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ($1) ON CONFLICT DO NOTHING`, ip)
+	_, err := tx.Exec(ctx, resultAddressQuery, ip)
 	return err
 }
 
@@ -345,7 +429,7 @@ func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, err
 	var settings, engineSchedules []byte
 	var primary string
 	err := s.Pool.QueryRow(ctx, `SELECT n.id::text,n.name,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.binding_interface,host(n.binding_source_ip),n.auto_update,n.config_revision,s.interval_minutes,s.offset_minutes,(s.enabled AND n.enabled),(SELECT sum(e.revision) FROM engine_schedules e WHERE e.node_id=n.id),
- COALESCE((SELECT jsonb_object_agg(key,value) FROM settings WHERE key IN ('engine','quietStart','quietEnd','timezone','agentRelease') AND value IS NOT NULL), '{}'::jsonb),n.primary_engine,
+ COALESCE((SELECT jsonb_object_agg(key,value) FROM settings WHERE key IN ('quietStart','quietEnd','timezone','agentRelease') AND value IS NOT NULL), '{}'::jsonb),n.primary_engine,
  (SELECT jsonb_agg(jsonb_build_object('engine',e.engine,'interval',e.interval_minutes,'offset',e.offset_minutes,'enabled',e.enabled AND n.enabled,
    'serverId',COALESCE(to_jsonb(ns.pinned_server_id),'"auto"'::jsonb)) ORDER BY e.engine)
    FROM engine_schedules e LEFT JOIN node_engine_servers ns ON ns.node_id=e.node_id AND ns.engine=e.engine WHERE e.node_id=n.id)
@@ -356,7 +440,7 @@ func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, err
 	if err != nil {
 		return nil, atStage(StageConfigQuery, err)
 	}
-	defaults := map[string]any{"engine": "ookla", "quietStart": "", "quietEnd": "", "timezone": "UTC", "agentRelease": nil}
+	defaults := map[string]any{"quietStart": "", "quietEnd": "", "timezone": "UTC", "agentRelease": nil}
 	if err = json.Unmarshal(settings, &defaults); err != nil {
 		return nil, atStage(StageConfigDecode, err)
 	}
@@ -385,19 +469,120 @@ func (s *Postgres) Heartbeat(ctx context.Context, node string, h Heartbeat) (tim
 		return time.Time{}, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	var received time.Time
-	err = tx.QueryRow(ctx, `UPDATE nodes SET last_seen_at=clock_timestamp(),agent=$2,installed_engines=COALESCE($3::text[],installed_engines) WHERE id=$1 RETURNING last_seen_at`, node, h.Agent, h.Engines).Scan(&received)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return received, ErrNotFound
-	}
+	received, err := recordHeartbeat(ctx, tx, node, h)
 	if err != nil {
-		return received, err
+		return time.Time{}, err
 	}
 	if err := s.publishReleaseEvents(ctx, tx, node, h.Agent); err != nil {
 		return time.Time{}, err
 	}
 	return received, tx.Commit(ctx)
 }
+
+// heartbeatSQL is the lock-free fast path for a node with no pending engine marker. It returns
+// no row for a missing node or a node with a pending marker; both fall back to pendingHeartbeatSQL.
+const heartbeatSQL = `UPDATE nodes SET last_seen_at=clock_timestamp(),agent=$2,
+ installed_engines=COALESCE($3::text[],installed_engines)
+ WHERE id=$1 AND pending_default_engine IS NULL
+ RETURNING last_seen_at`
+
+// pendingHeartbeatSQL records the heartbeat under the node row lock and returns the marker as locked,
+// so concurrent or replayed heartbeats consume it at most once.
+const pendingHeartbeatSQL = `UPDATE nodes SET last_seen_at=clock_timestamp(),agent=$2,
+ installed_engines=COALESCE($3::text[],installed_engines)
+ WHERE id=$1
+ RETURNING last_seen_at,pending_default_engine`
+
+// consumePendingSQL clears the new-node marker; the caller already holds the node row lock.
+const consumePendingSQL = `UPDATE nodes SET pending_default_engine=NULL WHERE id=$1`
+
+// recordHeartbeat tries the fast path first and only takes the budget lock when it finds no row.
+func recordHeartbeat(ctx context.Context, tx pgx.Tx, node string, h Heartbeat) (time.Time, error) {
+	var received time.Time
+	err := tx.QueryRow(ctx, heartbeatSQL, node, h.Agent, h.Engines).Scan(&received)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pendingHeartbeat(ctx, tx, node, h)
+	}
+	return received, err
+}
+
+// pendingHeartbeat takes the budget lock before the node row lock, the order shared with owner
+// schedule writers and result ingestion (see ResultLocker). Only a non-empty capability list
+// consumes the marker; a nil or empty list keeps it.
+func pendingHeartbeat(ctx context.Context, tx pgx.Tx, node string, h Heartbeat) (time.Time, error) {
+	if err := schedules.LockBudgetEvaluation(ctx, tx); err != nil {
+		return time.Time{}, err
+	}
+	var received time.Time
+	var pending *string
+	err := tx.QueryRow(ctx, pendingHeartbeatSQL, node, h.Agent, h.Engines).Scan(&received, &pending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrNotFound
+	}
+	if err != nil || pending == nil || len(h.Engines) == 0 {
+		return received, err
+	}
+	return received, consumePending(ctx, tx, node, *pending, h.Engines)
+}
+
+// consumePending clears the marker and adopts the engine inside a savepoint. An adoption failure rolls
+// back to the savepoint, keeping the marker for a later heartbeat, and is reported rather than returned.
+func consumePending(ctx context.Context, tx pgx.Tx, node, engine string, engines []string) error {
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if err := adoptPending(ctx, sp, node, engine, engines); err != nil {
+		if rbErr := sp.Rollback(ctx); rbErr != nil {
+			return rbErr
+		}
+		NoteError(ctx, StageStore, err)
+		return nil
+	}
+	return sp.Commit(ctx)
+}
+
+// adoptPending consumes the marker and, when the agent reports that engine, adopts it.
+func adoptPending(ctx context.Context, tx pgx.Tx, node, engine string, engines []string) error {
+	if _, err := tx.Exec(ctx, consumePendingSQL, node); err != nil {
+		return err
+	}
+	if !slices.Contains(engines, engine) {
+		return nil
+	}
+	_, err := tx.Exec(ctx, adoptDefaultEngineSQL, node, engine)
+	return err
+}
+
+// adoptDefaultEngineSQL moves a pristine new node from its created Ookla schedule to the
+// snapshotted engine. It is a no-op unless the node is still Ookla-only, has no pinned server,
+// budget override or stored result, and has an in-sync legacy mirror. A disabled node or schedule
+// is still adopted: the node enabled flag is untouched and the cadence, including the schedule
+// enabled flag, is copied unchanged under the next revision, so budgets and the mirror tuple are
+// preserved and only revisions move. The mirror update leaves the tuple columns
+// untouched, so the primary mirror guard does not fire.
+const adoptDefaultEngineSQL = `WITH eligible AS (
+ SELECT s.node_id,s.interval_minutes,s.offset_minutes,s.enabled,s.revision
+ FROM nodes n
+ JOIN engine_schedules s ON s.node_id=n.id AND s.engine='ookla'
+ JOIN schedules m ON m.node_id=n.id
+  AND (m.interval_minutes,m.offset_minutes,m.enabled,m.revision)=(s.interval_minutes,s.offset_minutes,s.enabled,s.revision)
+ WHERE n.id=$1 AND n.primary_engine='ookla' AND n.server_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM engine_schedules o WHERE o.node_id=n.id AND o.engine<>'ookla')
+  AND NOT EXISTS (SELECT 1 FROM node_engine_servers ns WHERE ns.node_id=n.id AND ns.pinned_server_id IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM usage_budget_overrides u WHERE u.node_id=n.id)
+  AND NOT EXISTS (SELECT 1 FROM results r WHERE r.node_id=n.id)
+), added AS (
+ INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
+ SELECT node_id,$2,interval_minutes,offset_minutes,enabled,revision+1 FROM eligible
+ RETURNING node_id,revision
+), removed AS (
+ DELETE FROM engine_schedules e USING added WHERE e.node_id=added.node_id AND e.engine='ookla'
+), switched AS (
+ UPDATE nodes n SET primary_engine=$2,config_revision=config_revision+1,updated_at=now()
+ FROM added WHERE n.id=added.node_id
+)
+UPDATE schedules m SET revision=added.revision,updated_at=now() FROM added WHERE m.node_id=added.node_id`
 
 func (s *Postgres) publishReleaseEvents(ctx context.Context, tx pgx.Tx, node, agent string) error {
 	if s.Events == nil || s.Releases == nil {

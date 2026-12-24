@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 func TestInputNormalizeAppliesDefaultsAndNormalizesAddress(t *testing.T) {
@@ -555,8 +557,11 @@ func TestCreateNodePlanDefaultsAreMarkedPerSpeed(t *testing.T) {
 	if _, replay, err := NewService(&scriptedDatabase{tx: tx}, bytes.Repeat([]byte{0x62}, 32)).CreateNode(t.Context(), input, "owner", "plan-key"); err != nil || replay {
 		t.Fatalf("CreateNode() replay=%v err=%v", replay, err)
 	}
-	if len(nodeArgs) != 18 || nodeArgs[6] != 500.0 || nodeArgs[7] != 100.0 || nodeArgs[8] != true || nodeArgs[9] != true {
+	if len(nodeArgs) != 19 || nodeArgs[6] != 500.0 || nodeArgs[7] != 100.0 || nodeArgs[8] != true || nodeArgs[9] != true {
 		t.Fatalf("node insert arguments=%v, expected plan values and per-speed default flags", nodeArgs)
+	}
+	if fleet, ok := nodeArgs[18].([]string); !ok || !slices.Equal(fleet, enginecap.FleetNames()) {
+		t.Fatalf("node insert argument 19 is not the enginecap fleet names list")
 	}
 }
 
