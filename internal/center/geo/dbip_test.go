@@ -213,3 +213,20 @@ func TestRunDBIPSchedulerAndSwitches(t *testing.T) {
 		t.Fatalf("scheduler did not repeat: %d requests, log=%s", count.Load(), logs.String())
 	}
 }
+
+func TestAC2StoredGeoLiteKeyKeepsDBIPFallbackInactive(t *testing.T) {
+	r, _ := reader(t, false)
+	server, count := dbipServer(t, []string{"2026-11"}, "status")
+	cfg := DBIPConfig{
+		Enabled: true,
+		URL:     server.URL,
+		MaxMind: StoredSettings{Source: &mutableGeoSettings{key: "stored-license", enabled: true, hasSettings: true},
+			Fallback: EnvironmentSettings{}}, // the production mapping, so the test does not invent one
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	r.runDBIP(ctx, cfg, 5*time.Millisecond)
+	if count.Load() != 0 {
+		t.Fatalf("DB-IP requests = %d, want 0 while the stored GeoLite2 key is configured", count.Load())
+	}
+}

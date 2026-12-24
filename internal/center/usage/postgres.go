@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jooservices/speedtest/internal/center/agentapi"
+	"github.com/jooservices/speedtest/internal/center/schedules"
 )
 
 var ErrNotFound = errors.New("usage resource not found")
@@ -266,9 +267,9 @@ func (s *Store) lockBudgets(ctx context.Context, tx pgx.Tx, ifMatch string) ([]B
 }
 
 // LockBudgetEvaluation serializes budget and schedule policy changes in a stable DB lock order.
+// It delegates to the single implementation in schedules.
 func LockBudgetEvaluation(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('speedtest:usage-budget-evaluation'))`)
-	return err
+	return schedules.LockBudgetEvaluation(ctx, tx)
 }
 
 func lockResultsForBudgetChange(ctx context.Context, tx pgx.Tx) error {
@@ -675,7 +676,42 @@ func randomID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
 }
 
+// resultEvaluationKey carries the per-transaction decision made by LockResultEvaluation.
+type resultEvaluationKey struct{}
+
+var _ agentapi.ResultLocker = (*Store)(nil)
+
+// LockResultEvaluation runs in the ingest transaction before the node row lock. It takes the
+// results table lock that budget changes conflict with and then, when budgets exist, the budget
+// evaluation lock, so ingestion follows the results, budget, node order of ReplaceBudget, owner
+// schedule edits and pending heartbeats. Holding ROW EXCLUSIVE on results keeps ReplaceBudget and
+// DeleteBudget (SHARE) out until commit, so the decision stays valid for AfterResultStored.
+func (s *Store) LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	if _, err := tx.Exec(ctx, `LOCK TABLE results IN ROW EXCLUSIVE MODE`); err != nil {
+		return ctx, err
+	}
+	active, err := s.hasBudgets(ctx, tx)
+	if err != nil {
+		return ctx, err
+	}
+	if active {
+		if err := LockBudgetEvaluation(ctx, tx); err != nil {
+			return ctx, err
+		}
+	}
+	return context.WithValue(ctx, resultEvaluationKey{}, active), nil
+}
+
 func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, _ agentapi.Result) error {
+	if locked, decided := ctx.Value(resultEvaluationKey{}).(bool); decided {
+		// Never take the budget lock here after the node row lock.
+		if !locked {
+			return nil
+		}
+		now := s.now()
+		return s.evaluateBudgets(ctx, tx, node, MonthStart(now), now)
+	}
+	// Callers that did not run LockResultEvaluation keep the original late lock.
 	active, err := s.hasBudgets(ctx, tx)
 	if err != nil || !active {
 		return err

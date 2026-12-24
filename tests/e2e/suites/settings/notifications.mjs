@@ -75,7 +75,7 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
 				};
 				await page.route('**/api/notifications/test/telegram', intercept);
 				await T.press('Send a test', setting('Telegram'));
-				await T.toast('Test outcome uncertain. Check Delivery history before retrying.').waitFor();
+				await T.toast('Delivery of the test was not confirmed. Check Delivery history for the latest status.').waitFor();
 				assert.equal(T.db(`SELECT status FROM notification_deliveries WHERE id='${testID}'`), 'uncertain', 'the real center stores the uncertain result');
 			} catch (error) {
 				await T.evidence?.captureFailure(page);
@@ -95,17 +95,27 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
 
     // Event catalog: edit, preview, deliver, and reset the exact event template.
     async notificationEventCatalog() {
+      const ruleDisclosure = card => card.getByText('Severity, delivery and rule settings', { selector: 'summary', exact: true });
       await T.open('#/settings', 'Settings');
       await T.tab('Notifications');
+      // Each save redraws the page before its toast appears, so waiting for this save's own toast (toasts cleared first) means no redraw is pending.
+      await T.clearToasts();
       await T.fillAndLeave('URL for Webhook', receiver.url);
       await T.toast('Saved').waitFor();
-      await T.settled();
-      await page.getByLabel('Enable Webhook').check({ force: true });
-      await T.settled();
+      const webhook = page.getByLabel('Enable Webhook');
+      if (!(await webhook.isChecked())) {
+        await T.clearToasts();
+        await webhook.check({ force: true });
+        await T.toast('Saved').waitFor();
+      }
+      await T.eventually(async () => {
+        const channel = (await T.api('/api/settings')).body.data.notify.webhook;
+        return channel.on && channel.configured;
+      }, 'the webhook channel is enabled and configured');
       await T.see('Events and message templates');
       const quality = page.locator('[data-event-key="quality.ping_high"]');
       await quality.waitFor();
-      await quality.locator('details > summary').click();
+      await ruleDisclosure(quality).click();
       const consecutive = quality.getByLabel('Threshold for tests for Ping above limit');
       await consecutive.fill('3');
       await T.press('Save event settings', quality);
@@ -118,13 +128,17 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       const card = page.locator('[data-event-key="test.success"]');
       await card.waitFor();
       const editor = card.locator('textarea');
+      const templateDisclosure = card.getByText('Template for Test success', { selector: 'summary', exact: true });
+      assert.equal(await editor.isVisible(), false, 'the template is collapsed initially');
+      await templateDisclosure.focus();
+      await page.keyboard.press('Enter');
       await editor.waitFor();
       assert.equal(await editor.isDisabled(), true, 'template content is loaded on request');
       await T.press('Load', card);
       await T.eventually(async () => (await editor.inputValue()).includes('{node}'), 'the default template loads');
       const original = await editor.inputValue();
       assert.ok(original.includes('{node}'), 'the default template loads');
-      await card.locator('details > summary').click();
+      await ruleDisclosure(card).click();
       await card.getByLabel('Route Test success to webhook').check({ force: true });
       await T.press('Save event settings', card);
       await T.toast('Event settings saved').waitFor();
@@ -158,17 +172,35 @@ export function notificationsSettings({ T, page, assert, receiver, setting }) {
       const globalToggle = card.getByRole('checkbox', { name: 'Enable Test success', exact: true });
       await globalToggle.evaluate(input => input.scrollIntoView({ block: 'center' }));
       assert.equal(await globalToggle.isChecked(), true, 'test success is enabled by default');
+      // 'Saved' also matches 'Event settings saved', so clear the toasts before each toggle and wait for that toggle's own toast.
+      await T.clearToasts();
       await globalToggle.uncheck();
       await T.toast('Saved').waitFor();
       await T.eventually(() => T.db("select enabled::text from notification_event_settings where event_key='test.success'") === 'false', 'event toggle is stored');
+      await T.clearToasts();
       await globalToggle.check();
-      await T.settled();
+      await T.toast('Saved').waitFor();
+      await T.eventually(() => T.db("select enabled::text from notification_event_settings where event_key='test.success'") === 'true', 'event toggle is restored');
+      // The page keeps the per-node toggle disabled while it loads the stored value, and a disabled box ignores a click.
       const nodeToggle = card.getByLabel('Enable Test success for VM1');
       await nodeToggle.waitFor();
       await T.eventually(() => nodeToggle.isEnabled(), 'the per-node setting has loaded');
+      await T.clearToasts();
       await nodeToggle.uncheck({ force: true });
+      await T.toast('Saved').waitFor();
       await T.eventually(() => T.db("select ns.enabled::text from notification_event_node_settings ns join nodes n on n.id=ns.node_id where ns.event_key='test.success' and n.name='VM1'") === 'false', 'per-node event setting is stored');
+      // Reload while the per-node setting is disabled, so the reloaded UI proves the stored state.
+      await page.reload();
+      await T.tab('Notifications');
+      await card.waitFor();
+      await ruleDisclosure(card).click();
+      await nodeToggle.waitFor();
+      await T.eventually(() => nodeToggle.isEnabled(), 'the per-node setting has loaded after reload');
+      assert.equal(await nodeToggle.isChecked(), false, 'the disabled per-node setting survives a reload');
+      assert.equal(T.db("select ns.enabled::text from notification_event_node_settings ns join nodes n on n.id=ns.node_id where ns.event_key='test.success' and n.name='VM1'"), 'false', 'the reload did not rewrite the per-node setting');
+      await T.clearToasts();
       await nodeToggle.check({ force: true });
+      await T.toast('Saved').waitFor();
       await T.eventually(() => T.db("select ns.enabled::text from notification_event_node_settings ns join nodes n on n.id=ns.node_id where ns.event_key='test.success' and n.name='VM1'") === 'true', 'per-node event setting can be restored');
     },
 

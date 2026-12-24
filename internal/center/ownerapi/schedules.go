@@ -249,6 +249,14 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 	if err := usage.LockBudgetEvaluation(ctx, tx); err != nil {
 		return nil, "", err
 	}
+	// Lock the node row before any schedule row, matching Heartbeat (node, then schedules).
+	// An explicit owner schedule edit always wins over a pending new-node engine default.
+	// The clear rolls back with a stale or rejected request, so the marker survives it.
+	if _, err := tx.Exec(ctx, `WITH locked AS (SELECT id FROM nodes WHERE id=$1 FOR UPDATE)
+ UPDATE nodes n SET pending_default_engine=NULL FROM locked
+ WHERE n.id=locked.id AND n.pending_default_engine IS NOT NULL`, id); err != nil {
+		return nil, "", err
+	}
 	rows, err := s.scheduleRows(ctx, tx, true, id)
 	if err != nil {
 		return nil, "", err

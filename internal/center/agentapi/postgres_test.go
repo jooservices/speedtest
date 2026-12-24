@@ -75,6 +75,38 @@ func (t *testTx) Exec(_ context.Context, query string, _ ...any) (pgconn.Command
 	}
 	return pgconn.NewCommandTag("INSERT 0 " + n), nil
 }
+
+type testBatchResults struct {
+	pgx.BatchResults
+	tx      *testTx
+	ctx     context.Context
+	queries []*pgx.QueuedQuery
+	err     error
+}
+
+func (t *testTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
+	return &testBatchResults{tx: t, ctx: ctx, queries: batch.QueuedQueries}
+}
+func (b *testBatchResults) Exec() (pgconn.CommandTag, error) {
+	if b.err != nil {
+		return pgconn.CommandTag{}, b.err
+	}
+	if len(b.queries) == 0 {
+		return pgconn.CommandTag{}, errors.New("no batch statements remain")
+	}
+	query := b.queries[0]
+	b.queries = b.queries[1:]
+	tag, err := b.tx.Exec(b.ctx, query.SQL, query.Arguments...)
+	b.err = err
+	return tag, err
+}
+func (b *testBatchResults) Close() error {
+	for len(b.queries) > 0 && b.err == nil {
+		_, _ = b.Exec()
+	}
+	return b.err
+}
+
 func (t *testTx) QueryRow(context.Context, string, ...any) pgx.Row { return t.row }
 func (t *testTx) Commit(context.Context) error                     { return t.commitErr }
 func (t *testTx) Rollback(context.Context) error                   { t.rollback = true; return nil }
