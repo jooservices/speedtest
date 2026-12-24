@@ -132,22 +132,22 @@ func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password 
 	defer stop()
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
-		return false, errGreeting
+		return false, sessionStage(err, errGreeting)
 	}
 	defer func() { _ = client.Close() }()
 	// Hello must come first; it runs EHLO and falls back to HELO, exactly as the implicit greeting would.
-	if client.Hello("localhost") != nil {
-		return false, errGreeting
+	if err := client.Hello("localhost"); err != nil {
+		return false, sessionStage(err, errGreeting)
 	}
 	if ok, _ := client.Extension("STARTTLS"); ok {
-		if client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}) != nil {
-			return false, errTLS
+		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+			return false, sessionStage(err, errTLS)
 		}
 		tlsNegotiated = true
 	}
 	if password != "" {
-		if client.Auth(smtp.PlainAuth("", s.SMTPUser, password, host)) != nil {
-			return tlsNegotiated, errAuth
+		if err := client.Auth(smtp.PlainAuth("", s.SMTPUser, password, host)); err != nil {
+			return tlsNegotiated, sessionStage(err, errAuth)
 		}
 	}
 	return tlsNegotiated, run(client)

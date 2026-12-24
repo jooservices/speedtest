@@ -48,3 +48,22 @@ a receiver receipt. `starttls_negotiated` reports whether STARTTLS completed in 
 when a later step such as AUTH, `MAIL FROM` or `RCPT TO` is rejected.
 
 The probe reports the result code and TLS status on stdout. Inspect the relay logs for additional detail.
+
+## SMTP preflight recovery handoff (JOOST-241)
+
+Record before the change:
+
+- Approved rollback owner: name the person who may restore the SMTP configuration.
+- Initial preflight result and TLS: the `result` value and `starttls_negotiated`.
+- Verified SMTP configuration backup reference and who checked it. Keep SMTP credentials in the approved secret store.
+- Held and due counts at the start of the change.
+
+If the preflight or the authorized mailbox receipt fails:
+
+1. Stop the change.
+2. Restore the verified previous SMTP configuration using the approved procedure.
+3. Rerun the preflight and confirm it matches the original classification.
+4. Confirm the probe produced no mailbox receipt.
+5. Verify the next normal daily and weekly reporting windows separately, with one authorized receipt each.
+
+Use the normal schedule for verification and leave the existing retry, expiry and Telegram settings in effect. The SMTP session may negotiate STARTTLS and authenticate. Its mail transaction stops at the envelope checks.

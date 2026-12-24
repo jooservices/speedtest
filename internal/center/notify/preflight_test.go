@@ -3,18 +3,32 @@ package notify
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/pem"
 	"io"
 	"net"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 // probeHangUp makes the relay close the connection instead of answering a command.
-const probeHangUp = "hang-up"
+const (
+	probeHangUp = "hang-up"
+	probeSilent = "silent"
+)
 
 // probeRelay serves one SMTP session on loopback and reports the command verbs it received.
 func probeRelay(t *testing.T, replies map[string]string) (string, <-chan string) {
+	t.Helper()
+	return probeRelayTLS(t, replies, nil)
+}
+
+func probeRelayTLS(t *testing.T, replies map[string]string, cert *tls.Certificate) (string, <-chan string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -28,12 +42,12 @@ func probeRelay(t *testing.T, replies map[string]string) (string, <-chan string)
 			seen <- ""
 			return
 		}
-		seen <- probeExchange(conn, replies)
+		seen <- probeExchange(conn, replies, cert)
 	}()
 	return listener.Addr().String(), seen
 }
 
-func probeExchange(conn net.Conn, replies map[string]string) string {
+func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certificate) string {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	reply := func(key, fallback string) string {
@@ -47,6 +61,7 @@ func probeExchange(conn net.Conn, replies map[string]string) string {
 		return ""
 	}
 	reader := bufio.NewReader(conn)
+	secure := false
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
@@ -56,11 +71,28 @@ func probeExchange(conn net.Conn, replies map[string]string) string {
 		verb = strings.ToUpper(verb)
 		commands = append(commands, verb)
 		answer := reply(verb, probeFallback(verb))
-		if answer == probeHangUp {
+		if secure && verb == "EHLO" {
+			answer = probeFallback(verb)
+		}
+		switch answer {
+		case probeHangUp:
+			return strings.Join(commands, " ")
+		case probeSilent:
+			_, _ = io.Copy(io.Discard, conn)
 			return strings.Join(commands, " ")
 		}
 		if _, err := io.WriteString(conn, answer); err != nil || verb == "QUIT" {
 			return strings.Join(commands, " ")
+		}
+		if verb == "STARTTLS" && strings.HasPrefix(answer, "220 ") {
+			if cert == nil {
+				return strings.Join(commands, " ")
+			}
+			tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12})
+			if tlsConn.Handshake() != nil {
+				return strings.Join(commands, " ")
+			}
+			conn, reader, secure = tlsConn, bufio.NewReader(tlsConn), true
 		}
 	}
 }
@@ -158,5 +190,164 @@ func TestAC1MailPreflightCanceled(t *testing.T) {
 	tr := Transport{SMTPFrom: "sender@example.com"}
 	if got := tr.preflightConn(ctx, client, "localhost", "recipient@example.test", ""); got != (PreflightResult{Result: "connection_failed"}) {
 		t.Fatalf("canceled probe must not be healthy: %+v", got)
+	}
+}
+
+// envJoost241RelayAddr carries the loopback relay address into the TLS subprocess; its presence selects the child branch.
+const envJoost241RelayAddr = "JOOST241_TLS_RELAY_ADDR"
+
+// receiveWithin waits for one value with an explicit upper bound so a hung session fails the test instead of the run.
+func receiveWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not finish within the test bound", what)
+	}
+	var zero T
+	return zero
+}
+
+func TestJOOST241PreflightSTARTTLSHandshakeFailure(t *testing.T) {
+	addr, seen := probeRelayTLS(t, map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": "220 ready\r\n"}, nil)
+	tr := Transport{SMTPAddr: addr, SMTPFrom: "sender@example.com"}
+	got := tr.Preflight(t.Context(), "recipient@example.test", "")
+	if want := (PreflightResult{Result: "tls_failed"}); got != want {
+		t.Fatalf("result = %+v, want %+v", got, want)
+	}
+	if commands := receiveWithin(t, seen, "relay session"); commands != "EHLO STARTTLS" {
+		t.Fatalf("commands = %q, want %q", commands, "EHLO STARTTLS")
+	}
+}
+
+// Re-run the real client in a child to keep root-certificate test settings local to that process.
+func TestJOOST241PreflightSTARTTLSTrustAndEnvelope(t *testing.T) {
+	if addr := os.Getenv(envJoost241RelayAddr); addr != "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil || host != "127.0.0.1" {
+			t.Fatal("SMTP TLS fixture must be on IPv4 loopback")
+		}
+		result := os.Getenv("JOOST241_TLS_EXPECT")
+		want := PreflightResult{Result: result, OK: result == "envelope_accepted", STARTTLS: result != "tls_failed"}
+		tr := Transport{SMTPAddr: addr, SMTPFrom: "sender@example.com"}
+		if got := tr.Preflight(t.Context(), "recipient@example.test", ""); got != want {
+			t.Fatalf("result = %+v, want %+v", got, want)
+		}
+		return
+	}
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	cert := server.TLS.Certificates[0]
+	roots := t.TempDir()
+	certFile := filepath.Join(roots, "relay-cert.pem")
+	emptyFile := filepath.Join(roots, "empty.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := t.TempDir()
+	for _, tt := range []struct {
+		result, roots, mail, transcript string
+	}{
+		{"tls_failed", emptyFile, "250 ok\r\n", "EHLO STARTTLS"},
+		{"sender_rejected", certFile, "550 sender refused\r\n", "EHLO STARTTLS EHLO MAIL RSET QUIT"},
+		{"envelope_accepted", certFile, "250 ok\r\n", "EHLO STARTTLS EHLO MAIL RCPT RSET QUIT"},
+	} {
+		t.Run(tt.result, func(t *testing.T) {
+			addr, seen := probeRelayTLS(t, map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": "220 ready\r\n", "MAIL": tt.mail}, &cert)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestJOOST241PreflightSTARTTLSTrustAndEnvelope$", "-test.count=1")
+			cmd.Env = []string{"SSL_CERT_FILE=" + tt.roots, "SSL_CERT_DIR=" + emptyDir, envJoost241RelayAddr + "=" + addr, "JOOST241_TLS_EXPECT=" + tt.result}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("child preflight failed: %v\n%s", err, out)
+			}
+			if commands := receiveWithin(t, seen, "relay session"); commands != tt.transcript {
+				t.Fatalf("commands = %q, want %q", commands, tt.transcript)
+			}
+		})
+	}
+}
+
+func TestJOOST241PreflightStageDeadlines(t *testing.T) {
+	for _, tt := range []struct {
+		name, user, password, transcript string
+		replies                          map[string]string
+	}{
+		{"EHLO", "", "", "EHLO", map[string]string{"EHLO": probeSilent}},
+		{"STARTTLS", "", "", "EHLO STARTTLS", map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": probeSilent}},
+		{"AUTH", "fixture", "fixture", "EHLO AUTH", map[string]string{"AUTH": probeSilent}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr, seen := probeRelay(t, tt.replies)
+			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			tr := Transport{SMTPAddr: addr, SMTPFrom: "sender@example.com", SMTPUser: tt.user}
+			want := PreflightResult{Result: "connection_failed"}
+			if got := tr.Preflight(ctx, "recipient@example.test", tt.password); got != want {
+				t.Fatalf("result = %+v, want %+v", got, want)
+			}
+			if commands := receiveWithin(t, seen, "deadline relay session"); commands != tt.transcript {
+				t.Fatalf("commands = %q, want %q", commands, tt.transcript)
+			}
+		})
+	}
+}
+
+func TestJOOST241PreflightSilentRelayHitsDeadline(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan PreflightResult, 1)
+	go func() {
+		tr := Transport{SMTPFrom: "sender@example.com"}
+		done <- tr.preflightConn(ctx, client, "localhost", "recipient@example.test", "")
+	}()
+	got := receiveWithin(t, done, "preflight against a silent relay")
+	if want := (PreflightResult{Result: "connection_failed"}); got != want {
+		t.Fatalf("result = %+v, want %+v", got, want)
+	}
+	deadline, _ := ctx.Deadline()
+	if time.Now().Before(deadline) {
+		t.Fatal("preflight returned before the deadline expired")
+	}
+}
+
+func TestJOOST241PreflightCancelAfterEHLO(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	ehlo := make(chan string, 1)
+	go func() {
+		if _, err := io.WriteString(server, "220 fixture\r\n"); err != nil {
+			ehlo <- ""
+			return
+		}
+		line, _ := bufio.NewReader(server).ReadString('\n')
+		ehlo <- strings.TrimSpace(line)
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan PreflightResult, 1)
+	go func() {
+		tr := Transport{SMTPFrom: "sender@example.com"}
+		done <- tr.preflightConn(ctx, client, "localhost", "recipient@example.test", "")
+	}()
+	if line := receiveWithin(t, ehlo, "EHLO from the probe"); !strings.HasPrefix(strings.ToUpper(line), "EHLO") {
+		t.Fatalf("first command = %q, want EHLO", line)
+	}
+	cancel()
+	got := receiveWithin(t, done, "canceled preflight")
+	if want := (PreflightResult{Result: "connection_failed"}); got != want {
+		t.Fatalf("result = %+v, want %+v", got, want)
 	}
 }

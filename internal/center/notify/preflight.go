@@ -76,6 +76,15 @@ func (s *Transport) preflightConn(ctx context.Context, conn net.Conn, host, to, 
 	return PreflightResult{Result: "envelope_accepted", OK: true, STARTTLS: negotiated}
 }
 
+// sessionStage classifies socket timeouts before the operation-specific SMTP failure.
+func sessionStage(err error, stage smtpStage) smtpStage {
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return errConnection
+	}
+	return stage
+}
+
 // probeEnvelope exercises MAIL and RCPT and always resets the transaction. A reply code is a rejection; anything else
 // is a broken connection.
 func probeEnvelope(client *smtp.Client, from, to string) error {
