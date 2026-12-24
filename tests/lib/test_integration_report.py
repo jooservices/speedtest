@@ -463,6 +463,102 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "case_", "/deep")
 
+    def reasons(self, summary):
+        return re.findall(r"^reported reason (.+)$", summary, re.M)
+
+    def package_only(self, package, *outputs, **fields):
+        """One package that starts, prints package-owned lines and fails with no named test failure."""
+        lines = [event("output", package, Output=text) for text in outputs]
+        return event("start", package) + "".join(lines) + event("fail", package, **fields)
+
+    def test_package_only_failure_reports_one_fixed_reason(self):
+        # "killed control" is the synthetic fake-Go exit 1 stream: start, "signal: killed\n", package fail.
+        cases = {
+            "killed control": (["signal: killed\n"], "killed"),
+            "timeout": (["panic: test timed out after 10m0s\n"], "timeout"),
+            "no category": (["FAIL\n"], "unknown"),
+            "killed with sentinel suffix": (["signal: killed " + SENTINEL + "\n"], "unknown"),
+            "timeout with sentinel": (["panic: test timed out after " + SENTINEL + "\n"], "unknown"),
+            "first category wins": (["signal: killed\n", "panic: test timed out after 1s\n"], "killed"),
+        }
+        for name, (outputs, expected) in cases.items():
+            with self.subTest(name):
+                events = self.package_only("example.com/a", *outputs)
+                code, out, err = self.run_report(events, exit_code=1, FAKE_GO_STDERR=SENTINEL + "\n")
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), [expected + " example.com/a"])
+                self.assertLess(summary.index("\nreported reason "), summary.index("\nfail example.com/a (package)\n"))
+                self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "signal: killed", "timed out")
+
+    def test_reason_is_hidden_when_a_failure_is_already_named_or_decisive(self):
+        killed = "signal: killed\n"
+        named = (event("start", "example.com/a") + event("run", "example.com/a", "TestBroken")
+                 + event("fail", "example.com/a", "TestBroken")
+                 + event("output", "example.com/a", Output=killed) + event("fail", "example.com/a"))
+        cases = {
+            "named test": (named, "fail example.com/a TestBroken"),
+            "build failure": (self.package_only("example.com/a", "FAIL\texample.com/a [build failed]\n", killed,
+                                                FailedBuild="example.com/a"), "build-fail example.com/a"),
+            "race report": (self.package_only("example.com/a", "WARNING: DATA RACE\n", killed),
+                            "race example.com/a (package)"),
+        }
+        for name, (events, expected) in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), [])
+                self.assertIn(expected, summary)
+                self.assert_private(out, err, "signal: killed")
+
+    def test_reason_state_does_not_leak_across_packages_or_scopes(self):
+        events = "".join([
+            event("start", "example.com/a"),
+            event("output", "example.com/a", Output="signal: killed\n"),
+            event("pass", "example.com/a"),
+            self.package_only("example.com/b"),
+            self.package_only("example.com/a"),
+            event("start", "example.com/c"),
+            event("run", "example.com/c", "TestX"),
+            event("output", "example.com/c", "TestX", Output="signal: killed\n"),
+            event("pass", "example.com/c", "TestX"),
+            event("fail", "example.com/c"),
+        ])
+        code, out, err = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary),
+                         ["unknown example.com/b", "unknown example.com/a", "unknown example.com/c"])
+        self.assertIn("packages: 1 passed, 3 failed, 0 skipped", summary)
+        self.assertIn("tests: 1 passed, 0 failed, 0 skipped", summary)
+        self.assert_private(out, err, "signal: killed")
+
+    def test_reason_keeps_child_status_and_summary_bound(self):
+        killed = self.package_only("example.com/a", "signal: killed\n")
+        for exit_code, status, expected in ((1, "FAIL", 1), (3, "FAIL", 3),
+                                            (0, "FAIL: failures reported despite exit 0", 1)):
+            with self.subTest(exit_code=exit_code):
+                code, out, _ = self.run_report(killed, exit_code=exit_code)
+                self.assertEqual(code, expected)
+                summary = self.summary(out)
+                self.assertIn(f"result: {status} (exit {expected})", summary)
+                self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        count = 5000
+        events = "".join(self.package_only(f"example.com/p{index:05d}", "signal: killed\n")
+                         for index in range(count))
+        code, out, _ = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        summary = self.summary(out)
+        shown = len(re.findall(r"^(?:reported reason|fail) ", summary, re.M))
+        omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+        self.assertGreater(omitted, 0)
+        self.assertEqual(shown + omitted, 2 * count)
+        self.assertIn(f"packages: 0 passed, {count} failed, 0 skipped", summary)
+
     def phases(self, summary):
         return re.findall(r"^phase (.+)$", summary, re.M)
 

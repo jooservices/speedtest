@@ -39,6 +39,10 @@ PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-sig
 PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
                         + "|".join(map(re.escape, PHASES)) + r")\n")
 
+# Exact package-owned Go lines map to fixed category names. Event text is never reported.
+KILLED_LINE = "signal: killed\n"
+TIMEOUT_LINE = re.compile(r"panic: test timed out after [0-9a-z.]{1,32}\n")
+
 
 def sanitize(name):
     clean = UNSAFE.sub("?", name)
@@ -61,6 +65,15 @@ def root_test(test):
 
 def label(package, test):
     return package_path(package) + (" " + root_test(test) if test else "")
+
+
+def classify(text):
+    """Return a fixed category for one package-owned output line, or None. Never returns event text."""
+    if text == KILLED_LINE:
+        return "killed"
+    if TIMEOUT_LINE.fullmatch(text):
+        return "timeout"
+    return None
 
 
 def go_command(argv):
@@ -98,6 +111,8 @@ class Report:
         self.malformed = 0
         self.open = set()
         self.phase = None
+        self.reasons = {}
+        self.failed_tests = set()
 
     def add(self, bucket, line):
         """Count one event for line. Repeats share an entry. Overflow is counted as dropped."""
@@ -145,11 +160,24 @@ class Report:
         self.open.discard(package)
         if failed_build:
             self.diagnose("build-fail " + package_path(failed_build))
+        self.finish(package, action, failed_build)
+
+    def finish(self, package, action, failed_build):
+        """Report a fixed reason for a failed package without a named failure, then forget its state."""
+        path = package_path(package)
+        explained = (package in self.failed_tests or failed_build or path in self.build_packages
+                     or path in self.race_packages)
+        if action == "fail" and not explained:
+            self.diagnose(f"reported reason {self.reasons.get(package, 'unknown')} {path}")
+        self.failed_tests.discard(package)
+        self.reasons.pop(package, None)
 
     def fail(self, package, test):
         """Count one failure. Race and build markers only become decisive once their scope fails."""
         name = label(package, test)
         path = package_path(package)
+        if test:
+            self.remember(self.failed_tests, package)
         if test and name in self.races:
             self.diagnose("race " + name)
             self.remember(self.named_races, path)
@@ -188,6 +216,12 @@ class Report:
     def note_race(self, name):
         self.remember(self.races, name)
 
+    def note_reason(self, package, text):
+        """Keep the first fixed category seen on a package's own output. Event text is never stored."""
+        category = classify(text)
+        if category and package not in self.reasons and len(self.reasons) < MAX_DETAILS:
+            self.reasons[package] = category
+
     def output(self, package, test, text):
         """Match exact Go lines only. test2json may attribute a race report to another test."""
         if text == RACE_LINE:
@@ -195,6 +229,7 @@ class Report:
         elif test:
             self.test_output(package, test, text)
         else:
+            self.note_reason(package, text)
             match = BUILD_LINE.fullmatch(text)
             if match and match.group(1) == package:
                 self.remember(self.build_packages, package_path(package))
