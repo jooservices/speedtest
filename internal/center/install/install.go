@@ -48,6 +48,7 @@ func Handler(cfg Config) (http.Handler, error) {
 		return nil, errors.New("install: release directory does not exist")
 	}
 	script := strings.ReplaceAll(scriptTemplate, "__CENTER_URL__", base)
+	script = strings.ReplaceAll(script, "__INSTALL_PROFILE__", installProfile)
 	releaseDir := cfg.ReleaseDir
 	artifacts, err := loadPublicArtifacts(releaseDir)
 	if err != nil {

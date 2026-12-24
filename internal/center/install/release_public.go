@@ -68,6 +68,8 @@ func digestEqual(b []byte, want string) bool {
 }
 
 // loadPublicArtifacts returns verified in-memory payloads so later file replacement has no effect.
+const installProfile = "public"
+
 func loadPublicArtifacts(dir string) (map[string][]byte, error) {
 	if !isLowerHex64(manifestPin) {
 		return nil, errors.New("install: build manifest pin missing or malformed")

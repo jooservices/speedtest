@@ -152,7 +152,15 @@ seed_config() {
 	dir="$ROOT/etc/speedtest-agent"
 	printf 'SPEEDTEST_AGENT_CENTER=%s\n' "$CENTER_URL" >"$dir/.env"
 	# Use unambiguous paths. The generic speedtest alias may be Python's local CLI.
-	printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\nSPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest\n' >>"$dir/.env"
+	install_profile='__INSTALL_PROFILE__'
+	case "$install_profile" in
+	public)
+		printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\n' >>"$dir/.env"
+		;;
+	*)
+		printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\nSPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest\n' >>"$dir/.env"
+		;;
+	esac
 	printf 'name: %s\nengine: librespeed\n' "$name" >"$dir/config.yaml"
 	printf 'After the first heartbeat, enable LibreSpeed under Node settings and save engine schedules. Configure any private server list before enabling.\n'
 }
