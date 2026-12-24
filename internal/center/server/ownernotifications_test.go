@@ -23,8 +23,11 @@ type notificationStub struct {
 	thresholds      map[string]float64
 }
 
-func (f *notificationStub) Test(context.Context, string) (notify.Delivery, error) {
-	return notify.Delivery{ID: nodeID, Channel: "webhook", Status: "pending"}, f.err
+func (f *notificationStub) TestWithID(_ context.Context, channel, requestID string) (notify.Delivery, error) {
+	if requestID == "" {
+		requestID = nodeID
+	}
+	return notify.Delivery{ID: requestID, Channel: channel, Status: "pending"}, f.err
 }
 func (f *notificationStub) Delivery(context.Context, string) (notify.Delivery, error) {
 	return notify.Delivery{ID: nodeID, Channel: "webhook", Status: "sent"}, f.err
@@ -413,5 +416,15 @@ func TestOwnerNotificationsServeGuards(t *testing.T) {
 	h.serve(limited, req2.WithContext(withOwner(req2)))
 	if limited.Code != http.StatusTooManyRequests {
 		t.Fatalf("rate-limited serve = %d", limited.Code)
+	}
+}
+
+func TestNotificationTestUsesRecoverableID(t *testing.T) {
+	h := newNodeHandler(Options{OwnerNotifications: &notificationStub{}})
+	const requestID = "25000000-0000-4000-8000-000000000001"
+	const path = "/api/notifications/test/webhook"
+	rec := do(h, http.MethodPost, path, "", ownerWriteWith(map[string]string{"Idempotency-Key": requestID}))
+	if want := "/api/notifications/deliveries/" + requestID; rec.Code != http.StatusAccepted || rec.Header().Get("Location") != want {
+		t.Fatalf("queued status = %d, Location = %q; want 202 and %q", rec.Code, rec.Header().Get("Location"), want)
 	}
 }

@@ -3764,7 +3764,10 @@ paths:
       summary: Queue test notification
       description: channel is email, telegram, slack or webhook; reject unconfigured destinations with
         422. Poll /api/notifications/deliveries/{id} at a modest rate (for example once per second).
-        Requires same-origin Origin and the session CSRF token.
+        Requires same-origin Origin and the session CSRF token. When one UUID Idempotency-Key
+        is supplied, it becomes the delivery ID. Repeating it for the same channel returns the
+        original delivery, including after that channel is disabled. Reusing it for a different
+        delivery returns 409. Omitted headers and non-UUID keys retain generated IDs.
       security:
         - SessionCookie: []
         - OwnerBearer: []
@@ -3802,7 +3805,12 @@ paths:
           schema:
             $ref: "#/components/schemas/Channel"
         - $ref: "#/components/parameters/CSRF"
-        - $ref: "#/components/parameters/Idempotency"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: UUID that allows the same test delivery to be recovered after losing its response.
+          schema:
+            type: string
   /api/notifications/deliveries:
     get:
       operationId: listDeliveries

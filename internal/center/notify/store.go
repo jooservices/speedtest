@@ -20,6 +20,7 @@ import (
 var (
 	ErrUnconfigured = errors.New("notification channel is not configured")
 	ErrNotFound     = errors.New("delivery not found")
+	ErrTestConflict = errors.New("test notification request conflicts with an existing delivery")
 )
 
 // Preferences deliberately keeps credential access separate from public APIs.
@@ -134,17 +135,46 @@ func channelReady(ch settings.ChannelConfig, facts catalog.Channel, secret strin
 
 // Test queues a test through the same retry path as an alert.
 func (s *Store) Test(ctx context.Context, channel string) (Delivery, error) {
+	return s.TestWithID(ctx, channel, "")
+}
+
+// TestWithID queues a test under requestID, generating a fresh id when requestID is empty.
+// Repeating a requestID replays the original test delivery for the same channel, even after
+// that channel is disabled; any other delivery already using the id is a conflict.
+func (s *Store) TestWithID(ctx context.Context, channel, requestID string) (Delivery, error) {
+	id := requestID
+	if id == "" {
+		id = uuid.NewString()
+	} else if d, err := s.replayTest(ctx, id, channel); !errors.Is(err, ErrNotFound) {
+		return d, err
+	}
 	if _, _, _, err := s.configuration(ctx, channel); err != nil {
 		return Delivery{}, err
 	}
-	id := uuid.NewString()
 	now := s.now()
-	_, err := s.DB.Exec(ctx, `INSERT INTO notification_deliveries(id,channel,service_route,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4)`, id, channel, s.serviceRoute(channel), now)
+	d, err := scanDelivery(s.DB.QueryRow(ctx, `INSERT INTO notification_deliveries(id,channel,service_route,created_at,next_attempt_at) VALUES($1,$2,$3,$4,$4) ON CONFLICT(id) DO NOTHING RETURNING `+columns, id, channel, s.serviceRoute(channel), now))
+	if errors.Is(err, pgx.ErrNoRows) {
+		// A concurrent request with the same id inserted first; validate its row instead.
+		d, err = s.replayTest(ctx, id, channel)
+	}
 	if err != nil {
 		return Delivery{}, err
 	}
-	return s.Delivery(ctx, id)
+	return d, nil
 }
+
+// replayTest returns the delivery stored under id only when it is a test for channel.
+func (s *Store) replayTest(ctx context.Context, id, channel string) (Delivery, error) {
+	d, err := s.Delivery(ctx, id)
+	if err != nil {
+		return Delivery{}, err
+	}
+	if d.EventID != nil || d.Channel != channel {
+		return Delivery{}, ErrTestConflict
+	}
+	return d, nil
+}
+
 func scanDelivery(row pgx.Row) (Delivery, error) {
 	var d Delivery
 	err := row.Scan(&d.ID, &d.EventID, &d.Channel, &d.Status, &d.Attempts, &d.CreatedAt, &d.LastAttempt, &d.Error)

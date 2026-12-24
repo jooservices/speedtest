@@ -15,7 +15,7 @@ import (
 
 // OwnerNotificationsStore exposes delivery metadata and the notification catalog.
 type OwnerNotificationsStore interface {
-	Test(context.Context, string) (notify.Delivery, error)
+	TestWithID(context.Context, string, string) (notify.Delivery, error)
 	Delivery(context.Context, string) (notify.Delivery, error)
 	Deliveries(context.Context, notify.DeliveryFilter, int, int) ([]notify.Delivery, int, error)
 	ListNotificationEvents(context.Context) ([]notify.EventView, error)
@@ -117,6 +117,8 @@ func notificationError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, notify.ErrUnconfigured):
 		invalid(w, r, "Enable and configure this notification channel in Settings.")
+	case errors.Is(err, notify.ErrTestConflict):
+		writeAPIProblem(w, r, http.StatusConflict, "Conflict", "The request conflicts with an existing resource.")
 	case errors.Is(err, notify.ErrNotFound):
 		writeNotFoundProblem(w, r)
 	default:
@@ -165,7 +167,11 @@ func (h *ownerNotifications) queueTest(w http.ResponseWriter, r *http.Request, c
 		writeNotFoundProblem(w, r)
 		return
 	}
-	d, err := h.store.Test(r.Context(), channel)
+	var requestID string
+	if keys := r.Header.Values("Idempotency-Key"); len(keys) == 1 && uuidPattern.MatchString(keys[0]) {
+		requestID = keys[0]
+	}
+	d, err := h.store.TestWithID(r.Context(), channel, requestID)
 	if err != nil {
 		notificationError(w, r, err)
 		return
