@@ -245,7 +245,13 @@ python3 deploy/observability/provision_openobserve.py --env-file deploy/observab
 OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
 every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
 it still has to skip, creates the rules that were waiting, and updates a rule whose definition changed instead of adding a second copy.
-A second run does not create a duplicate rule, destination or template.
+A second run with the same configuration makes no changes. The dashboard, destinations, templates and rules keep their IDs, and a rule
+whose definition changed is updated in place under the same ID. A dashboard that differs from the definition is replaced: the script
+creates the new one first and then deletes the old dashboards with the same title in its folder, so the dashboard gets a new ID. Other
+dashboards are not touched. When a list or an existing object cannot be read completely, the script changes nothing for that part and
+exits non-zero. A missing stream is different: its rules are listed as waiting and do not make the run fail. When OpenObserve holds more
+than one rule with the same name, the script leaves every copy as it is and exits non-zero. Delete the extra copy in OpenObserve and run
+again. Run `--verify` after `--apply`. It checks the configuration only and does not show that an alert reached anyone.
 
 `--verify` compares the installation with the `ALERTS` list in `provision_openobserve.py` (it does not keep a second list). It prints
 every rule that is missing, disabled, pointed at a destination that does not exist, or still on `speedtest-unrouted`. The command exits
