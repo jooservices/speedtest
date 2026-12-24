@@ -17,6 +17,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-227: group Settings browser tests by feature and check the local webhook receiver before running them.
 - JOOST-278: show the five Statistics alert timings for each filter group with the revision and run attempt, preserving threshold failures.
 - JOOST-211: `make lint-repo`, run by `make lint` and by the CI lint job, lints the default build and the `integration` build with the same configuration, then runs fixture checks proving that tagged tests get `funlen`, that only `gocyclo` is relaxed for integration flows and that docs/quality.md matches the configuration. Two unchecked errors and a formatting defect in integration-tagged tests are fixed; no product change.
 - JOOST-289: synchronize the shared location lookup test so a delayed waiter cannot start a second lookup before cancellation.
@@ -36,6 +37,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
 - JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
 - JOOST-210: keep the last validated agent update available when a release refresh fails, and report the time since the first failed check.
+- JOOST-194: fleet settings offer only supported engines, GeoLite2 updater saves notify the local updater, unused controls are removed with saved values kept, and the Speed test program now applies only to new nodes once their agent confirms support.
 - JOOST-226: lets owners schedule LibreSpeed on a node without Ookla. Upgrade the center first. During an outage a running agent retains its schedule in memory. After restart it waits for the first valid center schedule. Switching engines preserves results and per-engine server pins.
 - JOOST-270: expose the selected option of tabs and segmented controls to assistive technology on initial render and redraw.
 - JOOST-286: Statistics event reads no longer spend time on JIT compilation. The events query turns JIT off only for its own transaction (a savepoint inside a caller transaction).

@@ -814,7 +814,7 @@ The IP history, addresses, map and lookup routes require a session and only read
 
 Secrets (the location-service key, email/Telegram/Slack credentials and the webhook URL) are write-only: they are encrypted with AES-GCM using `APP_KEY` from `.env` before they are stored and are never returned; the read model only says which are configured. Omitting a secret on PUT keeps the stored one.
 
-Retention, default engine, quiet hours, the stagger flag and the concurrency limit are stored in their own `settings` rows (`retentionDays`, `engine`, `quietStart`, `quietEnd`, `stagger`, `maxConcurrent`), which are the rows the retention job, the agent configuration and the schedule rules read; the settings API and `PUT /api/schedules/rules` therefore always agree. Changing quiet hours, stagger, concurrency or the engine moves every schedule revision so agents refetch their configuration. A display time zone that is an IANA name is also stored as the quiet-hours zone; `browser` is a UI preference and never overwrites it.
+Retention, default engine, quiet hours, the stagger flag and the concurrency limit are stored in their own `settings` rows (`retentionDays`, `engine`, `quietStart`, `quietEnd`, `stagger`, `maxConcurrent`). The retention job reads `retentionDays`, the agent configuration reads the quiet-hours rows, and the schedule rules read `stagger` and `maxConcurrent`; the settings API and `PUT /api/schedules/rules` therefore always agree. Changing quiet hours, stagger or concurrency moves every schedule revision so agents refetch their configuration. The `engine` row is not part of the agent configuration: it is only read when a node is created (see below), so a save that changes only `engine` leaves every existing node, its primary engine, its schedules and every schedule revision unchanged. A display time zone that is an IANA name is also stored as the quiet-hours zone; `browser` is a UI preference and never overwrites it.
 
 `POST /api/settings/enrolment-key` (session, CSRF, origin) generates a new enrolment key, stores only its SHA-256 and returns the key once as `enrollToken`; later reads only report `enrollKeyConfigured`.
 
@@ -853,7 +853,23 @@ downgrades. See [the manifest contract](release.md#release-advertisement-manifes
 
 Nodes default to primary engine `ookla`. Heartbeats may report `engines` (a unique
 array of `ookla` and `librespeed`, including an empty array); omitted capabilities
-preserve the legacy capability record. Node views expose `engines` and
+preserve the legacy capability record.
+
+When a node is created without a pinned server and the `engine` setting holds a
+supported engine other than `ookla`, that engine is recorded on the node as a
+pending preference. Otherwise no preference is recorded. The first heartbeat whose
+`engines` array is nonempty consumes the preference exactly once. The node adopts
+LibreSpeed as its primary engine only if the report lists `librespeed`, its
+automatic Ookla schedule is still untouched, and it has no stored results, no usage
+budget override and no pinned server. Otherwise it keeps Ookla. A node created
+disabled adopts too and stays disabled; its schedule cadence and enabled flag are
+copied unchanged. A heartbeat with an empty `engines` array updates the installed
+engines but adoption waits for a nonempty report, and a heartbeat that omits
+`engines` changes neither. A schedule the owner saved with
+`PUT /api/schedules/{node}` counts as touched, so it always wins. A rejected save
+(stale `If-Match` or invalid schedule) leaves the preference in place. Later changes to
+the `engine` setting never reach existing nodes, and saving only the engine does
+not bump schedule revisions. Node views expose `engines` and
 `primaryEngine`. A schedule for an unreported engine is rejected with 422.
 
 `PUT /api/schedules/{node}` accepts `{ "engines": [ { "engine": "ookla",

@@ -8336,41 +8336,20 @@ components:
             - 365
             - 1095
           default: 365
-        geoProvider:
-          type: string
-          enum:
-            - geolite2
-            - ipinfo
-            - ip-api
-          default: geolite2
-        geoFallback:
-          type: string
-          enum:
-            - none
-            - ip-api
-            - ipinfo
-          default: ip-api
         geoAutoUpdate:
           type: boolean
           default: true
         engine:
           type: string
+          description: >-
+            Fleet default engine. Applies only to nodes added after saving, existing nodes keep
+            their engine. A new node without a pinned server adopts LibreSpeed only after its
+            agent reports it and the adoption gates pass. Saving only this field does not bump
+            schedule revisions.
           enum:
             - ookla
             - librespeed
-            - cloudflare
           default: ookla
-        defaultThreads:
-          type: integer
-          minimum: 1
-          maximum: 64
-          default: 4
-        serverMode:
-          type: string
-          enum:
-            - auto
-            - pinned
-          default: auto
         maxConcurrent:
           type: integer
           minimum: 1
@@ -8432,12 +8411,8 @@ components:
         - hour12
         - decimals
         - retentionDays
-        - geoProvider
-        - geoFallback
         - geoAutoUpdate
         - engine
-        - defaultThreads
-        - serverMode
         - maxConcurrent
         - stagger
         - quietStart
@@ -8505,41 +8480,20 @@ components:
             - 365
             - 1095
           default: 365
-        geoProvider:
-          type: string
-          enum:
-            - geolite2
-            - ipinfo
-            - ip-api
-          default: geolite2
-        geoFallback:
-          type: string
-          enum:
-            - none
-            - ip-api
-            - ipinfo
-          default: ip-api
         geoAutoUpdate:
           type: boolean
           default: true
         engine:
           type: string
+          description: >-
+            Fleet default engine. Applies only to nodes added after saving, existing nodes keep
+            their engine. A new node without a pinned server adopts LibreSpeed only after its
+            agent reports it and the adoption gates pass. Saving only this field does not bump
+            schedule revisions.
           enum:
             - ookla
             - librespeed
-            - cloudflare
           default: ookla
-        defaultThreads:
-          type: integer
-          minimum: 1
-          maximum: 64
-          default: 4
-        serverMode:
-          type: string
-          enum:
-            - auto
-            - pinned
-          default: auto
         maxConcurrent:
           type: integer
           minimum: 1
@@ -8638,41 +8592,20 @@ components:
             - 365
             - 1095
           default: 365
-        geoProvider:
-          type: string
-          enum:
-            - geolite2
-            - ipinfo
-            - ip-api
-          default: geolite2
-        geoFallback:
-          type: string
-          enum:
-            - none
-            - ip-api
-            - ipinfo
-          default: ip-api
         geoAutoUpdate:
           type: boolean
           default: true
         engine:
           type: string
+          description: >-
+            Fleet default engine. Applies only to nodes added after saving, existing nodes keep
+            their engine. A new node without a pinned server adopts LibreSpeed only after its
+            agent reports it and the adoption gates pass. Saving only this field does not bump
+            schedule revisions.
           enum:
             - ookla
             - librespeed
-            - cloudflare
           default: ookla
-        defaultThreads:
-          type: integer
-          minimum: 1
-          maximum: 64
-          default: 4
-        serverMode:
-          type: string
-          enum:
-            - auto
-            - pinned
-          default: auto
         maxConcurrent:
           type: integer
           minimum: 1
@@ -8731,12 +8664,8 @@ components:
         - hour12
         - decimals
         - retentionDays
-        - geoProvider
-        - geoFallback
         - geoAutoUpdate
         - engine
-        - defaultThreads
-        - serverMode
         - maxConcurrent
         - stagger
         - quietStart

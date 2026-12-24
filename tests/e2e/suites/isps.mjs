@@ -368,7 +368,10 @@ export function ispsSuite(T) {
       const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 2, 1)).toISOString().slice(0, 7);
       await seedMonthlyReport(T, month);
       await T.open('#/isps', 'ISPs');
-      await T.see('Monthly report');
+      const report = page.getByRole('heading', { name: 'Monthly report', exact: true });
+      await page.getByRole('button', { name: 'Monthly report', exact: true }).press('Enter');
+      await report.waitFor();
+      assert.equal(await report.evaluate(heading => heading === document.activeElement), true, 'monthly report navigation focuses its heading');
       await T.settled();
       await T.choose(T.page.locator('select.report-month'), month);
       await T.settled();

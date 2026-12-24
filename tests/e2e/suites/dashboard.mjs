@@ -200,9 +200,17 @@ export function dashboardSuite(T, ctx) {
     },
 
     async keyboardCardDoesNotCatchRunEnter() {
+      // A normal data event redraws the whole dashboard; the same card or Run button must keep focus so Enter still acts.
+      const rerenderKeepsFocus = async (target, what) => {
+        await target.evaluate((el) => { el.__beforeRerender = true; });
+        await page.evaluate(() => window.ST.emit('data'));
+        assert.equal(await target.evaluate((el) => !el.__beforeRerender), true, `${what} was redrawn by the data event`);
+        assert.equal(await target.evaluate((el) => el === document.activeElement), true, `${what} keeps focus after the data rerender`);
+      };
       await T.open('#/', 'Dashboard');
       const card = page.locator('.node-card').filter({ hasText: 'VM1' }).first();
       await card.focus();
+      await rerenderKeepsFocus(card, 'VM1 card');
       await page.keyboard.press('Enter');
       await page.getByRole('heading', { name: /VM1/, level: 1 }).waitFor();
       await T.open('#/', 'Dashboard');
@@ -210,6 +218,7 @@ export function dashboardSuite(T, ctx) {
       await page.route('**/api/nodes/*/run', refuseManualRun);
       try {
         await run.focus();
+        await rerenderKeepsFocus(run, 'VM1 Run button');
         await page.keyboard.press('Enter');
         const dialog = page.getByRole('dialog');
         await dialog.waitFor();
