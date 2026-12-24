@@ -135,3 +135,37 @@ func TestRecoverableNotificationSendsOneSMTPMessage(t *testing.T) {
 	checkSMTPReceipt(t, finish())
 	checkSMTPQueue(t, &worker, id)
 }
+
+func TestRecoverableNotificationNeverClaimsRejectedSMTP(t *testing.T) {
+	pool, ctx := database(t)
+	tr, finish := smtpRelay(t, "RCPT")
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	worker := Store{DB: pool, Settings: smtpPreferences(), Sender: tr, Now: func() time.Time { return now }}
+	const id = "6f1c2a3e-8b4d-4e5f-9a7b-1c2d3e4f5a6b"
+	queued, err := worker.TestWithID(ctx, "email", id)
+	if err != nil || queued.ID != id {
+		t.Fatalf("queue: id=%v err=%v", queued.ID, err)
+	}
+	if ok, err := worker.Dispatch(ctx); !ok || err != nil {
+		t.Fatalf("first dispatch: ok=%v err=%v", ok, err)
+	}
+	d, err := worker.Delivery(ctx, id)
+	if err != nil || d.Status != "pending" || d.Attempts != 1 || d.Error == nil || *d.Error != "notification attempt failed" {
+		t.Fatalf("after first dispatch: %+v err=%v", d, err)
+	}
+	now = now.Add(24 * time.Hour)
+	if ok, err := worker.Dispatch(ctx); !ok || err != nil {
+		t.Fatalf("second dispatch: ok=%v err=%v", ok, err)
+	}
+	d, err = worker.Delivery(ctx, id)
+	if err != nil || d.Status != "failed" || d.Attempts != 1 || d.Error == nil || *d.Error != "delivery expired after 24 hours" {
+		t.Fatalf("after expiry: %+v err=%v", d, err)
+	}
+	replay, err := worker.TestWithID(ctx, "email", id)
+	if err != nil || replay.ID != id || replay.Status != "failed" {
+		t.Fatalf("replay: %+v err=%v", replay, err)
+	}
+	if r := finish(); r.sessions != 1 || r.accepted != 0 {
+		t.Fatalf("smtp receipts: sessions=%d accepted=%d", r.sessions, r.accepted)
+	}
+}
