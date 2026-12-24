@@ -265,6 +265,11 @@ func TestConfigPayloadAndCatalogStage(t *testing.T) {
 	if got != base+"PUBLIC_PROFILE=1\nLIBRESPEED_LOCAL_JSON_B64="+encode(path)+"\n" || strings.Contains(got, path) {
 		t.Fatalf("public config = %q", got)
 	}
+	assertCatalogStageMessages(t)
+}
+
+func assertCatalogStageMessages(t *testing.T) {
+	t.Helper()
 	if stage, pct, ok := parseProgress("STP|catalog|12"); !ok || stage != "catalog" || pct != 12 {
 		t.Fatalf("parseProgress() = %q, %v, %v", stage, pct, ok)
 	}

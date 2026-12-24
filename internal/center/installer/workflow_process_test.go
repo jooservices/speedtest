@@ -702,6 +702,15 @@ func assertPublicInstalled(t *testing.T, run publicRun, arch string) {
 		t.Fatalf("installed agent is not the %s artifact: %v", arch, err)
 	}
 
+	assertPublicInstalledRuntime(t, run)
+	assertPublicInstalledState(t, run)
+	assertPublicInstalledDownloads(t, run, arch)
+}
+
+func assertPublicInstalledRuntime(t *testing.T, run publicRun) {
+	t.Helper()
+	fixture := run.fixture
+	cli := fixture.root + "/usr/local/bin/librespeed-cli"
 	version := exec.Command(cli, "--version")
 	version.Env = []string{}
 	out, err := version.Output()
@@ -716,6 +725,11 @@ func assertPublicInstalled(t *testing.T, run publicRun, arch string) {
 	if err != nil || string(env) != wantEnv {
 		t.Fatalf("environment file: %q %v", env, err)
 	}
+}
+
+func assertPublicInstalledState(t *testing.T, run publicRun) {
+	t.Helper()
+	fixture := run.fixture
 	state, err := os.ReadFile(fixture.work + "/state")
 	if err != nil || !strings.Contains(string(state), "LIBRE_MANAGED=1\n") || !strings.Contains(string(state), "HAD_LIBRE=0\n") {
 		t.Fatalf("state file: %q %v", state, err)
@@ -726,10 +740,14 @@ func assertPublicInstalled(t *testing.T, run publicRun, arch string) {
 	if !strings.Contains(readFixtureLog(t, fixture, "systemctl"), "restart speedtest-agent") {
 		t.Fatal("service was not restarted")
 	}
+}
 
+func assertPublicInstalledDownloads(t *testing.T, run publicRun, arch string) {
+	t.Helper()
+	other := map[string]string{"amd64": "arm64", "arm64": "amd64"}[arch]
 	var archiveLines int
 	archive := "librespeed-cli_" + publicLibreVersion + "_linux_" + arch + ".tar.gz"
-	for _, line := range logLines(readFixtureLog(t, fixture, "net")) {
+	for _, line := range logLines(readFixtureLog(t, run.fixture, "net")) {
 		if strings.Contains(line, "http://") {
 			t.Fatalf("plain http download: %s", line)
 		}
@@ -737,11 +755,7 @@ func assertPublicInstalled(t *testing.T, run publicRun, arch string) {
 			t.Fatalf("downloaded the wrong architecture: %s", line)
 		}
 		if strings.Contains(line, publicLibreBaseURL) {
-			for _, flag := range []string{"--proto =https", "--proto-redir =https", "--tlsv1.2"} {
-				if !strings.Contains(line, flag) {
-					t.Fatalf("upstream download missing %s: %s", flag, line)
-				}
-			}
+			assertUpstreamTLSFlags(t, line)
 		}
 		if strings.Contains(line, publicLibreBaseURL+"/"+archive) {
 			archiveLines++
@@ -749,6 +763,15 @@ func assertPublicInstalled(t *testing.T, run publicRun, arch string) {
 	}
 	if archiveLines != 1 {
 		t.Fatalf("expected one download of %s, got %d", archive, archiveLines)
+	}
+}
+
+func assertUpstreamTLSFlags(t *testing.T, line string) {
+	t.Helper()
+	for _, flag := range []string{"--proto =https", "--proto-redir =https", "--tlsv1.2"} {
+		if !strings.Contains(line, flag) {
+			t.Fatalf("upstream download missing %s: %s", flag, line)
+		}
 	}
 }
 
@@ -760,19 +783,7 @@ func TestPublicLibreSpeedPreflightFailures(t *testing.T) {
 			writeInstallerFixtureFile(t, run.fixture.root+"/release/"+name, string(fixtureLibreArchive(t, "#!/bin/sh\necho tampered\n")), 0600)
 		}
 	}
-	cases := []struct {
-		name         string
-		machine      string
-		spec         publicSpec
-		catalog      string
-		priorCatalog bool
-		denyService  bool
-		removeTool   string
-		tamper       func(*testing.T, publicRun)
-		wantCode     int
-		message      string
-		downloads    bool
-	}{
+	cases := []publicPreflightCase{
 		{name: "missing-catalog", catalog: "", wantCode: 23, message: "was not found"},
 		{name: "wrong-catalog", catalog: publicCatalogWrong, wantCode: 25, message: "was rejected", downloads: true},
 		{name: "service-user-unreadable", catalog: publicCatalogValid, denyService: true, wantCode: 26,
@@ -798,89 +809,111 @@ func TestPublicLibreSpeedPreflightFailures(t *testing.T) {
 			wantCode: 28, message: "expected librespeed-cli v" + publicLibreVersion, downloads: true},
 	}
 	for _, tool := range []string{"runuser", "timeout", "tar", "curl", "systemctl", "install"} {
-		cases = append(cases, struct {
-			name         string
-			machine      string
-			spec         publicSpec
-			catalog      string
-			priorCatalog bool
-			denyService  bool
-			removeTool   string
-			tamper       func(*testing.T, publicRun)
-			wantCode     int
-			message      string
-			downloads    bool
-		}{name: "missing-tool-" + tool, catalog: publicCatalogValid, removeTool: tool, wantCode: 21})
+		cases = append(cases, publicPreflightCase{name: "missing-tool-" + tool, catalog: publicCatalogValid, removeTool: tool, wantCode: 21})
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			machine := tc.machine
-			if machine == "" {
-				machine = "x86_64"
-			}
-			run := preparePublicRun(t, machine, tc.spec, tc.catalog)
-			fixture := run.fixture
-			envPath := fixture.config + "/.env"
-			var priorEnv string
-			if tc.priorCatalog {
-				previous := fixture.root + "/srv/librespeed/previous.json"
-				writeInstallerFixtureFile(t, previous, publicCatalogValid, 0600)
-				priorEnv = "SPEEDTEST_AGENT_CENTER=https://center.test\nSPEEDTEST_LIBRESPEED_LOCAL_JSON=" + previous + "\n"
-				writeInstallerFixtureFile(t, envPath, priorEnv, 0640)
-			}
-			if tc.denyService {
-				run.fixture.env = append(run.fixture.env, "TEST_SERVICE_DENY="+run.catalog)
-			}
-			if tc.removeTool != "" {
-				if err := os.Remove(filepath.Join(fixture.root, "tools", tc.removeTool)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.tamper != nil {
-				tc.tamper(t, run)
-			}
+		t.Run(tc.name, func(t *testing.T) { runPublicPreflightCase(t, tc) })
+	}
+}
 
-			cmd := exec.Command("/bin/sh", "-s", "--", fixture.work+"/config.env")
-			cmd.Env = run.fixture.env
-			cmd.Stdin = strings.NewReader(run.script)
-			output, err := cmd.CombinedOutput()
-			if code := installerExitCode(err); code != tc.wantCode {
-				t.Fatalf("exit code %d, want %d: %s", code, tc.wantCode, output)
-			}
-			if tc.message != "" && !strings.Contains(string(output), tc.message) {
-				t.Fatalf("output %q lacks %q", output, tc.message)
-			}
+type publicPreflightCase struct {
+	name         string
+	machine      string
+	spec         publicSpec
+	catalog      string
+	priorCatalog bool
+	denyService  bool
+	removeTool   string
+	tamper       func(*testing.T, publicRun)
+	wantCode     int
+	message      string
+	downloads    bool
+}
 
-			if _, err := os.Stat(fixture.root + "/log/enroll"); !os.IsNotExist(err) {
-				t.Fatalf("enrollment ran on a preflight failure: %v", err)
-			}
-			for _, line := range logLines(readFixtureLog(t, fixture, "systemctl")) {
-				if !strings.HasPrefix(line, "is-active ") && !strings.HasPrefix(line, "is-enabled ") {
-					t.Errorf("live service command on preflight failure: %q", line)
-				}
-			}
-			if !tc.downloads && readFixtureLog(t, fixture, "net") != "" {
-				t.Errorf("downloads started before the preflight refusal: %s", readFixtureLog(t, fixture, "net"))
-			}
-			paths := []string{
-				fixture.agent, fixture.root + "/usr/local/bin/librespeed-cli", fixture.work, fixture.root + "/user",
-				fixture.root + "/active", fixture.root + "/enabled", fixture.root + "/etc/systemd/system/speedtest-agent.service",
-			}
-			if !tc.priorCatalog {
-				paths = append(paths, fixture.config)
-			}
-			for _, path := range paths {
-				if _, err := os.Lstat(path); !os.IsNotExist(err) {
-					t.Errorf("preflight failure left %s: %v", path, err)
-				}
-			}
-			if tc.priorCatalog {
-				if data, err := os.ReadFile(envPath); err != nil || string(data) != priorEnv {
-					t.Errorf("existing environment changed: %q %v", data, err)
-				}
-			}
-		})
+func runPublicPreflightCase(t *testing.T, tc publicPreflightCase) {
+	machine := tc.machine
+	if machine == "" {
+		machine = "x86_64"
+	}
+	run := preparePublicRun(t, machine, tc.spec, tc.catalog)
+	priorEnv := arrangePublicPreflight(t, &run, tc)
+
+	cmd := exec.Command("/bin/sh", "-s", "--", run.fixture.work+"/config.env")
+	cmd.Env = run.fixture.env
+	cmd.Stdin = strings.NewReader(run.script)
+	output, err := cmd.CombinedOutput()
+	if code := installerExitCode(err); code != tc.wantCode {
+		t.Fatalf("exit code %d, want %d: %s", code, tc.wantCode, output)
+	}
+	if tc.message != "" && !strings.Contains(string(output), tc.message) {
+		t.Fatalf("output %q lacks %q", output, tc.message)
+	}
+
+	assertPublicPreflightNoLiveCommands(t, run, tc)
+	assertPublicPreflightHostUntouched(t, run, tc, priorEnv)
+}
+
+// arrangePublicPreflight applies the per-case host setup and returns the prior
+// environment file content (empty unless the case has a prior catalog).
+func arrangePublicPreflight(t *testing.T, run *publicRun, tc publicPreflightCase) string {
+	fixture := run.fixture
+	var priorEnv string
+	if tc.priorCatalog {
+		previous := fixture.root + "/srv/librespeed/previous.json"
+		writeInstallerFixtureFile(t, previous, publicCatalogValid, 0600)
+		priorEnv = "SPEEDTEST_AGENT_CENTER=https://center.test\nSPEEDTEST_LIBRESPEED_LOCAL_JSON=" + previous + "\n"
+		writeInstallerFixtureFile(t, fixture.config+"/.env", priorEnv, 0640)
+	}
+	if tc.denyService {
+		run.fixture.env = append(run.fixture.env, "TEST_SERVICE_DENY="+run.catalog)
+	}
+	if tc.removeTool != "" {
+		if err := os.Remove(filepath.Join(fixture.root, "tools", tc.removeTool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tc.tamper != nil {
+		tc.tamper(t, *run)
+	}
+	return priorEnv
+}
+
+func assertPublicPreflightNoLiveCommands(t *testing.T, run publicRun, tc publicPreflightCase) {
+	t.Helper()
+	fixture := run.fixture
+	if _, err := os.Stat(fixture.root + "/log/enroll"); !os.IsNotExist(err) {
+		t.Fatalf("enrollment ran on a preflight failure: %v", err)
+	}
+	for _, line := range logLines(readFixtureLog(t, fixture, "systemctl")) {
+		if !strings.HasPrefix(line, "is-active ") && !strings.HasPrefix(line, "is-enabled ") {
+			t.Errorf("live service command on preflight failure: %q", line)
+		}
+	}
+	if !tc.downloads && readFixtureLog(t, fixture, "net") != "" {
+		t.Errorf("downloads started before the preflight refusal: %s", readFixtureLog(t, fixture, "net"))
+	}
+}
+
+func assertPublicPreflightHostUntouched(t *testing.T, run publicRun, tc publicPreflightCase, priorEnv string) {
+	t.Helper()
+	fixture := run.fixture
+	paths := []string{
+		fixture.agent, fixture.root + "/usr/local/bin/librespeed-cli", fixture.work, fixture.root + "/user",
+		fixture.root + "/active", fixture.root + "/enabled", fixture.root + "/etc/systemd/system/speedtest-agent.service",
+	}
+	if !tc.priorCatalog {
+		paths = append(paths, fixture.config)
+	}
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("preflight failure left %s: %v", path, err)
+		}
+	}
+	if tc.priorCatalog {
+		if data, err := os.ReadFile(fixture.config + "/.env"); err != nil || string(data) != priorEnv {
+			t.Errorf("existing environment changed: %q %v", data, err)
+		}
 	}
 }
 
@@ -910,6 +943,24 @@ func runPublicRollbackCase(t *testing.T, prior, failure string) {
 	}
 	cli := fixture.root + "/usr/local/bin/librespeed-cli"
 	watched := map[string]string{"agent": fixture.agent, "cli": cli, "unit": unit, "credential": fixture.config + "/credential", "config": fixture.config}
+	arrangePublicPriorCLI(t, run, prior, watched)
+	before := snapshotPublicWatched(t, watched)
+
+	switch failure {
+	case "restart-fails":
+		assertPublicRestartFailure(t, run)
+	case "explicit-rollback":
+		assertPublicExplicitRollback(t, run, cli, before["cli"])
+	}
+	assertPublicRollbackRestored(t, run, watched, before)
+}
+
+// arrangePublicPriorCLI installs the prior librespeed-cli (file, symlink or
+// dangling symlink) and records any extra watched path.
+func arrangePublicPriorCLI(t *testing.T, run publicRun, prior string, watched map[string]string) {
+	t.Helper()
+	fixture := run.fixture
+	cli := fixture.root + "/usr/local/bin/librespeed-cli"
 	switch prior {
 	case "file":
 		writeInstallerFixtureFile(t, cli, "prior-cli-file\n", 0750)
@@ -931,6 +982,10 @@ func runPublicRollbackCase(t *testing.T, prior, failure string) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func snapshotPublicWatched(t *testing.T, watched map[string]string) map[string]pathSnapshot {
+	t.Helper()
 	before := map[string]pathSnapshot{}
 	for name, path := range watched {
 		before[name] = snapshotPath(t, path)
@@ -938,37 +993,46 @@ func runPublicRollbackCase(t *testing.T, prior, failure string) {
 			t.Fatalf("prior %s missing from fixture", name)
 		}
 	}
+	return before
+}
 
-	switch failure {
-	case "restart-fails":
-		// Controlled failure after live files, the CLI and enrollment have changed.
-		run.fixture.env = append(run.fixture.env, "TEST_FAIL_RESTART=1")
-		cmd, output := startPublicInstaller(t, run)
-		writer := startPublicTokenWriter(t, run.fixture)
-		err := cmd.Wait()
-		_ = writer.Process.Kill()
-		_ = writer.Wait()
-		if code := installerExitCode(err); code != 1 {
-			t.Fatalf("exit code %d, want 1: %s", code, output.String())
-		}
-		if !strings.Contains(readFixtureLog(t, fixture, "systemctl"), "restart speedtest-agent") {
-			t.Fatal("failure did not happen at the service restart")
-		}
-		if n := len(logLines(readFixtureLog(t, fixture, "enroll"))); n != 1 {
-			t.Fatalf("expected the mutation to have reached enrollment, got %d", n)
-		}
-	case "explicit-rollback":
-		cmd, output := startPublicInstaller(t, run)
-		completeRemoteInstall(t, run.fixture, cmd, output)
-		if got := snapshotPath(t, cli); got == before["cli"] {
-			t.Fatal("install did not replace the prior CLI")
-		}
-		if data, err := os.ReadFile(cli); err != nil || !bytes.Equal(data, run.assets.cli["amd64"]) {
-			t.Fatalf("installed CLI is not the staged artifact: %v", err)
-		}
-		runRemoteRollback(t, run.fixture)
+func assertPublicRestartFailure(t *testing.T, run publicRun) {
+	t.Helper()
+	fixture := run.fixture
+	// Controlled failure after live files, the CLI and enrollment have changed.
+	run.fixture.env = append(run.fixture.env, "TEST_FAIL_RESTART=1")
+	cmd, output := startPublicInstaller(t, run)
+	writer := startPublicTokenWriter(t, run.fixture)
+	err := cmd.Wait()
+	_ = writer.Process.Kill()
+	_ = writer.Wait()
+	if code := installerExitCode(err); code != 1 {
+		t.Fatalf("exit code %d, want 1: %s", code, output.String())
 	}
+	if !strings.Contains(readFixtureLog(t, fixture, "systemctl"), "restart speedtest-agent") {
+		t.Fatal("failure did not happen at the service restart")
+	}
+	if n := len(logLines(readFixtureLog(t, fixture, "enroll"))); n != 1 {
+		t.Fatalf("expected the mutation to have reached enrollment, got %d", n)
+	}
+}
 
+func assertPublicExplicitRollback(t *testing.T, run publicRun, cli string, priorCLI pathSnapshot) {
+	t.Helper()
+	cmd, output := startPublicInstaller(t, run)
+	completeRemoteInstall(t, run.fixture, cmd, output)
+	if got := snapshotPath(t, cli); got == priorCLI {
+		t.Fatal("install did not replace the prior CLI")
+	}
+	if data, err := os.ReadFile(cli); err != nil || !bytes.Equal(data, run.assets.cli["amd64"]) {
+		t.Fatalf("installed CLI is not the staged artifact: %v", err)
+	}
+	runRemoteRollback(t, run.fixture)
+}
+
+func assertPublicRollbackRestored(t *testing.T, run publicRun, watched map[string]string, before map[string]pathSnapshot) {
+	t.Helper()
+	fixture := run.fixture
 	for name, path := range watched {
 		if got := snapshotPath(t, path); got != before[name] {
 			t.Errorf("%s not restored: got %+v, want %+v", name, got, before[name])
