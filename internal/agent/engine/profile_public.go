@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
@@ -26,4 +27,13 @@ func loadProfileServers(c LibreSpeedConfig) (localLibreServers, error) {
 		return localLibreServers{}, fmt.Errorf("public agent requires a local LibreSpeed server list")
 	}
 	return loadPublicLibreServers(os.Getenv("SPEEDTEST_LIBRESPEED_LOCAL_JSON"))
+}
+
+// ValidateLocalServers runs the public parser on path and discards the result. The error is generic so
+// catalog content is never echoed.
+func ValidateLocalServers(path string) error {
+	if _, err := loadPublicLibreServers(path); err != nil {
+		return errors.New("invalid LibreSpeed local server list")
+	}
+	return nil
 }

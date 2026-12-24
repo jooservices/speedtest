@@ -113,3 +113,17 @@ func TestHandlerRejectsUnsafeConfiguration(t *testing.T) {
 		t.Fatalf("loopback URL rejected: %v", err)
 	}
 }
+
+// The private profile keeps seeding the Ookla binary and never writes a local catalog.
+func TestInstallScriptPrivateProfileKeepsPrivateSeed(t *testing.T) {
+	h, _ := newTestHandler(t)
+	body := get(h, "/install.sh").Body.String()
+	if strings.Contains(body, "__INSTALL_PROFILE__") {
+		t.Fatal("install profile placeholder was not rendered")
+	}
+	for _, want := range []string{"SPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest", "--librespeed-local-json", "validate-librespeed-local-json"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("script lacks %q", want)
+		}
+	}
+}

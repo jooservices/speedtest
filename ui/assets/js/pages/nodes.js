@@ -114,14 +114,24 @@
   function validHost(v) { return validIp(v) || /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v); }
 
   function openWizard() {
-    var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '' };
+    var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '', catalog: '' };
     var step = 0, body = h('div'), steps = h('div', { class: 'steps', 'aria-hidden': 'true' }, [0, 1, 2, 3].map(function () { return h('span'); }));
     var errBox = h('div');
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
+    var publicMode = real && ST.settings().publicProfile === true;
 
     function setSteps() { Array.prototype.forEach.call(steps.children, function (s, i) { s.className = i <= step ? 'done' : ''; }); }
     function error(msg) { U.clear(errBox); if (msg) errBox.appendChild(U.callout(msg, 'crit', 'alert')); }
+    // The public agent needs a server list that already exists on the machine. This mirrors the installer's own check:
+    // absolute, only letters, digits and . _ / + -, no .. part. The installer then confirms the file exists before it enrols.
+    function catalogProblem() {
+      var v = d.catalog.trim();
+      if (!v) return tr('Enter the absolute path of the LibreSpeed server list on the machine.');
+      if (!/^\/[A-Za-z0-9._\/+-]+$/.test(v) || v.split('/').indexOf('..') >= 0) return tr('Use an absolute path with only letters, digits, dot, dash, underscore, plus and slash, and no .. part.');
+      return null;
+    }
+    function manualBlocked() { return publicMode && d.method === 'manual' && !!catalogProblem(); }
 
     function s0() {
       var name = U.input(d.name, function (v) { d.name = v; }, { placeholder: tr('e.g. VM6'), maxlength: 40, 'aria-label': tr('Node name') });
@@ -146,6 +156,15 @@
       if (real && d.method === 'ssh' && probe) return confirmView();
       var wrap = h('div', { class: 'stack' });
       var sshForm = h('div', { class: 'stack' });
+      var cmdBox = h('div');
+      function drawCommand() {
+        U.clear(cmdBox);
+        var problem = publicMode ? catalogProblem() : null;
+        if (problem) { cmdBox.appendChild(h('span', { class: 'hint' }, problem)); return; }
+        var cmd = 'curl -fsSL ' + (ST.settings().centerUrl || location.origin) + '/install.sh | sudo sh -s -- \\\n  --token ' + token + ' \\\n  --name "' + (d.name || 'node') + '"' + (publicMode ? ' \\\n  --librespeed-local-json ' + d.catalog.trim() : '');
+        cmdBox.appendChild(U.code(cmd));
+        cmdBox.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
+      }
       function drawForm() {
         U.clear(sshForm);
         if (d.method === 'ssh') {
@@ -157,10 +176,9 @@
           sshForm.appendChild(d.auth === 'password' ? U.field(tr('Password'), U.input(d.secret, function (v) { d.secret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Password') }), tr('Used once for the installation and never stored.'))
             : U.field(tr('Private key'), h('textarea', { class: 'input', rows: 4, placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----', 'aria-label': tr('Private key'), onInput: function (e) { d.secret = e.target.value; } }), tr('Used once for the installation and never stored.')));
         } else {
-          var cmd = 'curl -fsSL ' + (ST.settings().centerUrl || location.origin) + '/install.sh | sudo sh -s -- \\\n  --token ' + token + ' \\\n  --name "' + (d.name || 'node') + '"';
           sshForm.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
-          sshForm.appendChild(U.code(cmd));
-          sshForm.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
+          if (publicMode) sshForm.appendChild(U.field(tr('LibreSpeed server list on the machine'), U.input(d.catalog, function (v) { d.catalog = v; drawCommand(); if (layer) layer.setFoot(footer()); }, { placeholder: '/opt/speedtest/librespeed-servers.json', autocomplete: 'off', 'aria-label': tr('LibreSpeed server list path') }), tr('The public agent needs a server list you approved. Put the file on the machine first; the installer stops before it enrols the node if the file is missing.')));
+          sshForm.appendChild(cmdBox); drawCommand();
         }
         if (d.method === 'ssh' && real) sshForm.appendChild(U.field(tr('Sudo password (only if it differs)'), U.input(d.sudoSecret, function (v) { d.sudoSecret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Sudo password') }), tr('Leave empty to use the sign-in password, or when sudo needs none. Never stored.')));
         sshForm.appendChild(h('details', null, h('summary', { style: 'cursor:pointer;font-weight:600' }, tr('Advanced')),
@@ -280,6 +298,7 @@
         if (!d.user.trim()) return tr('Enter the user name to sign in with.');
         if (!d.secret.trim()) return d.auth === 'password' ? tr('Enter the password.') : tr('Paste the private key.');
       }
+      if (step === 1 && manualBlocked()) return catalogProblem();
       return null;
     }
     // In real mode the node is created on the center as soon as it is described: that is what issues its one-time enrolment key.
@@ -332,12 +351,14 @@
             : U.btn(tr('Check the machine'), { variant: 'primary', onClick: function (event) { var e = validate(); if (e) { error(e); return; } checkMachine(event.currentTarget); } })];
       }
       if (step === 3) return [U.btn(tr('Add another'), { onClick: function () { layer.close(); setTimeout(openWizard, 50); } }), U.btn(tr('Open node'), { variant: 'primary', onClick: function () { layer.close(); location.hash = '#/nodes/' + created.id; } })];
-      return [step > 0 ? U.btn(tr('Back'), { onClick: function () { step--; render(); } }) : U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }),
-        U.btn(step === 1 ? (d.method === 'ssh' ? tr('Install') : tr('I ran the command')) : tr('Continue'), { variant: 'primary', onClick: function (event) {
+      var advance = U.btn(step === 1 ? (d.method === 'ssh' ? tr('Install') : tr('I ran the command')) : tr('Continue'), { variant: 'primary', onClick: function (event) {
           var e = validate(); if (e) { error(e); return; }
           if (real && step === 0 && !enrolled) { createNode(event.currentTarget); return; }
           step++; render();
-        } })];
+        } });
+      // A public build does not continue until the server list path is valid.
+      advance.disabled = step === 1 && manualBlocked();
+      return [step > 0 ? U.btn(tr('Back'), { onClick: function () { step--; render(); } }) : U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }), advance];
     }
     layer = U.modal({ title: tr('Add a node'), body: body, sticky: true, onClose: function () { timers.forEach(function (t) { if (typeof t === 'function') t(); else clearTimeout(t); }); }, actions: function () { return footer(); } });
     render();

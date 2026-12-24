@@ -63,6 +63,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runUninstall(args[1:], stdout, stderr)
 	case "update-apply":
 		return runUpdateApply(ctx, args[1:], stdout, stderr)
+	case "validate-librespeed-local-json":
+		return runValidateLocalCatalog(args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "agent: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -84,6 +86,8 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "      install, confirm or roll back a self-update (run by the service unit as root)")
 	_, _ = fmt.Fprintln(w, "  uninstall [--all]")
 	_, _ = fmt.Fprintln(w, "      remove the agent configuration and credential; with --all also the service, binary and state")
+	_, _ = fmt.Fprintln(w, "  validate-librespeed-local-json --file <absolute path>")
+	_, _ = fmt.Fprintln(w, "      read-only check of a LibreSpeed server list with the public parser")
 }
 
 func runVersion(args []string, stdout, stderr io.Writer) int {
@@ -410,4 +414,30 @@ func existingEnrollmentValid(ctx context.Context, center *url.URL, path string) 
 	default:
 		return false, errors.New("center verification unavailable")
 	}
+}
+
+// runValidateLocalCatalog checks an operator-approved LibreSpeed server list with the same parser the public
+// agent uses at start-up. It is read-only, never prints catalog content and never touches the environment.
+func runValidateLocalCatalog(args []string, stdout, stderr io.Writer) int {
+	const name = "agent validate-librespeed-local-json"
+	fs := flag.NewFlagSet("validate-librespeed-local-json", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	file := fs.String("file", "", "absolute path of the LibreSpeed server list")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintln(stderr, name+": unexpected arguments:", fs.Args())
+		return 2
+	}
+	if !filepath.IsAbs(*file) {
+		_, _ = fmt.Fprintln(stderr, name+": --file must be an absolute path")
+		return 2
+	}
+	if engine.ValidateLocalServers(*file) != nil {
+		_, _ = fmt.Fprintln(stderr, name+": the LibreSpeed server list is missing, invalid or unsupported by this build")
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, "agent: LibreSpeed server list is valid")
+	return 0
 }

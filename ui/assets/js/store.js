@@ -613,6 +613,7 @@
       var input = Object.assign({}, response.data, patch);
       delete input.geoKeyConfigured; delete input.enrollKeyConfigured;
       delete input.enrollToken;
+      delete input.publicProfile;
       if (!input.geoKey) delete input.geoKey;
       input.notify = Object.assign({}, response.data.notify);
       Object.keys(input.notify).forEach(function (key) {

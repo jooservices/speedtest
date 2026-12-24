@@ -50,6 +50,32 @@ token is single use and short lived; this public bootstrap script accepts it as 
 command-line argument. The owner-authenticated SSH installer passes its fresh
 enrollment token to the agent through standard input instead.
 
+### Public distribution: manual install
+
+The public agent has no built-in server list. Put an operator-approved LibreSpeed
+server list (JSON) on the machine first and pass its absolute path to the installer:
+
+```bash
+curl -fsSL https://speedtest.example.com/install.sh | sudo sh -s -- \
+  --token TOKEN --name vm1 \
+  --librespeed-local-json /opt/speedtest/librespeed-servers.json
+```
+
+The path must be absolute, may contain only letters, digits and `. _ / + -`, and must not
+contain a `..` component. The installer checks this, and that the file exists on the machine,
+before it downloads anything or enrols the node, and refuses the install otherwise. A public
+build of the dashboard asks for this path in the add-node wizard, shows the command only
+for a valid path and keeps **I ran the command** disabled until then. Private builds and
+the demo show the original command.
+
+### Repair or update an existing install
+
+The installer only seeds a fresh machine. If `credential`, `config.yaml` or `.env` already
+exists under `/etc/speedtest-agent/`, it stops with "existing installation detected" and
+changes nothing, so rerunning the command never replaces credentials or local settings. To
+repair a node or update the agent, use the agent update or repair procedure
+([agent-update.md](agent-update.md)), which keeps local settings and credentials.
+
 ## Tests
 
 `make test-install` runs ShellCheck and `scripts/test-install.sh`, which installs into a

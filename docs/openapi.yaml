@@ -8249,6 +8249,11 @@ components:
           type: boolean
         enrollKeyConfigured:
           type: boolean
+        publicProfile:
+          type: boolean
+          readOnly: true
+          description: True when this build provisions only the public distribution engines. It is a constant of
+            the build, never stored, and is rejected in PUT and PATCH bodies.
         notify:
           $ref: "#/components/schemas/NotificationSettings"
       required:
@@ -8277,6 +8282,7 @@ components:
         - centerUrl
         - geoKeyConfigured
         - enrollKeyConfigured
+        - publicProfile
         - notify
       description: Defaults follow store.js. Credentials are represented by configured flags, never a
         masked placeholder that could accidentally be saved.

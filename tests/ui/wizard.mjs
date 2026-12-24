@@ -110,6 +110,43 @@ try {
   await removal.getByRole('button', { name: /^Remove Contract node/ }).click();
   await page.waitForFunction(() => location.hash === '#/nodes');
   assert.equal(deletes().length, 3);
+
+  // Manual install. A public build needs a server list that already exists on the machine; private builds keep the original command.
+  async function openManual(name, publicProfile) {
+    server.data.settings.publicProfile = publicProfile;
+    await page.reload();
+    await page.waitForFunction(expected => ST.remote.status === 'ready' && ST.settings().publicProfile === expected, publicProfile);
+    await page.getByRole('button', { name: 'Add a node' }).first().click();
+    const wizard = page.getByRole('dialog', { name: 'Add a node' });
+    await wizard.getByLabel('Node name').fill(name);
+    await wizard.getByLabel('Expected download').fill('100');
+    await wizard.getByLabel('Expected upload').fill('50');
+    await wizard.getByRole('button', { name: 'Continue' }).click();
+    await wizard.getByRole('button', { name: /I will run a command/ }).click();
+    return wizard;
+  }
+  const flag = /--librespeed-local-json/;
+  dialog = await openManual('Wizard Public', true);
+  const listPath = dialog.getByLabel('LibreSpeed server list path', { exact: true });
+  const ran = dialog.getByRole('button', { name: 'I ran the command' });
+  assert.equal(await dialog.getByText(flag).count(), 0, 'no command before a server list path is entered');
+  assert.equal(await ran.isDisabled(), true, 'no continue without a path');
+  for (const bad of ['list.json', '/opt/../etc/list.json', '/opt/my list.json', '/opt/list.json;id', '/']) {
+    await listPath.fill(bad);
+    assert.equal(await dialog.getByText(flag).count(), 0, `no command for ${bad}`);
+    assert.equal(await ran.isDisabled(), true, `no continue for ${bad}`);
+  }
+  await listPath.fill('/opt/speedtest/list-1.0+x.json');
+  await dialog.getByText('--librespeed-local-json /opt/speedtest/list-1.0+x.json').waitFor();
+  assert.equal(await ran.isDisabled(), false);
+  await page.keyboard.press('Escape');
+
+  dialog = await openManual('Wizard Private', false);
+  await dialog.getByText('--name "Wizard Private"').waitFor();
+  assert.equal(await dialog.getByText(flag).count(), 0, 'a private build keeps the original command');
+  assert.equal(await dialog.getByLabel('LibreSpeed server list path').count(), 0);
+  await dialog.getByRole('button', { name: 'I ran the command' }).click();
+  await dialog.getByText(/is online/).waitFor({ timeout: 10000 });
   assert.deepEqual(problems, [], 'no console problems');
   console.log('PASS wizard: SSH install with confirmation, live progress, failure and validation; node removal with uninstall');
 } finally {

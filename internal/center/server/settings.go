@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/jooservices/speedtest/internal/center/settings"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 // maxSettingsBodyBytes bounds the PUT and PATCH /api/settings request body.
@@ -92,7 +93,18 @@ func handleGetSettings(w http.ResponseWriter, r *http.Request, store settings.St
 		return
 	}
 	w.Header().Set("ETag", etag)
-	writeSuccess(w, r, http.StatusOK, "Settings retrieved", view)
+	writeSuccess(w, r, http.StatusOK, "Settings retrieved", newSettingsView(view))
+}
+
+// settingsView is the read-only settings response: the stored preferences plus the build profile. publicProfile is a
+// constant of the build; it is never stored and is rejected as an unknown field in PUT and PATCH bodies.
+type settingsView struct {
+	settings.Settings
+	PublicProfile bool `json:"publicProfile"`
+}
+
+func newSettingsView(view settings.Settings) settingsView {
+	return settingsView{Settings: view, PublicProfile: enginecap.PublicProfile}
 }
 
 // handlePutSettings replaces the preferences. A PUT that omits language keeps the saved language instead of
@@ -248,7 +260,7 @@ func saveSettings(w http.ResponseWriter, r *http.Request, store settings.Store, 
 		return
 	}
 	w.Header().Set("ETag", etag)
-	writeSuccess(w, r, http.StatusOK, "Settings updated", view)
+	writeSuccess(w, r, http.StatusOK, "Settings updated", newSettingsView(view))
 }
 
 func writeMalformedSettingsProblem(w http.ResponseWriter, r *http.Request) {

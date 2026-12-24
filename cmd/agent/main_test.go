@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/shared/agentid"
 )
 
@@ -605,5 +606,50 @@ func TestRepairEnrollmentPreservesValidCredential(t *testing.T) {
 				t.Fatal("credential leaked")
 			}
 		})
+	}
+}
+
+const catalogFixture = "[{\"id\":7,\"name\":\"Operator fixture\",\"server\":\"http://127.0.0.1:22561/test/\",\"dlURL\":\"down\",\"ulURL\":\"up\",\"pingURL\":\"ping\",\"getIpURL\":\"ip\"}]"
+
+func TestValidateLocalCatalogCommand(t *testing.T) {
+	t.Setenv("SPEEDTEST_LIBRESPEED_SERVER_JSON", "")
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.json")
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(good, []byte(catalogFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("{\"secret-marker\":"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const cmd = "validate-librespeed-local-json"
+	exec := func(args ...string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), append([]string{cmd}, args...), &stdout, &stderr)
+		return code, stdout.String() + stderr.String()
+	}
+	if code, _ := exec(); code != 2 {
+		t.Fatalf("missing --file: code = %d, want 2", code)
+	}
+	if code, _ := exec("--file", "relative.json"); code != 2 {
+		t.Fatalf("relative path: code = %d, want 2", code)
+	}
+	if code, _ := exec("--file", good, "extra"); code != 2 {
+		t.Fatalf("extra argument: code = %d, want 2", code)
+	}
+	if engine.DefaultName != "" {
+		if code, _ := exec("--file", good); code != 1 {
+			t.Fatalf("private build: code = %d, want 1", code)
+		}
+		return
+	}
+	if code, out := exec("--file", good); code != 0 || strings.Contains(out, "Operator fixture") {
+		t.Fatalf("valid catalog: code = %d, output = %q", code, out)
+	}
+	if code, _ := exec("--file", filepath.Join(dir, "missing.json")); code != 1 {
+		t.Fatalf("missing file: code = %d, want 1", code)
+	}
+	if code, out := exec("--file", bad); code != 1 || strings.Contains(out, "secret-marker") {
+		t.Fatalf("malformed catalog: code = %d, output = %q", code, out)
 	}
 }

@@ -4,6 +4,7 @@ package engine
 
 import (
 	"fmt"
+
 	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
@@ -43,4 +44,10 @@ func privateManagedBinary(runner Engine) string {
 
 func loadProfileServers(LibreSpeedConfig) (localLibreServers, error) {
 	return localLibreServers{}, nil
+}
+
+// ValidateLocalServers always fails in the private profile: it has no local server list, so a
+// successful validation must never be reported.
+func ValidateLocalServers(string) error {
+	return fmt.Errorf("this build does not use a local server list")
 }

@@ -109,3 +109,32 @@ func TestPublicEngineUsesTheValidatedCatalog(t *testing.T) {
 		t.Fatalf("CLI did not receive the immutable catalog: %v", err)
 	}
 }
+
+func TestPublicValidateLocalServersUsesRealParser(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "servers.json")
+	t.Setenv("SPEEDTEST_LIBRESPEED_SERVER_JSON", "")
+
+	if err := ValidateLocalServers(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatalf("missing path: got %v", err)
+	}
+
+	t.Setenv("SPEEDTEST_LIBRESPEED_LOCAL_JSON", path)
+	if err := os.WriteFile(path, []byte("{\"secret-marker\":"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLocalServers(path); err == nil || strings.Contains(err.Error(), "secret-marker") {
+		t.Fatalf("malformed catalog: got %v", err)
+	}
+
+	if err := os.WriteFile(path, []byte(publicFixtureServers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLocalServers(path); err != nil {
+		t.Fatalf("valid catalog rejected: %v", err)
+	}
+	t.Setenv("SPEEDTEST_LIBRESPEED_BINARY", script(t, "exit 0\n"))
+	if _, err := NewConfigured("librespeed", 0); err != nil {
+		t.Fatalf("public prepared config rejected a validated catalog: %v", err)
+	}
+}

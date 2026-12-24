@@ -15,13 +15,17 @@ set -eu
 
 CENTER_URL="__CENTER_URL__"
 ROOT="${SPEEDTEST_INSTALL_ROOT:-}"
+install_profile='__INSTALL_PROFILE__'
 
 usage() {
 	cat <<'EOF'
-Usage: install.sh --token TOKEN --name NAME
+Usage: install.sh --token TOKEN --name NAME [--librespeed-local-json PATH]
 
   --token TOKEN   one-time enrolment token shown by the dashboard
   --name NAME     name of this node (letters, digits, dot, dash, underscore, space)
+  --librespeed-local-json PATH
+                  absolute path on this node of the operator-approved LibreSpeed
+                  server list (public agent; or set SPEEDTEST_LIBRESPEED_LOCAL_JSON)
 EOF
 }
 
@@ -32,6 +36,7 @@ die() {
 
 token=""
 name=""
+catalog="${SPEEDTEST_LIBRESPEED_LOCAL_JSON:-}"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--token)
@@ -42,6 +47,11 @@ while [ $# -gt 0 ]; do
 	--name)
 		[ $# -ge 2 ] || { usage >&2; exit 2; }
 		name="$2"
+		shift 2
+		;;
+	--librespeed-local-json)
+		[ $# -ge 2 ] || { usage >&2; exit 2; }
+		catalog="$2"
 		shift 2
 		;;
 	-h | --help)
@@ -63,6 +73,23 @@ case "$name" in
 *[!A-Za-z0-9._\ -]*) die "the node name may only contain letters, digits, dot, dash, underscore and space" ;;
 esac
 if [ "${#name}" -gt 64 ]; then die "the node name is too long (64 characters at most)"; fi
+
+# Check the server-list option before any download. The path is later written to a dotenv file, so allow only
+# characters that need no quoting.
+if [ -z "$catalog" ] && [ "$install_profile" = "public" ]; then
+	die "the public agent needs an operator-approved LibreSpeed server list: pass --librespeed-local-json /absolute/path.json"
+fi
+if [ -n "$catalog" ]; then
+	[ "$install_profile" = "public" ] || die "--librespeed-local-json is only used by the public agent installer"
+	case "$catalog" in
+	/*) ;;
+	*) die "--librespeed-local-json must be an absolute path" ;;
+	esac
+	case "$catalog" in
+	*[!A-Za-z0-9._/+-]* | */../* | */..) die "the LibreSpeed server list path may only contain letters, digits, dot, dash, underscore, plus and slash, without .. segments" ;;
+	esac
+	[ -f "$ROOT$catalog" ] || die "the LibreSpeed server list was not found at the given path"
+fi
 
 [ "$(uname -s)" = "Linux" ] || die "this installer supports Linux only"
 if [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
@@ -144,6 +171,19 @@ case "$version" in
 *) die "Expected librespeed-cli v$libre_version. Check the release archive." ;;
 esac
 
+# Validate the server list with the agent's own parser before any file is replaced, the token is used or a
+# service starts. Real mode runs as the service account against the verified download in the traversable $tmp.
+if [ -n "$catalog" ]; then
+	chmod 0755 "$tmp/$binary"
+	if [ -z "$ROOT" ]; then
+		runuser -u speedtest-agent -- timeout 10 "$tmp/$binary" validate-librespeed-local-json --file "$catalog" ||
+			die "the LibreSpeed server list was rejected for speedtest-agent; nothing was installed"
+	else
+		timeout 10 "$tmp/$binary" validate-librespeed-local-json --file "$ROOT$catalog" ||
+			die "the LibreSpeed server list was rejected; nothing was installed"
+	fi
+fi
+
 install -d -m 0755 "$ROOT/usr/local/bin"
 install -m 0755 "$tmp/librespeed-cli" "$ROOT/usr/local/bin/librespeed-cli"
 install -m 0755 "$tmp/$binary" "$ROOT/usr/local/bin/speedtest-agent"
@@ -152,10 +192,10 @@ seed_config() {
 	dir="$ROOT/etc/speedtest-agent"
 	printf 'SPEEDTEST_AGENT_CENTER=%s\n' "$CENTER_URL" >"$dir/.env"
 	# Use unambiguous paths. The generic speedtest alias may be Python's local CLI.
-	install_profile='__INSTALL_PROFILE__'
 	case "$install_profile" in
 	public)
 		printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\n' >>"$dir/.env"
+		printf 'SPEEDTEST_LIBRESPEED_LOCAL_JSON=%s\n' "$catalog" >>"$dir/.env"
 		;;
 	*)
 		printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\nSPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest\n' >>"$dir/.env"
