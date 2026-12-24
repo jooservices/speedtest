@@ -814,22 +814,40 @@ test('AC2 teardown drains a parked route.fetch before closing the context', asyn
   const server = await startServer();
   const browserCleanups = [];
   const entered = deferred();
+  const drainEntered = deferred();
   const gate = deferred();
   const outcome = {};
+  const events = [];
   let page;
   let teardown;
   const teardownOnce = () => teardown ??= teardownBrowserTest({ page, browserCleanups, server });
   // Runs after pass or fail: release the route, then the bounded shared teardown closes everything and keeps every error.
   t.after(() => { gate.resolve(); return teardownOnce(); });
   page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
+  // Record milestones on the real objects; each wrapper delegates to the original method, so behavior is unchanged.
+  const trace = (target, name, label, onStart) => {
+    const original = target[name].bind(target);
+    target[name] = async (...args) => {
+      events.push(`${label}:start`);
+      onStart?.();
+      try { return await original(...args); } finally { events.push(`${label}:end`); }
+    };
+  };
+  const context = page.context();
+  trace(page, 'unrouteAll', 'drain', () => drainEntered.resolve());
+  trace(context, 'close', 'context-close');
+  trace(context.browser(), 'close', 'browser-close');
   await page.route('**/api/dashboard**', async route => {
     try {
+      events.push('handler:parked');
       entered.resolve();
       await gate.promise;
+      events.push('handler:resumed');
       const response = await route.fetch();
       await route.fulfill({ response });
       outcome.status = response.status();
       outcome.closedAfter = page.isClosed();
+      events.push('handler:done');
     } catch (error) {
       outcome.error = error;
       throw error;
@@ -838,12 +856,21 @@ test('AC2 teardown drains a parked route.fetch before closing the context', asyn
   await page.goto(`${server.origin}/#/`, { waitUntil: 'commit' });
   await withDeadline(entered.promise, 10_000, 'parked route');
   const draining = teardownOnce();
+  await withDeadline(drainEntered.promise, 10_000, 'teardown drain');
+  // Flush event-loop turns (no timers). A teardown that skipped the await would reach context close within these,
+  // while the handler is still blocked on the gate, so nothing but the drain start may be recorded yet.
+  for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['handler:parked', 'drain:start']);
   assert.equal(page.isClosed(), false);
   gate.resolve();
   await withDeadline(draining, 30_000, 'teardown');
   assert.ifError(outcome.error);
   assert.equal(outcome.status, 200);
   assert.equal(outcome.closedAfter, false);
+  assert.deepEqual(events, [
+    'handler:parked', 'drain:start', 'handler:resumed', 'handler:done', 'drain:end',
+    'context-close:start', 'context-close:end', 'browser-close:start', 'browser-close:end'
+  ]);
   assert.equal(page.isClosed(), true);
   assert.equal(page.context().browser().isConnected(), false);
   await assert.rejects(fetch(server.origin));
