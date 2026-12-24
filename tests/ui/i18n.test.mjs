@@ -738,9 +738,21 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
 for (const language of ['en', 'vi']) {
   test(`AC2 displayed counts preserve English and localize Vietnamese (${language})`, async t => {
     const server = await startServer();
-    t.after(server.close);
+    const browserCleanups = [];
+    let page;
+    t.after(async () => {
+      try {
+        await page?.unrouteAll({ behavior: 'wait' });
+      } finally {
+        try {
+          for (const cleanup of browserCleanups.reverse()) await cleanup();
+        } finally {
+          await server.close();
+        }
+      }
+    });
     server.data.settings.language = language;
-    const page = await openBrowserPage(t);
+    page = await openBrowserPage({ after: cleanup => browserCleanups.push(cleanup) });
     const total = 1234;
     const expected = language === 'vi' ? '1.234' : '1234';
     // Words the page shows come from the dictionary of the language under test, so only the numbers are spelled out here.
