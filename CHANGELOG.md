@@ -9,6 +9,7 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-219: track scheduled measurements, export slot evidence as CSV and send one overdue alert plus one recovery per incident when enabled.
 - JOOST-249: Interval and enable changes now open a review before saving. The review shows daily tests, the measured 30-day traffic estimate and difference, and the shared budget check. Unknown evidence is labelled; see [docs/operations.md](docs/operations.md).
 - JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.

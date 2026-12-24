@@ -72,11 +72,17 @@ func writeEngineSchedules(ctx context.Context, tx pgx.Tx, id, primary string, en
 		}
 	}
 	if replace {
-		if _, err := tx.Exec(ctx, `DELETE FROM engine_schedules WHERE node_id=$1 AND NOT(engine=ANY($2::text[]))`, id, names); err != nil {
+		removed, err := tx.Exec(ctx, `DELETE FROM engine_schedules WHERE node_id=$1 AND NOT(engine=ANY($2::text[]))`, id, names)
+		if err != nil {
 			return err
 		}
 		if !slices.Contains(names, primary) {
 			return switchPrimary(ctx, tx, id, names[0])
+		}
+		if removed.RowsAffected() > 0 {
+			// Deleting a schedule can lower the sum used to identify a confirmed configuration.
+			_, err = tx.Exec(ctx, `UPDATE nodes SET config_revision=config_revision+1,updated_at=now() WHERE id=$1`, id)
+			return err
 		}
 	}
 	return nil
