@@ -3,10 +3,66 @@
   'use strict';
   var ST = (/** @type {any} */ (window)).ST, U = ST.ui, h = U.h, F = ST.fmt, S = ST.stats;
   var tr = ST.i18n.t;
-  var detailTab = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {}, engineScheduleEdited = {};
+  var detailTab = {}, planFocus = {}, nodeSettingDrafts = {}, engineScheduleDrafts = {}, engineScheduleBases = {}, engineScheduleEdited = {};
+  /* One-shot request from the monthly report: open Settings and focus the ISP plan field once. Role checks still apply. */
+  ST.openNodePlan = function (id) { detailTab[id] = 'settings'; planFocus[id] = true; };
+  /* Plans load asynchronously. If the user has meanwhile focused another control, such as notes or a dialog,
+     neither scroll nor steal focus. Proceed only when nothing, the body, the route root main#view (which app.js
+     focuses during route transitions), or the plan field itself holds focus. */
+  function focusPlanField(field) {
+    var active = document.activeElement;
+    var viewRoot = document.getElementById('view');
+    if (active && active !== document.body && active !== document.documentElement && active !== viewRoot && !field.contains(active)) return;
+    var control = field.querySelector('select, input, button');
+    if (!control) return;
+    if (field.scrollIntoView) field.scrollIntoView({ block: 'center' });
+    control.focus();
+  }
   // An engine draft keeps the persisted schedules it started from. A save is rejected when they changed since then.
   // A draft without user edits is rebuilt when the persisted schedules change, so redraws never show a stale copy.
   function engineScheduleSnapshot(n) { return ST.engineScheduleSnapshot ? ST.engineScheduleSnapshot(n) : undefined; }
+  var engineGuards = {};
+  function engineGuard(id) { return engineGuards[id] || (engineGuards[id] = ST.bandwidth.draftGuard()); }
+  // Changes that alter how often an engine measures; offsets, servers and unavailable-but-off engines keep the direct save.
+  function engineTrafficChanges(n, selected) {
+    var saved = ST.engineSchedules(n), on = n.enabled !== false;
+    var find = function (list, engine) { return list.filter(function (e) { return e.engine === engine; })[0]; };
+    return ST.fleetEngines.map(function (choice) {
+      var before = find(saved, choice.value), after = find(selected, choice.value);
+      return { engine: choice.value, from: before ? +before.interval : null, to: after ? +after.interval : null, wasOn: on && !!(before && before.enabled), isOn: on && !!(after && after.enabled) };
+    }).filter(function (c) { return c.wasOn !== c.isOn || (c.isOn && c.from !== c.to); });
+  }
+  function engineEdited(id) { engineScheduleEdited[id] = true; if (engineGuards[id]) engineGuards[id].retire(); }
+  // Save captures the planned rows as text. The write sends that copy, and only while the same draft still holds
+  // the same rows; edits, discards or replacements in the meantime need a new review instead of a write.
+  function engineIntent(n, rows) {
+    var draft = engineScheduleDrafts[n.id], planned = JSON.stringify(rows);
+    var read = function () { return JSON.stringify([n.enabled !== false, rows]); }, captured = read();
+    return {
+      payload: function () { return JSON.parse(planned); },
+      current: function () { return engineScheduleDrafts[n.id] === draft && read() === captured; }
+    };
+  }
+  function editedDuringReviewError() {
+    var error = /** @type {any} */ (new Error(tr('Engine schedules were edited during the review. Review them again.')));
+    error.edited = true;
+    return error;
+  }
+  // A stale or edited draft is refused before the preview; the write runs once, only after the confirmation.
+  function reviewEngineChanges(n, selected, reviewed, intent) {
+    intent = intent || engineIntent(n, selected);
+    if (!intent.current()) return Promise.reject(editedDuringReviewError());
+    if (reviewed !== engineScheduleSnapshot(n)) return Promise.reject(ST.bandwidth.staleScheduleError());
+    var used = false, commit = function () {
+      if (used || !intent.current()) return Promise.reject(editedDuringReviewError());
+      if (reviewed !== engineScheduleSnapshot(n)) return Promise.reject(ST.bandwidth.staleScheduleError());
+      used = true;
+      return ST.saveEngineSchedules(n.id, intent.payload(), reviewed);
+    };
+    var changes = engineTrafficChanges(n, intent.payload()), guard = engineGuard(n.id);
+    if (!changes.length) return commit().then(function () { return 'saved'; });
+    return ST.bandwidth.reviewScheduleChange(guard, guard.stage(), n, changes, commit);
+  }
   function engineScheduleDraft(n) {
     if (engineScheduleDrafts[n.id] && !engineScheduleEdited[n.id] && engineScheduleBases[n.id] !== engineScheduleSnapshot(n)) discardEngineDraft(n.id);
     if (!engineScheduleDrafts[n.id]) {
@@ -15,7 +71,7 @@
     }
     return engineScheduleDrafts[n.id];
   }
-  function discardEngineDraft(id) { delete engineScheduleDrafts[id]; delete engineScheduleBases[id]; delete engineScheduleEdited[id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(id); }
+  function discardEngineDraft(id) { if (engineGuards[id]) engineGuards[id].retire(); delete engineScheduleDrafts[id]; delete engineScheduleBases[id]; delete engineScheduleEdited[id]; if (ST.bandwidth) ST.bandwidth.clearDrafts(id); }
   // Keeps a variable bold inside one translated sentence.
   function boldHost(text, host) {
     var at = host ? text.indexOf(host) : -1;
@@ -33,14 +89,14 @@
       root.appendChild(U.card(null, null, U.empty(tr('No nodes yet'), tr('Add a node and the app installs a small program on that machine for you.'), write ? U.btn(tr('Add your first node'), { icon: 'plus', variant: 'primary', onClick: openWizard }) : null)));
       return;
     }
-    var rows = nodes.map(function (n) { var last = ST.latest(n.id); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
+    var rows = nodes.map(function (n) { var last = ST.freshestResult(n, n.latest, ST.latest(n.id)); return { n: n, last: last, sum: S.nodeSummary(n.id, now - ST.ranges[ST.settings().range], now) }; });
     root.appendChild(h('div', { class: 'card' }, U.table({
       columns: [
         { key: 'name', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
-        { key: 'status', label: tr('Status'), render: function (r) { return !r.n.enabled ? U.chip(tr('Paused'), '', 'pause') : r.last && r.last.status === 'failed' ? U.chip(tr('Last test failed'), 'crit', 'x') : U.chip(tr('Online'), 'good', 'check'); } },
+        { key: 'status', label: tr('Status'), render: function (r) { return ST.connectivityChip(r.n, r.last); } },
         { key: 'exp', label: tr('Expected'), num: true, render: function (r) { return F.speed(r.n.expectedDown) + ' / ' + F.speed(r.n.expectedUp); } },
-        { key: 'avg', label: tr('Average {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.down.mean == null ? '—' : F.speed(r.sum.down.mean) + ' (' + F.num(r.sum.downPct, 0) + '%)'; } },
-        { key: 'avgup', label: tr('Upload {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.up.mean == null ? '—' : F.speed(r.sum.up.mean) + ' (' + F.num(r.sum.upPct, 0) + '%)'; } },
+        { key: 'avg', label: tr('Average {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.down.mean == null ? '—' : tr('{speed} ({percent}% of expected)', { speed: F.speed(r.sum.down.mean), percent: F.num(r.sum.downPct, 0) }); } },
+        { key: 'avgup', label: tr('Upload {range}', { range: ST.settings().range }), num: true, render: function (r) { return r.sum.up.mean == null ? '—' : tr('{speed} ({percent}% of expected)', { speed: F.speed(r.sum.up.mean), percent: F.num(r.sum.upPct, 0) }); } },
         { key: 'ping', label: tr('Latency'), num: true, render: function (r) { return F.ms(r.sum.ping.median); } },
         { key: 'ip', label: tr('Public IP'), render: function (r) { return h('span', { class: 'mono' }, r.last ? r.last.ip : '—'); } },
         { key: 'seen', label: tr('Last test'), render: function (r) { return r.last ? F.rel(r.last.ts) : tr('Never'); } },
@@ -76,7 +132,7 @@
         U.field(tr('Node name'), name, tr('A short name you will recognise.')),
         U.field(tr('What does it measure?'), label, tr('Optional. For example the provider and plan, or “All connections”.')),
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(down, 'Mbps')), U.field(tr('Expected upload'), U.suffix(up, 'Mbps'))),
-        h('span', { class: 'hint' }, tr('The expected speed is the figure this node is compared against. Use what you actually get, not only what the plan promises.')));
+        h('span', { class: 'hint' }, tr('Enter the download and upload speeds on your bill if you know them. Otherwise enter your own target; it is shown as expected speed, not as a contracted plan.')));
     }
     var probe = null, installation = null;
     function confirmView() {
@@ -385,7 +441,8 @@
   ST.pages.nodeDetail = function (root, params) {
     var n = ST.node(params.id);
     if (!n) { root.appendChild(U.empty(tr('Node not found'), tr('This node does not exist or was removed.'), h('a', { class: 'btn', href: '#/nodes' }, tr('Back to nodes')))); return; }
-    var write = ST.can.write(), requested = detailTab[n.id] || 'overview';
+    var write = ST.can.write(), requested = detailTab[n.id] || 'overview', focusPlan = write && planFocus[n.id] === true;
+    delete planFocus[n.id];
     var tab = write || requested !== 'settings' ? requested : 'overview';
     var now = Date.now(), from = now - ST.ranges[ST.settings().range];
     var last = ST.latest(n.id);
@@ -449,7 +506,7 @@
       var serverOpts = [{ value: 'auto', label: tr('Choose the closest automatically') }].concat(ST.servers.map(function (s) { return { value: String(s.id), label: s.name + ' — ' + s.city }; }));
       var downInput = U.input(d.down, function (v) { d.down = v; d.downTouched = true; }, { type: 'number', min: 1 });
       var upInput = U.input(d.up, function (v) { d.up = v; d.upTouched = true; }, { type: 'number', min: 1 });
-      var planField = h('div');
+      var planField = h('div', { id: 'node-isp-plan' });
       function renderPlanField(plans) {
         var options = [{ value: '', label: tr('No ISP plan') }].concat(plans.map(function (p) { return { value: p.id, label: p.name + ' — ' + F.speed(p.advertisedDown) + ' / ' + F.speed(p.advertisedUp) }; }));
         U.clear(planField);
@@ -461,6 +518,7 @@
             if (!d.upTouched) { d.up = selectedPlan.advertisedUp; upInput.value = d.up; }
           }
         }, 'auto'), n.isp ? tr('Choose a plan for {name}. Advertised speeds fill expected speeds unless you override them.', { name: n.isp.name }) : tr('A plan can be assigned after this node reports an ISP.')));
+        if (focusPlan) focusPlanField(planField);
       }
       if (n.isp && n.isp.id && !ST.demo && ST.listISPPlans) {
         planField.appendChild(h('div', { role: 'status', class: 'hint' }, tr('Loading ISP plans…')));
@@ -472,6 +530,7 @@
         h('div', { class: 'field-row' }, U.field(tr('Node name'), U.input(d.name, function (v) { d.name = v; })), U.field(tr('What does it measure?'), U.input(d.label, function (v) { d.label = v; }))),
         n.isp && n.isp.id && !ST.demo ? planField : null,
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(downInput, 'Mbps')), U.field(tr('Expected upload'), U.suffix(upInput, 'Mbps'))),
+        h('span', { class: 'hint' }, tr('Use the speeds on your bill when known. Otherwise these are your own target and are shown as expected speed, not as a contracted plan.')),
         h('div', { class: 'field-row' }, ST.demo ? U.field(tr('Test server'), U.select(serverOpts, d.server, function (v) { d.server = v; }), tr('Which speed test server this node talks to.')) : null,
           U.field(tr('Parallel connections'), U.select([1, 2, 4, 6, 8, 12, 16, 32].map(function (x) { return { value: x, label: String(x) }; }), d.threads, function (v) { d.threads = +v; }), tr('Number of simultaneous download connections.'))),
         U.field(tr('Notes'), h('textarea', { class: 'input', rows: 3, onInput: function (e) { d.note = e.target.value; } }, d.note)),
@@ -501,18 +560,19 @@
         var label = choice.label;
         engineForm.appendChild(h('div', { class: 'setting engine-setting' },
           h('div', null, h('strong', null, label), h('p', { class: 'hint' }, installed ? tr('Installed on this node') : tr('Not installed. Repair the agent installation, then wait for its heartbeat.'))),
-            installed ? h('div', { class: 'row wrap' }, U.field(tr('{engine} interval', { engine: label }), U.input(draft.interval, function (v) { draft.interval = +v; engineScheduleEdited[n.id] = true; if (ST.bandwidth) ST.bandwidth.setDraftInterval(n.id, name, +v); }, { type: 'number', min: 5, max: 1440, 'aria-label': tr('{engine} interval', { engine: label }), onBlur: function () { if (ST.bandwidth) { ST.bandwidth.setDraftInterval(n.id, name, draft.interval); refreshAdvice(); } } }), tr('minutes')),
-            U.toggle(draft.enabled, function (v) { draft.enabled = v; engineScheduleEdited[n.id] = true; }, tr('{engine} enabled', { engine: label }))) : null,
+            installed ? h('div', { class: 'row wrap' }, U.field(tr('{engine} interval', { engine: label }), U.input(draft.interval, function (v) { draft.interval = +v; engineEdited(n.id); if (ST.bandwidth) ST.bandwidth.setDraftInterval(n.id, name, +v); }, { type: 'number', min: 5, max: 1440, 'aria-label': tr('{engine} interval', { engine: label }), onBlur: function () { if (ST.bandwidth) { ST.bandwidth.setDraftInterval(n.id, name, draft.interval); refreshAdvice(); } } }), tr('minutes')),
+            U.toggle(draft.enabled, function (v) { draft.enabled = v; engineEdited(n.id); }, tr('{engine} enabled', { engine: label }))) : null,
           installed && !ST.demo ? serverPicker(n.id, name, label) : null));
       });
       var selected = engineRows.filter(function (e) { return available.indexOf(e.engine) !== -1; });
       var replaceMissing = selected.length !== engineRows.length;
       var saveEngines = U.btn(tr('Save engine schedules'), { variant: 'primary', onClick: async function () {
-        var reviewed = engineScheduleBases[n.id];
-        if (selected.some(function (e) { return !Number.isInteger(+e.interval) || +e.interval < 5 || +e.interval > 1440; })) { U.toast(tr('Intervals must be whole minutes between 5 and 1440.'), 'error'); return; }
+        var reviewed = engineScheduleBases[n.id], intent = engineIntent(n, selected), planned = intent.payload();
+        if (planned.some(function (e) { return !Number.isInteger(+e.interval) || +e.interval < 5 || +e.interval > 1440; })) { U.toast(tr('Intervals must be whole minutes between 5 and 1440.'), 'error'); return; }
         if (replaceMissing && !await U.confirm({ title: tr('Replace unavailable engine schedules?'), text: tr('Only installed engines will keep schedules. History and saved server selections will be preserved.'), confirm: tr('Save engine schedules') })) return;
+        if (!intent.current()) { U.toast(editedDuringReviewError().message); return; }
         saveEngines.disabled = true;
-        ST.saveEngineSchedules(n.id, selected, reviewed).then(function () { discardEngineDraft(n.id); U.toast(tr('Engine schedules saved')); ST.refresh(); }, function (error) { if (error.status === 412) { discardEngineDraft(n.id); ST.refresh(); } U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }).finally(function () { saveEngines.disabled = false; });
+        reviewEngineChanges(n, selected, reviewed, intent).then(function (outcome) { if (outcome === 'superseded' && !intent.current()) U.toast(editedDuringReviewError().message); if (outcome !== 'saved') return; if (intent.current()) discardEngineDraft(n.id); else engineScheduleBases[n.id] = engineScheduleSnapshot(n); U.toast(tr('Engine schedules saved')); ST.refresh(); }, function (error) { if (error.edited) { U.toast(error.message); return; } if (error.status === 412) { discardEngineDraft(n.id); ST.refresh(); } U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }).finally(function () { saveEngines.disabled = false; });
       } });
       engineForm.appendChild(h('p', { class: 'hint' }, tr('Engines run one at a time. When nodes share a public IP, use a longer Ookla interval to avoid its rate limit.')));
       saveEngines.disabled = !selected.length;

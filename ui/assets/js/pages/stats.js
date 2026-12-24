@@ -241,7 +241,7 @@
       { key: 'std', label: tr('Variation (±)'), num: true, render: function (r) { return fmtM(m, r.s[m].std); } }];
     if (m === 'down' || m === 'up') tableCols.push({ key: 'pe', label: tr('Of expected'), num: true, render: function (r) { return F.pct(m === 'down' ? r.s.downPct : r.s.upPct, 0); } });
     tableCols.push({ key: 'st', label: tr('Stability'), num: true, render: function (r) { return r.s.stability == null ? '—' : tr('{score}/100', { score: F.num(r.s.stability, 0) }); } });
-    root.appendChild(U.card(tr('Summary by node'), tr('P50 is the median; p50, p95 and p99 use linear interpolation of nonfailed results.'), h('div', { style: 'margin:0 -18px -18px' }, U.table({ columns: tableCols, rows: sums, onRow: function (r) { location.hash = '#/nodes/' + r.n.id; }, rowAction: {
+    root.appendChild(U.card(tr('Summary by node'), null, h('div', { style: 'margin:0 -18px -18px' }, U.table({ columns: tableCols, rows: sums, onRow: function (r) { location.hash = '#/nodes/' + r.n.id; }, rowAction: {
       column: 'n', href: function (r) { return '#/nodes/' + r.n.id; }
     } }))));
 

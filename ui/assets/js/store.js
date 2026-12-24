@@ -25,8 +25,8 @@
   var defaultSettings = function () {
     return {
       theme: 'dark', language: 'en', range: '7d', units: 'auto', timezone: 'browser', hour12: false, decimals: 1,
-      retentionDays: 365, geoProvider: 'geolite2', geoFallback: 'ip-api', geoKey: '', geoAutoUpdate: true,
-      engine: 'ookla', defaultThreads: 4, serverMode: 'auto', maxConcurrent: 1, stagger: true, quietStart: '', quietEnd: '', notifyQuietStart: '', notifyQuietEnd: '', notifyQuietTimezone: 'UTC', notifyQuietCritical: true,
+      retentionDays: 365, geoKey: '', geoAutoUpdate: true,
+      engine: 'ookla', maxConcurrent: 1, stagger: true, quietStart: '', quietEnd: '', notifyQuietStart: '', notifyQuietEnd: '', notifyQuietTimezone: 'UTC', notifyQuietCritical: true,
       notify: { email: { on: true, to: 'ops@example.com' }, telegram: { on: false, to: '' }, slack: { on: false, to: '' }, webhook: { on: false, to: '' } },
       enrollToken: 'st_enroll_' + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10),
       centerUrl: 'https://speedtest.example.com'
@@ -347,6 +347,37 @@
   ST.openEventCount = function () { return state.events.filter(function (e) { return !e.acked && e.severity !== 'info' && (!e.resolvedAt || Date.now() - e.resolvedAt < 3 * DAY); }).length; };
   ST.ack = function (id, on) { if (on === false) state.acked[id] = false; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
   ST.ackAll = function () { state.events.forEach(function (e) { state.acked[e.id] = 1; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
+  // Activity paging and selective acknowledgement over the whole history, as the center does: filters at one asOf instant.
+  function eventMatches(e, f) {
+    return (!f.asOf || e.ts <= Date.parse(f.asOf)) && (!f.severity || e.severity === f.severity) && (!f.node || e.nodeId === f.node) &&
+      (!f.isp || e.ispId === f.isp) && (f.ongoing == null || !e.resolvedAt === f.ongoing) && (f.unacked == null || !e.acked === f.unacked);
+  }
+  // Newest first with ties by ID, and a cursor continues after the last alert shown, as the center pages.
+  function newestFirst(a, b) { return b.ts - a.ts || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0); }
+  function afterCursor(e, c) { return e.ts < c.ts || (e.ts === c.ts && e.id < c.id); }
+  // Like the center, no clock bound unless the caller passes asOf.
+  ST.listEvents = function (filter, page, size) {
+    var c = filter.cursor;
+    var rows = state.events.filter(function (e) { return eventMatches(e, filter); }).sort(newestFirst);
+    var rest = c ? rows.filter(function (e) { return afterCursor(e, c); }) : rows.slice((page - 1) * size);
+    var total = c ? (page - 1) * size + rest.length : rows.length, items = rest.slice(0, size), last = items[items.length - 1];
+    return Promise.resolve({ items: items, total: total, lastPage: Math.max(1, Math.ceil(total / size)), asOf: filter.asOf || null, next: last ? { ts: last.ts, id: last.id } : null });
+  };
+  // Unbounded like the center; the captured asOf is never earlier than the newest matching alert, so confirming keeps all
+  // previewed IDs in scope. Sorted as pages are before the 500 cap.
+  ST.previewAck = function (filter) {
+    var scope = Object.assign({}, filter, { unacked: true });
+    var rows = state.events.filter(function (e) { return eventMatches(e, scope); }).sort(newestFirst);
+    var asOf = filter.asOf || new Date(Math.max(Date.now(), rows.length ? rows[0].ts : 0)).toISOString();
+    var ids = rows.map(function (e) { return e.id; });
+    return Promise.resolve({ total: ids.length, ids: ids.slice(0, 500), truncated: ids.length > 500, asOf: asOf });
+  };
+  ST.ackSelected = function (filter, ids) {
+    var scope = Object.assign({}, filter, { unacked: true }), acknowledged = 0;
+    state.events.forEach(function (e) { if (ids.indexOf(e.id) >= 0 && eventMatches(e, scope)) { state.acked[e.id] = 1; acknowledged++; } });
+    persist(); ST.recomputeEvents(); ST.emit('data');
+    return Promise.resolve({ acknowledged: acknowledged, requested: ids.length });
+  };
 
   /* ---------- Formatting ---------- */
   var F = /** @type {any} */ (ST.fmt = {});
@@ -464,7 +495,7 @@
     state.settings.notify = { email: { on: false, to: '' }, telegram: { on: false, to: '' },
       slack: { on: false, to: '' }, webhook: { on: false, to: '' } };
     ST.servers = [];
-    var geos = {}, addresses = [], changes = [], schedules = { rules: {}, nodes: [], clashes: [] }, controller, revision = 0;
+    var geos = {}, addresses = [], changes = [], schedules = { rules: {}, nodes: [], clashes: [] }, controller, revision = 0, ispPlans = {};
     var API = ST.api;
     ST.remote = { status: 'idle', error: null };
     ST.geo = function (ip) { return geos[ip] || null; };
@@ -520,6 +551,8 @@
           API.request('/api/schedules', options)
         ]);
         if (current !== revision) return;
+        var plans = await loadPlans(snapshot[0], options);
+        if (current !== revision) return;
         geos = {}; ST.servers = [];
         var loadedSettings = Object.assign({}, state.settings, settings.data, { geoKey: '', enrollToken: '' });
         loadedSettings.language = state.settings.language;
@@ -529,6 +562,7 @@
           return Object.assign({}, n, { agent: String(n.agent || '').replace(/^speedtest-agent\//, ''), createdAt: timestamp(n.createdAt), lastSeen: timestamp(n.lastSeen),
             latest: n.latest && result(n.latest), latestGood: n.latestGood && result(n.latestGood) });
         });
+        ispPlans = plans;
         state.results = snapshot[1].map(result).sort(function (a, b) { return a.ts - b.ts; });
         state.results.forEach(remember);
         state.rules = snapshot[2];
@@ -596,9 +630,24 @@
     ST.updateNode = function (id, patch) {
       return editable('/api/nodes/' + encodeURIComponent(id), 'PATCH', patch, 'application/merge-patch+json');
     };
-    ST.listISPPlans = function (id) {
+    ST.listISPPlans = function (id, options) {
       if (!id) return Promise.resolve([]);
-      return API.request('/api/isps/' + encodeURIComponent(id) + '/plans').then(function (r) { return r.data; });
+      return API.request('/api/isps/' + encodeURIComponent(id) + '/plans', options).then(function (r) { return r.data; });
+    };
+    // Plans of each active ISP with an assigned plan, read once per snapshot. A failed read leaves that ISP without plans.
+    function loadPlans(nodes, options) {
+      var ids = {};
+      nodes.forEach(function (n) { if (n.ispPlanId != null && n.isp && n.isp.id) ids[n.isp.id] = 1; });
+      return Promise.all(Object.keys(ids).map(function (id) {
+        return ST.listISPPlans(id, options).then(function (plans) { return [id, plans]; }, function () { return [id, null]; });
+      })).then(function (pairs) {
+        var out = {}; pairs.forEach(function (p) { if (Array.isArray(p[1])) out[p[0]] = p[1]; }); return out;
+      });
+    }
+    // The billed plan only when the node's assigned plan is listed for its active ISP in this snapshot.
+    ST.nodePlan = function (n) {
+      var ispId = n && n.ispPlanId != null && n.isp && n.isp.id, plans = ispId ? ispPlans[ispId] : null;
+      return (plans || []).filter(function (p) { return p.id === n.ispPlanId && (p.ispId == null || p.ispId === ispId); })[0] || null;
     };
     ST.addNode = function (node) { return mutation('/api/nodes', 'POST', node, { idempotencyKey: API.key() }); };
     ST.removeNode = function (id) {
@@ -656,6 +705,82 @@
       });
     };
     ST.ackAll = function () { return mutation('/api/alerts/acknowledgements', 'POST', undefined, { idempotencyKey: API.key() }); };
+    // Activity reads the whole history page by page, independent of the dashboard range. The browser clock never bounds
+    // it: a later page continues after the cursor (the raw ts and ID of the last alert shown) and the center's clock
+    // bounds the rest, so clock skew cannot hide alerts or shift pages.
+    ST.listEvents = function (filter, page, size, options) {
+      var query = new URLSearchParams({ state: 'all', page: String(page), size: String(size) });
+      if (filter.asOf) query.set('asOf', filter.asOf);
+      if (filter.cursor) { query.set('cursorTs', filter.cursor.ts); query.set('cursorId', filter.cursor.id); }
+      if (filter.severity) query.set('severity', filter.severity);
+      if (filter.node) query.set('node', filter.node);
+      if (filter.isp) query.set('isp', filter.isp);
+      if (filter.ongoing != null) query.set('ongoing', String(filter.ongoing));
+      if (filter.unacked != null) query.set('unacked', String(filter.unacked));
+      return API.request('/api/alerts/events?' + query.toString(), options).then(function (response) {
+        var pagination = response.meta && response.meta.pagination;
+        if (!Array.isArray(response.data) || !pagination || pagination.current_page !== page || !Number.isInteger(pagination.total) || pagination.total < 0 ||
+            !Number.isInteger(pagination.last_page) || pagination.last_page < 1) {
+          throw new Error(tr('Invalid alert history pagination returned by the command center. Retry.'));
+        }
+        var last = response.data[response.data.length - 1];
+        return { items: response.data.map(function (e) { return Object.assign({}, e, { ts: timestamp(e.ts), resolvedAt: timestamp(e.resolvedAt) }); }),
+          total: pagination.total, lastPage: pagination.last_page, next: last ? { ts: last.ts, id: last.id } : null,
+          // The snapshot this read was bounded by: the caller's asOf, or null when the read is unbounded.
+          asOf: filter.asOf || null };
+      });
+    };
+    function ackSelection(filter, extra) {
+      var body = {};
+      if (filter.severity) body.severity = filter.severity;
+      if (filter.node) body.node = filter.node;
+      if (filter.isp) body.isp = filter.isp;
+      if (filter.ongoing != null) body.ongoing = filter.ongoing;
+      if (filter.asOf) body.asOf = filter.asOf;
+      return Object.assign(body, extra);
+    }
+    var MAX_PREVIEW_IDS = 500;
+    var UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Identity of a preview ID: 7 and '7' are the same alert, and UUIDs compare case-insensitively. '' means invalid.
+    function previewIdKey(id) {
+      if (typeof id === 'string') return id.trim() && (UUID_ID.test(id) ? id.toLowerCase() : id);
+      return Number.isSafeInteger(id) && id >= 0 ? String(id) : '';
+    }
+    function validPreviewIds(ids) {
+      var seen = new Set();
+      return ids.length <= MAX_PREVIEW_IDS && ids.every(function (id) {
+        var key = previewIdKey(id);
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    function validPreview(data) {
+      if (!data || !Number.isInteger(data.total) || data.total < 0 || !Array.isArray(data.ids) || data.ids.length > data.total) return false;
+      // A non-empty match must list at least one ID, and an empty one none, so the UI never claims zero or overcounts.
+      if ((data.ids.length === 0) !== (data.total === 0) || !validPreviewIds(data.ids)) return false;
+      if (!data.ids.every(function (id) { return typeof id === 'string' || Number.isInteger(id); })) return false;
+      if (typeof data.asOf !== 'string' || isNaN(Date.parse(data.asOf))) return false;
+      return data.truncated == null || data.truncated === (data.ids.length < data.total);
+    }
+    // A preview changes nothing, so it has its own route without an idempotency key; the body keeps {preview: true}.
+    ST.previewAck = function (filter, options) {
+      var request = Object.assign({ method: 'POST', body: ackSelection(filter, { preview: true }) }, options && options.signal ? { signal: options.signal } : {});
+      return API.request('/api/alerts/acknowledgements/preview', request).then(function (response) {
+        var data = response && response.data;
+        if (!validPreview(data)) throw new Error(tr('The command center returned an invalid response. Please retry.'));
+        return { total: data.total, ids: data.ids.slice(), truncated: data.ids.length < data.total, asOf: data.asOf };
+      });
+    };
+    // Only the confirmed IDs, with the preview's filter and asOf. acknowledged is null when the center did not report a
+    // valid count; callers must not assume one. ackAll stays only for legacy acknowledge-everything requests.
+    ST.ackSelected = function (filter, ids) {
+      return mutation('/api/alerts/acknowledgements/selection', 'POST', ackSelection(filter, { ids: ids }), { idempotencyKey: API.key() }).then(function (result) {
+        var data = result && typeof result === 'object' && 'data' in result ? result.data : result;
+        var done = data && Number.isInteger(data.acknowledged) && data.acknowledged >= 0 && data.acknowledged <= ids.length ? data.acknowledged : null;
+        return { acknowledged: done, requested: ids.length };
+      });
+    };
     ST.setSettings = function (patch) {
       return conditional('/api/settings', function (response) {
         return mutation('/api/settings', 'PUT', settingsInput(response, patch), { ifMatch: response.etag });

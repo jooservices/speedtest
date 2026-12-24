@@ -518,8 +518,12 @@ func TestAC2DigestSchedulerUsesFreshLeaseForEachSequentialClaimIntegration(t *te
 	case <-secondStarted:
 		close(releaseSecond)
 		close(releaseDaily)
-		<-firstDone
-		<-secondDone
+		if err := <-firstDone; err != nil {
+			t.Error(err)
+		}
+		if err := <-secondDone; err != nil {
+			t.Error(err)
+		}
 		t.Fatal("another center reclaimed the active second period")
 	case err := <-secondDone:
 		if err != nil {

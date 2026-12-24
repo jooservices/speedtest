@@ -290,7 +290,7 @@ func TestAC1PasswordChangeRevokesEveryTokenIntegration(t *testing.T) {
 	handler, userID := resetOwnerHandler(t, ctx, pool, tokens, email, password)
 	first := signIn(t, handler, email, password)
 	second := signIn(t, handler, email, password)
-	issued := issueResetTokens(t, ctx, tokens, userID)
+	issued := issueResetTokens(t, ctx, tokens, userID, first)
 
 	change := httptest.NewRecorder()
 	req := first.request(http.MethodPost, "/api/auth/password", fmt.Sprintf(`{"currentPassword":%q,"newPassword":%q}`, password, rand.Text()))
@@ -336,15 +336,18 @@ func resetOwnerHandler(t *testing.T, ctx context.Context, pool *pgxpool.Pool, to
 	return server.NewHandler(server.Options{Auth: service, AccessTokens: tokens, Audit: &audit.Store{DB: pool}}), owner.ID
 }
 
-func issueResetTokens(t *testing.T, ctx context.Context, tokens *apitoken.Store, userID string) map[string]string {
+// issueResetTokens creates fixture tokens under the authority of a real signed-in session,
+// derived the same way the session middleware does, so store.Create re-reads a live row.
+func issueResetTokens(t *testing.T, ctx context.Context, tokens *apitoken.Store, userID string, session signedIn) map[string]string {
 	t.Helper()
+	authorized := apitoken.WithSessionAuthority(ctx, auth.SessionTokenHash(session.cookie.Value))
 	expiry := time.Now().Add(24 * time.Hour)
 	issued := make(map[string]string)
 	for _, input := range []apitoken.CreateInput{
 		{Name: "permanent", Scope: apitoken.Full},
 		{Name: "expiring", Scope: apitoken.Full, ExpiresAt: &expiry},
 	} {
-		token, raw, err := tokens.Create(ctx, userID, input)
+		token, raw, err := tokens.Create(authorized, userID, input)
 		if err != nil {
 			t.Fatal(err)
 		}

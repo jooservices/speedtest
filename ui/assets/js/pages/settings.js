@@ -17,6 +17,17 @@
     });
     return h('div', { class: 'setting' }, h('div', null, h('div', { style: 'font-weight:600' }, title), desc ? h('div', { class: 'hint' }, desc) : null), control);
   }
+  function markFocusChoices(control, group, choices) {
+    choices.forEach(function (choice, index) {
+      control.children[index].setAttribute('data-settings-focus', group + ':' + choice.value);
+    });
+    return control;
+  }
+  // Stable, locale-independent focus key for a single field, so a late redraw can return focus to its replacement.
+  function markFocusField(control, key) {
+    control.setAttribute('data-settings-focus', 'field:' + key);
+    return control;
+  }
   function watchTabsOverflow(frame, tabs) {
     var observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
     function update() {
@@ -127,11 +138,12 @@
     if (!ST.can.write()) return viewerSettings(root);
     var s = ST.settings();
     root.appendChild(U.pageHead(tr('Settings'), tr('Preferences for this dashboard and for every node.')));
-    var settingsTabs = U.tabs([
+    var sections = [
       { value: 'general', label: tr('General') }, { value: 'engine', label: tr('Speed test') }, { value: 'geo', label: tr('Location') },
       { value: 'notify', label: tr('Notifications') }, { value: 'data', label: tr('Data') }, { value: 'bandwidth', label: tr('Bandwidth') }, { value: 'access', label: tr('Access') }].concat(real ? [
       { value: 'activity', label: tr('Activity log') }, { value: 'delivery-history', label: tr('Delivery history') }
-    ] : []), tab, function (v) { tab = v; ST.refresh(); });
+    ] : []);
+    var settingsTabs = markFocusChoices(U.tabs(sections, tab, function (v) { tab = v; ST.refresh(); }), 'tab', sections);
     var tabsFrame = h('div', { class: 'tabs-scroll' }, settingsTabs);
     root.appendChild(tabsFrame);
     var body = h('div', { class: 'card card-pad', style: 'max-width:860px' });
@@ -212,7 +224,7 @@
         testButton.disabled = true;
         ST.sendEventTemplateTest(ev.key, requestedChannel).then(function (delivery) {
           if (request !== loadSequence || requestedChannel !== channel) return;
-          U.toast(delivery.status === 'sent' ? sentTestMessage(requestedChannel, tr('Test message delivered')) : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Test outcome uncertain. Check Delivery history before retrying.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
+          U.toast(delivery.status === 'sent' ? sentTestMessage(requestedChannel, tr('Test message delivered')) : delivery.status === 'submitted' ? tr('Test submitted to service. Check Delivery history for the final result.') : delivery.status === 'uncertain' ? tr('Delivery of the test was not confirmed. Check Delivery history for the latest status.') : delivery.status === 'pending' ? tr('Test is still pending. Check Delivery history.') : delivery.error || tr('Test message failed'), delivery.status === 'sent' ? null : delivery.status === 'submitted' || delivery.status === 'uncertain' || delivery.status === 'pending' ? 'warn' : 'error');
         }, fail).finally(function () { ST.deliveryHistory.refresh(); if (request === loadSequence) testButton.disabled = false; });
       } });
       function syncNodeToggle() {
@@ -327,7 +339,9 @@
         h('div', { class: 'row', style: 'justify-content:space-between;gap:12px;align-items:center' },
           h('div', null, h('div', { style: 'font-weight:600' }, ev.title), h('div', { class: 'hint' }, ev.key + ' · ' + ev.category)),
           globalToggle), nodeOverrides(),
-        editorFields, U.field(tr('Template channel'), channelSelect), templateActions, editor, preview);
+        editorFields,
+        h('details', { class: 'stack', style: 'gap:8px' }, h('summary', null, tr('Template for {title}', { title: ev.title })),
+          U.field(tr('Template channel'), channelSelect), templateActions, editor, preview));
       editor.addEventListener('input', function () { previewTemplate(450); });
 
       function loadTemplate() {
@@ -383,7 +397,7 @@
       return flush().then(function () { return ST.testNotification(c.key); }).then(function (delivery) {
         if (delivery.status === 'sent') U.toast(sentTestMessage(c.key, tr('Test message sent to {name}', { name: tr(c.name) })));
         else if (delivery.status === 'submitted') U.toast(tr('Test submitted to service. Check Delivery history for the final result.'), 'warn');
-        else if (delivery.status === 'uncertain') U.toast(tr('Test outcome uncertain. Check Delivery history before retrying.'), 'warn');
+        else if (delivery.status === 'uncertain') U.toast(tr('Delivery of the test was not confirmed. Check Delivery history for the latest status.'), 'warn');
         else if (delivery.status === 'pending') U.toast(tr('Test is still pending. Check Delivery history.'), 'warn');
         else U.toast(delivery.error ? tr('The test to {name} did not go through: {error}', { name: tr(c.name), error: delivery.error }) : tr('The test to {name} did not go through.', { name: tr(c.name) }), 'error');
       }, function (error) {
@@ -698,25 +712,24 @@
     if (tab === 'general') {
       var tzs = [{ value: 'browser', label: tr('This device ({zone})', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone }) }, { value: 'UTC', label: 'UTC' }, { value: 'Asia/Ho_Chi_Minh', label: tr('Ho Chi Minh City') }, { value: 'Asia/Singapore', label: tr('Singapore') }, { value: 'Europe/London', label: tr('London') }, { value: 'America/New_York', label: tr('New York') }];
       var languageSelect = U.select([{ value: 'en', label: tr('English') }, { value: 'vi', label: tr('Tiếng Việt') }], s.language || 'en', function (value) { saveLanguage(languageSelect, value); });
-      body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), languageSelect));
-      body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), U.seg([{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }], s.theme === 'light' ? 'light' : 'dark', function (v, restore) { Promise.resolve(set({ theme: v })).then(function (saved) { if (saved === false) restore(ST.settings().theme === 'light' ? 'light' : 'dark'); }); })));
-      body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); })));
-      body.appendChild(row(tr('Decimal places'), null, U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); })));
-      body.appendChild(row(tr('Time zone'), tr('Used for charts, tables and the week heatmap.'), U.select(tzs, s.timezone, function (v) { set({ timezone: v }); saved(); })));
+      body.appendChild(row(tr('Language'), tr('Choose the language for the whole interface, including dates and numbers.'), markFocusField(languageSelect, 'language')));
+      var themes = [{ value: 'dark', label: tr('Dark') }, { value: 'light', label: tr('Light') }];
+      var theme = U.seg(themes, s.theme === 'light' ? 'light' : 'dark', function (v, restore) { Promise.resolve(set({ theme: v })).then(function (saved) { if (saved === false) restore(ST.settings().theme === 'light' ? 'light' : 'dark'); }); });
+      body.appendChild(row(tr('Theme'), tr('Dark is the default. You can also use the sun/moon button at the top.'), markFocusChoices(theme, 'theme', themes)));
+      var speedUnits = U.select([{ value: 'auto', label: tr('Automatic (Mbps / Gbps)') }, { value: 'Mbps', label: tr('Always Mbps') }, { value: 'Gbps', label: tr('Always Gbps') }, { value: 'MBps', label: tr('Megabytes per second (MB/s)') }], s.units, function (v) { set({ units: v }); saved(); });
+      body.appendChild(row(tr('Speed units'), tr('How speeds are shown everywhere.'), markFocusField(speedUnits, 'units')));
+      body.appendChild(row(tr('Decimal places'), null, markFocusField(U.select([0, 1, 2].map(function (x) { return { value: x, label: String(x) }; }), s.decimals, function (v) { set({ decimals: +v }); saved(); }), 'decimals')));
+      body.appendChild(row(tr('Time zone'), tr('Used for charts, tables and the week heatmap.'), markFocusField(U.select(tzs, s.timezone, function (v) { set({ timezone: v }); saved(); }), 'timezone')));
       body.appendChild(row(tr('12-hour clock'), null, U.toggle(s.hour12, function (v) { set({ hour12: v }); saved(); }, tr('12-hour clock'))));
       body.appendChild(row(tr('Default time range'), tr('What the dashboard shows when you open it.'), U.rangeSelect(s.range, function (v) { set({ range: v }); saved(); })));
     }
 
     if (tab === 'engine') {
-      body.appendChild(row(tr('Speed test program'), tr('The tool each node runs to measure speed.'), U.select([{ value: 'ookla', label: tr('Ookla Speedtest') }, { value: 'librespeed', label: tr('LibreSpeed (self-hosted servers)') }, { value: 'cloudflare', label: tr('Cloudflare speed test') }], s.engine, function (v) { set({ engine: v }, true); saved(); })));
-      body.appendChild(row(tr('Server choice'), tr('Automatic picks the closest server for each test.'), U.select([{ value: 'auto', label: tr('Closest automatically') }, { value: 'pinned', label: tr('Use the server set on each node') }], s.serverMode, function (v) { set({ serverMode: v }, true); saved(); })));
-      body.appendChild(row(tr('Parallel connections'), tr('More connections fill very fast links. Applies to new nodes.'), U.select([1, 2, 4, 6, 8, 16].map(function (x) { return { value: x, label: String(x) }; }), s.defaultThreads, function (v) { set({ defaultThreads: +v }, true); saved(); })));
+      body.appendChild(row(tr('Speed test program'), tr('Applies to nodes added after saving. Existing nodes keep their engine. New nodes switch to LibreSpeed only after their agent confirms support.'), U.select([{ value: 'ookla', label: tr('Ookla Speedtest') }, { value: 'librespeed', label: tr('LibreSpeed (self-hosted servers)') }], s.engine, function (v) { set({ engine: v }, true); saved(); })));
       body.appendChild(U.callout(tr('Tests use real bandwidth. On a connection with a data cap, lengthen the interval on the Schedules page.'), null, 'info'));
     }
 
     if (tab === 'geo') {
-      body.appendChild(row(tr('Location database'), tr('Looks up addresses on the server itself — free, private and fast.'), U.select([{ value: 'geolite2', label: tr('MaxMind GeoLite2 (recommended)') }, { value: 'ipinfo', label: tr('IPinfo Lite') }, { value: 'ip-api', label: tr('ip-api.com') }], s.geoProvider, function (v) { set({ geoProvider: v }, true); saved(); })));
-      body.appendChild(row(tr('Backup service'), tr('Used when the database has no answer.'), U.select([{ value: 'none', label: tr('None') }, { value: 'ip-api', label: tr('ip-api.com (free)') }, { value: 'ipinfo', label: tr('IPinfo (free tier)') }], s.geoFallback, function (v) { set({ geoFallback: v }, true); saved(); })));
       body.appendChild(row(tr('MaxMind license key'), tr('Free to get from maxmind.com. Needed to download database updates.'), U.input(s.geoKey, function (v) { set({ geoKey: v }, true); }, { type: 'password', placeholder: tr('Paste key'), autocomplete: 'off', 'aria-label': tr('MaxMind license key') })));
       body.appendChild(row(tr('Update the database weekly'), null, U.toggle(s.geoAutoUpdate, function (v) { set({ geoAutoUpdate: v }, true); saved(); }, tr('Weekly update'))));
       body.appendChild(row(tr('Provider budgets'), tr('Shows which online sources are enabled and their persisted UTC-day usage. Keys are never returned.'), geoProvidersView()));
@@ -756,12 +769,10 @@
           { key: 'actor', label: tr('Who'), render: function (r) {
             var identity = h('div', null, h('div', null, r.actor));
             var methodLabel = r.authMethod === 'bearer' ? tr('Bearer token') : tr('Session');
-            var source = h('span', { class: 'hint audit-auth', 'aria-label': r.credentialId ? tr('{method} {id}', { method: methodLabel, id: r.credentialId }) : methodLabel }, methodLabel);
-            if (r.credentialId) source.appendChild(h('span', { class: 'mono', 'aria-hidden': 'true' }, ' · ' + r.credentialId.slice(0, 8)));
+            var source = h('span', { class: 'hint audit-auth' }, methodLabel);
             identity.appendChild(source); return identity;
           } },
           { key: 'summary', label: tr('What'), render: function (r) { return r.summary; } },
-          { key: 'target', label: tr('Item'), render: function (r) { return h('span', { class: 'mono', title: r.targetId || '' }, r.targetId ? r.targetId.slice(0, 8) : '—'); } },
           { key: 'remote', label: tr('From'), render: function (r) { return h('span', { class: 'mono' }, r.remote || '—'); } }],
           rows: rows, empty: U.empty(tr('No changes recorded yet'), tr('Changes you make from now on appear here.')) }));
         if (rows.length < total) more.appendChild(U.btn(tr('Show more'), { size: 'sm', onClick: function () { load(); } }));

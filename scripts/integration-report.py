@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Run `go test` with only -json added and end the log with a bounded failure summary.
+
+Usage: python3 scripts/integration-report.py GO test [flags] [packages]
+
+Test output, malformed lines and stderr are discarded. Only the summary is written.
+The summary holds only valid Go import paths, root test identifiers, fixed phase labels and
+counts. It never holds raw output, subtest names or stderr. No state is kept between runs.
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+
+SUMMARY_LIMIT = 8192
+MAX_LINE = 1 << 20
+MAX_DETAILS = 300
+MAX_NAME = 160
+HEADER = "=== integration report ==="
+FOOTER = "=== end integration report ==="
+UNSAFE = re.compile(r"[^A-Za-z0-9 _./#=+:,@()\[\]-]")
+RACE_MARK = "WARNING: DATA RACE"
+BUILD_MARKS = ("[build failed]", "[setup failed]")
+RACE_LINE = RACE_MARK + "\n"
+RACE_TEST = re.compile(r" +testing\.go:[0-9]+: race detected during execution of test\n")
+BUILD_LINE = re.compile(r"FAIL\t(\S+) \[(?:build|setup) failed\]\n")
+RESULTS = ("pass", "fail", "skip")
+TEXT_FIELDS = ("Package", "Test", "Output", "ImportPath", "FailedBuild")
+ACTIONS = RESULTS + ("start", "run", "pause", "cont", "output", "bench", "build-output", "build-fail")
+IMPORT_PATH = re.compile(r"[A-Za-z0-9_.~+-]+(?:/[A-Za-z0-9_.~+-]+)*")
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Only this exact package and root test emit a phase marker; only these static labels are reported.
+PHASE_PACKAGE = "github.com/jooservices/speedtest/cmd/center"
+PHASE_TEST = "TestAC2ConfiguredSignInAfterFirstReadinessIntegration"
+PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-signin", "shutdown",
+          "shutdown-timeout", "shutdown-error", "output-check", "cleanup")
+PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
+                        + "|".join(map(re.escape, PHASES)) + r")\n")
+
+
+def sanitize(name):
+    clean = UNSAFE.sub("?", name)
+    return clean if len(clean) <= MAX_NAME else clean[:MAX_NAME] + "..."
+
+
+def package_path(path):
+    """Return a valid Go import path, without a ` [x.test]` suffix, or a fixed fallback."""
+    head = path.split(" ", 1)[0]
+    valid = len(head) <= MAX_NAME and IMPORT_PATH.fullmatch(head)
+    return head if valid else "<invalid package>"
+
+
+def root_test(test):
+    """Return the top-level Go test identifier. Subtest names are user-controlled."""
+    root = test.split("/", 1)[0]
+    valid = len(root) <= MAX_NAME and IDENTIFIER.fullmatch(root)
+    return root if valid else "<invalid test>"
+
+
+def label(package, test):
+    return package_path(package) + (" " + root_test(test) if test else "")
+
+
+def go_command(argv):
+    """Return the Go command with only -json added, or None if it is not `GO test`."""
+    if len(argv) < 2 or argv[1] != "test":
+        return None
+    return argv[:2] + ["-json"] + argv[2:]
+
+
+def parse(raw):
+    """Decode one test2json event. Return None when the line is not a well-formed event."""
+    try:
+        event = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict) or not isinstance(event.get("Action"), str):
+        return None
+    if any(not isinstance(event.get(field, ""), str) for field in TEXT_FIELDS):
+        return None
+    return event
+
+
+class Report:
+    """Bounded state for one run. Nothing is read from or written to disk."""
+
+    def __init__(self):
+        self.counts = {kind: dict.fromkeys(RESULTS, 0) for kind in ("packages", "tests")}
+        self.decisive = {}
+        self.failures = {}
+        self.races = set()
+        self.race_packages = set()
+        self.named_races = set()
+        self.build_packages = set()
+        self.dropped = 0
+        self.malformed = 0
+        self.open = set()
+        self.phase = None
+
+    def add(self, bucket, line):
+        """Count one event for line. Repeats share an entry. Overflow is counted as dropped."""
+        if line not in bucket and len(bucket) >= MAX_DETAILS:
+            self.dropped += 1
+            return
+        bucket[line] = bucket.get(line, 0) + 1
+
+    def diagnose(self, line):
+        """Record a decisive cause once, because one cause may be reported several ways."""
+        if line not in self.decisive:
+            self.add(self.decisive, line)
+
+    def feed(self, raw):
+        event = parse(raw) if raw.endswith(b"\n") else None
+        if event is None:
+            self.malformed += 1
+            return
+        self.handle(event)
+
+    def handle(self, event):
+        action = event["Action"]
+        package = event.get("Package", "")
+        test = event.get("Test", "")
+        if action not in ACTIONS or (action in RESULTS and not package):
+            self.malformed += 1
+            return
+        if action in RESULTS:
+            self.result(action, package, test, event.get("FailedBuild", ""))
+            return
+        if package:
+            self.open.add(package)
+        if action == "build-fail":
+            self.diagnose("build-fail " + package_path(event.get("ImportPath", "")))
+        elif action == "output":
+            self.output(package, test, event.get("Output", ""))
+
+    def result(self, action, package, test, failed_build):
+        self.counts["tests" if test else "packages"][action] += 1
+        if action == "fail":
+            self.fail(package, test)
+        if test:
+            self.settle_phase(action, package, test)
+            return
+        self.open.discard(package)
+        if failed_build:
+            self.diagnose("build-fail " + package_path(failed_build))
+
+    def fail(self, package, test):
+        """Count one failure. Race and build markers only become decisive once their scope fails."""
+        name = label(package, test)
+        path = package_path(package)
+        if test and name in self.races:
+            self.diagnose("race " + name)
+            self.remember(self.named_races, path)
+        elif not test:
+            if path in self.build_packages:
+                self.diagnose("build-fail " + path)
+            if path in self.race_packages and path not in self.named_races:
+                self.diagnose("race " + path + " (package)")
+        self.add(self.failures, "fail " + name + ("" if test else " (package)"))
+
+    def test_output(self, package, test, text):
+        """Note a race line, or the whole-line phase marker of the one instrumented root test.
+
+        Subtests, other tests and other packages never match. The stored label is taken from
+        PHASES, so no event text reaches the summary.
+        """
+        if RACE_TEST.fullmatch(text):
+            self.note_race(label(package, test))
+            return
+        match = PHASE_LINE.fullmatch(text)
+        if match and package == PHASE_PACKAGE and test == PHASE_TEST and self.phase is None:
+            self.phase = PHASES[PHASES.index(match.group(1))]
+
+    def settle_phase(self, action, package, test):
+        """Pair a marker with its own root test result, then forget it. A pass never shows a phase."""
+        if package != PHASE_PACKAGE or test != PHASE_TEST:
+            return
+        if action == "fail" and self.phase:
+            self.diagnose(f"phase {self.phase} {PHASE_PACKAGE} {PHASE_TEST}")
+        self.phase = None
+
+    def remember(self, bucket, name):
+        if len(bucket) < MAX_DETAILS:
+            bucket.add(name)
+
+    def note_race(self, name):
+        self.remember(self.races, name)
+
+    def output(self, package, test, text):
+        """Match exact Go lines only. test2json may attribute a race report to another test."""
+        if text == RACE_LINE:
+            self.remember(self.race_packages, package_path(package))
+        elif test:
+            self.test_output(package, test, text)
+        else:
+            match = BUILD_LINE.fullmatch(text)
+            if match and match.group(1) == package:
+                self.remember(self.build_packages, package_path(package))
+
+
+def verdict(report, returncode, signum):
+    if signum or returncode < 0:
+        number = signum or -returncode
+        return f"INTERRUPTED (signal {number})", 128 + number
+    if returncode:
+        return "FAIL", returncode
+    if report.malformed or report.open:
+        return "FAIL: malformed or truncated event stream", 1
+    if not sum(report.counts["packages"].values()):
+        return "FAIL: no package results", 1
+    if report.decisive or report.failures:
+        return "FAIL: failures reported despite exit 0", 1
+    return "PASS", 0
+
+
+def size(lines):
+    return sum(len(line) + 1 for line in lines)
+
+
+def tail(report, status, code, omitted):
+    lines = [f"{kind}: {c['pass']} passed, {c['fail']} failed, {c['skip']} skipped"
+             for kind, c in report.counts.items()]
+    return lines + [
+        f"malformed events: {report.malformed}, unfinished packages: {len(report.open)}",
+        f"omitted: {omitted}",
+        f"result: {status} (exit {code})",
+        FOOTER,
+    ]
+
+
+def entries(bucket):
+    """Return (line, events) pairs. A repeated line carries its repeat count."""
+    return [(line if count == 1 else f"{line} (x{count})", count) for line, count in bucket.items()]
+
+
+def render(report, status, code):
+    """Return the summary. It is at most SUMMARY_LIMIT bytes, with totals and the omitted count last."""
+    details = entries(report.decisive) + entries(report.failures)
+    omitted = report.dropped + sum(count for _, count in details)
+    head = ["", HEADER]
+    room = SUMMARY_LIMIT - size(head) - size(tail(report, status, code, omitted))
+    shown = []
+    for line, count in details:
+        room -= len(line) + 1
+        if room < 0:
+            break
+        shown.append(line)
+        omitted -= count
+    return "\n".join(head + shown + tail(report, status, code, omitted)) + "\n"
+
+
+def wait_unreaped(child):
+    """Block until the child exits without reaping it, so its pid cannot be reused yet."""
+    if hasattr(os, "waitid"):
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+
+
+def supervise(child, report):
+    """Pump the event stream and forward SIGINT/SIGTERM. Return (returncode, caught signal)."""
+    caught = []
+    exited = []
+
+    def forward(signum, _frame):
+        caught.append(signum)
+        if not exited:
+            os.kill(child.pid, signum)
+
+    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with child.stdout:
+            for raw in iter(lambda: child.stdout.readline(MAX_LINE), b""):
+                report.feed(raw)
+        wait_unreaped(child)
+        exited.append(True)
+        returncode = child.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return returncode, caught[0] if caught else 0
+
+
+def main(argv):
+    command = go_command(argv)
+    if command is None:
+        sys.stderr.write("usage: integration-report.py GO test [flags] [packages]\n")
+        return 2
+    report = Report()
+    try:
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        sys.stderr.write(f"integration-report: cannot run {sanitize(command[0])}: {error.strerror}\n")
+        return 127
+    returncode, signum = supervise(child, report)
+    status, code = verdict(report, returncode, signum)
+    sys.stdout.buffer.write(render(report, status, code).encode("ascii"))
+    sys.stdout.buffer.flush()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

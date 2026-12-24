@@ -1827,6 +1827,15 @@ paths:
         When no IP-history event exists, the result can inherit an earlier ISP-linked result. IP changes belong to the
         destination ISP; an unresolved destination uses `Unknown ISP` and can create a row with zero tests. Omitting
         `month` uses the previous month.
+        JOOST-252 adds fields without changing existing ones: report `timezone` and `planHistory`, and per row `planPeriods`,
+        `planCoverage` and `unmatchedPlanTests` (see MonthlyReportRow and MonthlyReportPlanPeriod). ISP and node
+        metrics are never split by period. The legacy plan fields and `deliveredPercent` are set only when one `matched` period
+        covers every test. Periods are dated snapshots. Linking a plan later does not rewrite older samples, and samples before
+        history coverage stay `unknown_history`. `format=evidence.csv` is a redacted allowlist export intended for sharing.
+        `format=periods.csv` adds owner-only identifying columns and is private. JSON, CSV and PDF name ISPs and nodes and are
+        private too. Both period CSVs list one `group` record per row followed by its `period` records, so filter by `scope`
+        before adding counts. Export times are UTC. Plan and expected percentages are measurement comparisons, not a network
+        guarantee.
       security:
         - SessionCookie: []
       parameters:
@@ -1840,9 +1849,10 @@ paths:
         - name: format
           in: query
           required: false
+          description: "json (default envelope), csv or pdf. Downloads also accept periods.csv (private) and evidence.csv (redacted, shareable). Every download is an attachment."
           schema:
             type: string
-            enum: [json, csv, pdf]
+            enum: [json, csv, pdf, periods.csv, evidence.csv]
             default: json
         - name: isp
           in: query
@@ -1862,6 +1872,7 @@ paths:
             text/csv:
               schema:
                 type: string
+                description: "UTF-8 CSV attachment for format=csv, periods.csv or evidence.csv."
             application/pdf:
               schema:
                 type: string
@@ -3413,7 +3424,8 @@ paths:
           in: query
           required: false
           description: open means unacknowledged (includes resolved events), matching preview Activity; all
-            includes acknowledged.
+            includes acknowledged. When omitted, defaults to open unless ongoing or unacked is set, then all.
+            state=open combined with unacked=false is rejected with 422.
           schema:
             type: string
             enum:
@@ -3428,6 +3440,51 @@ paths:
             $ref: "#/components/schemas/Severity"
         - $ref: "#/components/parameters/Node"
         - $ref: "#/components/parameters/ISPId"
+        - name: ongoing
+          in: query
+          required: false
+          description: Independent filter; true selects unresolved events, false selects resolved events, omitted
+            matches both.
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+        - name: unacked
+          in: query
+          required: false
+          description: Independent filter; true selects unacknowledged events, false selects acknowledged events,
+            omitted matches both.
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+        - name: asOf
+          in: query
+          required: false
+          description: Optional RFC 3339 inclusive upper bound on event time ts. Only events with ts at or before it match.
+            It is not a snapshot. Events inserted later with an older ts and status changes can still affect later
+            reads. When omitted there is no ts bound, so events stamped ahead of the center's clock are listed too,
+            and the list response does not echo it.
+          schema:
+            type: string
+            format: date-time
+        - name: cursorTs
+          in: query
+          required: false
+          description: RFC 3339 ts of the last event shown, exactly as returned. With cursorId the page continues
+            strictly after that (ts, id) in newest-first order, so acknowledging, resolving or adding earlier events
+            cannot shift or hide later rows. cursorTs and cursorId must be given together, otherwise 422.
+          schema:
+            type: string
+            format: date-time
+        - name: cursorId
+          in: query
+          required: false
+          description: ID of the last event shown; required together with cursorTs.
+          schema:
+            $ref: "#/components/schemas/ID"
   /api/alerts/events/{id}:
     get:
       operationId: getEvent
@@ -3541,13 +3598,16 @@ paths:
       tags:
         - Alerts
       summary: Acknowledge current unacknowledged alerts
-      description: Snapshot bulk acknowledgement; newly arriving events are unaffected. Poll /api/jobs/{id}.
+      description: Snapshot bulk acknowledgement of every currently unacknowledged event; newly arriving events are
+        unaffected. Poll /api/jobs/{id}. Requires an owner session or owner bearer. Accepts only an omitted body or
+        {}; any other body, including a preview or a selection, returns 422 and changes nothing. Use
+        /api/alerts/acknowledgements/preview and /api/alerts/acknowledgements/selection to acknowledge a selection.
       security:
         - SessionCookie: []
         - OwnerBearer: []
       responses:
         "202":
-          description: Accepted; poll Location
+          description: Accepted; poll Location.
           content:
             application/json:
               schema:
@@ -3563,6 +3623,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "409":
           $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
         "422":
           $ref: "#/components/responses/Validation"
         "429":
@@ -3572,6 +3634,121 @@ paths:
       parameters:
         - $ref: "#/components/parameters/CSRF"
         - $ref: "#/components/parameters/Idempotency"
+      requestBody:
+        required: false
+        description: Omit or send {} to acknowledge every currently unacknowledged event.
+        content:
+          application/json:
+            schema:
+              type: object
+              maxProperties: 0
+  /api/alerts/acknowledgements/preview:
+    post:
+      operationId: previewAckEvents
+      deprecated: true
+      x-canonical-path: "/api/v1/alerts/acknowledgements/preview"
+      x-access-token-scope: full
+      tags:
+        - Alerts
+      summary: Preview unacknowledged alerts matching a filter
+      description: Owner-only read. Changes nothing, needs no Idempotency-Key and is not audited as a change. The
+        body must set preview true and must not include ids. data lists unacknowledged events matching the filter,
+        newest first by (ts, id); total counts every match, ids holds at most 500 of them and truncated is true when
+        total exceeds the ids returned. Total, ids and the bound come from one database query. asOf is returned in
+        UTC RFC 3339 with fractional seconds when present; a supplied asOf is echoed as the same instant in UTC,
+        and when omitted it is the center's clock, or the newest matching ts if that is later, so the scope matches
+        Activity, which has no implicit cutoff. The bound is not a snapshot; later inserts with an older ts and
+        status changes can alter the scope. Before confirming, clients recheck that the view and filter are
+        unchanged and send the same filter, the returned asOf and ids to /api/alerts/acknowledgements/selection.
+        A center without this route answers with an error such as 404; clients show the error and change nothing,
+        and must not fall back to /api/alerts/acknowledgements, which acknowledges every alert.
+      security:
+        - SessionCookie: []
+        - OwnerBearer: []
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ackPreviewRequest"
+      responses:
+        "200":
+          description: Matching unacknowledged scope; nothing is acknowledged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ackPreviewResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/alerts/acknowledgements/selection:
+    post:
+      operationId: ackSelectedEvents
+      deprecated: true
+      x-canonical-path: "/api/v1/alerts/acknowledgements/selection"
+      x-access-token-scope: full
+      tags:
+        - Alerts
+      summary: Acknowledge previewed alerts
+      description: Owner-only write. Acknowledges only the listed ids (1 to 500 distinct event IDs, case-insensitive)
+        that are still unacknowledged and still match the filter and asOf; other ids are skipped. preview must be
+        omitted or false. Send the preview's asOf unchanged; when omitted no ts bound applies. Idempotency-Key is
+        required and bound per principal for 24h to the normalized request, that is the filter, asOf as a UTC
+        instant (the same instant in another offset is the same request) and ids lower-cased and sorted. A retry of
+        the same normalized request replays the original job id and counts without changing anything; reusing the
+        key with a changed payload returns 409 and changes nothing. A failed or cancelled request changes no event.
+        The 202 data has status succeeded, acknowledged (events changed) and requested (ids sent); poll Location.
+      security:
+        - SessionCookie: []
+        - OwnerBearer: []
+      parameters:
+        - $ref: "#/components/parameters/CSRF"
+        - $ref: "#/components/parameters/Idempotency"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ackSelectionRequest"
+      responses:
+        "202":
+          description: Accepted; poll Location. data includes acknowledged and requested counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ackAllEventsResponse"
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/notifications/test/{channel}:
     post:
       operationId: testNotification
@@ -6458,7 +6635,41 @@ components:
         recommendationStatus:
           type: string
           enum: [feasible, infeasible, unavailable]
-      required: [nodeId, engine, intervalMinutes, averageBytesPerTest, estimatedBytesPerDay, estimatedBytesPerMonth, measurementAvailable, sharedMeasurementsAvailable, recommendedIntervalMinutes, recommendationStatus]
+        sampleCount:
+          type: integer
+          minimum: 0
+          description: Complete ok or degraded results with both byte counters in the last 30 days. 0 means no evidence, not zero traffic.
+        incompleteSampleCount:
+          type: integer
+          minimum: 0
+          description: Results in the same 30-day window excluded from the average because they failed, have another status, or lack bytes_down or bytes_up.
+        currentIntervalMinutes:
+          type:
+            - integer
+            - "null"
+          minimum: 1
+          maximum: 1440
+          description: Saved interval of the enabled schedule for this node and engine, null when no enabled schedule exists.
+        currentEstimatedBytesPerMonth:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          description: 30-day estimate at currentIntervalMinutes using averageBytesPerTest, null without complete samples or enabled schedule.
+        projectedMonthlyBytesChange:
+          type:
+            - number
+            - "null"
+          description: estimatedBytesPerMonth minus currentEstimatedBytesPerMonth, null when either is null.
+        currentBudgetStatus:
+          type: string
+          enum: [noBudget, within, crossing, exhausted, peerMeasurementsMissing, measurementsMissing, notScheduled]
+          description: Current 30-day estimate compared with the remaining shared allowance after other enabled schedules.
+        proposedBudgetStatus:
+          type: string
+          enum: [noBudget, within, crossing, exhausted, peerMeasurementsMissing, measurementsMissing]
+          description: Proposed 30-day estimate compared with the same remaining shared allowance.
+      required: [nodeId, engine, intervalMinutes, averageBytesPerTest, estimatedBytesPerDay, estimatedBytesPerMonth, measurementAvailable, sharedMeasurementsAvailable, recommendedIntervalMinutes, recommendationStatus, sampleCount, incompleteSampleCount, currentIntervalMinutes, currentEstimatedBytesPerMonth, projectedMonthlyBytesChange, currentBudgetStatus, proposedBudgetStatus]
     Result:
       type: object
       additionalProperties: false
@@ -7953,41 +8164,20 @@ components:
             - 365
             - 1095
           default: 365
-        geoProvider:
-          type: string
-          enum:
-            - geolite2
-            - ipinfo
-            - ip-api
-          default: geolite2
-        geoFallback:
-          type: string
-          enum:
-            - none
-            - ip-api
-            - ipinfo
-          default: ip-api
         geoAutoUpdate:
           type: boolean
           default: true
         engine:
           type: string
+          description: >-
+            Fleet default engine. Applies only to nodes added after saving, existing nodes keep
+            their engine. A new node without a pinned server adopts LibreSpeed only after its
+            agent reports it and the adoption gates pass. Saving only this field does not bump
+            schedule revisions.
           enum:
             - ookla
             - librespeed
-            - cloudflare
           default: ookla
-        defaultThreads:
-          type: integer
-          minimum: 1
-          maximum: 64
-          default: 4
-        serverMode:
-          type: string
-          enum:
-            - auto
-            - pinned
-          default: auto
         maxConcurrent:
           type: integer
           minimum: 1
@@ -8049,12 +8239,8 @@ components:
         - hour12
         - decimals
         - retentionDays
-        - geoProvider
-        - geoFallback
         - geoAutoUpdate
         - engine
-        - defaultThreads
-        - serverMode
         - maxConcurrent
         - stagger
         - quietStart
@@ -8122,41 +8308,20 @@ components:
             - 365
             - 1095
           default: 365
-        geoProvider:
-          type: string
-          enum:
-            - geolite2
-            - ipinfo
-            - ip-api
-          default: geolite2
-        geoFallback:
-          type: string
-          enum:
-            - none
-            - ip-api
-            - ipinfo
-          default: ip-api
         geoAutoUpdate:
           type: boolean
           default: true
         engine:
           type: string
+          description: >-
+            Fleet default engine. Applies only to nodes added after saving, existing nodes keep
+            their engine. A new node without a pinned server adopts LibreSpeed only after its
+            agent reports it and the adoption gates pass. Saving only this field does not bump
+            schedule revisions.
           enum:
             - ookla
             - librespeed
-            - cloudflare
           default: ookla
-        defaultThreads:
-          type: integer
-          minimum: 1
-          maximum: 64
-          default: 4
-        serverMode:
-          type: string
-          enum:
-            - auto
-            - pinned
-          default: auto
         maxConcurrent:
           type: integer
           minimum: 1
@@ -8255,41 +8420,20 @@ components:
             - 365
             - 1095
           default: 365
-        geoProvider:
-          type: string
-          enum:
-            - geolite2
-            - ipinfo
-            - ip-api
-          default: geolite2
-        geoFallback:
-          type: string
-          enum:
-            - none
-            - ip-api
-            - ipinfo
-          default: ip-api
         geoAutoUpdate:
           type: boolean
           default: true
         engine:
           type: string
+          description: >-
+            Fleet default engine. Applies only to nodes added after saving, existing nodes keep
+            their engine. A new node without a pinned server adopts LibreSpeed only after its
+            agent reports it and the adoption gates pass. Saving only this field does not bump
+            schedule revisions.
           enum:
             - ookla
             - librespeed
-            - cloudflare
           default: ookla
-        defaultThreads:
-          type: integer
-          minimum: 1
-          maximum: 64
-          default: 4
-        serverMode:
-          type: string
-          enum:
-            - auto
-            - pinned
-          default: auto
         maxConcurrent:
           type: integer
           minimum: 1
@@ -8348,12 +8492,8 @@ components:
         - hour12
         - decimals
         - retentionDays
-        - geoProvider
-        - geoFallback
         - geoAutoUpdate
         - engine
-        - defaultThreads
-        - serverMode
         - maxConcurrent
         - stagger
         - quietStart
@@ -9397,7 +9537,11 @@ components:
         - advertisedUp
     MonthlyReportRow:
       type: object
-      required: [ispId, isp, asn, nodeId, node, plan, advertisedDownMbps, advertisedUpMbps, tests, failures, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, deliveredPercent, worstHoursUtc, downtimeMinutes, measurementGapMinutes, estimatedEmptySlots, heartbeatAlerts, ipChanges]
+      description: >-
+        One ISP and node. ISP and node metrics are never split by period. The legacy plan, advertisedDownMbps,
+        advertisedUpMbps and deliveredPercent come only from a single matched period that covers every test and are null
+        otherwise. They are never blended across periods and never taken from the current plan.
+      required: [ispId, isp, asn, nodeId, node, plan, advertisedDownMbps, advertisedUpMbps, tests, failures, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, deliveredPercent, worstHoursUtc, downtimeMinutes, measurementGapMinutes, estimatedEmptySlots, heartbeatAlerts, ipChanges, planPeriods, planCoverage, unmatchedPlanTests]
       properties:
         ispId: {type: [string, "null"], format: uuid, description: Null when no ISP can be attributed at the measurement time.}
         isp: {type: string, description: Unknown ISP when no attribution is available.}
@@ -9420,9 +9564,22 @@ components:
         estimatedEmptySlots: {type: [integer, "null"], minimum: 0, description: Empty slots between scheduled samples on a known enabled grid. Null without a comparable pair.}
         heartbeatAlerts: {type: [integer, "null"], minimum: 1, description: Distinct recorded node.offline opening times across engines. Null without records.}
         ipChanges: {type: integer, description: Actual transitions only; attributed to the destination ISP.}
+        planPeriods:
+          type: array
+          description: "JOOST-252 dated plan snapshots of this row. Always an array, empty when there are no periods."
+          items:
+            $ref: "#/components/schemas/MonthlyReportPlanPeriod"
+        planCoverage:
+          type: string
+          enum: [complete, partial, none, no_samples]
+          description: "no_samples without tests, complete when no test is unmatched, none when every test is unmatched, otherwise partial."
+        unmatchedPlanTests:
+          type: integer
+          minimum: 0
+          description: "Tests in periods whose quality is not matched."
     MonthlyReport:
       type: object
-      required: [month, from, to, partial, engine, generatedAt, evidence, rows]
+      required: [month, from, to, partial, engine, generatedAt, evidence, rows, timezone, planHistory]
       properties:
         month: {type: string}
         from: {type: string, format: date-time}
@@ -9430,6 +9587,8 @@ components:
         partial: {type: boolean, description: True while the month is not over.}
         engine: {type: string}
         generatedAt: {type: string, format: date-time}
+        timezone: {type: string, description: "Report time zone. Every export renders times in UTC."}
+        planHistory: {type: string, enum: [versioned_at_sample_time], description: "Additive JOOST-252 plan-history basis. Assignments and plan versions are resolved at each sample's own timestamp."}
         evidence:
           type: object
           required: [through, source, scope, measurementIsp, heartbeatScope, heartbeatIsp, capMinutes, rounding, availability, confirmedOutageIntervals]
@@ -9448,6 +9607,45 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MonthlyReportRow"
+    MonthlyReportPlanPeriod:
+      type: object
+      description: >-
+        One dated plan snapshot of a row. Plan values come from verified plan versions and are null unless quality is
+        matched. Expected values are the node's separate targets at that time, not plan values. Speeds are Mbps and
+        percentages are percent.
+      required: [quality, engine, assignmentVersion, planVersion, effectiveFrom, effectiveTo, firstSampleAt, lastSampleAt, plan, planDownMbps, planUpMbps, expectedDownMbps, expectedUpMbps, expectedDownPlanDefault, expectedUpPlanDefault, tests, failures, downSamples, upSamples, distinctServers, avgDownMbps, p95DownMbps, avgUpMbps, p95UpMbps, planDownPercent, planUpPercent, expectedDownPercent, expectedUpPercent]
+      properties:
+        quality:
+          type: string
+          enum: [matched, no_plan, isp_mismatch, unknown_history, unknown_isp]
+          description: "Only matched carries plan values and plan percentages. unknown_history means no covering assignment or plan version, including samples before history coverage."
+        engine: {type: string}
+        assignmentVersion: {type: [integer, "null"], format: int64}
+        planVersion: {type: [integer, "null"], format: int64}
+        effectiveFrom: {anyOf: [{$ref: "#/components/schemas/Timestamp"}, {type: "null"}]}
+        effectiveTo: {anyOf: [{$ref: "#/components/schemas/Timestamp"}, {type: "null"}]}
+        firstSampleAt: {$ref: "#/components/schemas/Timestamp"}
+        lastSampleAt: {$ref: "#/components/schemas/Timestamp"}
+        plan: {type: [string, "null"]}
+        planDownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        planUpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        expectedDownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        expectedUpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        expectedDownPlanDefault: {type: [boolean, "null"], description: "True for a plan default, false for a personal node target."}
+        expectedUpPlanDefault: {type: [boolean, "null"], description: "True for a plan default, false for a personal node target."}
+        tests: {type: integer, minimum: 0}
+        failures: {type: integer, minimum: 0, description: "Failed tests, included in tests."}
+        downSamples: {type: integer, minimum: 0}
+        upSamples: {type: integer, minimum: 0}
+        distinctServers: {type: integer, minimum: 0}
+        avgDownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        p95DownMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        avgUpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        p95UpMbps: {anyOf: [{$ref: "#/components/schemas/Mbps"}, {type: "null"}]}
+        planDownPercent: {type: [number, "null"]}
+        planUpPercent: {type: [number, "null"]}
+        expectedDownPercent: {type: [number, "null"]}
+        expectedUpPercent: {type: [number, "null"]}
     getMonthlyReportResponse:
       allOf:
         - $ref: "#/components/schemas/Success"
@@ -9850,6 +10048,81 @@ components:
               const: 200
             data:
               $ref: "#/components/schemas/AlertEvent"
+    ackScope:
+      type: object
+      description: Optional filter on unacknowledged events, matching the Activity filters.
+      properties:
+        severity:
+          $ref: "#/components/schemas/Severity"
+        node:
+          $ref: "#/components/schemas/ID"
+        isp:
+          $ref: "#/components/schemas/ID"
+        ongoing:
+          type: boolean
+        asOf:
+          type: string
+          format: date-time
+          description: Inclusive upper bound on event time ts, not a snapshot. A preview pins and returns it when
+            omitted; a selection without it applies no ts bound.
+    ackPreviewRequest:
+      allOf:
+        - $ref: "#/components/schemas/ackScope"
+        - type: object
+          required:
+            - preview
+          properties:
+            preview:
+              const: true
+      unevaluatedProperties: false
+    ackSelectionRequest:
+      allOf:
+        - $ref: "#/components/schemas/ackScope"
+        - type: object
+          required:
+            - ids
+          properties:
+            preview:
+              const: false
+            ids:
+              type: array
+              minItems: 1
+              maxItems: 500
+              uniqueItems: true
+              items:
+                $ref: "#/components/schemas/ID"
+      unevaluatedProperties: false
+    ackPreviewResponse:
+      allOf:
+        - $ref: "#/components/schemas/Success"
+        - type: object
+          properties:
+            code:
+              const: 200
+            data:
+              type: object
+              additionalProperties: false
+              required:
+                - total
+                - ids
+                - truncated
+                - asOf
+              properties:
+                total:
+                  type: integer
+                  minimum: 0
+                ids:
+                  type: array
+                  maxItems: 500
+                  uniqueItems: true
+                  items:
+                    $ref: "#/components/schemas/ID"
+                truncated:
+                  type: boolean
+                asOf:
+                  type: string
+                  format: date-time
+                  description: Inclusive ts bound in UTC to send unchanged with the selection.
     ackAllEventsResponse:
       allOf:
         - $ref: "#/components/schemas/Success"
@@ -9858,7 +10131,38 @@ components:
             code:
               const: 202
             data:
-              $ref: "#/components/schemas/Job"
+              oneOf:
+                - $ref: "#/components/schemas/Job"
+                - type: object
+                  additionalProperties: false
+                  properties:
+                    id:
+                      $ref: "#/components/schemas/ID"
+                    status:
+                      type: string
+                      enum:
+                        - pending
+                        - running
+                        - succeeded
+                        - failed
+                    error:
+                      type:
+                        - string
+                        - "null"
+                    acknowledged:
+                      type: integer
+                      minimum: 0
+                      maximum: 500
+                    requested:
+                      type: integer
+                      minimum: 1
+                      maximum: 500
+                  required:
+                    - id
+                    - status
+                    - error
+                    - acknowledged
+                    - requested
     testNotificationResponse:
       allOf:
         - $ref: "#/components/schemas/Success"

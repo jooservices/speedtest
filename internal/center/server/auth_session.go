@@ -25,7 +25,7 @@ func (s *serverAuth) requireOwner(next http.Handler) http.Handler {
 			writeForbidden(w, r)
 			return
 		}
-		_, session, ok := s.validSessionAndCSRF(w, r)
+		token, session, ok := s.validSessionAndCSRF(w, r)
 		if !ok {
 			return
 		}
@@ -39,7 +39,8 @@ func (s *serverAuth) requireOwner(next http.Handler) http.Handler {
 			writeReadOnlyForbidden(w, r)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withOwnerIdentity(r.Context(), session.Identity.ID, session.Identity.Role)))
+		ctx := apitoken.WithSessionAuthority(r.Context(), auth.SessionTokenHash(token))
+		next.ServeHTTP(w, r.WithContext(withOwnerIdentity(ctx, session.Identity.ID, session.Identity.Role)))
 	})
 }
 

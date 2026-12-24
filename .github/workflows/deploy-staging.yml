@@ -29,26 +29,28 @@ jobs:
     runs-on: [self-hosted, staging]
     timeout-minutes: 30
     steps:
-      - name: Checkout the commit that passed CI
+      # Go tests runs on every push to develop and starts this workflow; the other CI checks of the same commit must
+      # have finished too, and none may have failed. The verifier comes from the trusted workflow commit, so the
+      # candidate cannot supply its own; the candidate is checked out only after every check passed.
+      - name: Checkout the trusted workflow commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          clean: true
 
-      # Go tests runs on every push to develop and starts this workflow; the other CI checks of the same commit must
-      # have finished too, and none may have failed.
       - name: Wait for the other CI checks of this commit
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          for _ in $(seq 1 60); do
-            runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" --jq '[.check_runs[] | select(.name != "Deploy and smoke test")]')"
-            if [ "$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")" = 0 ]; then break; fi
-            sleep 30
-          done
-          failed="$(jq -r '[.[] | select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not)) | .name] | join(", ")' <<<"$runs")"
-          pending="$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")"
-          if [ -n "$failed" ] || [ "$pending" != 0 ]; then echo "CI is not green for ${SHA}: failed=[${failed}] pending=${pending}"; exit 1; fi
+        run: python3 scripts/wait_staging_checks.py
+
+      - name: Checkout the commit that passed CI
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+          clean: true
 
       - name: Deploy and smoke test
         run: deploy/docker/stg-deploy.sh

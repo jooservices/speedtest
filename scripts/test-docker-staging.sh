@@ -24,8 +24,23 @@ fake_logger='printf "%s %s\n" "$(basename "$0")" "$*" >> "$FAKE_LOG_DIR/calls.lo
 printf '#!/usr/bin/env bash\n%s\n' "$fake_logger" >"$bin/psql"
 printf '#!/usr/bin/env bash\n%s\n' "$fake_logger" >"$bin/docker"
 printf '#!/usr/bin/env bash\n%s\n' "$fake_logger" >"$bin/speedtest-migrate"
-printf '#!/usr/bin/env bash\n%s\n' "$fake_logger" >"$bin/speedtest-center"
-printf '#!/usr/bin/env bash\n%s\n' "$fake_logger" >"$bin/speedtest-agent"
+# speedtest-center seed-admin must be given --password-env NAME and NAME must be set and non-empty.
+cat >"$bin/speedtest-center" <<'EOF'
+#!/usr/bin/env bash
+printf 'speedtest-center %s\n' "$*" >> "$FAKE_LOG_DIR/calls.log"
+if [ "${1:-}" = seed-admin ]; then
+	[ "${2:-}" = --password-env ] && [ -n "${3:-}" ] || { echo 'seed-admin: --password-env NAME required' >&2; exit 2; }
+	[ -n "${!3:-}" ] || { echo "seed-admin: $3 is empty" >&2; exit 2; }
+	[ -z "${FAKE_SEED_FAIL:-}" ] || { echo 'seed-admin: failed' >&2; exit 3; }
+else
+	printf 'center-addr %s\n' "${SPEEDTEST_HTTP_ADDR:-}" >> "$FAKE_LOG_DIR/calls.log"
+fi
+EOF
+cat >"$bin/speedtest-agent" <<'EOF'
+#!/usr/bin/env bash
+printf 'speedtest-agent %s\n' "$*" >> "$FAKE_LOG_DIR/calls.log"
+if [ "${1:-}" = run ]; then printf 'agent-center %s\n' "${SPEEDTEST_AGENT_CENTER:-}" >> "$FAKE_LOG_DIR/calls.log"; fi
+EOF
 cat >"$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$FAKE_LOG_DIR/calls.log"
@@ -49,7 +64,20 @@ case "$url" in
 esac
 EOF
 printf '#!/bin/sh\nexit 1\n' >"$bin/speedtest"
+printf '#!/bin/sh\necho 0123456789abcdef0123456789abcdef01234567\n' >"$bin/git"
+# node records the SMOKE_URL that stg-deploy.sh hands to the smoke test.
+cat >"$bin/node" <<'EOF'
+#!/usr/bin/env bash
+printf 'node SMOKE_URL=%s %s\n' "${SMOKE_URL:-}" "$*" >> "$FAKE_LOG_DIR/calls.log"
+EOF
 chmod +x "$bin"/*
+
+# stg-deploy.sh runs from a copy of the repo layout so deploy/docker/stg.sh is a fake too.
+tree="$work/tree"
+mkdir -p "$tree/deploy/docker"
+cp "$here/deploy/docker/stg-deploy.sh" "$here/deploy/docker/staging-endpoint.py" "$tree/deploy/docker/"
+printf '#!/usr/bin/env bash\n%s\n' "$fake_logger" >"$tree/deploy/docker/stg.sh"
+chmod +x "$tree/deploy/docker/stg.sh"
 
 # new_case NAME: a fresh log and state directory for one run.
 new_case() {
@@ -83,6 +111,18 @@ node_entrypoint() {
 nodes_up() {
 	env -i PATH="$PATH" FAKE_LOG_DIR="$FAKE_LOG_DIR" STG_ENV_FILE="$case_dir/stg.env" "$@" \
 		bash "$here/deploy/docker/nodes.sh" up VM1 >"$case_dir/out.txt" 2>&1
+}
+
+# deploy_conf [LINE ...]: a synthetic staging env file for stg_deploy.
+deploy_conf() {
+	printf 'STAGING_OWNER_EMAIL=owner@example.test\nSTAGING_OWNER_PASSWORD=test-only\n' >"$case_dir/deploy.conf"
+	printf '%s\n' "$@" >>"$case_dir/deploy.conf"
+}
+
+# stg_deploy: runs the copied stg-deploy.sh with the fake stg.sh, git, curl and node.
+stg_deploy() {
+	env -i PATH="$PATH" FAKE_LOG_DIR="$FAKE_LOG_DIR" STG_ENV_FILE="$case_dir/deploy.conf" STG_REPORT="$case_dir/report.json" \
+		bash "$tree/deploy/docker/stg-deploy.sh" >"$case_dir/out.txt" 2>&1
 }
 
 # Criterion 1: with no override every new staging node starts with a 60-minute interval.
@@ -193,11 +233,108 @@ test_engine_profile() {
  has "primary_engine='librespeed'" "$FAKE_LOG_DIR/calls.log" "primary must match"
 }
 
-test_engine_profile
+test_AC1_seed_password_before_listener() {
+ new_case ac1
+ entrypoint || fail "AC1 entrypoint failed"
+ has 'seed-admin --password-env STAGING_OWNER_PASSWORD' "$FAKE_LOG_DIR/calls.log" "AC1 must seed from environment before starting"
+ seed_line="$(grep -n '^speedtest-center seed-admin ' "$FAKE_LOG_DIR/calls.log" | head -n1 | cut -d: -f1 || true)"
+ serve_line="$(grep -n '^speedtest-center ' "$FAKE_LOG_DIR/calls.log" | grep -v 'seed-admin' | head -n1 | cut -d: -f1 || true)"
+ [ -n "$seed_line" ] || fail "AC1 seed-admin was not called"
+ [ -n "$serve_line" ] || fail "AC1 center listener was not started"
+ [ "$seed_line" -lt "$serve_line" ] || fail "AC1 seed-admin (line $seed_line) must run before the center listener (line $serve_line)"
+ printf 'ok: AC1 seed-admin runs before center serve\n'
+}
+
+test_AC2_bind_address() {
+ new_case ac2
+ entrypoint || fail "AC2 entrypoint failed"
+ has 'bound address 127.0.0.1:18090' "$case_dir/out.txt" "AC2 default bind must be reported"
+ new_case ac2_override
+ entrypoint STAGING_BIND=0.0.0.0 || fail "AC2 override failed"
+ has 'bound address 0.0.0.0:18090' "$case_dir/out.txt" "AC2 explicit bind must be reported"
+ printf 'ok: AC2 default and explicit bind addresses\n'
+}
+
+test_AC3_smoke_uses_environment_without_printing_password() {
+ new_case ac3
+ entrypoint || fail "AC3 entrypoint failed"
+ has 'running: center' "$case_dir/out.txt" "AC3 smoke steps must complete"
+ if grep -qF 'setting the owner password' "$case_dir/out.txt"; then fail "AC3 must sign in directly"; fi
+ if grep -qF 'test-only' "$case_dir/out.txt"; then fail "AC3 output contains password"; fi
+ if grep -qF '/api/auth/password' "$FAKE_LOG_DIR/calls.log"; then fail "AC3 must not change password over HTTP"; fi
+ printf 'ok: AC3 smoke output is sanitized\n'
+}
+
+# JOOST-193: the center listens on the configured bind; health, readiness, smoke and agents use the matching endpoint.
+test_bind_endpoints() {
+	for spec in '|127.0.0.1|127.0.0.1:18090' '0.0.0.0|127.0.0.1|0.0.0.0:18090' '192.0.2.10|192.0.2.10|192.0.2.10:18090' \
+		'::|[::1]|[::]:18090' '2001:db8::10|[2001:db8::10]|[2001:db8::10]:18090'; do
+		IFS='|' read -r bind host addr <<<"$spec"
+		new_case "bind-${bind:-default}"
+		entrypoint STAGING_BIND="$bind" || fail "entrypoint failed for bind '$bind': $(cat "$case_dir/out.txt")"
+		has "center-addr $addr" "$FAKE_LOG_DIR/calls.log" "the center must listen on $addr"
+		has "curl -fsS http://$host:18090/healthz" "$FAKE_LOG_DIR/calls.log" "health must use $host"
+		has "--center http://$host:18090 " "$FAKE_LOG_DIR/calls.log" "enrollment must use $host"
+		has "agent-center http://$host:18090" "$FAKE_LOG_DIR/calls.log" "agents must use $host"
+		has "bound address $addr" "$case_dir/out.txt" "entrypoint must log the bind after readiness"
+
+		deploy_conf "STAGING_BIND=$bind"
+		stg_deploy || fail "stg-deploy failed for bind '$bind': $(cat "$case_dir/out.txt")"
+		has "curl -fs -o /dev/null http://$host:18090/readyz" "$FAKE_LOG_DIR/calls.log" "readiness must use $host"
+		has "node SMOKE_URL=http://$host:18090 scripts/staging-smoke.mjs" "$FAKE_LOG_DIR/calls.log" "SMOKE_URL must use $host"
+		has "\"local_url\": \"http://$host:18090\"" "$case_dir/report.json" "report must carry the endpoint"
+		has "bound address $addr" "$case_dir/out.txt" "stg-deploy must log the bind after readiness"
+	done
+	printf 'ok: bind endpoints for loopback, wildcard and explicit addresses\n'
+}
+
+# JOOST-193: anything but a port number and a literal IP is refused before any process or request.
+test_rejects_unsafe_bind() {
+	n=0
+	for bad in '1:2' '1:2:3:4:5:6:7:8:9' '1::2::3' ':::1' '12345::1' '2001:db8::g' 'http://[::1]' '::1/128' evil.example '127.0.0.1@evil.example' '127.0.0.1:80' '127.0.0.1/x' 256.1.1.1 01.2.3.4 1.2.3 'fe80::1%eth0' '[::1]'; do
+		n=$((n + 1))
+		new_case "bad-bind-$n"
+		if entrypoint STAGING_BIND="$bad"; then fail "STAGING_BIND=$bad must be refused"; fi
+		has 'STAGING_BIND must be' "$case_dir/out.txt" "refusal of $bad must name the setting"
+		[ ! -s "$FAKE_LOG_DIR/calls.log" ] || fail "nothing may run for STAGING_BIND=$bad"
+		deploy_conf "STAGING_BIND=$bad"
+		if stg_deploy; then fail "stg-deploy must refuse STAGING_BIND=$bad"; fi
+		has 'STAGING_BIND must be' "$case_dir/out.txt" "stg-deploy refusal of $bad must name the setting"
+		[ ! -s "$FAKE_LOG_DIR/calls.log" ] || fail "stg-deploy may not redeploy or request for STAGING_BIND=$bad"
+	done
+	new_case bad-port
+	if entrypoint STAGING_PORT='80@evil.example'; then fail "a non-numeric STAGING_PORT must be refused"; fi
+	has 'STAGING_PORT must be' "$case_dir/out.txt" "refusal must name STAGING_PORT"
+	[ ! -s "$FAKE_LOG_DIR/calls.log" ] || fail "nothing may run for a bad STAGING_PORT"
+	for bad in 0 65536 080 1.5; do
+		deploy_conf "STAGING_PORT=$bad"
+		if stg_deploy; then fail "stg-deploy must refuse STAGING_PORT=$bad"; fi
+		has 'STAGING_PORT must be' "$case_dir/out.txt" "stg-deploy refusal of port $bad must name the setting"
+		[ ! -s "$FAKE_LOG_DIR/calls.log" ] || fail "stg-deploy may not redeploy or request for STAGING_PORT=$bad"
+	done
+	printf 'ok: unsafe bind and port refused\n'
+}
+
+# JOOST-193: under set -e a failed seed-admin stops the entrypoint before the center listens.
+test_seed_failure_blocks_listener() {
+	new_case seed-fail
+	if entrypoint FAKE_SEED_FAIL=1; then fail "a failed seed-admin must stop the entrypoint"; fi
+	has 'seed-admin --password-env STAGING_OWNER_PASSWORD' "$FAKE_LOG_DIR/calls.log" "seed-admin must have been tried"
+	if grep -q '^center-addr ' "$FAKE_LOG_DIR/calls.log"; then fail "the center must not start after a failed seed-admin"; fi
+	if grep -qF '/healthz' "$FAKE_LOG_DIR/calls.log"; then fail "no health check may run after a failed seed-admin"; fi
+	printf 'ok: seed failure prevents server launch\n'
+}
 
 test_default_interval_is_60
 test_explicit_interval_wins
 test_interval_reaches_center_and_agent
 test_offsets_valid_at_minimum_interval
 test_rejects_unsafe_settings
-printf 'docker staging profile and interval tests: 6 passed\n'
+test_engine_profile
+test_AC1_seed_password_before_listener
+test_AC2_bind_address
+test_AC3_smoke_uses_environment_without_printing_password
+test_bind_endpoints
+test_rejects_unsafe_bind
+test_seed_failure_blocks_listener
+printf 'docker staging tests: 12 passed\n'

@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/db/dbtest"
 	"github.com/jooservices/speedtest/internal/center/settings"
@@ -65,7 +67,7 @@ func TestSettingsHTTPFlowIntegration(t *testing.T) {
 	if first.Code != http.StatusOK || tag != `"0"` || responseString(t, first.Body.Bytes(), "data", "theme") != "dark" || responseString(t, first.Body.Bytes(), "data", "centerUrl") != "https://speedtest.example.com" {
 		t.Fatalf("defaults = %d etag %q %s", first.Code, tag, first.Body.String())
 	}
-	body := `{"theme":"light","language":"en","range":"30d","units":"Gbps","timezone":"Asia/Ho_Chi_Minh","hour12":true,"decimals":2,"retentionDays":90,"geoProvider":"geolite2","geoFallback":"ip-api","geoAutoUpdate":false,"engine":"librespeed","defaultThreads":8,"serverMode":"auto","maxConcurrent":2,"stagger":false,"quietStart":"23:00","quietEnd":"06:00","centerUrl":"https://speedtest.example.com","geoKey":"super-secret-geo-key","notify":{"email":{"on":true,"to":"ops@example.com","secret":"smtp-password"},"telegram":{"on":false,"to":""},"slack":{"on":false,"to":""},"webhook":{"on":true,"to":"","secret":"https://hooks.example.com/secret-path"}}}`
+	body := `{"theme":"light","language":"en","range":"30d","units":"Gbps","timezone":"Asia/Ho_Chi_Minh","hour12":true,"decimals":2,"retentionDays":90,"geoAutoUpdate":false,"engine":"librespeed","maxConcurrent":2,"stagger":false,"quietStart":"23:00","quietEnd":"06:00","centerUrl":"https://speedtest.example.com","geoKey":"super-secret-geo-key","notify":{"email":{"on":true,"to":"ops@example.com","secret":"smtp-password"},"telegram":{"on":false,"to":""},"slack":{"on":false,"to":""},"webhook":{"on":true,"to":"","secret":"https://hooks.example.com/secret-path"}}}`
 	if rec := call(http.MethodPut, "/api/settings", body, true, nil); rec.Code != http.StatusPreconditionRequired {
 		t.Fatalf("PUT without If-Match = %d", rec.Code)
 	}
@@ -212,5 +214,119 @@ func TestSettingsLanguagePatchIntegration(t *testing.T) {
 	}
 	if got := languageOf(); got != "vi" {
 		t.Fatalf("PATCH without language changed the language to %q", got)
+	}
+
+	assertLegacyEngineNormalized(t, call, pool, kept.Header().Get("ETag"))
+}
+
+// legacySettingsCall performs a settings request against the test server.
+type legacySettingsCall = func(method, body string, headers map[string]string) *httptest.ResponseRecorder
+
+// assertLegacyEngineNormalized seeds an engine that an older release could store but this one cannot run. It proves
+// that sending that engine explicitly is still rejected with 422 and leaves the state unchanged, and that an
+// unrelated save succeeds and stores the runnable engine shown by GET. tag must be the current valid ETag.
+func assertLegacyEngineNormalized(t *testing.T, call legacySettingsCall, pool *pgxpool.Pool, tag string) {
+	t.Helper()
+	ctx := context.Background()
+	const legacy = "cloudflare"
+	seedLegacyEngine(ctx, t, pool, legacy)
+	shown := assertLegacyEngineRead(ctx, t, call, pool, legacy, tag)
+	assertLegacyEngineRejected(ctx, t, call, pool, legacy, tag, shown)
+	assertLegacyEngineSaved(ctx, t, call, pool, tag, shown)
+}
+
+func seedLegacyEngine(ctx context.Context, t *testing.T, pool *pgxpool.Pool, legacy string) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, "engine", `"`+legacy+`"`); err != nil {
+		t.Fatalf("seed shared engine: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE settings SET value = jsonb_set(value::jsonb, '{engine}', to_jsonb($1::text)) WHERE key = 'display'`, legacy); err != nil {
+		t.Fatalf("seed display engine: %v", err)
+	}
+}
+
+func storedLegacyEngine(ctx context.Context, t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var engine string
+	if err := pool.QueryRow(ctx, `SELECT value::jsonb #>> '{}' FROM settings WHERE key = 'engine'`).Scan(&engine); err != nil {
+		t.Fatalf("read shared engine: %v", err)
+	}
+	return engine
+}
+
+func decodeLegacySettings(t *testing.T, rec *httptest.ResponseRecorder) (engine, language string) {
+	t.Helper()
+	var body struct {
+		Data struct {
+			Engine   string `json:"engine"`
+			Language string `json:"language"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	return body.Data.Engine, body.Data.Language
+}
+
+func getLegacySettings(t *testing.T, call legacySettingsCall) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := call(http.MethodGet, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", rec.Code)
+	}
+	return rec
+}
+
+func assertLegacyEngineRead(ctx context.Context, t *testing.T, call legacySettingsCall, pool *pgxpool.Pool, legacy, tag string) string {
+	t.Helper()
+	first := getLegacySettings(t, call)
+	if first.Header().Get("ETag") != tag {
+		t.Fatalf("reading a legacy engine moved the ETag")
+	}
+	shown, _ := decodeLegacySettings(t, first)
+	if shown == "" || shown == legacy {
+		t.Fatalf("GET engine = %q, want a runnable engine", shown)
+	}
+	if got := storedLegacyEngine(ctx, t, pool); got != legacy {
+		t.Fatalf("GET rewrote the shared engine to %q", got)
+	}
+	return shown
+}
+
+func assertLegacyEngineRejected(ctx context.Context, t *testing.T, call legacySettingsCall, pool *pgxpool.Pool, legacy, tag, shown string) {
+	t.Helper()
+	rejected := call(http.MethodPatch, `{"engine":"`+legacy+`"}`, map[string]string{"If-Match": tag})
+	if rejected.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH unsupported engine status = %d, want 422", rejected.Code)
+	}
+	after := getLegacySettings(t, call)
+	if after.Header().Get("ETag") != tag {
+		t.Fatalf("rejected PATCH moved the ETag")
+	}
+	if got, _ := decodeLegacySettings(t, after); got != shown {
+		t.Fatalf("after rejected PATCH engine = %q, want %q", got, shown)
+	}
+	if got := storedLegacyEngine(ctx, t, pool); got != legacy {
+		t.Fatalf("rejected PATCH changed the shared engine to %q", got)
+	}
+}
+
+func assertLegacyEngineSaved(ctx context.Context, t *testing.T, call legacySettingsCall, pool *pgxpool.Pool, tag, shown string) {
+	t.Helper()
+	saved := call(http.MethodPatch, `{"language":"en"}`, map[string]string{"If-Match": tag})
+	if saved.Code != http.StatusOK {
+		t.Fatalf("unrelated PATCH with a legacy engine status = %d, want 200", saved.Code)
+	}
+	if saved.Header().Get("ETag") == tag {
+		t.Fatalf("unrelated PATCH did not move the ETag")
+	}
+	if engine, language := decodeLegacySettings(t, saved); engine != shown || language != "en" {
+		t.Fatalf("PATCH returned engine %q language %q, want %q and en", engine, language, shown)
+	}
+	if got := storedLegacyEngine(ctx, t, pool); got != shown {
+		t.Fatalf("stored shared engine = %q after save, want normalized %q", got, shown)
+	}
+	if got, _ := decodeLegacySettings(t, getLegacySettings(t, call)); got != shown {
+		t.Fatalf("GET after save engine = %q, want %q", got, shown)
 	}
 }

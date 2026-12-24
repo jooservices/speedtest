@@ -30,6 +30,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/notify"
 	"github.com/jooservices/speedtest/internal/center/settings"
 	"github.com/jooservices/speedtest/internal/shared/config"
+	"github.com/jooservices/speedtest/internal/shared/failureclass"
 )
 
 const (
@@ -152,6 +153,355 @@ func integrationAlertStore(t *testing.T, pool *pgxpool.Pool) *alerts.Store {
 	return store
 }
 
+type ackFixtureEvent struct {
+	id      string
+	ts      time.Time
+	ongoing bool
+	acked   bool
+}
+
+// insertAckFixture stores synthetic events for one node in a single statement; resolved events end a minute after ts.
+func insertAckFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID string, events []ackFixtureEvent) {
+	t.Helper()
+	ids := make([]string, len(events))
+	stamps := make([]time.Time, len(events))
+	ongoing := make([]bool, len(events))
+	acked := make([]bool, len(events))
+	for i, e := range events {
+		ids[i], stamps[i], ongoing[i], acked[i] = e.id, e.ts, e.ongoing, e.acked
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO alert_events(id,node_id,severity,ts,resolved_at,title,acked)
+		SELECT f.id,$1::uuid,'warn',f.ts,CASE WHEN f.ongoing THEN NULL ELSE f.ts+interval '1 minute' END,'JOOST-225 fixture',f.acked
+		FROM unnest($2::uuid[],$3::timestamptz[],$4::boolean[],$5::boolean[]) AS f(id,ts,ongoing,acked)`, nodeID, ids, stamps, ongoing, acked); err != nil {
+		t.Fatalf("insert alert activity fixture: %v", err)
+	}
+}
+
+// fixtureIDs returns the IDs whose state matches the API Ongoing and Unacked values, preserving the events order.
+func fixtureIDs(events []ackFixtureEvent, ongoing, unacked string) []string {
+	ids := make([]string, 0, len(events))
+	for _, e := range events {
+		if (ongoing == "" || fmt.Sprint(e.ongoing) == ongoing) && (unacked == "" || fmt.Sprint(!e.acked) == unacked) {
+			ids = append(ids, e.id)
+		}
+	}
+	return ids
+}
+
+func alertEventIDs(events []alerts.Event) []string {
+	ids := make([]string, len(events))
+	for i, e := range events {
+		ids[i] = e.ID
+	}
+	return ids
+}
+
+func ackedEventIDs(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID string) []string {
+	t.Helper()
+	var ids []string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(array_agg(id::text ORDER BY id),ARRAY[]::text[]) FROM alert_events WHERE node_id=$1 AND acked`, nodeID).Scan(&ids); err != nil {
+		t.Fatalf("read acknowledged fixture events: %v", err)
+	}
+	return ids
+}
+
+// TestActivityCursorPagingIntegration: acknowledging or resolving an event already shown must not hide a later one.
+// Each later page continues after the last event shown, so changes before the cursor cannot shift it.
+func TestActivityCursorPagingIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store := integrationAlertStore(t, pool)
+	const nodeID = "22510000-0000-4000-8000-000000000000"
+	asOf := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, nodeID, "JOOST-225 cursor fixture", asOf.AddDate(-1, 0, 0), 60)
+	fixture := make([]ackFixtureEvent, 30)
+	for i := range fixture {
+		// Two events share each ts, so the cursor also has to break ties by ID.
+		fixture[i] = ackFixtureEvent{id: fmt.Sprintf("22510000-0000-4000-8000-%012d", i+1), ts: asOf.Add(-time.Duration(i/2) * time.Minute), ongoing: true}
+	}
+	insertAckFixture(t, ctx, pool, nodeID, fixture)
+	sort.Slice(fixture, func(i, j int) bool {
+		if !fixture[i].ts.Equal(fixture[j].ts) {
+			return fixture[i].ts.After(fixture[j].ts)
+		}
+		return fixture[i].id > fixture[j].id
+	})
+	want := fixtureIDs(fixture, "", "")
+	for _, tc := range []struct {
+		name, change string
+		filter       alerts.EventFilter
+	}{
+		{"acknowledged", `UPDATE alert_events SET acked=true WHERE id=$1`, alerts.EventFilter{State: "all", NodeID: nodeID, Unacked: "true"}},
+		{"resolved", `UPDATE alert_events SET resolved_at=ts WHERE id=$1`, alerts.EventFilter{State: "all", NodeID: nodeID, Ongoing: "true"}},
+	} {
+		if got := cursorPages(t, ctx, pool, store, tc.filter, tc.change); !slices.Equal(got, want) {
+			t.Fatalf("%s mid-paging:\n got=%v\nwant=%v", tc.name, got, want)
+		}
+	}
+}
+
+// cursorPages reads three pages of ten, applies change to the third event of page 1 after reading it, and continues
+// each later page after the last event shown.
+func cursorPages(t *testing.T, ctx context.Context, pool *pgxpool.Pool, store *alerts.Store, filter alerts.EventFilter, change string) []string {
+	t.Helper()
+	const size = 10
+	var got []string
+	var events []alerts.Event
+	for page := 1; page <= 3; page++ {
+		if page > 1 {
+			last := events[len(events)-1]
+			at, err := time.Parse(time.RFC3339Nano, last.TS)
+			if err != nil {
+				t.Fatal("parse cursor timestamp:", err)
+			}
+			filter.CursorTS, filter.CursorID = at, last.ID
+		}
+		listed, total, err := store.ListEvents(ctx, filter, page, size)
+		if err != nil || total != 3*size || len(listed) != size {
+			t.Fatalf("page %d: total=%d rows=%d err=%v", page, total, len(listed), err)
+		}
+		events = listed
+		got = append(got, alertEventIDs(events)...)
+		if page == 1 {
+			if _, err = pool.Exec(ctx, change, events[2].ID); err != nil {
+				t.Fatal("change a shown event:", err)
+			}
+		}
+	}
+	return got
+}
+
+func TestAlertActivityPagingFiltersAndSelectiveAcknowledgementIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store := integrationAlertStore(t, pool)
+	const nodeID = "22500000-0000-4000-9000-000000000001"
+	const oldID = "22500000-0000-4000-8000-000000000121"
+	asOf := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, nodeID, "JOOST-225 activity fixture", asOf.AddDate(-3, 0, 0), 60)
+	fixture := make([]ackFixtureEvent, 0, 121)
+	for i := 0; i < 120; i++ {
+		// Three events share each ts, and each of the four ongoing/unacked state pairs gets 30 events.
+		fixture = append(fixture, ackFixtureEvent{id: fmt.Sprintf("22500000-0000-4000-8000-%012d", i+1),
+			ts: asOf.Add(-time.Duration(i/3) * time.Minute), ongoing: i%4 < 2, acked: i%2 == 1})
+	}
+	// An acknowledged incident still ongoing from long before any historical activity window.
+	fixture = append(fixture, ackFixtureEvent{id: oldID, ts: asOf.AddDate(-2, 0, 0), ongoing: true, acked: true})
+	insertAckFixture(t, ctx, pool, nodeID, fixture)
+	sort.Slice(fixture, func(i, j int) bool {
+		if !fixture[i].ts.Equal(fixture[j].ts) {
+			return fixture[i].ts.After(fixture[j].ts)
+		}
+		return fixture[i].id > fixture[j].id
+	})
+	want := fixtureIDs(fixture, "", "")
+	// An event that arrives mid-paging must not shift the AsOf-pinned pages.
+	late := ackFixtureEvent{id: "22500000-0000-4000-8000-000000000900", ts: asOf.Add(time.Minute), ongoing: true}
+	f := activityAckFixture{ctx: ctx, pool: pool, store: store, asOf: asOf, fixture: fixture, nodeID: nodeID, oldID: oldID, late: late}
+	assertPinnedActivityPages(t, f, want)
+	assertActivityFilterCounts(t, f)
+
+	scope := alerts.EventFilter{State: "all", NodeID: nodeID, AsOf: asOf, Ongoing: "true"}
+	before := ackedEventIDs(t, ctx, pool, nodeID)
+	previewed := previewScopedAcknowledge(t, f, scope, before)
+	assertFailedConfirmationsAckNothing(t, f, scope, previewed, before)
+	stale, jobID, changed, wantAcked := confirmStalePreview(t, f, scope, previewed, before)
+	assertConfirmationReplays(t, f, scope, stale, jobID, changed)
+	assertRepeatedConfirmationNoop(t, f, scope, previewed, jobID, wantAcked)
+
+	// JOOST-225: with the center clock at asOf, late is stamped ahead of it. Activity lists it (no ts bound), so a
+	// fresh preview without AsOf must include it, while a scope pinned to asOf must keep excluding it.
+	clocked := *store
+	clocked.Now = func() time.Time { return asOf }
+	f.store = &clocked
+	listed := listUnackedAheadOfClock(t, f)
+	freshIDs, freshAsOf := previewFreshAcknowledge(t, f, listed)
+	assertPinnedScopeExcludesLate(t, f, len(listed))
+	confirmFreshSelection(t, f, freshIDs, freshAsOf, wantAcked)
+}
+
+// activityAckFixture carries the activity fixture shared by the focused selective acknowledgement checks.
+type activityAckFixture struct {
+	ctx     context.Context
+	pool    *pgxpool.Pool
+	store   *alerts.Store
+	asOf    time.Time
+	fixture []ackFixtureEvent
+	nodeID  string
+	oldID   string
+	late    ackFixtureEvent
+}
+
+// assertPinnedActivityPages checks that an event arriving mid-paging does not shift the AsOf-pinned pages.
+func assertPinnedActivityPages(t *testing.T, f activityAckFixture, want []string) {
+	t.Helper()
+	const size = 10
+	got := make([]string, 0, len(want))
+	for page := 1; page <= (len(want)+size-1)/size+1; page++ {
+		events, total, err := f.store.ListEvents(f.ctx, alerts.EventFilter{State: "all", NodeID: f.nodeID, AsOf: f.asOf}, page, size)
+		if err != nil || total != len(want) {
+			t.Fatalf("activity page %d: total=%d err=%v", page, total, err)
+		}
+		got = append(got, alertEventIDs(events)...)
+		if page == 1 {
+			insertAckFixture(t, f.ctx, f.pool, f.nodeID, []ackFixtureEvent{f.late})
+		}
+	}
+	if len(want) != 121 || !slices.Equal(got, want) || got[len(got)-1] != f.oldID {
+		t.Fatalf("pinned activity pages are not stable:\n got=%v\nwant=%v", got, want)
+	}
+}
+
+// assertActivityFilterCounts checks every ongoing/unacked filter combination against the fixture.
+func assertActivityFilterCounts(t *testing.T, f activityAckFixture) {
+	t.Helper()
+	for _, tc := range []struct {
+		ongoing, unacked string
+		count            int
+	}{{"true", "true", 30}, {"true", "false", 31}, {"false", "true", 30}, {"false", "false", 30}, {"true", "", 61}, {"", "true", 60}} {
+		expected := fixtureIDs(f.fixture, tc.ongoing, tc.unacked)
+		events, total, err := f.store.ListEvents(f.ctx, alerts.EventFilter{State: "all", NodeID: f.nodeID, AsOf: f.asOf, Ongoing: tc.ongoing, Unacked: tc.unacked}, 1, 100)
+		if err != nil || total != tc.count || len(expected) != tc.count || !slices.Equal(alertEventIDs(events), expected) {
+			t.Fatalf("ongoing=%q unacked=%q: total=%d want=%d events=%d err=%v", tc.ongoing, tc.unacked, total, tc.count, len(events), err)
+		}
+	}
+}
+
+// previewScopedAcknowledge previews the ongoing scope, checks it acknowledges nothing and returns the previewed IDs.
+func previewScopedAcknowledge(t *testing.T, f activityAckFixture, scope alerts.EventFilter, before []string) []string {
+	t.Helper()
+	scoped := fixtureIDs(f.fixture, "true", "true")
+	preview, err := f.store.PreviewAcknowledge(f.ctx, scope)
+	if err != nil || preview.Total != len(scoped) || preview.Truncated || preview.AsOf != f.asOf.Format(time.RFC3339Nano) || !slices.Equal(preview.IDs, scoped) {
+		t.Fatalf("scoped preview: %+v err=%v", preview, err)
+	}
+	if !slices.Equal(ackedEventIDs(t, f.ctx, f.pool, f.nodeID), before) {
+		t.Fatal("a preview must not acknowledge anything")
+	}
+	return preview.IDs
+}
+
+// assertFailedConfirmationsAckNothing checks cancelled and duplicate-ID confirmations fail without acknowledging.
+func assertFailedConfirmationsAckNothing(t *testing.T, f activityAckFixture, scope alerts.EventFilter, previewed, before []string) {
+	t.Helper()
+	cancelled, cancel := context.WithCancel(f.ctx)
+	cancel()
+	if _, _, _, err := f.store.AcknowledgeSelected(cancelled, ackPrincipal, "synthetic-activity-cancelled", scope, previewed); err == nil {
+		t.Fatal("a cancelled confirmation must fail")
+	}
+	if _, _, _, err := f.store.AcknowledgeSelected(f.ctx, ackPrincipal, "synthetic-activity-duplicate", scope, append(slices.Clone(previewed), previewed[0])); !errors.Is(err, alerts.ErrInvalid) {
+		t.Fatalf("duplicate confirmation IDs error = %v", err)
+	}
+	if !slices.Equal(ackedEventIDs(t, f.ctx, f.pool, f.nodeID), before) {
+		t.Fatal("a failed confirmation must not acknowledge anything")
+	}
+}
+
+// acknowledgePreviewedEvent acknowledges one previewed event individually so the preview goes stale.
+func acknowledgePreviewedEvent(t *testing.T, f activityAckFixture, id string) {
+	t.Helper()
+	first, etag, err := f.store.GetEvent(f.ctx, id)
+	if err != nil {
+		t.Fatal("read previewed event:", err)
+	}
+	if _, _, err = f.store.Acknowledge(f.ctx, first.ID, true, etag); err != nil {
+		t.Fatal("acknowledge previewed event:", err)
+	}
+}
+
+// confirmStalePreview confirms a stale preview that also names events outside its scope and returns the confirmed
+// IDs, the recorded job outcome and the expected acknowledged IDs.
+func confirmStalePreview(t *testing.T, f activityAckFixture, scope alerts.EventFilter, previewed, before []string) ([]string, string, int, []string) {
+	t.Helper()
+	// The preview goes stale: one previewed event is acknowledged individually, and the confirmation also names a
+	// resolved event and the late event, both outside the previewed scope.
+	acknowledgePreviewedEvent(t, f, previewed[0])
+	outside := fixtureIDs(f.fixture, "false", "true")[0]
+	stale := append(slices.Clone(previewed), outside, f.late.id)
+	jobID, changed, replayed, err := f.store.AcknowledgeSelected(f.ctx, ackPrincipal, "synthetic-activity-stale", scope, stale)
+	if err != nil || replayed || jobID == "" || changed != len(previewed)-1 {
+		t.Fatalf("stale confirmation: job=%q changed=%d replayed=%v err=%v", jobID, changed, replayed, err)
+	}
+	wantAcked := append(slices.Clone(before), previewed...)
+	slices.Sort(wantAcked)
+	if got := ackedEventIDs(t, f.ctx, f.pool, f.nodeID); !slices.Equal(got, wantAcked) {
+		t.Fatalf("stale confirmation changed events outside its scope:\n got=%v\nwant=%v", got, wantAcked)
+	}
+	if scalar(t, f.ctx, f.pool, `SELECT count(*) FROM maintenance_jobs WHERE id=$1 AND status='succeeded' AND kind='alerts-acknowledge-selected'`, jobID) != 1 {
+		t.Fatal("the selective acknowledgement must be recorded as a succeeded job")
+	}
+	return stale, jobID, changed, wantAcked
+}
+
+// assertConfirmationReplays checks retrying a confirmation with the same key replays the recorded job.
+func assertConfirmationReplays(t *testing.T, f activityAckFixture, scope alerts.EventFilter, stale []string, jobID string, changed int) {
+	t.Helper()
+	if replay, count, replayed, err := f.store.AcknowledgeSelected(f.ctx, ackPrincipal, "synthetic-activity-stale", scope, stale); err != nil || !replayed || replay != jobID || count != changed {
+		t.Fatalf("retrying a confirmation must replay it: job=%q changed=%d replayed=%v err=%v", replay, count, replayed, err)
+	}
+}
+
+// assertRepeatedConfirmationNoop checks repeating a confirmation under a new key changes nothing.
+func assertRepeatedConfirmationNoop(t *testing.T, f activityAckFixture, scope alerts.EventFilter, previewed []string, jobID string, wantAcked []string) {
+	t.Helper()
+	if again, changed, replayed, err := f.store.AcknowledgeSelected(f.ctx, ackPrincipal, "synthetic-activity-repeat", scope, previewed); err != nil || replayed || again == jobID || changed != 0 {
+		t.Fatalf("repeating a confirmation must change nothing: job=%q changed=%d replayed=%v err=%v", again, changed, replayed, err)
+	}
+	if !slices.Equal(ackedEventIDs(t, f.ctx, f.pool, f.nodeID), wantAcked) {
+		t.Fatal("repeating a confirmation must not acknowledge anything else")
+	}
+}
+
+// listUnackedAheadOfClock checks activity lists the late event ahead of the center clock first and returns the rows.
+func listUnackedAheadOfClock(t *testing.T, f activityAckFixture) []alerts.Event {
+	t.Helper()
+	listed, listedTotal, err := f.store.ListEvents(f.ctx, alerts.EventFilter{State: "all", NodeID: f.nodeID, Unacked: "true"}, 1, 100)
+	if err != nil || listedTotal != 31 || len(listed) != 31 || listed[0].ID != f.late.id {
+		t.Fatalf("unacknowledged activity: total=%d rows=%d err=%v", listedTotal, len(listed), err)
+	}
+	return listed
+}
+
+// previewFreshAcknowledge checks a preview without AsOf covers the late event and returns its IDs and AsOf.
+func previewFreshAcknowledge(t *testing.T, f activityAckFixture, listed []alerts.Event) ([]string, string) {
+	t.Helper()
+	fresh, err := f.store.PreviewAcknowledge(f.ctx, alerts.EventFilter{State: "all", NodeID: f.nodeID})
+	if err != nil || fresh.Total != len(listed) || len(fresh.IDs) < 2 || !slices.Equal(fresh.IDs, alertEventIDs(listed)[:len(fresh.IDs)]) ||
+		fresh.AsOf != f.late.ts.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("fresh preview must cover the event ahead of the center clock: %+v err=%v", fresh, err)
+	}
+	return fresh.IDs, fresh.AsOf
+}
+
+// assertPinnedScopeExcludesLate checks a scope pinned to asOf neither previews nor acknowledges the late event.
+func assertPinnedScopeExcludesLate(t *testing.T, f activityAckFixture, listedTotal int) {
+	t.Helper()
+	pinnedScope := alerts.EventFilter{State: "all", NodeID: f.nodeID, AsOf: f.asOf}
+	pinned, err := f.store.PreviewAcknowledge(f.ctx, pinnedScope)
+	if err != nil || pinned.Total != listedTotal-1 || pinned.AsOf != f.asOf.Format(time.RFC3339Nano) || slices.Contains(pinned.IDs, f.late.id) {
+		t.Fatalf("pinned preview must keep its asOf: %+v err=%v", pinned, err)
+	}
+	if _, changed, _, err := f.store.AcknowledgeSelected(f.ctx, ackPrincipal, "synthetic-activity-pinned", pinnedScope, []string{f.late.id}); err != nil || changed != 0 {
+		t.Fatalf("pinned confirmation acknowledged an event after its asOf: changed=%d err=%v", changed, err)
+	}
+}
+
+// confirmFreshSelection confirms a user selection within the fresh preview and checks only it was acknowledged.
+func confirmFreshSelection(t *testing.T, f activityAckFixture, freshIDs []string, freshAsOfText string, wantAcked []string) {
+	t.Helper()
+	freshAsOf, err := time.Parse(time.RFC3339Nano, freshAsOfText)
+	if err != nil {
+		t.Fatal("parse fresh preview asOf:", err)
+	}
+	chosen := []string{f.late.id, freshIDs[1]}
+	if _, changed, _, err := f.store.AcknowledgeSelected(f.ctx, ackPrincipal, "synthetic-activity-fresh", alerts.EventFilter{State: "all", NodeID: f.nodeID, AsOf: freshAsOf}, chosen); err != nil || changed != len(chosen) {
+		t.Fatalf("fresh confirmation: changed=%d err=%v", changed, err)
+	}
+	wantAcked = append(slices.Clone(wantAcked), chosen...)
+	slices.Sort(wantAcked)
+	if got := ackedEventIDs(t, f.ctx, f.pool, f.nodeID); !slices.Equal(got, wantAcked) {
+		t.Fatalf("confirmation acknowledged events the user did not select:\n got=%v\nwant=%v", got, wantAcked)
+	}
+}
+
 type allIntegrationChannelsReady struct{}
 
 func (allIntegrationChannelsReady) ConfiguredChannels(_ context.Context, _ pgx.Tx, channels []string) ([]string, error) {
@@ -234,6 +584,157 @@ func TestRateLimitedResultsPreserveMeasurementAlertStateIntegration(t *testing.T
 		}
 	}
 	t.Log("PASS: normal recovery results still resolve active measurement alerts")
+}
+
+func TestManualRateLimitedResultEmitsOneFinishedEventIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	addNode(t, ctx, pool, testNodeID, "alert-manual-rate-limit", time.Now().UTC().Add(-time.Hour), 30)
+	store := integrationAlertStore(t, pool)
+	failRule := addRule(t, ctx, store, "manual-rate-fail", alerts.RuleInput{Name: "Failures", Metric: "failed", Op: ">=", Value: 1, ForTests: 2, AllNodes: true, Severity: "warn", Channels: []string{"email"}, Enabled: true})
+	agent := &agentapi.Postgres{Pool: pool, Hook: store}
+	base := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	failure := testResult("74000000-0000-4000-8000-000000000001", base, "failed", nil, 0)
+	failure.Engine = "ookla"
+	failure.FailureClass = "timeout"
+	saveAlertResult(t, ctx, agent, failure)
+	manual := testResult("74000000-0000-4000-8000-000000000002", base.Add(time.Minute), "failed", nil, 0)
+	manual.Engine = "ookla"
+	manual.FailureClass = "rate_limited"
+	manual.Manual = true
+	unsafeError := "speedtest: rate_limited token=secret-token https://user:pass@example.test/api"
+	manual.Error = &unsafeError
+	saveAlertResult(t, ctx, agent, manual)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, manual); err != nil || !duplicate {
+		t.Fatalf("duplicate manual save: duplicate=%t err=%v", duplicate, err)
+	}
+	scheduled := testResult("74000000-0000-4000-8000-000000000003", base.Add(2*time.Minute), "failed", nil, 0)
+	scheduled.Engine = "ookla"
+	scheduled.FailureClass = "rate_limited"
+	saveAlertResult(t, ctx, agent, scheduled)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, manual); err != nil || !duplicate {
+		t.Fatalf("late manual replay: duplicate=%t err=%v", duplicate, err)
+	}
+	second := testResult("74000000-0000-4000-8000-000000000004", base.Add(3*time.Minute), "failed", nil, 0)
+	second.Engine = "ookla"
+	second.FailureClass = "rate_limited"
+	second.Manual = true
+	saveAlertResult(t, ctx, agent, second)
+	if duplicate, err := agent.SaveResult(ctx, testNodeID, second); err != nil || !duplicate {
+		t.Fatalf("second manual replay: duplicate=%t err=%v", duplicate, err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1`, manual.ID) != 1 {
+		t.Fatal("manual rate-limited result did not produce exactly one test.manual_finished event")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE trigger_result_id=$1`, manual.ID) != 1 {
+		t.Fatal("manual rate-limited result produced extra events")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox o JOIN alert_events e ON e.id=o.event_id WHERE e.trigger_result_id=$1`, manual.ID) != 1 {
+		t.Fatal("manual rate-limited event was not queued through the transactional outbox exactly once")
+	}
+	var payload map[string]string
+	if err := pool.QueryRow(ctx, `SELECT payload FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1`, manual.ID).Scan(&payload); err != nil || payload["failure_reason"] != failureclass.ShortLabel("rate_limited") {
+		t.Fatalf("manual rate-limited payload = %#v %v", payload, err)
+	}
+	for _, id := range []string{manual.ID, second.ID} {
+		if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1 AND detail=$2 AND payload->>'failure_reason'=$2`, id, failureclass.ShortLabel("rate_limited")) != 1 {
+			t.Fatalf("manual rate-limited result %s did not produce exactly one event with the safe classified detail", id)
+		}
+		if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE trigger_result_id=$1`, id) != 1 {
+			t.Fatalf("manual rate-limited result %s produced extra events", id)
+		}
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE strpos(detail,'secret-token')>0`) != 0 {
+		t.Fatal("unsafe raw provider error leaked into the event detail")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE trigger_result_id=$1`, scheduled.ID) != 0 {
+		t.Fatal("scheduled rate-limited result produced an event")
+	}
+	if scalar(t, ctx, pool, `SELECT consecutive_count FROM alert_state WHERE rule_id=$1 AND node_id=$2`, failRule, testNodeID) != 1 {
+		t.Fatal("rate-limited results changed the consecutive failure count")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE rule_id=$1`, failRule) != 0 {
+		t.Fatal("rate-limited results opened a failure alert")
+	}
+	t.Log("PASS: manual rate-limited result emits one test.manual_finished with provider reason; scheduled, duplicate and late replay leave streaks and events unchanged")
+}
+
+// AC3: a manual rate-limited test.manual_finished event follows the alert quiet-hours delivery contract: it is held
+// with zero send attempts while the window is in force, then delivered exactly once by the fake sender afterwards.
+func TestManualRateLimitedEventHeldByQuietHoursIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	night := time.Date(2026, 11, 3, 18, 0, 0, 0, time.UTC) // 01:00 in Ho Chi Minh City
+	addNode(t, ctx, pool, testNodeID, "alert-manual-quiet", night.Add(-time.Hour), 30)
+	attempts := 0
+	sender := integrationNotificationSender(func(_ context.Context, channel, _, _, _ string) error {
+		attempts++
+		if channel != "webhook" {
+			return fmt.Errorf("unexpected channel %q", channel)
+		}
+		return nil
+	})
+	store, worker := integrationAlertStores(t, pool, []string{"webhook"}, sender)
+	now := night
+	worker.Now = func() time.Time { return now }
+	if _, err := (&notify.EventStore{DB: pool}).UpdateEvent(ctx, "test.manual_finished", notify.EventPatch{Channels: []string{"webhook"}}); err != nil {
+		t.Fatal("route manual finished event to webhook", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO settings(key,value) VALUES ('notifyQuietStart','"22:00"'),('notifyQuietEnd','"07:00"'),('notifyQuietTimezone','"Asia/Ho_Chi_Minh"'),('notifyQuietCritical','true')
+		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`); err != nil {
+		t.Fatal("configure quiet hours", err)
+	}
+	agent := &agentapi.Postgres{Pool: pool, Hook: store}
+	manual := testResult("75000000-0000-4000-8000-000000000001", night, "failed", nil, 0)
+	manual.Engine = "ookla"
+	manual.FailureClass = "rate_limited"
+	manual.Manual = true
+	saveAlertResult(t, ctx, agent, manual)
+	var eventID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM alert_events WHERE event_key='test.manual_finished' AND trigger_result_id=$1`, manual.ID).Scan(&eventID); err != nil {
+		t.Fatalf("manual rate-limited event: %v", err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_events WHERE id=$1 AND severity<>'crit'`, eventID) != 1 {
+		t.Fatal("manual finished event must be non-critical so the critical exemption does not apply")
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM alert_notification_outbox WHERE event_id=$1`, eventID) != 1 {
+		t.Fatal("manual rate-limited event was not queued for delivery")
+	}
+	if consumed, err := worker.Consume(ctx); err != nil || !consumed {
+		t.Fatalf("consume manual event = %t, %v", consumed, err)
+	}
+	var deliveryID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM notification_deliveries WHERE event_id=$1`, eventID).Scan(&deliveryID); err != nil {
+		t.Fatalf("manual event delivery: %v", err)
+	}
+	if scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries`) != 1 {
+		t.Fatal("manual event must create exactly one delivery")
+	}
+	for _, at := range []time.Time{night, night.Add(time.Minute)} {
+		now = at
+		if _, err := worker.Dispatch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := worker.Delivery(ctx, deliveryID); err != nil || d.Status != "pending" || d.Attempts != 0 || attempts != 0 {
+			t.Fatalf("manual event delivery held at %s: %+v err=%v sends=%d", at.Format(time.RFC3339), d, err, attempts)
+		}
+		if scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries WHERE id=$1 AND next_attempt_at=$2`, deliveryID, at.Add(time.Minute)) != 1 {
+			t.Fatalf("manual event delivery was not rescheduled by the quiet-hours hold at %s", at.Format(time.RFC3339))
+		}
+	}
+	now = night.Add(6*time.Hour + 30*time.Minute) // 07:30 local, window over
+	if _, err := worker.Dispatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := worker.Delivery(ctx, deliveryID); err != nil || d.Status != "sent" || d.Attempts != 1 || attempts != 1 {
+		t.Fatalf("manual event released after the window: %+v err=%v sends=%d", d, err, attempts)
+	}
+	now = now.Add(time.Minute)
+	if _, err := worker.Dispatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || scalar(t, ctx, pool, `SELECT count(*) FROM notification_deliveries WHERE event_id=$1 AND status='sent'`, eventID) != 1 {
+		t.Fatalf("released manual event must be delivered exactly once: sends=%d", attempts)
+	}
+	t.Log("PASS: manual rate-limited test.manual_finished is held with zero sends during quiet hours and delivered exactly once after the window")
 }
 
 func TestFailedMeasurementsDoNotRecoverQualityAlertsIntegration(t *testing.T) {
@@ -1713,5 +2214,54 @@ func TestServerMismatchTreatsSubmittedAndEnrichedIDsAlikeIntegration(t *testing.
 				t.Fatalf("%s (batch=%t): stored identity changed", c.name, batch)
 			}
 		}
+	}
+}
+
+// TestPreviewAcknowledgeSingleSnapshotIntegration: a matching event committed while a preview runs must not split its
+// count from its IDs. Store.Now runs once per unpinned preview (between the count and ID reads before the fix), so an
+// insert there lands mid-preview; each preview must describe one snapshot, before or after that insert.
+func TestPreviewAcknowledgeSingleSnapshotIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	store := integrationAlertStore(t, pool)
+	const nodeID = "22530000-0000-4000-8000-000000000000"
+	asOf := time.Date(2026, time.January, 15, 12, 0, 0, 0, time.UTC)
+	addNode(t, ctx, pool, nodeID, "JOOST-225 snapshot fixture", asOf.AddDate(-1, 0, 0), 60)
+	fixture := []ackFixtureEvent{
+		{id: "22530000-0000-4000-8000-000000000001", ts: asOf, ongoing: true},
+		{id: "22530000-0000-4000-8000-000000000002", ts: asOf.Add(-time.Minute)},
+		{id: "22530000-0000-4000-8000-000000000003", ts: asOf.Add(-time.Minute), ongoing: true, acked: true},
+		{id: "22530000-0000-4000-8000-000000000004", ts: asOf.Add(-2 * time.Minute), ongoing: true},
+	}
+	insertAckFixture(t, ctx, pool, nodeID, fixture)
+	// Older than every fixture event, so it sorts last and cannot move the pinned instant.
+	late := ackFixtureEvent{id: "22530000-0000-4000-8000-000000000005", ts: asOf.Add(-time.Hour), ongoing: true}
+	before := fixtureIDs(fixture, "", "true")
+	after := append(slices.Clone(before), late.id)
+	inserted := false
+	store.Now = func() time.Time {
+		if !inserted {
+			inserted = true
+			insertAckFixture(t, ctx, pool, nodeID, []ackFixtureEvent{late})
+		}
+		return asOf
+	}
+	filter := alerts.EventFilter{State: "all", NodeID: nodeID}
+	wantAsOf := asOf.Format(time.RFC3339Nano)
+	// The racing preview may see either snapshot; the next one must see the insert.
+	for i, snapshots := range [][][]string{{before, after}, {after}} {
+		preview, err := store.PreviewAcknowledge(ctx, filter)
+		if err != nil {
+			t.Fatalf("preview %d: %v", i+1, err)
+		}
+		if preview.Total != len(preview.IDs) || preview.Truncated || preview.AsOf != wantAsOf {
+			t.Fatalf("preview %d count and IDs disagree: total=%d ids=%v truncated=%v asOf=%s want asOf=%s",
+				i+1, preview.Total, preview.IDs, preview.Truncated, preview.AsOf, wantAsOf)
+		}
+		if !slices.ContainsFunc(snapshots, func(ids []string) bool { return slices.Equal(ids, preview.IDs) }) {
+			t.Fatalf("preview %d ids=%v, want one of %v", i+1, preview.IDs, snapshots)
+		}
+	}
+	if !inserted {
+		t.Fatal("Store.Now never ran, so the mid-preview insert was not exercised")
 	}
 }

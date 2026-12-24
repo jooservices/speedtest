@@ -75,6 +75,38 @@ func (t *testTx) Exec(_ context.Context, query string, _ ...any) (pgconn.Command
 	}
 	return pgconn.NewCommandTag("INSERT 0 " + n), nil
 }
+
+type testBatchResults struct {
+	pgx.BatchResults
+	tx      *testTx
+	ctx     context.Context
+	queries []*pgx.QueuedQuery
+	err     error
+}
+
+func (t *testTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
+	return &testBatchResults{tx: t, ctx: ctx, queries: batch.QueuedQueries}
+}
+func (b *testBatchResults) Exec() (pgconn.CommandTag, error) {
+	if b.err != nil {
+		return pgconn.CommandTag{}, b.err
+	}
+	if len(b.queries) == 0 {
+		return pgconn.CommandTag{}, errors.New("no batch statements remain")
+	}
+	query := b.queries[0]
+	b.queries = b.queries[1:]
+	tag, err := b.tx.Exec(b.ctx, query.SQL, query.Arguments...)
+	b.err = err
+	return tag, err
+}
+func (b *testBatchResults) Close() error {
+	for len(b.queries) > 0 && b.err == nil {
+		_, _ = b.Exec()
+	}
+	return b.err
+}
+
 func (t *testTx) QueryRow(context.Context, string, ...any) pgx.Row { return t.row }
 func (t *testTx) Commit(context.Context) error                     { return t.commitErr }
 func (t *testTx) Rollback(context.Context) error                   { t.rollback = true; return nil }
@@ -197,6 +229,45 @@ func TestResultHookChainOrderAndFailure(t *testing.T) {
 	first, second = &testHook{err: failure}, &testHook{}
 	if err := (ResultHookChain{first, second}).AfterResultStored(t.Context(), nil, "node", Result{}); !errors.Is(err, failure) || first.called != 1 || second.called != 0 {
 		t.Fatalf("failed chain = %v, calls %d/%d", err, first.called, second.called)
+	}
+}
+
+type orderDB struct {
+	testDB
+	began bool
+}
+
+func (d *orderDB) Begin(context.Context) (pgx.Tx, error) {
+	d.began = true
+	return d.tx, d.beginErr
+}
+
+type lookupHook struct {
+	testHook
+	db       *orderDB
+	calls    int
+	before   bool
+	released int
+}
+
+func (h *lookupHook) LookupAddress(context.Context, QueryRower, string, string) (context.Context, func(), error) {
+	h.calls++
+	h.before = !h.db.began
+	return context.Background(), func() { h.released++ }, nil
+}
+
+func TestLookupAddressPrecedesBegin(t *testing.T) {
+	db := &orderDB{testDB: testDB{tx: &testTx{inserted: true}}}
+	hook := &lookupHook{db: db}
+	r, err := ParseResult([]byte(validResult))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = (&Postgres{Pool: db, Hook: ResultHookChain{hook}}).SaveResult(t.Context(), "node", r); err != nil {
+		t.Fatal(err)
+	}
+	if hook.calls != 1 || !hook.before || hook.called != 1 || hook.released != 1 {
+		t.Fatalf("lookup calls=%d before begin=%v hook=%d released=%d", hook.calls, hook.before, hook.called, hook.released)
 	}
 }
 

@@ -361,7 +361,8 @@
     "tests/lib/test_*.py",
     "tests/observability/test_*.py",
     "scripts/test-install.sh",
-    "tests/install-systemd/run.sh"
+    "tests/install-systemd/run.sh",
+    "scripts/test-docker-staging.sh"
   ],
   "testNamePatterns": [
     "func (Test[A-Za-z0-9_]+)\\(",
@@ -369,6 +370,7 @@
     "(?:it|test)\\(\\s*['\"`]([^'\"`]+)['\"`]",
     "(?m)^\\s*def\\s+(test_[A-Za-z0-9_]+)\\(",
     "(SC-[A-Z]+-[0-9]+)",
+    "(?m)^\\s*\\{ id: 'SC-[A-Z]+-[0-9]+', area: '[a-z-]+', title: '([^'\\n]+)'",
     "(?m)^\\s*printf\\s+'ok: ([^'\\n]+)"
   ],
   "commitMessage": {

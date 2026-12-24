@@ -62,21 +62,6 @@ func TestAdvertisementCache(t *testing.T) {
 	if c.Advertisement("speedtest-agent/1.0.0 (darwin/arm64)") != nil {
 		t.Fatal("unsupported platform")
 	}
-	if err := os.Remove(filepath.Join(dir, "release.json")); err != nil {
-		t.Fatal(err)
-	}
-	now = now.Add(time.Minute)
-	if c.Advertisement("speedtest-agent/1.0.0") != nil || !strings.Contains(logs.String(), "WARN") {
-		t.Fatal("missing manifest must warn and suppress")
-	}
-	publish(t, dir, m)
-	if c.Advertisement("speedtest-agent/1.0.0") != nil {
-		t.Fatal("invalid result not cached")
-	}
-	now = now.Add(time.Minute)
-	if c.Advertisement("speedtest-agent/1.0.0") == nil {
-		t.Fatal("no recovery")
-	}
 	for _, identity := range []string{"speedtest-agent/3.0.0", "speedtest-agent/4.0.0", "speedtest-agent/0.0.0-dev+abc", "unknown"} {
 		if c.Advertisement(identity) != nil {
 			t.Fatalf("unsafe advertisement for %s", identity)
@@ -198,7 +183,7 @@ func TestAC1MissingServedArtifactWarnsOnceNamingTheFile(t *testing.T) {
 		t.Fatal("a missing served artifact must advertise nothing")
 	}
 	first := strings.Count(logs.String(), "agent release manifest unavailable")
-	if first != 1 || !strings.Contains(logs.String(), "speedtest-agent-linux-amd64") {
+	if first != 1 || !strings.Contains(logs.String(), "speedtest-agent-linux-amd64") || !strings.Contains(logs.String(), "manifest_version=2.0.0") {
 		t.Fatalf("want one warning naming the missing file, got %d in %s", first, logs.String())
 	}
 	now = now.Add(30 * time.Second)

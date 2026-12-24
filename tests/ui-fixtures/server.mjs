@@ -24,8 +24,8 @@ export function fixture() {
     name: 'Fixture ISP', nodeCount: 1, avgDown: 90, p95Down: 90, pctExpected: 90, successRate: 1, avgPing: 10 };
   const notify = Object.fromEntries(['email', 'telegram', 'slack', 'webhook'].map(key => [key, { on: false, to: '', configured: false }]));
   const settings = { theme: 'dark', language: 'en', range: '7d', units: 'auto', timezone: 'browser', hour12: false, decimals: 1,
-    retentionDays: 365, geoProvider: 'geolite2', geoFallback: 'ip-api', geoAutoUpdate: true, engine: 'ookla',
-    defaultThreads: 4, serverMode: 'auto', maxConcurrent: 1, stagger: true, quietStart: '', quietEnd: '', notifyQuietStart: '', notifyQuietEnd: '', notifyQuietTimezone: 'UTC', notifyQuietCritical: true,
+    retentionDays: 365, geoAutoUpdate: true, engine: 'ookla',
+    maxConcurrent: 1, stagger: true, quietStart: '', quietEnd: '', notifyQuietStart: '', notifyQuietEnd: '', notifyQuietTimezone: 'UTC', notifyQuietCritical: true,
     centerUrl: 'http://localhost', geoKeyConfigured: false, enrollKeyConfigured: false, notify };
   const rule = { id: 'rule-fixture', name: 'Slow connection', metric: 'down_pct', op: '<', value: 60, forTests: 3,
     nodes: 'all', severity: 'warn', channels: ['email'], enabled: true };
@@ -113,7 +113,7 @@ export async function startServer() {
           res.end(JSON.stringify(envelope({ id: '9b0f2c3e-1111-4222-8333-444455556666', nodeId: data.node.id, status: 'pending', step: 'queued', error: null }, {}, 202))); return;
         }
         const created = url.pathname === '/api/nodes' || url.pathname === '/api/alerts/rules';
-        const queued = url.pathname.endsWith('/run') || url.pathname.endsWith('/commands') || url.pathname.startsWith('/api/notifications/test/') || url.pathname === '/api/alerts/acknowledgements';
+        const queued = url.pathname.endsWith('/run') || url.pathname.endsWith('/commands') || url.pathname.startsWith('/api/notifications/test/') || url.pathname === '/api/alerts/acknowledgements' || url.pathname === '/api/alerts/acknowledgements/selection';
         if ((created || queued) && !req.headers['idempotency-key']) { send(400, problem(400)); return; }
         if (req.method === 'DELETE') {
           if (url.pathname.startsWith('/api/nodes/') && url.searchParams.get('confirm') !== 'true') { send(422, problem(422)); return; }
@@ -130,6 +130,11 @@ export async function startServer() {
           output = { node: { ...data.node, ...input }, token: 'fixture-issuance-only', expiresAt: new Date(Date.now() + 60000).toISOString() };
         } else if (url.pathname === '/api/alerts/rules') { status = 201; output = { ...data.rule, ...input }; }
         else if (url.pathname === '/api/alerts/acknowledgements') { status = 202; output = { id: 'job-fixture', status: 'pending', error: null }; }
+        else if (url.pathname === '/api/alerts/acknowledgements/preview') output = { total: 1, ids: [data.event.id], truncated: false, asOf: new Date().toISOString() };
+        else if (url.pathname === '/api/alerts/acknowledgements/selection') {
+          const ids = [].concat(input.ids || []);
+          status = 202; output = control.selectionReply ?? { acknowledged: ids.filter(id => id === data.event.id).length, requested: ids.length };
+        }
         else if (url.pathname.endsWith('/run')) {
           status = 202; output = { id: 'command-fixture', nodeId: data.node.id, type: 'run_now', version: null, status: 'pending',
             createdAt: new Date().toISOString(), ackedAt: null, phase: '', pct: 0, resultId: null, error: null };

@@ -145,9 +145,49 @@ func stringPtrEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// historyISPs returns the Viettel and FPT fixture ISP ids for the plan history tests.
+func historyISPs(t *testing.T, ctx context.Context, pool *pgxpool.Pool) (string, string) {
+	t.Helper()
+	a, err := isp.Ensure(ctx, pool, 7552, "Viettel Network")
+	if err != nil {
+		t.Fatal("ISP fixture failed")
+	}
+	b, err := isp.Ensure(ctx, pool, 18403, "FPT Telecom")
+	if err != nil {
+		t.Fatal("ISP fixture failed")
+	}
+	return a.ID, b.ID
+}
+
+// historyPlan creates a 100/50 Mbps plan for ispID through the store and returns its id.
+func historyPlan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ispID, name string) string {
+	t.Helper()
+	plan, err := (&isp.Store{DB: pool}).CreatePlan(ctx, ispID, name, 100, 50)
+	if err != nil {
+		t.Fatal("plan fixture failed")
+	}
+	var id string
+	if err := pool.QueryRow(ctx, `SELECT $1::uuid::text`, plan["id"]).Scan(&id); err != nil {
+		t.Fatal("plan id fixture failed")
+	}
+	return id
+}
+
+// octoberReport builds 2026-10 as seen just after the month closed. An empty ispID covers every ISP.
+func octoberReport(t *testing.T, ctx context.Context, pool *pgxpool.Pool, ispID string) report.Report {
+	t.Helper()
+	got, err := (&report.Store{DB: pool, Now: func() time.Time { return time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC) }}).Build(ctx, "2026-10", "", ispID)
+	if err != nil {
+		t.Fatal("report build failed")
+	}
+	return got
+}
+
 func TestMonthlyReportMetricsIntegration(t *testing.T) {
 	pool, ctx := openPool(t)
 	node, outage, unknown, changesOnly, aID, bID := reportFixture(t, ctx, pool)
+	// This case expects the fixture plan in force for all of October, so its recorded versions are moved there.
+	backdatePlanFixture(t, ctx, pool, node)
 	got, err := (&report.Store{DB: pool, Now: func() time.Time { return time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC) }}).Build(ctx, "2026-10", "", "")
 	if err != nil || len(got.Rows) != 5 {
 		t.Fatalf("build: %v rows=%d", err, len(got.Rows))

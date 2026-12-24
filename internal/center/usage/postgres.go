@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jooservices/speedtest/internal/center/agentapi"
+	"github.com/jooservices/speedtest/internal/center/schedules"
 )
 
 var ErrNotFound = errors.New("usage resource not found")
@@ -266,9 +267,9 @@ func (s *Store) lockBudgets(ctx context.Context, tx pgx.Tx, ifMatch string) ([]B
 }
 
 // LockBudgetEvaluation serializes budget and schedule policy changes in a stable DB lock order.
+// It delegates to the single implementation in schedules.
 func LockBudgetEvaluation(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('speedtest:usage-budget-evaluation'))`)
-	return err
+	return schedules.LockBudgetEvaluation(ctx, tx)
 }
 
 func lockResultsForBudgetChange(ctx context.Context, tx pgx.Tx) error {
@@ -462,52 +463,70 @@ func (s *Store) budgetAtMaximumInterval(ctx context.Context, budget Budget, peri
 
 // Advice estimates daily and monthly traffic from the last 30 days of actual results.
 func (s *Store) Advice(ctx context.Context, nodeID, engine string, interval int, budget int64) (Advice, error) {
-	if !validNodeID(nodeID) || engine != "ookla" && engine != "librespeed" || interval < 5 || interval > 1440 || budget < 0 {
+	if !validAdviceRequest(nodeID, engine, interval, budget) {
 		return Advice{}, ErrInvalid
 	}
-	var average float64
-	var samples int
-	err := s.DB.QueryRow(ctx, `SELECT COALESCE(avg((bytes_down::numeric+bytes_up::numeric)),0)::float8,count(*) FROM results
-	 WHERE node_id=$1 AND engine=$2 AND status IN ('ok','degraded') AND ts >= $3 AND bytes_down IS NOT NULL AND bytes_up IS NOT NULL`, nodeID, engine, s.now().Add(-30*24*time.Hour)).Scan(&average, &samples)
+	evidence, err := s.adviceEvidence(ctx, nodeID, engine)
 	if err != nil {
 		return Advice{}, err
 	}
-	requestedBudget := budget
-	constraints, err := s.adviceConstraints(ctx, nodeID, requestedBudget)
+	state, err := s.adviceBudget(ctx, nodeID, engine, budget)
 	if err != nil {
 		return Advice{}, err
 	}
-	var scope string
-	if len(constraints) > 0 {
-		budget, scope = constraints[0].budget, constraints[0].scope
-	}
-	result := Advice{NodeID: nodeID, Engine: engine, IntervalMinutes: interval, BudgetBytes: budget, BudgetScope: scope, SharedMeasurementsAvailable: true}
-	if samples == 0 {
-		result.RecommendationStatus = "unavailable"
+	result := baseAdvice(nodeID, engine, interval, evidence)
+	if evidence.samples == 0 {
+		applyMissingAdviceEvidence(&result, state)
 		return result, nil
 	}
-	result.MeasurementAvailable = true
-	result.AverageBytesPerTest = floatPointer(average)
-	perDay := average * 1440 / float64(interval)
-	result.EstimatedBytesPerDay, result.EstimatedBytesPerMonth = floatPointer(perDay), floatPointer(perDay*30)
-	budget, scope, remaining, complete, err := s.adviceAllowance(ctx, nodeID, engine, requestedBudget)
-	if err != nil {
-		return Advice{}, err
-	}
-	result.BudgetBytes, result.BudgetScope = budget, scope
-	result.SharedMeasurementsAvailable = complete
-	if budget == 0 || !complete {
-		result.RecommendationStatus = "unavailable"
-		return result, nil
-	}
-	if remaining <= 0 {
-		result.RecommendationStatus = "infeasible"
-		return result, nil
-	}
-	result.RemainingBudgetBytes = remaining
-	result.RecommendedInterval = RecommendedInterval(average, remaining)
-	result.RecommendationStatus = recommendationStatus(average, remaining, result.RecommendedInterval)
+	applyAdviceEstimates(&result, evidence.average)
+	applyAdviceAllowance(&result, evidence.average, state)
 	return result, nil
+}
+
+func validAdviceRequest(nodeID, engine string, interval int, budget int64) bool {
+	return validNodeID(nodeID) && (engine == "ookla" || engine == "librespeed") && interval >= 5 && interval <= 1440 && budget >= 0
+}
+
+// adviceEvidenceQuery reads complete samples, excluded results and the saved interval in one round trip.
+// The saved interval is reported only while both the engine schedule and its node are enabled, as in demoCurrentInterval.
+const adviceEvidenceQuery = `SELECT COALESCE(avg(r.bytes_down::numeric+r.bytes_up::numeric) FILTER (WHERE r.complete),0)::float8,
+	count(*) FILTER (WHERE r.complete),count(*) FILTER (WHERE NOT r.complete),
+	(SELECT es.interval_minutes FROM engine_schedules es JOIN nodes n ON n.id=es.node_id
+		WHERE es.node_id=$1 AND es.engine=$2 AND es.enabled AND n.enabled LIMIT 1)
+	FROM (SELECT bytes_down,bytes_up,
+		COALESCE(status IN ('ok','degraded') AND bytes_down IS NOT NULL AND bytes_up IS NOT NULL,false) AS complete
+		FROM results WHERE node_id=$1 AND engine=$2 AND ts >= $3) r`
+
+type adviceEvidence struct {
+	average    float64
+	samples    int
+	incomplete int
+	current    *int
+}
+
+func (s *Store) adviceEvidence(ctx context.Context, node, engine string) (adviceEvidence, error) {
+	var evidence adviceEvidence
+	err := s.DB.QueryRow(ctx, adviceEvidenceQuery, node, engine, s.now().Add(-30*24*time.Hour)).
+		Scan(&evidence.average, &evidence.samples, &evidence.incomplete, &evidence.current)
+	if evidence.current != nil && *evidence.current < 1 {
+		evidence.current = nil
+	}
+	return evidence, err
+}
+
+func baseAdvice(nodeID, engine string, interval int, evidence adviceEvidence) Advice {
+	return Advice{NodeID: nodeID, Engine: engine, IntervalMinutes: interval,
+		SampleCount: evidence.samples, IncompleteSampleCount: evidence.incomplete, CurrentIntervalMinutes: evidence.current}
+}
+
+// adviceBudget reads the node, global and requested limits once and resolves them from that one snapshot.
+func (s *Store) adviceBudget(ctx context.Context, node, engine string, requested int64) (adviceBudgetState, error) {
+	constraints, err := s.adviceConstraints(ctx, node, requested)
+	if err != nil {
+		return adviceBudgetState{}, err
+	}
+	return s.adviceAllowance(ctx, node, engine, constraints)
 }
 
 func floatPointer(value float64) *float64 { return &value }
@@ -517,35 +536,25 @@ type adviceConstraint struct {
 	budget int64
 }
 
-func (s *Store) adviceAllowance(ctx context.Context, node, engine string, requested int64) (int64, string, int64, bool, error) {
-	constraints, err := s.adviceConstraints(ctx, node, requested)
-	if err != nil || len(constraints) == 0 {
-		return 0, "", 0, true, err
-	}
-	var chosen adviceConstraint
-	var chosenRemaining int64
-	complete := true
+// adviceAllowance picks the measured constraint with the least remaining allowance. An unmeasured peer schedule marks the
+// state incomplete; with no constraints the zero state stays complete, which budgetProjection reports as noBudget.
+func (s *Store) adviceAllowance(ctx context.Context, node, engine string, constraints []adviceConstraint) (adviceBudgetState, error) {
+	state := adviceBudgetState{complete: true}
 	for _, constraint := range constraints {
 		other, measured, err := s.otherEnabledMonthlyUsage(ctx, node, engine, constraint.scope)
 		if err != nil {
-			return 0, "", 0, false, err
+			return adviceBudgetState{}, err
 		}
 		if !measured {
-			complete = false
+			state.complete = false
 			continue
 		}
-		remaining := constraint.budget - int64(math.Ceil(other))
-		if remaining < 0 {
-			remaining = 0
-		}
-		if chosen.scope == "" || remaining < chosenRemaining {
-			chosen, chosenRemaining = constraint, remaining
+		remaining := max(0, constraint.budget-int64(math.Ceil(other)))
+		if state.scope == "" || remaining < state.remaining {
+			state.budget, state.scope, state.remaining = constraint.budget, constraint.scope, remaining
 		}
 	}
-	if !complete {
-		return chosen.budget, chosen.scope, chosenRemaining, false, nil
-	}
-	return chosen.budget, chosen.scope, chosenRemaining, true, nil
+	return state, nil
 }
 
 func (s *Store) adviceConstraints(ctx context.Context, node string, requested int64) ([]adviceConstraint, error) {
@@ -667,7 +676,42 @@ func randomID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
 }
 
+// resultEvaluationKey carries the per-transaction decision made by LockResultEvaluation.
+type resultEvaluationKey struct{}
+
+var _ agentapi.ResultLocker = (*Store)(nil)
+
+// LockResultEvaluation runs in the ingest transaction before the node row lock. It takes the
+// results table lock that budget changes conflict with and then, when budgets exist, the budget
+// evaluation lock, so ingestion follows the results, budget, node order of ReplaceBudget, owner
+// schedule edits and pending heartbeats. Holding ROW EXCLUSIVE on results keeps ReplaceBudget and
+// DeleteBudget (SHARE) out until commit, so the decision stays valid for AfterResultStored.
+func (s *Store) LockResultEvaluation(ctx context.Context, tx pgx.Tx) (context.Context, error) {
+	if _, err := tx.Exec(ctx, `LOCK TABLE results IN ROW EXCLUSIVE MODE`); err != nil {
+		return ctx, err
+	}
+	active, err := s.hasBudgets(ctx, tx)
+	if err != nil {
+		return ctx, err
+	}
+	if active {
+		if err := LockBudgetEvaluation(ctx, tx); err != nil {
+			return ctx, err
+		}
+	}
+	return context.WithValue(ctx, resultEvaluationKey{}, active), nil
+}
+
 func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, _ agentapi.Result) error {
+	if locked, decided := ctx.Value(resultEvaluationKey{}).(bool); decided {
+		// Never take the budget lock here after the node row lock.
+		if !locked {
+			return nil
+		}
+		now := s.now()
+		return s.evaluateBudgets(ctx, tx, node, MonthStart(now), now)
+	}
+	// Callers that did not run LockResultEvaluation keep the original late lock.
 	active, err := s.hasBudgets(ctx, tx)
 	if err != nil || !active {
 		return err

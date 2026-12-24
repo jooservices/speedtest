@@ -13,6 +13,11 @@ var (
 	ErrInvalidToken = errors.New("invalid API token")
 	ErrNotFound     = errors.New("API token not found")
 	ErrUnavailable  = errors.New("could not verify API token")
+	// ErrUnauthorized means the caller's authority does not hold at the moment of the write.
+	ErrUnauthorized   = errors.New("unauthorized")
+	errCouldNotCreate = errors.New("could not create API token")
+	// ErrInvalidInput means the token request failed validation, either up front or after the account lock wait.
+	ErrInvalidInput = errors.New("invalid API token input")
 )
 
 // DB is the database surface used by the token store.
@@ -20,6 +25,7 @@ type DB interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 	QueryRow(context.Context, string, ...any) pgx.Row
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
 }
 
 // Store persists API tokens and tracks successful uses.
@@ -36,22 +42,89 @@ func (s *Store) now() time.Time {
 }
 
 // Create stores a digest and returns the raw bearer token once.
+// The session hash in ctx is only the key observed when the request was authorized. The insert locks the account
+// and re-reads that session, so a credential reset that already committed cannot be followed by this write.
 func (s *Store) Create(ctx context.Context, userID string, input CreateInput) (Token, string, error) {
 	input, valid := normalizedInput(input, s.now())
 	if !valid {
-		return Token{}, "", errors.New("invalid API token input")
+		return Token{}, "", ErrInvalidInput
+	}
+	sessionHash, ok := SessionAuthorityFromContext(ctx)
+	if !ok {
+		return Token{}, "", ErrUnauthorized
 	}
 	id, raw, hash, err := issue()
 	if err != nil {
 		return Token{}, "", errors.New("could not issue API token")
 	}
-	var created time.Time
-	err = s.DB.QueryRow(ctx, `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash,expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING created_at`, id, userID, input.Name, input.Scope, hash[:], input.ExpiresAt).Scan(&created)
+	created, err := s.insertAuthorized(ctx, userID, sessionHash, id, hash, input)
 	if err != nil {
-		return Token{}, "", errors.New("could not create API token")
+		return Token{}, "", err
 	}
 	return Token{ID: id, Name: input.Name, Scope: input.Scope, CreatedAt: created.UTC(), ExpiresAt: input.ExpiresAt}, raw, nil
+}
+
+// insertAuthorized takes the same account lock as a credential reset, then reads the session and inserts.
+// A reset holds that lock across revocation and session deletion, so the two transactions cannot overlap.
+// Read committed is explicit so the session read after a lock wait takes a fresh snapshot regardless of the default.
+// The input is revalidated with a fresh clock once authority holds, because the lock wait can outlast the expiry.
+func (s *Store) insertAuthorized(ctx context.Context, userID, sessionHash, id string, hash [32]byte, input CreateInput) (time.Time, error) {
+	tx, err := s.DB.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return time.Time{}, errCouldNotCreate
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := holdAccount(ctx, tx, userID); err != nil {
+		return time.Time{}, err
+	}
+	if err := requireLiveSession(ctx, tx, sessionHash, userID); err != nil {
+		return time.Time{}, err
+	}
+	if !ValidInput(input, s.now()) {
+		return time.Time{}, ErrInvalidInput
+	}
+	created, err := insertAccessToken(ctx, tx, id, userID, hash, input)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return time.Time{}, errCouldNotCreate
+	}
+	return created, nil
+}
+
+func holdAccount(ctx context.Context, tx pgx.Tx, userID string) error {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM users WHERE id=$1 FOR UPDATE`, userID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	if err != nil {
+		return errCouldNotCreate
+	}
+	return nil
+}
+
+func requireLiveSession(ctx context.Context, tx pgx.Tx, sessionHash, userID string) error {
+	var present int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM sessions WHERE token_hash=$1 AND user_id=$2 AND expires_at>clock_timestamp()`, sessionHash, userID).Scan(&present)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	if err != nil {
+		return errCouldNotCreate
+	}
+	return nil
+}
+
+func insertAccessToken(ctx context.Context, tx pgx.Tx, id, userID string, hash [32]byte, input CreateInput) (time.Time, error) {
+	var created time.Time
+	err := tx.QueryRow(ctx, `INSERT INTO api_access_tokens(id,user_id,name,scope,token_hash,expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6) RETURNING created_at`, id, userID, input.Name, input.Scope, hash[:], input.ExpiresAt).Scan(&created)
+	if err != nil {
+		return time.Time{}, errCouldNotCreate
+	}
+	return created, nil
 }
 
 // List returns one page of the owner's token metadata, never a token value or hash.

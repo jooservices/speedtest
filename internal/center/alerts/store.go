@@ -266,23 +266,16 @@ func ruleNodeIDs(in RuleInput) []string {
 	return in.NodeIDs
 }
 
-// ListEvents returns a newest-first page matching the event activity filters.
+// ListEvents returns a newest-first page matching the event activity filters. With a cursor the page starts right
+// after it and the total counts the earlier pages as full, so a traversal stays consistent with what it has shown.
 func (s *Store) ListEvents(ctx context.Context, filter EventFilter, page, size int) ([]Event, int, error) {
-	var node, isp any
-	if filter.NodeID != "" {
-		node = filter.NodeID
-	}
-	if filter.ISPID != "" {
-		isp = filter.ISPID
-	}
-	args := []any{filter.State == "open", filter.Severity, node, isp}
-	where := `($1::boolean=false OR e.acked=false) AND ($2::text='' OR e.severity=$2) AND ($3::uuid IS NULL OR e.node_id=$3)
-		AND ($4::uuid IS NULL OR e.isp_id=$4::uuid)`
+	where, args := eventWhere(filter)
+	where, args, skipped := eventCursor(filter, where, args, (page-1)*size)
 	var total int
 	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $5 OFFSET $6`, append(args, size, (page-1)*size)...)
+	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $10 OFFSET $11`, append(args, size, (page-1)*size-skipped)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -295,7 +288,19 @@ func (s *Store) ListEvents(ctx context.Context, filter EventFilter, page, size i
 		}
 		events = append(events, e)
 	}
-	return events, total, rows.Err()
+	return events, skipped + total, rows.Err()
+}
+
+// eventCursor adds the keyset predicate ($8, $9) to the shared filter. With a cursor it returns the rows already paged
+// (before), which replace the offset; without one it matches every row and returns 0.
+func eventCursor(filter EventFilter, where string, args []any, before int) (string, []any, int) {
+	var ts, id any
+	if filter.CursorTS.IsZero() {
+		before = 0
+	} else {
+		ts, id = filter.CursorTS.UTC(), filter.CursorID
+	}
+	return where + ` AND ($8::timestamptz IS NULL OR (e.ts,e.id)<($8::timestamptz,$9::uuid))`, append(args, ts, id), before
 }
 
 // GetEvent reads a single event and its acknowledgement ETag.
@@ -365,4 +370,90 @@ func (s *Store) AcknowledgeAll(ctx context.Context) (string, error) {
 		return "", execErr
 	}
 	return id, tx.Commit(ctx)
+}
+
+// eventWhere builds the shared activity filter over alias e with placeholders $1-$7. It has no lower ts bound, so
+// ongoing events stay visible however old they are, and Ongoing and Unacked are independent of each other.
+func eventWhere(filter EventFilter) (string, []any) {
+	var node, isp, asOf any
+	if filter.NodeID != "" {
+		node = filter.NodeID
+	}
+	if filter.ISPID != "" {
+		isp = filter.ISPID
+	}
+	if !filter.AsOf.IsZero() {
+		asOf = filter.AsOf.UTC()
+	}
+	args := []any{filter.State == "open", filter.Severity, node, isp, filter.Ongoing, filter.Unacked, asOf}
+	where := `($1::boolean=false OR e.acked=false) AND ($2::text='' OR e.severity=$2) AND ($3::uuid IS NULL OR e.node_id=$3)
+		AND ($4::uuid IS NULL OR e.isp_id=$4::uuid) AND ($5::text='' OR (e.resolved_at IS NULL)=($5::text='true'))
+		AND ($6::text='' OR e.acked=($6::text='false')) AND ($7::timestamptz IS NULL OR e.ts<=$7::timestamptz)`
+	return where, args
+}
+
+// PreviewAcknowledge returns the unacknowledged events matching filter, newest first and bounded by MaxAckIDs.
+// An unset AsOf is pinned to now, or to the newest matching event's ts when that is later (an event stamped ahead of the
+// center clock is listed by Activity, which has no ts bound), and returned so a confirmation can repeat exactly this
+// scope. Total, the newest ts and the IDs come from one statement, so they always describe the same snapshot. It never
+// writes.
+func (s *Store) PreviewAcknowledge(ctx context.Context, filter EventFilter) (AckPreview, error) {
+	filter.Unacked = "true"
+	preview := AckPreview{IDs: make([]string, 0)}
+	supplied := !filter.AsOf.IsZero()
+	// Unsupplied scopes run without a ts bound: the pinned instant is never before max(ts), so the unbounded rows are
+	// exactly the pinned rows. The window aggregates are computed before LIMIT, so Total counts every match while at most
+	// MaxAckIDs IDs are returned; zero matches return no row and leave Total 0 and latest nil.
+	where, args := eventWhere(filter)
+	rows, err := s.DB.Query(ctx, `SELECT e.id::text,count(*) OVER(),max(e.ts) OVER() FROM alert_events e WHERE `+where+
+		` ORDER BY e.ts DESC,e.id DESC LIMIT $8`, append(args, MaxAckIDs)...)
+	if err != nil {
+		return AckPreview{}, err
+	}
+	defer rows.Close()
+	var latest *time.Time
+	for rows.Next() {
+		var id string
+		// Every row repeats the same count and max, so rescanning them per row is harmless.
+		if err = rows.Scan(&id, &preview.Total, &latest); err != nil {
+			return AckPreview{}, err
+		}
+		preview.IDs = append(preview.IDs, id)
+	}
+	if err = rows.Err(); err != nil {
+		return AckPreview{}, err
+	}
+	rows.Close()
+	if !supplied {
+		filter.AsOf = previewInstant(s.now(), latest)
+	}
+	preview.AsOf = filter.AsOf.UTC().Format(time.RFC3339Nano)
+	preview.Truncated = preview.Total > len(preview.IDs)
+	return preview, nil
+}
+
+// previewInstant is the asOf a preview pins: the center clock, or the newest matching event's ts when that is later,
+// so clock skew between the ts source and this process cannot hide a listed event from the bulk scope.
+func previewInstant(now time.Time, latest *time.Time) time.Time {
+	if latest != nil && latest.After(now) {
+		return latest.UTC()
+	}
+	return now.UTC()
+}
+
+func normalizeEventIDs(ids []string) ([]string, error) {
+	if len(ids) < 1 || len(ids) > MaxAckIDs {
+		return nil, ErrInvalid
+	}
+	clean := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if !uuidPattern.MatchString(id) || seen[id] {
+			return nil, ErrInvalid
+		}
+		seen[id] = true
+		clean = append(clean, id)
+	}
+	return clean, nil
 }
