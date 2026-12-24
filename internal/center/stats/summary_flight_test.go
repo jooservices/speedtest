@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,84 @@ func TestSummaryFlightsShareEquivalentRelativeWindow(t *testing.T) {
 	got[0][0].NodeID = "mutated"
 	if got[1][0].NodeID != "a" {
 		t.Fatal("callers share one result slice")
+	}
+}
+
+func flightMetric(v float64) MetricSummary {
+	return MetricSummary{N: 4, Mean: number(v), Median: number(v + 1), Min: number(v + 2), Max: number(v + 3), P5: number(v + 4),
+		P50: number(v + 5), P95: number(v + 6), P99: number(v + 7), Std: number(v + 8), percentiles: []float64{v, v + 1, v + 2, v + 3}}
+}
+
+func flightNode(v float64) NodeSummary {
+	return NodeSummary{Count: 9, OK: 8, Failed: 1, IPCount: 2, SuccessRate: number(v), DownPct: number(v + 1), UpPct: number(v + 2), Stability: number(v + 3),
+		Down: flightMetric(v + 10), Up: flightMetric(v + 20), Ping: flightMetric(v + 30), Jitter: flightMetric(v + 40), Loss: flightMetric(v + 50)}
+}
+
+// scribble overwrites everything a caller could reach through pointers or the percentiles slice.
+func scribble(n *NodeSummary) {
+	for _, p := range []*float64{n.SuccessRate, n.DownPct, n.UpPct, n.Stability} {
+		if p != nil {
+			*p = -1
+		}
+	}
+	for _, m := range []*MetricSummary{&n.Down, &n.Up, &n.Ping, &n.Jitter, &n.Loss} {
+		for _, p := range []*float64{m.Mean, m.Median, m.Min, m.Max, m.P5, m.P50, m.P95, m.P99, m.Std} {
+			if p != nil {
+				*p = -1
+			}
+		}
+		for i := range m.percentiles {
+			m.percentiles[i] = -1
+		}
+	}
+}
+
+func TestSummaryFlightsIsolateNestedPointersAndPercentiles(t *testing.T) {
+	want := func() []SummaryComparison {
+		return []SummaryComparison{
+			{NodeID: "a", Current: flightNode(1), Previous: flightNode(100)},
+			{NodeID: "nil"},
+			{NodeID: "empty", Current: NodeSummary{Down: MetricSummary{percentiles: []float64{}}}},
+		}
+	}
+	var f summaryFlights
+	var calls atomic.Int32
+	compute := func(context.Context, Query) ([]SummaryComparison, error) {
+		calls.Add(1)
+		return want(), nil
+	}
+	q := relativeQuery(flightBase, time.Hour)
+	first, err := f.do(context.Background(), 5*time.Second, fixedClock, q, compute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range first {
+		scribble(&first[i].Current)
+		scribble(&first[i].Previous)
+	}
+	second, err := f.do(context.Background(), 5*time.Second, fixedClock, q, compute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("computations = %d, want 1 (second lookup must hit the cache)", n)
+	}
+	if !reflect.DeepEqual(second, want()) {
+		t.Fatalf("cached result changed by a caller mutation:\n got %+v\nwant %+v", second, want())
+	}
+	if second[0].Current.Down.Mean == first[0].Current.Down.Mean || &second[0].Current.Down.percentiles[0] == &first[0].Current.Down.percentiles[0] {
+		t.Fatal("callers share nested storage")
+	}
+}
+
+func BenchmarkCloneSummaries(b *testing.B) {
+	items := make([]SummaryComparison, 100)
+	for i := range items {
+		items[i] = SummaryComparison{NodeID: "a", Current: flightNode(1), Previous: flightNode(2)}
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		cloneSummaries(items)
 	}
 }
 

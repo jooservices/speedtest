@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -111,9 +112,50 @@ func summaryKey(q Query, step time.Duration) string {
 }
 
 // cloneSummaries gives each caller its own non-nil slice, matching Summary's
-// make(..., 0) result for empty fleets.
+// make(..., 0) result for empty fleets. Every pointer and the percentiles slice
+// is copied too, so a caller mutating its result cannot change the cached one.
 func cloneSummaries(items []SummaryComparison) []SummaryComparison {
 	out := make([]SummaryComparison, len(items))
 	copy(out, items)
+	for i := range out {
+		out[i].Current = out[i].Current.clone()
+		out[i].Previous = out[i].Previous.clone()
+	}
 	return out
+}
+
+func (n NodeSummary) clone() NodeSummary {
+	n.SuccessRate = cloneFloat(n.SuccessRate)
+	n.DownPct = cloneFloat(n.DownPct)
+	n.UpPct = cloneFloat(n.UpPct)
+	n.Stability = cloneFloat(n.Stability)
+	n.Down = n.Down.clone()
+	n.Up = n.Up.clone()
+	n.Ping = n.Ping.clone()
+	n.Jitter = n.Jitter.clone()
+	n.Loss = n.Loss.clone()
+	return n
+}
+
+func (m MetricSummary) clone() MetricSummary {
+	m.Mean = cloneFloat(m.Mean)
+	m.Median = cloneFloat(m.Median)
+	m.Min = cloneFloat(m.Min)
+	m.Max = cloneFloat(m.Max)
+	m.P5 = cloneFloat(m.P5)
+	m.P50 = cloneFloat(m.P50)
+	m.P95 = cloneFloat(m.P95)
+	m.P99 = cloneFloat(m.P99)
+	m.Std = cloneFloat(m.Std)
+	m.percentiles = slices.Clone(m.percentiles) // keeps nil vs empty
+	return m
+}
+
+// cloneFloat copies one value; nil stays nil and costs no allocation.
+func cloneFloat(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
