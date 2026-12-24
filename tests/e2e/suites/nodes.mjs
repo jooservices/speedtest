@@ -1,3 +1,5 @@
+import { stage } from '../diagnostics.mjs';
+
 const UPLOAD_NODE_ID = '82000000-0000-4000-8000-000000000091';
 const UPLOAD_IP = '203.0.113.91';
 const SPARSE_IP = '203.0.113.92';
@@ -213,8 +215,10 @@ export function nodesSuite(T, ctx) {
     await server.waitFor();
     await server.getByRole('button', { name: 'Pin' }).click();
     await T.toast('Ookla server selection saved').waitFor();
-    await T.press('Use automatic selection');
-    await T.toast('Ookla server selection saved').waitFor();
+    await stage('save-automatic-server-selection', async () => {
+      await T.press('Use automatic selection');
+      await T.toast('Ookla server selection saved').waitFor();
+    });
     await server.getByRole('button', { name: 'Pin' }).click();
     await T.toast('Ookla server selection saved').waitFor();
     // The same toast text was shown by the save before, so the toast alone does not prove this save finished: wait for the stored value.

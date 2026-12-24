@@ -16,6 +16,14 @@ export const CHECKPOINTS = Object.freeze([
   'wait-for-confirm-toast',
   'verify-selection-scope',
   'verify-final-state',
+  'sign-in-invalid',
+  'sign-in-valid',
+  'wait-for-dashboard',
+  'wait-for-navigation',
+  'scan-axe',
+  'scan-accessible-names',
+  'verify-focus',
+  'save-automatic-server-selection',
 ]);
 
 const KINDS = new Set([
@@ -24,7 +32,7 @@ const KINDS = new Set([
 ]);
 
 // Project files whose stack frames may be reported as `file:line`.
-const SITE_FILES = new Set(['alerts.mjs', 'dashboard.mjs', 'results.mjs', 'nodes.mjs', 'settings.mjs']);
+const SITE_FILES = new Set(['alerts.mjs', 'auth.mjs', 'dashboard.mjs', 'quality.mjs', 'results.mjs', 'nodes.mjs', 'settings.mjs']);
 
 // Messages written by this project itself; an error is only echoed when its whole message is exactly one of these.
 export const SAFE_MESSAGES = new Set([
