@@ -124,8 +124,15 @@
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
     var startedAt = Date.now(), resumedCommand = '', recovering = real && ST.session.nodeSetup();
-    function rememberSetup(commandID) {
-      if (real) ST.session.saveNodeSetup({ nodeId: created.id, commandId: commandID, startedAt: startedAt });
+    function rememberSetup(commandID, notification) {
+      if (!real) return;
+      if (notification === undefined) {
+        var saved = ST.session.nodeSetup();
+        notification = saved && saved.nodeId === created.id ? saved.notification : null;
+      }
+      var setup = { nodeId: created.id, commandId: commandID, startedAt: startedAt };
+      if (notification) setup.notification = { channel: notification.channel, id: notification.id };
+      ST.session.saveNodeSetup(setup);
     }
     function resumeSetup() {
       created = { id: recovering.nodeId };
@@ -272,6 +279,91 @@
         ? tr('The first test did not finish: {error}. You can run it again from the node page.', { error: result.error })
         : tr('The first test did not finish. You can run it again from the node page.'));
     }
+    // Optional test notification after the first valid result. Only the channel key and delivery UUID are saved,
+    // so a lost response can be re-read later; a resend happens only on a click after the read returns 404.
+    function notifyView(commandID, pending) {
+      var CHANNELS = ['email', 'telegram', 'slack', 'webhook'];
+      var NAMES = { email: 'Email', telegram: 'Telegram', slack: 'Slack', webhook: 'Webhook' }; // Settings channel names
+      var notify = ST.settings().notify || {};
+      var keys = CHANNELS.filter(function (k) { return notify[k] && notify[k].on; });
+      if (!pending && !keys.length) return null;
+      var section = h('div', { class: 'stack', 'aria-live': 'polite' });
+      var controller = null;
+      function abortRun() { if (controller) controller.abort(); controller = null; }
+      timers.push(abortRun);
+      function live(signal) { return section.isConnected && !signal.aborted; }
+      function channelName(k) { return NAMES[k] ? tr(NAMES[k]) : k; }
+      function finish() { abortRun(); ST.session.saveNodeSetup(null); section.remove(); }
+      function view(text, extra) {
+        U.clear(section);
+        section.appendChild(h('p', { class: 'text-2' }, text));
+        (extra || []).forEach(function (el) { section.appendChild(el); });
+        section.appendChild(U.btn(tr('Done'), { onClick: finish }));
+      }
+      function picker(message) {
+        U.clear(section);
+        if (message) section.appendChild(U.callout(message, 'crit', 'alert'));
+        section.appendChild(h('p', { class: 'hint' }, tr('Optional: send a test notification.')));
+        keys.forEach(function (k) {
+          section.appendChild(U.btn(tr('Send test via {name}', { name: channelName(k) }), {
+            onClick: function () { send(k, ST.api.key()); }
+          }));
+        });
+        section.appendChild(U.btn(tr('Skip'), { onClick: finish }));
+      }
+      function refreshBtn(channel, id) { return U.btn(tr('Refresh'), { onClick: function () { read(channel, id); } }); }
+      function uncertain(channel, id) { view(tr('Test outcome uncertain. Check Delivery history before retrying.'), [refreshBtn(channel, id)]); }
+      function outcome(channel, id, d) {
+        var n = { name: channelName(channel) };
+        if (d.status === 'sent') view(channel === 'email' ? tr('Test email accepted by the mail server. Delivery to the inbox is not confirmed.') : tr('Test message sent to {name}', n));
+        else if (d.status === 'submitted') view(tr('Test submitted to service. Check Delivery history for the final result.'), [refreshBtn(channel, id)]);
+        else if (d.status === 'uncertain') uncertain(channel, id);
+        else if (d.status === 'pending') view(tr('Test is still pending. Check Delivery history.'), [refreshBtn(channel, id)]);
+        else view(d.error ? tr('The test to {name} did not go through: {error}', { name: n.name, error: d.error }) : tr('The test to {name} did not go through.', n));
+      }
+      function follow(channel, id, signal) {
+        view(tr('Test is still pending. Check Delivery history.'));
+        return ST.followNotificationTest(id, signal).then(function (d) {
+          if (live(signal)) outcome(channel, id, d);
+        }, function (failure) {
+          if (!live(signal)) return;
+          if (failure && failure.status === 404) {
+            view(tr('The test to {name} did not go through.', { name: channelName(channel) }), [
+              U.btn(tr('Retry test via {name}', { name: channelName(channel) }), { onClick: function () { send(channel, id); } })
+            ]);
+          } else uncertain(channel, id);
+        });
+      }
+      function read(channel, id) { // read-only GET: never resubmits
+        abortRun(); controller = new AbortController();
+        follow(channel, id, controller.signal);
+      }
+      function send(channel, id) { // explicit click only; UUID is saved before the request can lose its response
+        abortRun(); controller = new AbortController();
+        var signal = controller.signal;
+        rememberSetup(commandID, { channel: channel, id: id });
+        view(tr('Test is still pending. Check Delivery history.'));
+        ST.queueTestNotification(channel, id, signal).then(function (reply) {
+          if (!live(signal)) return;
+          if (!reply || reply !== id) { // known success but unexpected ID: no resend for the expected UUID, no second POST
+            ST.session.saveNodeSetup(null);
+            view(tr('Test outcome uncertain. Check Delivery history before retrying.'));
+            return;
+          }
+          return follow(channel, id, signal);
+        }, function (failure) {
+          if (!live(signal)) return;
+          var status = failure && failure.status;
+          if (!status || status >= 500) { uncertain(channel, id); return; } // lost response: re-read the expected UUID only
+          ST.session.saveNodeSetup(null); // server rejected it (incl. invalid channel); nothing was queued
+          if (status === 422) picker(tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: channelName(channel) }));
+          else picker(tr('The test to {name} did not go through.', { name: channelName(channel) }));
+        });
+      }
+      if (pending) Promise.resolve().then(function () { if (section.isConnected) read(pending.channel, pending.id); });
+      else picker();
+      return section;
+    }
     function activationView() {
       var panel = h('div', { class: 'stack' });
       var heading = h('h2');
@@ -337,7 +429,13 @@
         }).then(function (result) {
           if (!result || !panel.isConnected) return;
           status.textContent = resultMessage(result);
-          if (firstResult(result)) ST.session.saveNodeSetup(null);
+          if (firstResult(result)) {
+            var saved = ST.session.nodeSetup();
+            var pending = saved && saved.nodeId === created.id ? saved.notification : null;
+            var notifySection = notifyView(commandID, pending);
+            if (notifySection) content.appendChild(notifySection);
+            else ST.session.saveNodeSetup(null);
+          }
         }, function (failure) {
           if (!panel.isConnected) return;
           status.textContent = tr('Check the node page for updates on the first test.');
