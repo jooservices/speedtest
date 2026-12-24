@@ -238,6 +238,14 @@ func TestSlotOverdueRecoversOnceOnFreshFailureAC2Integration(t *testing.T) {
 	overdueWant(t, "open after replay", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NULL`, node), 1)
 	overdueWant(t, "recoveries after replay", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 0)
 
+	// An accepted result for the overdue slot does not establish that the next scheduled slot works.
+	due := overdueDue
+	arrived := overdueResult(t, ctx, pool, node, "ookla", &due, at.Add(3*time.Minute), false)
+	evaluateOverdue(t, ctx, pool, at.Add(4*time.Minute))
+	overdueWant(t, "original-slot result stored", overdueCount(t, ctx, pool, `SELECT count(*) FROM results WHERE node_id=$1 AND id=$2`, node, arrived), 1)
+	overdueWant(t, "episode open after the original-slot result", overdueCount(t, ctx, pool, overdueEpisodesSQL+` AND closed_at IS NULL`, node), 1)
+	overdueWant(t, "no same-slot recovery", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 0)
+
 	// The next eligible slot's failure counts as received and recovers exactly once.
 	next := overdueDue.Add(time.Hour)
 	fresh := overdueResult(t, ctx, pool, node, "ookla", &next, next.Add(time.Minute), false)

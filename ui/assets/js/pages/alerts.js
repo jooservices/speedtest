@@ -29,7 +29,7 @@
     var first = s.kind === 'never_measured', v = { engine: SCHEDULE_ENGINES[s.engine], due: F.date(due, 'full'), age: F.dur(Math.max(0, end - due)) };
     var detail;
     if (ongoing) {
-      detail = first ? tr('The first {engine} test was due {due} and has not run yet ({age} overdue).', v) : tr('The next {engine} test was due {due} and has not run yet ({age} overdue).', v);
+      detail = first ? tr('The first {engine} test was due {due}. The incident remains open ({age} since due).', v) : tr('The next {engine} test was due {due}. The incident remains open ({age} since due).', v);
     } else if (back) {
       detail = tr('The {engine} schedule resumed after {age} overdue. The affected slot was due {due}.', v);
     } else {

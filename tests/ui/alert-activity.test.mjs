@@ -125,8 +125,8 @@ test('JOOST-219 schedule alerts show engine, due date and age in English and Vie
   let f = await formats();
   assert.deepEqual([f.firstAge, f.resolvedAge, f.backAge, f.aheadAge], ['3h 30m', '2h 0m', '1h 15m', '0s']);
   assert.deepEqual(await rows(), [
-    `LibreSpeed test overdue | The next LibreSpeed test was due ${f.ahead} and has not run yet (0s overdue).`,
-    `Ookla test overdue | The first Ookla test was due ${f.first} and has not run yet (3h 30m overdue).`,
+    `LibreSpeed test overdue | The next LibreSpeed test was due ${f.ahead}. The incident remains open (0s since due).`,
+    `Ookla test overdue | The first Ookla test was due ${f.first}. The incident remains open (3h 30m since due).`,
     `Ookla tests back on schedule | The Ookla schedule resumed after 1h 15m overdue. The affected slot was due ${f.back}.`,
     `LibreSpeed test overdue | The LibreSpeed test was due ${f.resolved}.`,
     '<img src=x onerror="window.__injected = 1"> | Kept <b>as text</b>',
@@ -139,8 +139,8 @@ test('JOOST-219 schedule alerts show engine, due date and age in English and Vie
   await page.getByText('Kiểm tra Ookla quá hạn', { exact: true }).waitFor();
   f = await formats();
   assert.deepEqual(await rows(), [
-    `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed tiếp theo đến hạn lúc ${f.ahead} nhưng chưa chạy (quá hạn ${f.aheadAge}).`,
-    `Kiểm tra Ookla quá hạn | Lần kiểm tra Ookla đầu tiên đến hạn lúc ${f.first} nhưng chưa chạy (quá hạn ${f.firstAge}).`,
+    `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed tiếp theo đến hạn lúc ${f.ahead}. Cảnh báo vẫn mở (đã qua ${f.aheadAge} kể từ lúc đến hạn).`,
+    `Kiểm tra Ookla quá hạn | Lần kiểm tra Ookla đầu tiên đến hạn lúc ${f.first}. Cảnh báo vẫn mở (đã qua ${f.firstAge} kể từ lúc đến hạn).`,
     `Kiểm tra Ookla đã đúng lịch trở lại | Lịch kiểm tra Ookla đã tiếp tục sau khi quá hạn ${f.backAge}. Mốc đến hạn của lượt bị ảnh hưởng là ${f.back}.`,
     `Kiểm tra LibreSpeed quá hạn | Lần kiểm tra LibreSpeed đến hạn lúc ${f.resolved}.`,
     '<img src=x onerror="window.__injected = 1"> | Kept <b>as text</b>',
