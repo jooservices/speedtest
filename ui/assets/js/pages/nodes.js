@@ -117,13 +117,20 @@
     return "'" + String(value).replace(/'/g, "'\\''") + "'";
   }
 
+  // Same syntax as the SSH form's install command.
+  function installCommand(token, name) {
+    var center = ST.settings().centerUrl || location.origin;
+    return 'curl -fsSL -- ' + shellArgument(center + '/install.sh') + ' | sudo sh -s -- \\\n  --token '
+      + shellArgument(token) + ' \\\n  --name ' + shellArgument(name);
+  }
+
   function openWizard() {
     var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '', createKey: null, createSig: null };
     var step = 0, body = h('div'), steps = h('div', { class: 'steps', 'aria-hidden': 'true' }, [0, 1, 2, 3].map(function () { return h('span'); }));
     var errBox = h('div');
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
-    var startedAt = Date.now(), resumedCommand = '', recovering = real && ST.session.nodeSetup();
+    var startedAt = Date.now(), resumedCommand = '', recovering = real && ST.session.nodeSetup(), resumedWait = false;
     function rememberSetup(commandID, notification) {
       if (!real) return;
       if (notification === undefined) {
@@ -138,6 +145,7 @@
       created = { id: recovering.nodeId };
       startedAt = recovering.startedAt;
       resumedCommand = recovering.commandId;
+      resumedWait = !recovering.commandId && !recovering.notification;
       step = 3; render();
     }
 
@@ -374,6 +382,69 @@
       var content = h('div', { class: 'stack', 'aria-live': 'polite' });
       panel.appendChild(heading); panel.appendChild(content);
       var waitUntil = Date.now() + 60000, nextCheck;
+      // Memory/DOM only. The box lives on `panel`, not `content`, so refresh() polling doesn't wipe the command.
+      var reissue = { gen: 0, key: null, busy: false, controller: null, box: null, note: null, output: null, button: null };
+      timers.push(function () { if (reissue.controller) reissue.controller.abort(); });
+      function dropReissue() {
+        reissue.gen++;
+        if (reissue.controller) reissue.controller.abort();
+        if (reissue.box) reissue.box.remove();
+        reissue.key = null; reissue.busy = false; reissue.controller = null; reissue.box = null;
+        reissue.note = reissue.output = reissue.button = null;
+      }
+      function showReissue() {
+        if (reissue.box) return;
+        reissue.note = h('div', { role: 'alert', 'aria-live': 'assertive', 'aria-atomic': 'true' });
+        reissue.output = h('div', { class: 'stack' });
+        reissue.button = U.btn(tr('Get a new install command'), { onClick: requestInstallToken });
+        reissue.box = h('div', { class: 'stack' }, reissue.note, reissue.output, reissue.button);
+        panel.appendChild(reissue.box);
+      }
+      function requestInstallToken() {
+        if (reissue.busy || !reissue.box || !panel.isConnected) return;
+        var gen = reissue.gen;
+        if (!reissue.key) reissue.key = ST.api.key(); // kept across retryable failures
+        reissue.busy = true; reissue.button.disabled = true;
+        reissue.controller = new AbortController();
+        U.clear(reissue.note);
+        U.clear(reissue.output); // the server may revoke the old command even if this response is lost
+        ST.api.request('/api/v1/nodes/' + encodeURIComponent(created.id) + '/install-token',
+          { method: 'POST', idempotencyKey: reissue.key, signal: reissue.controller.signal })
+          .then(function (reply) {
+            var data = reply && reply.data;
+            if (!data || !data.token || String(data.nodeId) !== String(created.id)) throw new Error('Unexpected install-token reply');
+            return data;
+          })
+          .then(function (data) {
+            if (gen !== reissue.gen || !panel.isConnected) return;
+            reissue.busy = false; reissue.controller = null; reissue.button.disabled = false;
+            reissue.key = null; // a later deliberate click is a new request
+            created.name = data.name || created.name;
+            U.clear(reissue.output);
+            reissue.output.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
+            reissue.output.appendChild(U.code(installCommand(data.token, created.name)));
+            reissue.output.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
+            waitUntil = Math.max(waitUntil, Date.now() + 300000); // keep polling so enrollment removes the command
+            refresh();
+          }, function (failure) {
+            if (gen !== reissue.gen || !panel.isConnected) return;
+            reissue.busy = false; reissue.controller = null; reissue.button.disabled = false;
+            var status = failure && failure.status;
+            // code 0, 5xx, or a 201 whose body could not be parsed: the server may have issued a token, so retry with the same key
+            if (!status || status >= 500 || status === 201) {
+              reissue.note.appendChild(U.callout(tr('The request did not complete. Try again; it reuses the same request, so no extra command is issued.'), 'crit', 'alert'));
+              return;
+            }
+            reissue.key = null;
+            U.clear(reissue.output); // anything shown earlier is no longer trustworthy
+            if (status === 409) {
+              reissue.note.appendChild(U.callout(tr('This node is already enrolled or an SSH install is running, so no new command was issued. Check again in a moment.'), 'crit', 'alert'));
+              refresh(); // if it has enrolled, refresh() drops this box
+            } else {
+              reissue.note.appendChild(U.callout(tr('Could not get a new install command.'), 'crit', 'alert'));
+            }
+          });
+      }
       function refresh() {
         clearTimeout(nextCheck);
         if (Date.now() >= waitUntil) waitUntil = Date.now() + 60000;
@@ -382,6 +453,7 @@
         ST.api.request('/api/nodes/' + encodeURIComponent(created.id)).then(function (reply) {
           if (!panel.isConnected) return;
           var node = reply.data;
+          if (node.lastSeen || node.enabled) dropReissue();
           created.name = node.name || created.name;
           heading.textContent = node.lastSeen ? tr('{name} is online', { name: created.name }) : '';
           if (resumedCommand) {
@@ -396,6 +468,7 @@
           var engines = ST.fleetEngines.filter(function (entry) { return (node.engines || []).indexOf(entry.value) !== -1; });
           if (!node.lastSeen || !engines.length) {
             showRetry(tr('The node is paused. Check again after the agent reports an installed test engine.'));
+            if (resumedWait && !node.lastSeen) showReissue();
             if (Date.now() + 3000 < waitUntil) {
               nextCheck = setTimeout(refresh, 3000);
               timers.push(nextCheck);
