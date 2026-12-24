@@ -804,6 +804,9 @@ func TestReissuePendingInstallTokenOwnerRoute(t *testing.T) {
 		if got := response.Header().Get("Cache-Control"); got != "no-store" {
 			t.Errorf("Cache-Control = %q, want no-store", got)
 		}
+		if got, want := response.Header().Get("Location"), "/api/v1/nodes/"+nodeID; got != want {
+			t.Fatalf("Location = %q, want %q", got, want)
+		}
 		var envelope apiEnvelope
 		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || !envelope.Success || envelope.Code != 201 {
 			t.Fatalf("response envelope = %s, %v", response.Body.String(), err)

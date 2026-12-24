@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/jooservices/speedtest/internal/center/agentapi"
@@ -373,6 +374,7 @@ func handleReissueInstallToken(service NodeCredentialService, limiter *nodeRateL
 		writeServiceError(w, r, err)
 		return
 	}
+	w.Header().Set("Location", "/api/v1/nodes/"+url.PathEscape(nodeID))
 	writeEnvelope(w, http.StatusCreated, "Node enrollment token issued", map[string]string{
 		"nodeId": nodeID,
 		"token":  token,

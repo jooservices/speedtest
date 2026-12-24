@@ -1249,6 +1249,8 @@ paths:
             $ref: "#/components/schemas/ID"
   /api/nodes/{id}/install-token:
     post:
+      x-rest-exception:
+        - "status POST /api/nodes/{id}/install-token 503: Secure issuance is not configured (the server crypto key is unset); no standard code covers that."
       operationId: issueInstallToken
       deprecated: true
       x-canonical-path: "/api/v1/nodes/{id}/install-token"
@@ -1276,6 +1278,10 @@ paths:
               schema:
                 type: string
                 const: no-store
+            Location:
+              description: Canonical URL of the existing node, `/api/v1/nodes/{id}`. Set only after the token is issued successfully.
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -1322,6 +1328,10 @@ paths:
           $ref: "#/components/responses/ServerError"
         "503":
           description: Service unavailable. Secure issuance is not configured.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
       parameters:
         - name: id
           in: path

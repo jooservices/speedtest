@@ -291,7 +291,6 @@
     // so a lost response can be re-read later; a resend happens only on a click after the read returns 404.
     function notifyView(commandID, pending) {
       var CHANNELS = ['email', 'telegram', 'slack', 'webhook'];
-      var NAMES = { email: 'Email', telegram: 'Telegram', slack: 'Slack', webhook: 'Webhook' }; // Settings channel names
       var notify = ST.settings().notify || {};
       var keys = CHANNELS.filter(function (k) { return notify[k] && notify[k].on; });
       if (!pending && !keys.length) return null;
@@ -300,7 +299,16 @@
       function abortRun() { if (controller) controller.abort(); controller = null; }
       timers.push(abortRun);
       function live(signal) { return section.isConnected && !signal.aborted; }
-      function channelName(k) { return NAMES[k] ? tr(NAMES[k]) : k; }
+      // Settings channel names; literal keys so the static translation check can see them.
+      function channelName(k) {
+        switch (k) {
+          case 'email': return tr('Email');
+          case 'telegram': return tr('Telegram');
+          case 'slack': return tr('Slack');
+          case 'webhook': return tr('Webhook');
+          default: return k; // unknown channel: show the raw key
+        }
+      }
       function finish() { abortRun(); ST.session.saveNodeSetup(null); section.remove(); }
       function view(text, extra) {
         U.clear(section);
