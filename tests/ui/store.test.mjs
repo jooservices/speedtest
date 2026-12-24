@@ -1159,3 +1159,39 @@ test('AC3 demo deletion accepts the rule as shown or its ID', () => {
   ST.deleteRule(second.id);
   assert.ok(!ST.rules().some(r => r.id === first.id || r.id === second.id));
 });
+
+test('JOOST-250: a queued webhook test returns its delivery ID and following it stops polling once aborted', async () => {
+  const center = templateTestCenter(['pending', 'sent']);
+  const { ST, context } = runtime('http://localhost', { fetch: center.fetch });
+  const timers = [];
+  let timerScheduled;
+  const scheduled = new Promise(resolve => { timerScheduled = resolve; });
+  context.setTimeout = (fn, ms) => { timers.push({ fn, ms }); timerScheduled(); return timers.length; };
+  context.clearTimeout = () => {};
+
+  const requestId = globalThis.crypto.randomUUID();
+  const returnedId = await ST.queueTestNotification('webhook', requestId);
+  assert.equal(returnedId, 'delivery-1');
+  const posts = center.requests.filter(r => r.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].idempotencyKey, requestId);
+  assert.equal(posts[0].csrf, 'fake-csrf');
+
+  const controller = new AbortController();
+  const outcome = ST.followNotificationTest(returnedId, controller.signal).then(
+    () => { throw new Error('followNotificationTest resolved after abort'); },
+    error => error,
+  );
+  await scheduled;
+  const deliveryPath = '/api/notifications/deliveries/delivery-1';
+  assert.equal(center.requests.filter(r => r.method === 'GET' && r.path === deliveryPath).length, 1);
+
+  controller.abort();
+  timers[0].fn();
+  const error = await outcome;
+  assert.equal(error.name, 'AbortError');
+  assert.equal(controller.signal.aborted, true);
+
+  assert.equal(center.requests.filter(r => r.method === 'POST').length, 1);
+  assert.equal(center.requests.filter(r => r.method === 'GET' && r.path === deliveryPath).length, 1);
+});

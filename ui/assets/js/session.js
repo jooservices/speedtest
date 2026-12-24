@@ -12,7 +12,20 @@
     return 'viewer';
   }
 
+  var SETUP_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  var SETUP_CHANNELS = ['email', 'telegram', 'slack', 'webhook'];
   function setupKey() { return account ? 'speedtest.node-setup.' + account.id : ''; }
+  function setupNotification(n) {
+    return n && typeof n === 'object' && typeof n.channel === 'string' &&
+      SETUP_CHANNELS.indexOf(n.channel) !== -1 && typeof n.id === 'string' && SETUP_UUID.test(n.id)
+      ? { channel: n.channel, id: n.id } : null;
+  }
+  function setupRecord(value) {
+    var record = { nodeId: value.nodeId, commandId: value.commandId || '', startedAt: value.startedAt };
+    var notification = setupNotification(value.notification);
+    if (notification) record.notification = notification;
+    return record;
+  }
   function getSetup() {
     var key = setupKey();
     if (!key) return null;
@@ -20,17 +33,15 @@
       var value = JSON.parse(sessionStorage.getItem(key));
       if (!value || typeof value.nodeId !== 'string' || !value.nodeId || !Number.isFinite(value.startedAt) ||
           Date.now() - value.startedAt > 24 * 60 * 60 * 1000) return null;
-      if (value.commandId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.commandId)) return null;
-      return value;
+      if (value.commandId && !SETUP_UUID.test(value.commandId)) return null;
+      return setupRecord(value);
     } catch (_) { return null; }
   }
   function saveSetup(value) {
     var key = setupKey();
     if (!key) return;
     try {
-      if (value) sessionStorage.setItem(key, JSON.stringify({
-        nodeId: value.nodeId, commandId: value.commandId || '', startedAt: value.startedAt
-      }));
+      if (value) sessionStorage.setItem(key, JSON.stringify(setupRecord(value)));
       else sessionStorage.removeItem(key);
     } catch (_) {}
   }

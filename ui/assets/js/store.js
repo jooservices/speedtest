@@ -881,7 +881,9 @@
     // Node fields mirror the primary engine's schedule. An engine save sets them from the refreshed rows, so later
     // edits never start from the interval that was cached before the save.
     function savedNodeFields(id, input, saved) {
-      var fields = {}, primary = (saved || {}).engine || 'ookla';
+      /** @type {{ interval?: *, offset?: *, enabled?: boolean }} */
+      var fields = {};
+      var primary = (saved || {}).engine || 'ookla';
       if (input.engines) {
         var row = schedules.nodes.filter(function (x) { return x.nodeId === id && (x.engine || 'ookla') === primary; })[0];
         if (row && row.config) fields = scheduleFields(row.config);
@@ -942,37 +944,37 @@
       return API.request('/api/settings/enrolment-key', { method: 'POST' }).then(function (response) { state.settings.enrollKeyConfigured = true; return response.data; });
     };
     // A test message is a delivery the center sends; wait until it is sent or has failed.
-    ST.testNotification = function (channel) {
-      return API.request('/api/notifications/test/' + encodeURIComponent(channel), { method: 'POST', idempotencyKey: API.key() }).then(function (queued) {
-        var started = Date.now(), path = '/api/notifications/deliveries/' + encodeURIComponent(queued.data.id);
-        return new Promise(function (resolve, reject) {
-          (function poll() {
-            API.request(path).then(function (reply) {
-              var d = reply.data;
-              if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') { resolve(d); return; }
-              if (Date.now() - started > 30000) { resolve(d.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') } : d.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') } : { status: 'failed', error: tr('no answer from the center in time') }); return; }
-              setTimeout(poll, 1000);
-            }, reject);
-          })();
-        });
-      });
+    ST.followNotificationTest = async function (id, signal) {
+      var started = Date.now(), path = '/api/notifications/deliveries/' + encodeURIComponent(id);
+      for (;;) {
+        signal?.throwIfAborted();
+        var d = (await API.request(path, { signal: signal })).data;
+        signal?.throwIfAborted();
+        if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') return d;
+        if (Date.now() - started > 30000) {
+          return d.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') }
+            : d.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') }
+            : { status: 'uncertain', error: tr('no answer from the center in time') };
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+      }
+    };
+    ST.queueTestNotification = async function (channel, id, signal) {
+      signal?.throwIfAborted();
+      var queued = await API.request('/api/notifications/test/' + encodeURIComponent(channel), { method: 'POST', idempotencyKey: id || API.key(), signal: signal });
+      signal?.throwIfAborted();
+      return queued.data.id;
+    };
+    ST.testNotification = async function (channel, signal) {
+      return ST.followNotificationTest(await ST.queueTestNotification(channel, undefined, signal), signal);
     };
     ST.notificationEvents = function () { return API.request('/api/notifications/events').then(function (r) { return r.data; }); };
-    ST.sendEventTemplateTest = function (key, channel) {
+    ST.sendEventTemplateTest = async function (key, channel, signal) {
       var path = '/api/notifications/events/' + encodeURIComponent(key) + '/tests/' + encodeURIComponent(channel);
-      return API.request(path, { method: 'POST', idempotencyKey: API.key() }).then(function (queued) {
-        var started = Date.now(), deliveryPath = '/api/notifications/deliveries/' + encodeURIComponent(queued.data.id);
-        return new Promise(function (resolve, reject) {
-          (function poll() {
-            API.request(deliveryPath).then(function (reply) {
-              var delivery = reply.data;
-              if (delivery.status === 'sent' || delivery.status === 'failed' || delivery.status === 'uncertain') { resolve(delivery); return; }
-              if (Date.now() - started > 30000) { resolve(delivery.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') } : delivery.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') } : { status: 'failed', error: tr('no answer from the center in time') }); return; }
-              setTimeout(poll, 1000);
-            }, reject);
-          })();
-        });
-      });
+      signal?.throwIfAborted();
+      var queued = await API.request(path, { method: 'POST', idempotencyKey: API.key(), signal: signal });
+      signal?.throwIfAborted();
+      return ST.followNotificationTest(queued.data.id, signal);
     };
     ST.updateNotificationEvent = function (key, patch) {
       return API.request('/api/notifications/events/' + encodeURIComponent(key), { method: 'PATCH', body: patch }).then(function (r) { return r.data; });
