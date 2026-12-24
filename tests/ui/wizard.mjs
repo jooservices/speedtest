@@ -196,6 +196,28 @@ try {
   await page.waitForFunction(() => !Object.keys(sessionStorage).some(k => k.startsWith('speedtest.node-setup.')));
   await dialog.getByRole('button', { name: 'Open node' }).click();
 
+  // Rejected delivery: resume shows the receiver's refusal, offers Settings, and never resends.
+  const rejectedNotifyID = '3f6c2a9e-8b14-4d7a-9e05-6a1c7d2b4f80';
+  await page.evaluate(s => ST.session.saveNodeSetup(s),
+    { ...snapshot, notification: { channel: 'email', id: rejectedNotifyID } });
+  server.control.deliveryFails = true;
+  await page.evaluate(() => { location.hash = '#/nodes'; });
+  await page.waitForFunction(() => location.hash === '#/nodes' && ST.remote.status === 'ready');
+  await page.getByRole('button', { name: 'Add a node' }).first().click();
+  dialog = page.getByRole('dialog', { name: 'Add a node' });
+  const rejectedLookup = page.waitForResponse(r => r.request().method() === 'GET' &&
+    r.url() === `${server.origin}/api/notifications/deliveries/${rejectedNotifyID}`);
+  await dialog.getByRole('button', { name: 'Resume existing setup' }).click();
+  assert.equal((await rejectedLookup).status(), 200);
+  await dialog.getByText('the receiver answered 500').waitFor();
+  await dialog.getByRole('button', { name: 'Settings' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => location.hash), '#/settings');
+  assert.equal(notifyPosts().length, 1, 'a rejected delivery is not sent again');
+  assert.equal(notifyRoutePosts, 1);
+  assert.equal(trackedWrites().length, 4, 'the rejection path writes nothing');
+  server.control.deliveryFails = false;
+
   // Failure path: a plain-language reason, nothing left half installed, and a way back.
   server.control.installFails = true;
   dialog = await describeNode('Wizard 2');

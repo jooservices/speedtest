@@ -300,9 +300,10 @@
         (extra || []).forEach(function (el) { section.appendChild(el); });
         section.appendChild(U.btn(tr('Done'), { onClick: finish }));
       }
-      function picker(message) {
+      function picker(message, withSettings) {
         U.clear(section);
         if (message) section.appendChild(U.callout(message, 'crit', 'alert'));
+        if (withSettings) section.appendChild(settingsBtn());
         section.appendChild(h('p', { class: 'hint' }, tr('Optional: send a test notification.')));
         keys.forEach(function (k) {
           section.appendChild(U.btn(tr('Send test via {name}', { name: channelName(k) }), {
@@ -310,6 +311,9 @@
           }));
         });
         section.appendChild(U.btn(tr('Skip'), { onClick: finish }));
+      }
+      function settingsBtn() {
+        return U.btn(tr('Settings'), { onClick: function () { finish(); layer.close(); location.hash = '#/settings'; } });
       }
       function refreshBtn(channel, id) { return U.btn(tr('Refresh'), { onClick: function () { read(channel, id); } }); }
       function uncertain(channel, id) { view(tr('Test outcome uncertain. Check Delivery history before retrying.'), [refreshBtn(channel, id)]); }
@@ -319,7 +323,7 @@
         else if (d.status === 'submitted') view(tr('Test submitted to service. Check Delivery history for the final result.'), [refreshBtn(channel, id)]);
         else if (d.status === 'uncertain') uncertain(channel, id);
         else if (d.status === 'pending') view(tr('Test is still pending. Check Delivery history.'), [refreshBtn(channel, id)]);
-        else view(d.error ? tr('The test to {name} did not go through: {error}', { name: n.name, error: d.error }) : tr('The test to {name} did not go through.', n));
+        else view(d.error ? tr('The test to {name} did not go through: {error}', { name: n.name, error: d.error }) : tr('The test to {name} did not go through.', n), [settingsBtn()]);
       }
       function follow(channel, id, signal) {
         view(tr('Test is still pending. Check Delivery history.'));
@@ -356,7 +360,7 @@
           var status = failure && failure.status;
           if (!status || status >= 500) { uncertain(channel, id); return; } // lost response: re-read the expected UUID only
           ST.session.saveNodeSetup(null); // server rejected it (incl. invalid channel); nothing was queued
-          if (status === 422) picker(tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: channelName(channel) }));
+          if (status === 422) picker(tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: channelName(channel) }), true);
           else picker(tr('The test to {name} did not go through.', { name: channelName(channel) }));
         });
       }
