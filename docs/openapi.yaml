@@ -9048,6 +9048,13 @@ components:
           type: string
         ssh:
           $ref: "#/components/schemas/SSHInput"
+        librespeedLocalJson:
+          type: string
+          maxLength: 1024
+          pattern: '^/[A-Za-z0-9._/+-]+$'
+          description: Absolute path to the LibreSpeed server list on the target node.
+            Required for a public-profile install. Path components may not be "..".
+            Omit for private-profile installs and uninstalls.
       required:
         - probeId
         - fingerprint

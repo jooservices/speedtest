@@ -167,3 +167,37 @@ func TestSSHKeyAuthenticationAndConnectionFailures(t *testing.T) {
 		t.Fatal("canceled SSH operation retained connection")
 	}
 }
+
+func TestStartValidatesCatalogPathBeforeStore(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000043"
+	path, unsafe := "/opt/speedtest/list.json", "/opt/../list.json"
+	input := InstallInput{ProbeID: id, Fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", SSH: SSHInput{Host: "node.test", Port: 22, User: "root", Auth: "password", Secret: "test"}}
+	with := func(value *string) InstallInput {
+		in := input
+		in.LibrespeedLocalJSON = value
+		return in
+	}
+	tests := []struct {
+		name      string
+		public    bool
+		uninstall bool
+		input     InstallInput
+		want      error
+	}{
+		{"public install accepts a path", true, false, with(&path), errOffline},
+		{"public install requires a path", true, false, with(nil), ErrInvalid},
+		{"public install rejects an unsafe path", true, false, with(&unsafe), ErrInvalid},
+		{"public uninstall rejects a path", true, true, with(&path), ErrInvalid},
+		{"public uninstall without a path", true, true, with(nil), errOffline},
+		{"private install keeps its payload", false, false, with(nil), errOffline},
+		{"private install rejects a path", false, false, with(&path), ErrInvalid},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := &Service{store: NewPostgresStoreWithKey(unavailableDB{}, make([]byte, 32)), public: test.public}
+			if _, err := s.start(context.Background(), "owner", "key", id, test.input, test.uninstall); !errors.Is(err, test.want) {
+				t.Fatalf("start() error = %v, want %v", err, test.want)
+			}
+		})
+	}
+}

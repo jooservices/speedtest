@@ -306,7 +306,7 @@ func TestInstallScriptTransfersEnrollmentTokenOverFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	const id = "00000000-0000-4000-8000-000000000043"
-	if err := uploadConfig(client, id, "https://center.example.test", "node-a", "sudo-password"); err != nil {
+	if err := uploadConfig(client, id, "https://center.example.test", "node-a", "sudo-password", nil); err != nil {
 		t.Fatal(err)
 	}
 	const enrollmentToken = "enr_test-only-token"

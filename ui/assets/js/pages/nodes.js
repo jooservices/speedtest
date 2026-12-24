@@ -123,15 +123,21 @@
 
     function setSteps() { Array.prototype.forEach.call(steps.children, function (s, i) { s.className = i <= step ? 'done' : ''; }); }
     function error(msg) { U.clear(errBox); if (msg) errBox.appendChild(U.callout(msg, 'crit', 'alert')); }
+    var CATALOG_MAX = 1024; // the installer API refuses longer paths
     // The public agent needs a server list that already exists on the machine. This mirrors the installer's own check:
     // absolute, only letters, digits and . _ / + -, no .. part. The installer then confirms the file exists before it enrols.
     function catalogProblem() {
       var v = d.catalog.trim();
       if (!v) return tr('Enter the absolute path of the LibreSpeed server list on the machine.');
+      if (v.length > CATALOG_MAX) return tr('The path is too long. Use at most {count} characters.', { count: CATALOG_MAX });
       if (!/^\/[A-Za-z0-9._\/+-]+$/.test(v) || v.split('/').indexOf('..') >= 0) return tr('Use an absolute path with only letters, digits, dot, dash, underscore, plus and slash, and no .. part.');
       return null;
     }
     function manualBlocked() { return publicMode && d.method === 'manual' && !!catalogProblem(); }
+    // The path input shared by the SSH form (sent with the install request) and the manual form (put into the command).
+    function catalogField(after) {
+      return U.field(tr('LibreSpeed server list on the machine'), U.input(d.catalog, function (v) { d.catalog = v; if (after) after(); if (layer) layer.setFoot(footer()); }, { placeholder: '/opt/speedtest/librespeed-servers.json', autocomplete: 'off', maxlength: CATALOG_MAX, 'aria-label': tr('LibreSpeed server list path') }), tr('The public agent needs a server list you approved. Put the file on the machine first; the installer stops before it enrols the node if the file is missing.'));
+    }
 
     function s0() {
       var name = U.input(d.name, function (v) { d.name = v; }, { placeholder: tr('e.g. VM6'), maxlength: 40, 'aria-label': tr('Node name') });
@@ -175,9 +181,10 @@
           sshForm.appendChild(U.field(tr('Sign in with'), U.seg([{ value: 'password', label: tr('Password') }, { value: 'key', label: tr('Private key') }], d.auth, function (v) { d.auth = v; d.secret = ''; drawForm(); })));
           sshForm.appendChild(d.auth === 'password' ? U.field(tr('Password'), U.input(d.secret, function (v) { d.secret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Password') }), tr('Used once for the installation and never stored.'))
             : U.field(tr('Private key'), h('textarea', { class: 'input', rows: 4, placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----', 'aria-label': tr('Private key'), onInput: function (e) { d.secret = e.target.value; } }), tr('Used once for the installation and never stored.')));
+          if (publicMode) sshForm.appendChild(catalogField());
         } else {
           sshForm.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
-          if (publicMode) sshForm.appendChild(U.field(tr('LibreSpeed server list on the machine'), U.input(d.catalog, function (v) { d.catalog = v; drawCommand(); if (layer) layer.setFoot(footer()); }, { placeholder: '/opt/speedtest/librespeed-servers.json', autocomplete: 'off', 'aria-label': tr('LibreSpeed server list path') }), tr('The public agent needs a server list you approved. Put the file on the machine first; the installer stops before it enrols the node if the file is missing.')));
+          if (publicMode) sshForm.appendChild(catalogField(drawCommand));
           sshForm.appendChild(cmdBox); drawCommand();
         }
         if (d.method === 'ssh' && real) sshForm.appendChild(U.field(tr('Sudo password (only if it differs)'), U.input(d.sudoSecret, function (v) { d.sudoSecret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Sudo password') }), tr('Leave empty to use the sign-in password, or when sudo needs none. Never stored.')));
@@ -297,6 +304,7 @@
         if (!(+d.port >= 1 && +d.port <= 65535)) return tr('The port must be between 1 and 65535.');
         if (!d.user.trim()) return tr('Enter the user name to sign in with.');
         if (!d.secret.trim()) return d.auth === 'password' ? tr('Enter the password.') : tr('Paste the private key.');
+        if (publicMode && catalogProblem()) return catalogProblem();
       }
       if (step === 1 && manualBlocked()) return catalogProblem();
       return null;
@@ -336,7 +344,7 @@
       button.disabled = true; error(null);
       var ssh = { host: d.host.trim(), port: +d.port, user: d.user.trim(), auth: d.auth, secret: d.secret };
       if (d.sudoSecret) ssh.sudoPassword = d.sudoSecret;
-      ST.startInstallation(created.id, 'installations', probe, ssh).then(function (reply) {
+      ST.startInstallation(created.id, 'installations', probe, ssh, publicMode ? d.catalog.trim() : undefined).then(function (reply) {
         d.secret = ''; d.sudoSecret = ''; installation = reply; step = 2; render();
       }, function (failure) {
         button.disabled = false;

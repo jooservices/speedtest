@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -170,5 +171,107 @@ func TestValidHost(t *testing.T) {
 				t.Fatalf("validHost(%q) = %v, want %v", tt.host, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCatalogPathValidation(t *testing.T) {
+	long := "/" + strings.Repeat("a", maxCatalogPath-1)
+	for _, value := range []string{"/a", "/opt/speedtest/list-1.0+x.json", "/opt/a..b/list", long} {
+		if !validCatalogPath(value) {
+			t.Errorf("validCatalogPath(%.40q) = false", value)
+		}
+	}
+	for _, value := range []string{"", "/", "list.json", "/opt/../etc/list.json", "/..", "/opt/..", "/opt/my list.json", "/opt/list.json;id", "/opt/é.json", "/opt/list.json\n", long + "a"} {
+		if validCatalogPath(value) {
+			t.Errorf("validCatalogPath(%.40q) = true", value)
+		}
+	}
+}
+
+func TestInstallInputCatalogError(t *testing.T) {
+	path, unsafe := "/opt/list.json", "../list.json"
+	tests := []struct {
+		name                  string
+		value                 *string
+		public, uninstall, ok bool
+	}{
+		{"public install with path", &path, true, false, true},
+		{"public install absent or null", nil, true, false, false},
+		{"public install unsafe path", &unsafe, true, false, false},
+		{"public uninstall with path", &path, true, true, false},
+		{"public uninstall absent", nil, true, true, true},
+		{"private install with path", &path, false, false, false},
+		{"private install absent", nil, false, false, true},
+		{"private uninstall with path", &path, false, true, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := InstallInput{LibrespeedLocalJSON: test.value}.catalogError(test.public, test.uninstall)
+			if (err == nil) != test.ok || (err != nil && !errors.Is(err, ErrInvalid)) {
+				t.Fatalf("catalogError() = %v, want ok=%v", err, test.ok)
+			}
+		})
+	}
+}
+
+func TestInstallInputWithoutCatalogKeepsRequestShape(t *testing.T) {
+	type legacyInput struct {
+		ProbeID     string   "json:\"probeId\""
+		Fingerprint string   "json:\"fingerprint\""
+		SSH         SSHInput "json:\"ssh\""
+	}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	input := InstallInput{ProbeID: "00000000-0000-4000-8000-000000000001", Fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", SSH: SSHInput{Host: "node.example.test", Port: 22, User: "root", Auth: "password", Secret: "secret"}}
+	current, err := keyedHashJSON(key, struct {
+		NodeID string
+		Input  InstallInput
+	}{"node", input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := keyedHashJSON(key, struct {
+		NodeID string
+		Input  legacyInput
+	}{"node", legacyInput{input.ProbeID, input.Fingerprint, input.SSH}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current != stored {
+		t.Fatal("an install without a catalog path changed its stored request hash")
+	}
+	raw, err := json.Marshal(input)
+	if err != nil || strings.Contains(string(raw), "librespeed") {
+		t.Fatalf("private payload = %s, %v", raw, err)
+	}
+	var decoded InstallInput
+	if err := json.Unmarshal([]byte(`{"librespeedLocalJson":null}`), &decoded); err != nil || decoded.LibrespeedLocalJSON != nil {
+		t.Fatalf("null path decoded as %v, %v", decoded.LibrespeedLocalJSON, err)
+	}
+	path := "/opt/list.json"
+	input.LibrespeedLocalJSON = &path
+	if raw, err = json.Marshal(input); err != nil || !strings.Contains(string(raw), `"librespeedLocalJson":"/opt/list.json"`) {
+		t.Fatalf("public payload = %s, %v", raw, err)
+	}
+}
+
+func TestConfigPayloadAndCatalogStage(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000043"
+	base := "INSTALL_ID=" + id + "\nCENTER_URL_B64=" + encode("https://center.test") + "\nNODE_NAME_B64=" + encode("node") + "\n"
+	if got := string(configPayload(id, "https://center.test", "node", nil)); got != base {
+		t.Fatalf("private config = %q, want the original keys only", got)
+	}
+	path := "/opt/speedtest/list-1.0+x.json"
+	got := string(configPayload(id, "https://center.test", "node", &path))
+	if got != base+"PUBLIC_PROFILE=1\nLIBRESPEED_LOCAL_JSON_B64="+encode(path)+"\n" || strings.Contains(got, path) {
+		t.Fatalf("public config = %q", got)
+	}
+	if stage, pct, ok := parseProgress("STP|catalog|12"); !ok || stage != "catalog" || pct != 12 {
+		t.Fatalf("parseProgress() = %q, %v, %v", stage, pct, ok)
+	}
+	if generatedMessage("catalog") == generatedMessage("other") || stageFailureMessage("catalog") == stageFailureMessage("other") {
+		t.Fatal("the catalog stage has no message of its own")
+	}
+	if messageForFailure(ErrRemoteFailure, "catalog") != stageFailureMessage("catalog") || strings.Contains(stageFailureMessage("catalog"), "/") {
+		t.Fatal("the catalog failure message is not generic")
 	}
 }
