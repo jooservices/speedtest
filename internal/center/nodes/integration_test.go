@@ -21,6 +21,7 @@ import (
 	"github.com/jooservices/speedtest/internal/center/db"
 	"github.com/jooservices/speedtest/internal/center/db/dbtest"
 	"github.com/jooservices/speedtest/internal/shared/config"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 func openIntegrationPool(t *testing.T) (*pgxpool.Pool, context.Context) {
@@ -323,10 +324,18 @@ func TestCreateNodeResponseUsesInsertedScheduleDefaultIntegration(t *testing.T) 
 		t.Fatal(err)
 	}
 	var legacyInterval, legacyOffset, engineInterval, engineOffset int
-	if err := pool.QueryRow(ctx, `SELECT s.interval_minutes,s.offset_minutes,e.interval_minutes,e.offset_minutes
-FROM schedules s JOIN engine_schedules e ON e.node_id=s.node_id AND e.engine='ookla'
-WHERE s.node_id=$1`, response.Node.ID).Scan(&legacyInterval, &legacyOffset, &engineInterval, &engineOffset); err != nil {
+	var primary, scheduled string
+	if err := pool.QueryRow(ctx, `SELECT s.interval_minutes,s.offset_minutes,e.interval_minutes,e.offset_minutes,n.primary_engine,e.engine
+FROM schedules s JOIN nodes n ON n.id=s.node_id JOIN engine_schedules e ON e.node_id=n.id AND e.engine=n.primary_engine
+WHERE s.node_id=$1`, response.Node.ID).Scan(&legacyInterval, &legacyOffset, &engineInterval, &engineOffset, &primary, &scheduled); err != nil {
 		t.Fatal(err)
+	}
+	wantEngine := "ookla"
+	if enginecap.PublicProfile {
+		wantEngine = "librespeed"
+	}
+	if primary != wantEngine || scheduled != wantEngine {
+		t.Fatalf("primary/scheduled engine = %s/%s, want %s", primary, scheduled, wantEngine)
 	}
 	if response.Node.Interval != 30 || response.Node.Offset != 0 || legacyInterval != 30 || legacyOffset != 0 || engineInterval != 30 || engineOffset != 0 {
 		t.Fatalf("create response schedule %d:%d; stored schedules %d:%d and %d:%d; want all 30:0", response.Node.Interval, response.Node.Offset, legacyInterval, legacyOffset, engineInterval, engineOffset)

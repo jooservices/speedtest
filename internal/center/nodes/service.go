@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jooservices/speedtest/internal/center/usage"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 const enrollmentLifetime = 24 * time.Hour
@@ -182,15 +183,15 @@ func (s *Service) createNodeTx(ctx context.Context, tx pgx.Tx, input Input) (any
 	}
 	var createdAt, expiresAt time.Time
 	err = tx.QueryRow(ctx, `
-		INSERT INTO nodes (id,name,label,provider,plan,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,threads,server_id,color_slot,enabled,auto_update,binding_interface,binding_source_ip,note)
-		VALUES ($1,$2,$3,$4,$5,$6::uuid,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		INSERT INTO nodes (id,name,label,provider,plan,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,threads,server_id,color_slot,enabled,auto_update,binding_interface,binding_source_ip,note,primary_engine)
+		VALUES ($1,$2,$3,$4,$5,$6::uuid,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		RETURNING created_at`, nodeID, input.Name, input.Label, input.Provider, input.Plan, input.ISPPlanID,
 		input.ExpectedDown, input.ExpectedUp, input.ExpectedDownPlanDefault, input.ExpectedUpPlanDefault, input.Threads, input.ServerID, colorSlot,
-		input.Enabled, input.AutoUpdate, input.Binding.Iface, input.Binding.SourceIP, input.Note).Scan(&createdAt)
+		input.Enabled, input.AutoUpdate, input.Binding.Iface, input.Binding.SourceIP, input.Note, enginecap.DefaultFleet).Scan(&createdAt)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
-	interval, offset, err := insertNodeSchedules(ctx, tx, nodeID)
+	interval, offset, err := insertNodeSchedules(ctx, tx, nodeID, enginecap.DefaultFleet)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +239,7 @@ func applyCreatePlanDefaults(ctx context.Context, tx interface {
 	return nil
 }
 
-func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID string) (int, int, error) {
+func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID, primary string) (int, int, error) {
 	var interval, offset int
 	err := tx.QueryRow(ctx, `
 		WITH legacy AS (
@@ -246,11 +247,11 @@ func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID string) (int, in
 			RETURNING node_id, interval_minutes, offset_minutes, enabled, revision
 		), engine AS (
 			INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
-			SELECT node_id,'ookla',interval_minutes,offset_minutes,enabled,revision FROM legacy
+			SELECT node_id,$2,interval_minutes,offset_minutes,enabled,revision FROM legacy
 			RETURNING node_id
 		)
 		SELECT legacy.interval_minutes, legacy.offset_minutes
-		FROM legacy JOIN engine USING (node_id)`, nodeID).Scan(&interval, &offset)
+		FROM legacy JOIN engine USING (node_id)`, nodeID, primary).Scan(&interval, &offset)
 	if err != nil {
 		return 0, 0, translateDBError(err)
 	}

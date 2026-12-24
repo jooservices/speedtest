@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 // Store reads and writes the command center's settings and enrolment key.
@@ -91,6 +93,9 @@ func (s *PostgresStore) Get(ctx context.Context) (Settings, string, error) {
 		return Settings{}, "", err
 	}
 
+	if enginecap.PublicProfile {
+		view.Engine = enginecap.DefaultFleet
+	}
 	view.GeoKeyConfigured, err = secretPresent(ctx, s.pool, keyGeoSecret)
 	if err != nil {
 		return Settings{}, "", err

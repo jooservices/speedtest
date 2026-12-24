@@ -23,6 +23,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/jooservices/speedtest/internal/center/catalog"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 // Enrollment key values are reported only as a configured flag; the key itself
@@ -197,7 +198,7 @@ func Defaults(centerURL string) Settings {
 		GeoProvider:         "geolite2",
 		GeoFallback:         "ip-api",
 		GeoAutoUpdate:       true,
-		Engine:              "ookla",
+		Engine:              enginecap.DefaultFleet,
 		DefaultThreads:      4,
 		ServerMode:          "auto",
 		MaxConcurrent:       1,
@@ -241,10 +242,16 @@ func Validate(input SettingsInput) error {
 	default:
 		add("geoFallback", "must be one of none, ip-api, ipinfo")
 	}
-	switch input.Engine {
-	case "ookla", "librespeed", "cloudflare":
-	default:
-		add("engine", "must be one of ookla, librespeed, cloudflare")
+	if enginecap.PublicProfile {
+		if input.Engine != enginecap.DefaultFleet {
+			add("engine", "must be librespeed")
+		}
+	} else {
+		switch input.Engine {
+		case "ookla", "librespeed", "cloudflare":
+		default:
+			add("engine", "must be one of ookla, librespeed, cloudflare")
+		}
 	}
 	if input.DefaultThreads < 1 || input.DefaultThreads > 64 {
 		add("defaultThreads", "must be between 1 and 64")

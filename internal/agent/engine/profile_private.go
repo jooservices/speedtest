@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultName is the implicit engine in the private profile.
-const DefaultName = "ookla"
+const DefaultName = enginecap.DefaultFleet
 
 // AllowServerFallback permits retrying an unavailable pin with automatic selection.
 const AllowServerFallback = true
