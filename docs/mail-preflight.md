@@ -6,6 +6,8 @@
   environment as the center service.
 - Supply one JSON object on stdin with the recipient and optional SMTP password. Use `{"recipient":"...","password":"..."}`
   with a maximum of 4096 bytes. Supply a password when the center has a configured SMTP user.
+- Reading stdin and the SMTP exchange share a 20-second deadline. SIGINT or SIGTERM cancels the command.
+  Interrupted or incomplete input yields `invalid_config` before the command contacts the relay.
 - It uses the delivery handshake: EHLO (falling back to HELO), STARTTLS whenever the relay offers it (system trust
   roots, TLS 1.2+), AUTH PLAIN when a password is given, then `MAIL FROM` and `RCPT TO` for the given recipient,
   followed by `RSET` and `QUIT`. The probe stops before sending a message body.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"time"
 
 	"github.com/jooservices/speedtest/internal/center/notify"
 	"github.com/jooservices/speedtest/internal/shared/config"
@@ -13,6 +14,10 @@ import (
 
 // mailPreflightInputLimit bounds the stdin JSON object {"recipient","password"}.
 const mailPreflightInputLimit = 4096
+
+// mailPreflightDeadline is the single end-to-end deadline for the whole command: reading stdin, loading the
+// configuration and the SMTP session. Tests shorten it by passing a shorter parent context, never by mutation.
+const mailPreflightDeadline = 20 * time.Second
 
 type mailPreflightInput struct {
 	Recipient string `json:"recipient"`
@@ -42,8 +47,10 @@ func mailPreflight(ctx context.Context, args []string, stdin io.Reader, load fun
 	if len(args) != 0 {
 		return invalid
 	}
-	in, ok := readMailPreflightInput(stdin)
-	if !ok {
+	ctx, cancel := context.WithTimeout(ctx, mailPreflightDeadline)
+	defer cancel()
+	in, ok := readMailPreflightInput(ctx, stdin)
+	if !ok || ctx.Err() != nil {
 		return invalid
 	}
 	cfg, err := load()
@@ -54,14 +61,35 @@ func mailPreflight(ctx context.Context, args []string, stdin io.Reader, load fun
 	return transport.Preflight(ctx, in.Recipient, in.Password)
 }
 
-// readMailPreflightInput accepts exactly one JSON object with known fields and an explicit recipient.
-func readMailPreflightInput(stdin io.Reader) (mailPreflightInput, bool) {
+// readMailPreflightInput accepts exactly one JSON object with known fields and an explicit recipient. The read runs
+// in a goroutine so a silent stdin cannot outlive ctx: on cancellation or the deadline the command-owned stdin is
+// closed, which unblocks pipes, and the read is abandoned. The result channel is buffered, so the goroutine never
+// blocks on send. A blocking read on an inherited descriptor can only linger until the process exits, which the CLI
+// does right after printing the result.
+func readMailPreflightInput(ctx context.Context, stdin io.Reader) (mailPreflightInput, bool) {
 	var in mailPreflightInput
-	raw, err := io.ReadAll(io.LimitReader(stdin, mailPreflightInputLimit+1))
-	if err != nil || len(raw) > mailPreflightInputLimit {
+	type readResult struct {
+		raw []byte
+		err error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		raw, err := io.ReadAll(io.LimitReader(stdin, mailPreflightInputLimit+1))
+		done <- readResult{raw, err}
+	}()
+	var read readResult
+	select {
+	case read = <-done:
+	case <-ctx.Done():
+		if closer, ok := stdin.(io.Closer); ok {
+			_ = closer.Close()
+		}
 		return in, false
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if read.err != nil || len(read.raw) > mailPreflightInputLimit {
+		return in, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(read.raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&in) != nil || decoder.Decode(&struct{}{}) != io.EOF || in.Recipient == "" {
 		return in, false

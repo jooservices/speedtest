@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -138,5 +139,108 @@ func TestAC1MailPreflightDispatchSkipsLogging(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := mainRun([]string{"mail-preflight", "unexpected"}, &stdout, &stderr); code != 1 || stdout.String() != invalidLine || stderr.Len() != 0 {
 		t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+}
+
+// idlePipe returns a stdin pipe that never completes its JSON input; the writer is closed on cleanup.
+func idlePipe(t *testing.T) (*io.PipeReader, *io.PipeWriter) {
+	t.Helper()
+	reader, writer := io.Pipe()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	return reader, writer
+}
+
+// requirePipeClosed proves the command closed its end of the pipe. The probe write runs in a goroutine and is
+// bounded by a timeout, so a reader that unexpectedly stays open fails the test instead of hanging the suite.
+func requirePipeClosed(t *testing.T, writer *io.PipeWriter) {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() {
+		_, err := writer.Write([]byte("x"))
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("stdin pipe was not closed by the command: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = writer.Close() // releases the blocked probe goroutine
+		t.Fatal("stdin pipe reader was still open")
+	}
+}
+
+type preflightOutcome struct {
+	code int
+	out  string
+}
+
+func TestAC1MailPreflightCLIStdinCancel(t *testing.T) {
+	reader, writer := idlePipe(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	load := func() (config.CenterConfig, error) {
+		t.Error("configuration loaded after cancellation")
+		return config.CenterConfig{}, nil
+	}
+	finished := make(chan preflightOutcome, 1)
+	go func() {
+		var stdout bytes.Buffer
+		code := runMailPreflight(ctx, nil, reader, &stdout, load)
+		finished <- preflightOutcome{code, stdout.String()}
+	}()
+	cancel()
+	select {
+	case got := <-finished:
+		if got.code != 1 || got.out != invalidLine {
+			t.Fatalf("code = %d, stdout = %q", got.code, got.out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("mail-preflight did not return after cancellation with an idle stdin")
+	}
+	requirePipeClosed(t, writer)
+}
+
+// TestAC1MailPreflightCLIStdinDeadline shortens the deadline through the parent context; the 20-second constant
+// can only be shortened by a parent, never extended.
+func TestAC1MailPreflightCLIStdinDeadline(t *testing.T) {
+	reader, writer := idlePipe(t)
+	parent, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	load := func() (config.CenterConfig, error) {
+		t.Error("configuration loaded after the deadline")
+		return config.CenterConfig{}, nil
+	}
+	finished := make(chan preflightOutcome, 1)
+	started := time.Now()
+	go func() {
+		var stdout bytes.Buffer
+		code := runMailPreflight(parent, nil, reader, &stdout, load)
+		finished <- preflightOutcome{code, stdout.String()}
+	}()
+	select {
+	case got := <-finished:
+		if got.code != 1 || got.out != invalidLine {
+			t.Fatalf("code = %d, stdout = %q, elapsed = %s", got.code, got.out, time.Since(started))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("mail-preflight ignored the shorter parent deadline with an idle stdin")
+	}
+	requirePipeClosed(t, writer)
+}
+
+func TestAC1MailPreflightCLICanceledSkipsConfig(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var stdout bytes.Buffer
+	load := func() (config.CenterConfig, error) {
+		t.Error("configuration loaded after cancellation")
+		return config.CenterConfig{}, nil
+	}
+	if code := runMailPreflight(ctx, nil, strings.NewReader(cliInput), &stdout, load); code != 1 || stdout.String() != invalidLine {
+		t.Fatalf("code = %d, stdout = %q", code, stdout.String())
 	}
 }
