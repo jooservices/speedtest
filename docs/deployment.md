@@ -331,7 +331,7 @@ Earlier deployment instructions listed speedtest.soulevil.com. Use the current p
 | Public host | On `speedtest.jooservices.com`, `/healthz` and `/readyz` answered 200. `/metrics` answered 404. | 2026-12-24T12:54:57Z |
 | Runtime container | status `running`, image tag `v1.1.0`, started 2026-12-15T20:02Z | 2026-12-24T12:40:59Z |
 | Build identity | The container inspection confirmed the image tag. Build revision and digest remain unverified. | 2026-12-24T12:40:59Z |
-| OpenObserve (default) | 0 alerts, 0 alerts with a route | 2026-12-24T03:50:26Z |
+| OpenObserve (default) | Observed default-tenant list returned 0 alert entries; the empty response could not verify any route. | 2026-12-24T03:50:26Z |
 | Prometheus discovery | 19 alert groups with 183 rules. The Speedtest match returned zero rules. | 2026-12-24T11:09:11Z |
 
 Alert routing, delivery and scrape coverage require verification in an approved monitoring environment.
@@ -353,7 +353,7 @@ The repository documents the following deployment layout. The table above record
 
 ### Monitoring configuration and observed state
 
-- **Manifest.** The checked-in OpenObserve manifest defines 14 alert rules. The default tenant returned zero rules and zero routed alerts in the dated read.
+- **Manifest.** The checked-in OpenObserve manifest defines 14 alert rules. The dated default-tenant list returned no alert entries. This read could not verify routing.
 - **System rules.** The dated Prometheus discovery found zero rules matching Speedtest across the returned groups. The monitor operator owns verification of system rule provisioning and receiver delivery.
 - **Product alerts.** Speedtest evaluates product alerts and dispatches them through the enabled channels in Settings > Notifications. System rule delivery is configured separately in the approved monitoring environment.
 - **Pending decision.** The owner decision on the production monitor plane is open in JOOST-190. Use the dated observations when triaging current monitoring coverage.
@@ -369,7 +369,7 @@ See [Monitoring](operations.md#monitoring) for the full alert and runbook mappin
 | `speedtest_nodes_offline` | exporter | no heartbeat for 5 minutes by default (collector `OfflineAfter`) | enabled nodes |
 | `speedtest_last_result_age_seconds` | exporter, rule `speedtest-no-results` | `> 7200` seconds (twice the default interval) | fleet-wide newest result; `-1` when no sample |
 
-The built-in alert and the exporter metric use different clocks (schedule intervals and heartbeat) and can disagree for the same node.
+The built-in alert and the exporter metric use different clocks (schedule intervals and heartbeat) and can disagree for the same node. The [exporter collector](../internal/center/metrics/metrics.go) defines the default and the empty-data sentinel. The [monitoring manifest](../deploy/observability/provision_openobserve.py) defines the fleet rule.
 
 The baseline query is `speedtest_last_result_age_seconds > 7200`. The value `-1` is below 7200, so a fleet with no stored result never matches it. To verify:
 
@@ -395,8 +395,8 @@ Before a deploy that migrates PostgreSQL, take and verify a database dump using 
 
 | Situation | Check | Action | Owner |
 | --- | --- | --- | --- |
-| Rollback | `/readyz` failing or server errors after a deploy ([readyz-failing](operations.md#readyz-failing)) | `deploy/prod/prod.sh rollback` restores `speedtest-center:previous`; run `status` and confirm `/readyz` returns 200. If the deploy applied a migration, follow [Backup and restore](operations.md#backup-and-restore) | Release operator |
+| Rollback | `/readyz` failing or server errors after a deploy ([readyz-failing](operations.md#readyz-failing)) | Before rolling back, confirm compatibility: `deploy/prod/prod.sh rollback` selects `speedtest-center:previous` only and does not roll back the PostgreSQL schema or restore the agent bundle. If the deploy applied a migration, check that the previous image can run against the current schema before using the image rollback. If compatibility cannot be confirmed, the release operator follows the approved [Backup and restore](operations.md#backup-and-restore) procedure. If the image rollback is safe, run `deploy/prod/prod.sh rollback`, then run `status` and confirm `/readyz` returns 200. | Release operator |
 | Genuinely empty results | `speedtest_last_result_age_seconds` is `-1` and `speedtest_results_total` is 0 | Confirm nodes are enabled and scheduled, then follow [no-results](operations.md#no-results). `-1` does not match the 7200-second rule | Speedtest maintainer |
-| Heartbeat fallback | Results are stale and node liveness is unknown | Compare `speedtest_nodes_offline` (5-minute heartbeat) with the built-in status (3 schedule intervals). A fresh heartbeat with stale results points at the test run; a stale heartbeat follows [nodes-offline](operations.md#nodes-offline) | Speedtest maintainer, node owner |
+| Heartbeat fallback | Results are stale and node liveness is unknown | Compare `speedtest_nodes_offline` (5-minute heartbeat) with the built-in status (3 schedule intervals). A fresh heartbeat with stale results is a reason to inspect the schedule and the latest test outcome; a stale heartbeat follows [nodes-offline](operations.md#nodes-offline) | Speedtest maintainer, node owner |
 | Failed notification | `speedtest_notification_outbox_pending` rising or deliveries failing ([notifications-stuck](operations.md#notifications-stuck)) | Inspect the recorded delivery state, failure reason and channel settings. Recheck delivery using the runbook and an authorized receiver. | Speedtest maintainer, channel owner |
-| Missing release manifest | Missing `release.json` or a manifest entry whose artifact is missing | Inspect the mounted manifest and referenced artifacts through authorized read access. Confirm the last good bundle before requesting an approved restore or deployment. | Release operator |
+| Missing release manifest | Missing `release.json` or a manifest entry whose artifact is missing | Confirm `release.json` and the referenced agent artifacts under `/opt/speedtest/release` through authorized read access. Run `sha256sum -c SHA256SUMS` against the complete last-known-good release bundle, not just the served subset. Recover using [docs/release.md](release.md) and an approved restore or redeployment, then verify the same mounted artifacts in read-only mode after recovery. | Release operator |
