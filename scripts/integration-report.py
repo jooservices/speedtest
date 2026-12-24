@@ -103,6 +103,8 @@ class Report:
         self.counts = {kind: dict.fromkeys(RESULTS, 0) for kind in ("packages", "tests")}
         self.decisive = {}
         self.failures = {}
+        self.inferred = {}
+        self.package_fails = {}
         self.races = set()
         self.race_packages = set()
         self.named_races = set()
@@ -125,6 +127,11 @@ class Report:
         """Record a decisive cause once, because one cause may be reported several ways."""
         if line not in self.decisive:
             self.add(self.decisive, line)
+
+    def infer(self, line):
+        """Record a package-only inferred label or reason once, in its own bounded, lower-priority bucket."""
+        if line not in self.inferred:
+            self.add(self.inferred, line)
 
     def feed(self, raw):
         event = parse(raw) if raw.endswith(b"\n") else None
@@ -168,7 +175,7 @@ class Report:
         explained = (package in self.failed_tests or failed_build or path in self.build_packages
                      or path in self.race_packages)
         if action == "fail" and not explained:
-            self.diagnose(f"reported reason {self.reasons.get(package, 'unknown')} {path}")
+            self.infer(f"reported reason {self.reasons.get(package, 'unknown')} {path}")
         self.failed_tests.discard(package)
         self.reasons.pop(package, None)
 
@@ -185,10 +192,11 @@ class Report:
             # Package-only signatures come from raw tool output, so they are labelled "reported".
             # Structured build evidence was already diagnosed as an authoritative "build-fail".
             if path in self.build_packages and "build-fail " + path not in self.decisive:
-                self.diagnose("reported build-fail " + path)
+                self.infer("reported build-fail " + path)
             if path in self.race_packages and path not in self.named_races:
-                self.diagnose("reported race " + path)
-        self.add(self.failures, "fail " + name + ("" if test else " (package)"))
+                self.infer("reported race " + path)
+        self.add(self.failures if test else self.package_fails,
+                 "fail " + name + ("" if test else " (package)"))
 
     def test_output(self, package, test, text):
         """Note a race line, or the whole-line phase marker of the one instrumented root test.
@@ -247,7 +255,8 @@ def verdict(report, returncode, signum):
         return "FAIL: malformed or truncated event stream", 1
     if not sum(report.counts["packages"].values()):
         return "FAIL: no package results", 1
-    if report.decisive or report.failures:
+    if (report.decisive or report.failures or report.inferred or report.package_fails
+            or report.dropped):
         return "FAIL: failures reported despite exit 0", 1
     return "PASS", 0
 
@@ -274,7 +283,9 @@ def entries(bucket):
 
 def render(report, status, code):
     """Return the summary. It is at most SUMMARY_LIMIT bytes, with totals and the omitted count last."""
-    details = entries(report.decisive) + entries(report.failures)
+    # Priority order is display order: decisive, named tests, inferred package reasons, package failures.
+    details = [item for bucket in (report.decisive, report.failures, report.inferred, report.package_fails)
+               for item in entries(bucket)]
     omitted = report.dropped + sum(count for _, count in details)
     head = ["", HEADER]
     room = SUMMARY_LIMIT - size(head) - size(tail(report, status, code, omitted))

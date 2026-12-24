@@ -623,6 +623,47 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertEqual(shown + omitted, 2 * count)
         self.assertIn(f"packages: 0 passed, {count} failed, 0 skipped", summary)
 
+    def flood(self, count):
+        """Failed packages whose only evidence is a low-value package-only reason."""
+        outputs = ["signal: killed " + SENTINEL + "\n", "signal: killed\n"]
+        return "".join(self.package_only(f"example.com/p{index:03d}", outputs[index % 2])
+                       for index in range(count))
+
+    def test_package_only_flood_keeps_named_test_and_structured_build(self):
+        target = "example.com/b [example.com/b.test]"
+        named = (event("start", "example.com/a") + event("run", "example.com/a", "TestBroken")
+                 + event("fail", "example.com/a", "TestBroken") + event("fail", "example.com/a"))
+        structured = event("build-fail", ImportPath=target) + self.package_only("example.com/b", FailedBuild=target)
+        cases = {
+            250: (named, "fail example.com/a TestBroken", "tests: 0 passed, 1 failed, 0 skipped"),
+            300: (structured, "build-fail example.com/b", "tests: 0 passed, 0 failed, 0 skipped"),
+        }
+        for flood, (evidence, expected, tests) in cases.items():
+            with self.subTest(flood=flood):
+                code, out, err = self.run_report(self.flood(flood) + evidence, exit_code=1)
+                self.assertEqual(code, 1)
+                self.assertLessEqual(len(out.encode("utf-8")), 8192)
+                summary = self.summary(out)
+                self.assertRegex(summary, re.compile("^" + re.escape(expected) + "$", re.M))
+                shown = len(re.findall(r"^(?:reported reason|build-fail|fail) ", summary, re.M))
+                omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+                self.assertGreater(omitted, 0)
+                self.assertEqual(shown + omitted, 2 * flood + 2)
+                self.assertIn(f"packages: 0 passed, {flood + 1} failed, 0 skipped", summary)
+                self.assertIn(tests, summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "signal: killed")
+
+    def test_package_only_reason_survives_generic_log_noise(self):
+        http = 'level=INFO msg="http request" method=GET path=/api/v1/results status=200 duration_ms=3\n'
+        outputs = [http, "x" * 199 + "\n"] * 200 + ["signal: killed\n"] + [http] * 50
+        code, out, err = self.run_report(self.package_only("example.com/a", *outputs), exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        self.assertIn("result: FAIL (exit 1)", summary)
+        self.assert_private(out, err, "http request", "x" * 199, "signal: killed")
+
     def phases(self, summary):
         return re.findall(r"^phase (.+)$", summary, re.M)
 
