@@ -395,3 +395,58 @@ func TestFallbackPathEngineRetryKeepsRetryCount(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduledSlotFailureThenSuccessKeepsSlotEvidenceAndOneDiagnosticPerResult(t *testing.T) {
+	for _, class := range []engine.ErrorClass{engine.Execution, engine.NoRoute} {
+		t.Run(string(class), func(t *testing.T) {
+			l, logs := startReplayLoop(t, bootstrap(t))
+			script := &replayEngine{steps: []replayStep{failStep(class), delegateStep(l.cfg.engine)}}
+			named := l.cfg
+			named.name = "ookla"
+			named.engine = script.fake()
+			l.engineConfigs = map[string]measurementConfig{"ookla": named}
+
+			first := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+			second := first.Add(7 * time.Minute)
+			slots := []struct {
+				at       time.Time
+				revision string
+			}{{first, "2.1"}, {second, "3.1"}}
+
+			l.revision = slots[0].revision
+			if err := l.RunSlot(t.Context(), slotTestSchedule(slots[0].revision), slots[0].at); err == nil {
+				t.Fatal("scheduled engine failure was lost")
+			}
+			if n := len(script.attempts()); n != 1 {
+				t.Fatalf("attempts after failed slot = %d, want 1 (named engine not called)", n)
+			}
+			replaySpooledIDs(t, l, []bool{true})
+
+			l.revision = slots[1].revision
+			if err := l.RunSlot(t.Context(), slotTestSchedule(slots[1].revision), slots[1].at); err != nil {
+				t.Fatalf("next scheduled slot failed: %v", err)
+			}
+			if n := len(script.attempts()); n != 2 {
+				t.Fatalf("attempts = %d, want 2", n)
+			}
+
+			ids := replaySpooledIDs(t, l, []bool{true, false})
+			rows := slotTestResults(t, l)
+			if len(rows) != len(slots) {
+				t.Fatalf("stored results = %d, want %d", len(rows), len(slots))
+			}
+			for i, want := range slots {
+				got := rows[i].Slot
+				if got == nil {
+					t.Fatalf("result %d lost its slot evidence", i)
+				}
+				if got.Revision != want.revision || got.Minute != unixMinute(want.at) {
+					t.Fatalf("result %d slot = %+v, want revision %q minute %v", i, *got, want.revision, unixMinute(want.at))
+				}
+			}
+			for _, rec := range replayDiagnostics(t, logs, ids) {
+				assertReplayRetry(t, rec, 0, "")
+			}
+		})
+	}
+}
