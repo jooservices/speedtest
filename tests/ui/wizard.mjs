@@ -10,6 +10,24 @@ const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect
 const page = await browser.newPage();
 const coverage = await trackCoverage(page);
 const problems = [];
+let activated = false;
+await page.route('**/api/nodes/node-contract', async route => {
+  const response = await route.fetch();
+  if (route.request().method() !== 'GET') return route.fulfill({ response });
+  const json = await response.json();
+  Object.assign(json.data, { enabled: activated, engines: ['ookla', 'librespeed'] });
+  await route.fulfill({ response, json });
+});
+await page.route('**/api/schedules/node-contract', async route => {
+  const response = await route.fetch();
+  if (route.request().method() !== 'PUT' || !route.request().postDataJSON().activate) return route.fulfill({ response });
+  const request = route.request().postDataJSON();
+  activated = true;
+  const json = await response.json();
+  const choice = request.engines[0];
+  Object.assign(json.data, { engine: choice.engine, config: choice });
+  await route.fulfill({ response, json });
+});
 page.on('pageerror', e => problems.push(e.message));
 page.on('console', m => { if (['error', 'warning'].includes(m.type())) problems.push(m.text()); });
 
@@ -37,18 +55,26 @@ try {
   const probeCall = server.control.requests.find(r => r.path === '/api/installer/probes');
   assert.deepEqual(probeCall.body, { host: '192.0.2.7', port: 22 }, 'the probe carries no credential');
   assert.ok(probeCall.headers['idempotency-key']);
-  const measurementConsent = dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' });
-  await measurementConsent.waitFor();
-  assert.equal(await measurementConsent.isChecked(), false);
+  assert.equal(server.control.requests.find(r => r.method === 'POST' && r.path === '/api/nodes').body.enabled, false);
   await dialog.getByRole('button', { name: 'Trust it and install' }).click();
-  await dialog.getByText('Allow speed tests to continue setup.', { exact: true }).waitFor();
-  assert.equal(server.control.requests.some(r => r.path.endsWith('/installations')), false, 'confirmation is required before sending an installer request');
+  await dialog.getByText('Downloading the program').waitFor();
+  await dialog.getByText('Wizard 1 is online').waitFor({ timeout: 10000 });
+  const measurementConsent = dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' });
+  const startFirst = dialog.getByRole('button', { name: 'Enable tests and run the first test' });
+  await startFirst.waitFor();
+  assert.equal(await startFirst.isDisabled(), true);
+  assert.equal(server.control.requests.some(r => r.path.endsWith('/run') || r.body?.activate), false);
+  await dialog.getByLabel('Test engine').selectOption('librespeed');
   await measurementConsent.focus();
   await page.keyboard.press('Space');
   assert.equal(await measurementConsent.isChecked(), true);
-  await dialog.getByRole('button', { name: 'Trust it and install' }).click();
-  await dialog.getByText('Downloading the program').waitFor();
-  await dialog.getByText('Wizard 1 is online').or(dialog.getByText('Contract node is online')).waitFor({ timeout: 10000 });
+  await startFirst.click();
+  await dialog.getByText(/First result:/).waitFor();
+  const activation = server.control.requests.find(r => r.method === 'PUT' && r.body?.activate);
+  const run = server.control.requests.find(r => r.path.endsWith('/run'));
+  assert.deepEqual(activation.body.engines, [{ engine: 'librespeed', interval: 30, offset: 0, enabled: true }]);
+  assert.ok(activation.headers['if-match']);
+  assert.ok(server.control.requests.indexOf(run) > server.control.requests.indexOf(activation));
   const install = server.control.lastInstall;
   assert.equal(install.fingerprint, 'SHA256:fixtureFingerprint0123456789');
   assert.equal(install.probeId, 'c0ffee00-0000-4000-8000-000000000001');
@@ -60,7 +86,6 @@ try {
   server.control.installFails = true;
   dialog = await describeNode('Wizard 2');
   await dialog.getByRole('button', { name: 'Check the machine' }).click();
-  await dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' }).check();
   await dialog.getByRole('button', { name: 'Trust it and install' }).click();
   await dialog.getByText('Sudo is not allowed for this account.').waitFor();
   await dialog.getByText('Nothing was left half-installed.').waitFor();
@@ -78,8 +103,7 @@ try {
   dialog = await describeNode(' ' + manualName + ' ');
   await dialog.getByRole('button', { name: /I will run a command/ }).click();
   const installCommand = dialog.locator('pre').filter({ hasText: 'curl -fsSL' });
-  assert.equal(await installCommand.isVisible(), false, 'the command stays hidden before consent');
-  await dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' }).check();
+  await installCommand.waitFor();
   const command = await installCommand.textContent();
   assert.equal(command.split(' --name ')[1], `'Hà Nội'\\''s "Lab"'`, 'the canonical label is a literal shell word');
   await page.keyboard.press('Escape');

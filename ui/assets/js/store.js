@@ -807,6 +807,12 @@
     ST.engineScheduleSnapshot = function (node) {
       return scheduleKey(node.primaryEngine, schedules.nodes.filter(function (x) { return x.nodeId === node.id; }));
     };
+    ST.reviewNodeSchedule = function (id) {
+      return API.request('/api/schedules/' + encodeURIComponent(id)).then(function (response) {
+        var data = response.data;
+        return { config: data.config, reviewed: scheduleKey(data.engine, data.engines || [data]) };
+      });
+    };
     // reviewed: the snapshot the editor started from. The save is rejected when the persisted schedules differ from it.
     ST.saveEngineSchedules = function (id, engines, reviewed) {
       return ST.saveSchedule(id, { engines: engines }, reviewed).then(function (saved) {
@@ -878,12 +884,14 @@
       var fields = {}, primary = (saved || {}).engine || 'ookla';
       if (input.engines) {
         var row = schedules.nodes.filter(function (x) { return x.nodeId === id && (x.engine || 'ookla') === primary; })[0];
-        return row && row.config ? scheduleFields(row.config) : fields;
+        if (row && row.config) fields = scheduleFields(row.config);
+        if (input.activate) fields.enabled = true;
+        return fields;
       }
       ['interval', 'offset'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(input, key)) fields[key] = input[key]; });
       return fields;
     }
-    // Only timing fields reach the cached node; node.enabled is its pause state and no schedule save may change it.
+    // Schedule state is separate from the node pause state. Only an explicit activation changes both.
     function scheduleFields(config) {
       return { interval: config.interval, offset: config.offset || 0 };
     }
@@ -893,6 +901,7 @@
       if (Array.isArray(saved.engines)) schedules.nodes = schedules.nodes.filter(function (x) { return x.nodeId !== id; }).concat(saved.engines);
       var node = state.nodes.filter(function (item) { return item.id === id; })[0];
       if (node && saved.config) Object.assign(node, scheduleFields(saved.config));
+      if (node && input.activate) node.enabled = true;
     }
     ST.saveSchedule = function (id, input, reviewed) {
       var path = '/api/schedules/' + encodeURIComponent(id);

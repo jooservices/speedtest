@@ -5475,10 +5475,16 @@ components:
       description: >-
         Replace schedules with one or two distinct engines reported by the node.
         A single engine becomes primary. Supplying both retains the current primary.
+        Activate a paused node atomically with the reviewed schedule by supplying
+        activate and exactly one enabled engine reported by the node.
         History and server pins are preserved.
       type: object
       additionalProperties: false
       properties:
+        activate:
+          type: boolean
+          description: Enable a paused node and save its reviewed schedule in one operation.
+          default: false
         engines:
           type: array
           minItems: 1

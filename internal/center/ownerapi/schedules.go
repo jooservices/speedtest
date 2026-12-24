@@ -17,6 +17,7 @@ import (
 // ScheduleInput is the owner-editable part of one node's schedule.
 type ScheduleInput struct {
 	Engines  []EngineSchedule
+	Activate bool
 	Interval int
 	Offset   int
 	Enabled  bool
@@ -234,6 +235,9 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 	if !validUUID(id) {
 		return nil, "", ErrNotFound
 	}
+	if in.Activate && (len(in.Engines) != 1 || !in.Engines[0].Enabled) {
+		return nil, "", ErrInvalid
+	}
 	if in.Engines != nil {
 		if err := validateEngines(in.Engines); err != nil {
 			return nil, "", err
@@ -273,8 +277,24 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 // This is the only mirror sync of an edit. It runs once, after reconciliation, so the
 // mirror reflects the final primary schedule. Any failure aborts the whole transaction.
 func (s *Store) editSchedule(ctx context.Context, tx pgx.Tx, id string, rows []scheduleRow, in ScheduleInput) error {
+	var activationRevision int64
+	if in.Activate {
+		if rows[0].NodeEnabled {
+			return ErrConflict
+		}
+		if err := tx.QueryRow(ctx, "SELECT config_revision FROM nodes WHERE id=$1", id).Scan(&activationRevision); err != nil {
+			return err
+		}
+	}
 	if err := s.applySchedule(ctx, tx, id, rows, in); err != nil {
 		return err
+	}
+	if in.Activate {
+		// A new primary may have already advanced config_revision in this transaction.
+		if _, err := tx.Exec(ctx, `UPDATE nodes SET enabled=true,
+			config_revision=GREATEST(config_revision,$2::bigint+1),updated_at=now() WHERE id=$1`, id, activationRevision); err != nil {
+			return err
+		}
 	}
 	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
 		return err

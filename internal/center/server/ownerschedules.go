@@ -109,6 +109,7 @@ func (h *ownerSchedules) replace(w http.ResponseWriter, r *http.Request, id stri
 	}
 	var in struct {
 		Engines  []ownerapi.EngineSchedule `json:"engines"`
+		Activate bool                      `json:"activate"`
 		Interval *int                      `json:"interval"`
 		Offset   *int                      `json:"offset"`
 		Enabled  *bool                     `json:"enabled"`
@@ -117,7 +118,11 @@ func (h *ownerSchedules) replace(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 	if in.Engines != nil {
-		h.respond(w, r, http.StatusOK)(h.store.ReplaceSchedule(r.Context(), id, ownerapi.ScheduleInput{Engines: in.Engines}, ifMatch))
+		h.respond(w, r, http.StatusOK)(h.store.ReplaceSchedule(r.Context(), id, ownerapi.ScheduleInput{Engines: in.Engines, Activate: in.Activate}, ifMatch))
+		return
+	}
+	if in.Activate {
+		invalid(w, r, "Activation requires one enabled engine.")
 		return
 	}
 	if in.Interval == nil || in.Offset == nil || in.Enabled == nil {
