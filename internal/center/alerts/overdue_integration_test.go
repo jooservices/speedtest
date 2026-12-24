@@ -340,3 +340,87 @@ func TestSlotOverdueOffGridAndSkippedResultsDoNotRecoverIntegration(t *testing.T
 	overdueWant(t, "recovery events", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.on_schedule"), 0)
 	overdueWant(t, "recovery outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.on_schedule"), 0)
 }
+
+// holdOverdueWriter opens a writer transaction that takes the node write lock and inserts an on-time
+// result for the due slot without committing. The returned func commits it; the transaction is rolled
+// back on test cleanup otherwise, so a failing test never leaves the lock held.
+func holdOverdueWriter(t *testing.T, ctx context.Context, pool *pgxpool.Pool, node string, due time.Time) (commit func()) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err = tx.Exec(ctx, `SELECT id FROM nodes WHERE id=$1 FOR NO KEY UPDATE`, node); err != nil {
+		t.Fatalf("writer node lock: %v", err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO results(id,node_id,engine,ts,status,error,ip,threads,manual,slot_revision,slot_minute,received_at)
+		VALUES (gen_random_uuid(),$1,'ookla',$2,'failed','engine timeout',NULL,4,false,$3,$4,$2)`,
+		node, due.Add(time.Second), overdueRevision, due.Unix()/60); err != nil {
+		t.Fatalf("writer on-time result: %v", err)
+	}
+	return func() {
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit writer: %v", err)
+		}
+	}
+}
+
+// evaluateOverdueWithin evaluates with a hard deadline so a regression that waits on a lock fails
+// instead of hanging.
+func evaluateOverdueWithin(t *testing.T, ctx context.Context, pool *pgxpool.Pool, at time.Time, limit time.Duration) {
+	t.Helper()
+	bounded, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	evaluateOverdue(t, bounded, pool, at)
+}
+
+// overdueWantActivity asserts the episode, test.overdue event and outbox row counts for one node.
+func overdueWantActivity(t *testing.T, ctx context.Context, pool *pgxpool.Pool, label, node string, episodes, events, outbox int) {
+	t.Helper()
+	overdueWant(t, label+" episodes", overdueCount(t, ctx, pool, overdueEpisodesSQL, node), episodes)
+	overdueWant(t, label+" events", overdueCount(t, ctx, pool, overdueEventsSQL, node, "test.overdue"), events)
+	overdueWant(t, label+" outbox", overdueCount(t, ctx, pool, overdueOutboxSQL, node, "test.overdue"), outbox)
+}
+
+// JOOST-219: a writer holding the node lock with an uncommitted on-time result must make the evaluator
+// skip that node (no episode, no alert, no waiting) while a genuinely overdue node still alerts. After the
+// writer commits, re-evaluating the same due slot must not open a false alert.
+func TestSlotOverdueSkipsWriterLockedNodeIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	enableOverdueEvent(t, ctx, pool)
+	locked := overdueNode(t, ctx, pool, "joost219-writer-locked", overdueEligible("ookla"))
+	overdue := overdueNode(t, ctx, pool, "joost219-genuinely-overdue", overdueEligible("ookla"))
+	first := overdueDue.Add(overdueGrace)
+
+	commit := holdOverdueWriter(t, ctx, pool, locked, overdueDue)
+
+	start := time.Now()
+	evaluateOverdueWithin(t, ctx, pool, first, 5*time.Second)
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("evaluation waited %s on the writer-held node lock", elapsed)
+	}
+	overdueWantActivity(t, ctx, pool, "before commit: locked node", locked, 0, 0, 0)
+	overdueWantActivity(t, ctx, pool, "before commit: genuinely overdue node", overdue, 1, 1, 1)
+
+	commit()
+	evaluateOverdueWithin(t, ctx, pool, first.Add(time.Minute), 5*time.Second)
+	overdueWantActivity(t, ctx, pool, "after commit: locked node", locked, 0, 0, 0)
+	overdueWantActivity(t, ctx, pool, "after commit: genuinely overdue node", overdue, 1, 1, 1)
+}
+
+// Control: a committed on-time result never opens an episode or alert at the same evaluation time.
+func TestSlotOverdueCommittedOnTimeControlIntegration(t *testing.T) {
+	pool, ctx := integrationDB(t)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	enableOverdueEvent(t, ctx, pool)
+	control := overdueNode(t, ctx, pool, "joost219-committed-control", overdueEligible("ookla"))
+	due := overdueDue
+	overdueResult(t, ctx, pool, control, "ookla", &due, due.Add(time.Second), false)
+
+	evaluateOverdueWithin(t, ctx, pool, due.Add(overdueGrace), 5*time.Second)
+	overdueWantActivity(t, ctx, pool, "committed on-time control", control, 0, 0, 0)
+}

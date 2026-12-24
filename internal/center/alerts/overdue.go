@@ -150,7 +150,20 @@ func (row *slotRow) candidate() (slotCandidate, bool) {
 }
 
 // openEpisodes inserts all candidates atomically and raises the alert only for rows this transaction won.
+//
+// JOOST-219: before slotOpenSQL runs, the candidates' node rows are write-locked with SKIP LOCKED in this
+// same transaction. A node whose lock is held by an in-flight result writer is dropped for this pass, so the
+// evaluator never opens an episode against an on-time result it cannot see yet. The node is retried on the
+// next evaluation. slotOpenSQL itself is unchanged and, running as a later READ COMMITTED statement,
+// revalidates eligible results with a fresh snapshot after the locks are held.
 func (s *Store) openEpisodes(ctx context.Context, tx pgx.Tx, cands []slotCandidate, settings effectiveEventSettings, now time.Time, grace time.Duration) error {
+	if len(cands) == 0 {
+		return nil
+	}
+	cands, err := lockSlotCandidates(ctx, tx, cands)
+	if err != nil {
+		return err
+	}
 	if len(cands) == 0 {
 		return nil
 	}
@@ -164,4 +177,40 @@ func (s *Store) openEpisodes(ctx context.Context, tx pgx.Tx, cands []slotCandida
 		}
 	}
 	return nil
+}
+
+// slotNodeLockSQL takes the existing node write lock (FOR NO KEY UPDATE, the lock result writers hold)
+// for every candidate node in one batched statement. ORDER BY nodes.id makes the acquisition order
+// deterministic, and SKIP LOCKED means the evaluator never waits on a node a writer holds, so it cannot
+// deadlock or stall behind ingestion. nodes.id is qualified because a bare "id" in ORDER BY would bind to
+// the id::text output column instead.
+const slotNodeLockSQL = `SELECT id::text FROM nodes WHERE id = ANY($1::text[]::uuid[])
+ORDER BY nodes.id FOR NO KEY UPDATE SKIP LOCKED`
+
+// lockSlotCandidates write-locks the candidates' nodes without waiting and returns only the candidates
+// whose node lock was acquired, in their original order. The locks are held until tx ends.
+func lockSlotCandidates(ctx context.Context, tx pgx.Tx, cands []slotCandidate) ([]slotCandidate, error) {
+	ids := make([]string, len(cands))
+	for i, c := range cands {
+		ids[i] = c.node
+	}
+	rows, err := tx.Query(ctx, slotNodeLockSQL, ids)
+	if err != nil {
+		return nil, err
+	}
+	locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	held := make(map[string]struct{}, len(locked))
+	for _, id := range locked {
+		held[id] = struct{}{}
+	}
+	kept := make([]slotCandidate, 0, len(cands))
+	for _, c := range cands {
+		if _, ok := held[c.node]; ok {
+			kept = append(kept, c)
+		}
+	}
+	return kept, nil
 }
