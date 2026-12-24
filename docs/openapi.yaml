@@ -1247,6 +1247,90 @@ paths:
           description: Resource identifier.
           schema:
             $ref: "#/components/schemas/ID"
+  /api/nodes/{id}/install-token:
+    post:
+      operationId: issueInstallToken
+      deprecated: true
+      x-canonical-path: "/api/v1/nodes/{id}/install-token"
+      x-access-token-scope: full
+      tags:
+        - Nodes
+      summary: Issue node install token
+      description: Issues a one-time install token for a node that has not yet enrolled; returns the
+        token once. The first successful issuance for an Idempotency-Key revokes any previously
+        issued install token for the node before returning the new one. A replay by the same owner
+        with the same key within 24h returns the original response, including the original token,
+        and performs no additional mutation. Fresh issuance is rejected with 409 when the node is
+        enabled, has enrolled, or has an active SSH install job. Requests authenticated with SessionCookie
+        must pass the owner session CSRF check; a failed check returns 403. Responses are not
+        cacheable.
+      security:
+        - SessionCookie: []
+        - OwnerBearer: []
+      responses:
+        "201":
+          description: Created
+          headers:
+            Cache-Control:
+              description: Always `no-store`; the response contains a one-time secret.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      code:
+                        const: 201
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required:
+                          - nodeId
+                          - token
+                          - name
+                        properties:
+                          nodeId:
+                            type: string
+                            format: uuid
+                            description: Identifier of the node the token was issued for.
+                          token:
+                            type: string
+                            description: One-time install token. Returned only in this response and
+                              in same-key idempotent replays; store and deliver it securely.
+                          name:
+                            type: string
+                            description: Node name.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+        "503":
+          description: Service unavailable. Secure issuance is not configured.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Resource identifier.
+          schema:
+            $ref: "#/components/schemas/ID"
+        - $ref: "#/components/parameters/CSRF"
+        - $ref: "#/components/parameters/Idempotency"
   /api/nodes/{id}/credential:
     post:
       operationId: rotateCredential

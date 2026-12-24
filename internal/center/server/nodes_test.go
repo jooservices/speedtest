@@ -31,6 +31,7 @@ type fakeNodeCredentialService struct {
 	authErr          error
 	validateKeyErr   error
 	rotateKeyErr     error
+	issueTokenErr    error
 }
 
 func (f *fakeNodeCredentialService) CreateNode(_ context.Context, input nodes.Input, principal, key string) (json.RawMessage, bool, error) {
@@ -88,6 +89,19 @@ func (f *fakeNodeCredentialService) RotateEnrollmentKey(_ context.Context, princ
 		return nil, false, nodes.ErrUnauthorized
 	}
 	return json.RawMessage(`{"enrollToken":"issued-key","createdAt":"2026-11-03T00:00:00Z"}`), false, nil
+}
+
+func (f *fakeNodeCredentialService) ReissuePendingInstallToken(_ context.Context, nodeID, principal, _ string) (string, string, error) {
+	if f.issueTokenErr != nil {
+		return "", "", f.issueTokenErr
+	}
+	if principal != "owner-id" {
+		return "", "", nodes.ErrUnauthorized
+	}
+	if nodeID == "" {
+		return "", "", nodes.ErrInvalidAuth
+	}
+	return "issued-token", "node-name", nil
 }
 
 type nodeTestAuth struct{ scriptedAuthService }
@@ -757,6 +771,105 @@ func TestCredentialHandlerServiceAndSessionBoundaries(t *testing.T) {
 		req.Header.Set("Origin", "https://center.test")
 		if !sameOrigin(req) {
 			t.Fatal("same-origin TLS request rejected")
+		}
+	})
+}
+
+func TestReissuePendingInstallTokenOwnerRoute(t *testing.T) {
+	const nodeID = "00000000-0000-4000-8000-000000000001"
+	path := "/api/nodes/" + nodeID + "/install-token"
+
+	assertNonSuccess := func(t *testing.T, response *httptest.ResponseRecorder) {
+		t.Helper()
+		if response.Code >= 200 && response.Code < 300 {
+			t.Fatalf("status = %d, want non-success; body=%s", response.Code, response.Body.String())
+		}
+		if strings.Contains(response.Body.String(), "issued-token") {
+			t.Fatalf("token leaked in non-success response: %s", response.Body.String())
+		}
+	}
+
+	t.Run("owner session same origin with idempotency issues token", func(t *testing.T) {
+		service := &fakeNodeCredentialService{}
+		handler := newNodeHandler(Options{NodeCredentials: service})
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		ownerWrite(req)
+		req.Header.Set("Idempotency-Key", "install-token-reissue-1")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+
+		if response.Code != http.StatusCreated {
+			t.Fatalf("status = %d body=%s", response.Code, response.Body.String())
+		}
+		if got := response.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		var envelope apiEnvelope
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || !envelope.Success || envelope.Code != 201 {
+			t.Fatalf("response envelope = %s, %v", response.Body.String(), err)
+		}
+		var payload struct {
+			Data struct {
+				NodeID string `json:"nodeId"`
+				Token  string `json:"token"`
+				Name   string `json:"name"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode data: %v body=%s", err, response.Body.String())
+		}
+		if payload.Data.NodeID != nodeID || payload.Data.Token != "issued-token" || payload.Data.Name != "node-name" {
+			t.Fatalf("data = %+v", payload.Data)
+		}
+	})
+
+	t.Run("missing owner identity is rejected", func(t *testing.T) {
+		service := &fakeNodeCredentialService{}
+		handler := newNodeHandler(Options{Auth: anonymousNodeTestAuth{}, NodeCredentials: service})
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		ownerWrite(req)
+		req.Header.Set("Idempotency-Key", "install-token-reissue-anon")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		assertNonSuccess(t, response)
+	})
+
+	t.Run("wrong origin despite owner cookie is forbidden", func(t *testing.T) {
+		service := &fakeNodeCredentialService{}
+		handler := newNodeHandler(Options{NodeCredentials: service})
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		ownerWrite(req)
+		req.Header.Set("Origin", "http://attacker.test")
+		req.Header.Set("Idempotency-Key", "install-token-reissue-origin")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusForbidden, response.Body.String())
+		}
+		assertNonSuccess(t, response)
+	})
+
+	t.Run("missing idempotency key is rejected", func(t *testing.T) {
+		service := &fakeNodeCredentialService{}
+		handler := newNodeHandler(Options{NodeCredentials: service})
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		ownerWrite(req)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		assertNonSuccess(t, response)
+	})
+
+	t.Run("GET is not allowed and advertises POST", func(t *testing.T) {
+		service := &fakeNodeCredentialService{}
+		handler := newNodeHandler(Options{NodeCredentials: service})
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		ownerWrite(req)
+		req.Header.Set("Idempotency-Key", "install-token-reissue-get")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		assertNonSuccess(t, response)
+		if got := response.Header().Get("Allow"); got != http.MethodPost {
+			t.Fatalf("Allow = %q, want %q", got, http.MethodPost)
 		}
 	})
 }
