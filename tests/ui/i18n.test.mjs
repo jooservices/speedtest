@@ -31,18 +31,23 @@ function withDeadline(promise, ms, label) {
 }
 
 // Attempts every task in order. A failure never skips a later task and no earlier error is lost.
-async function runCleanups(tasks) {
+async function runCleanups(tasks, { timeoutMs } = {}) {
   const errors = [];
-  for (const task of tasks) {
-    try { await task(); } catch (error) { errors.push(error); }
+  for (const [index, task] of tasks.entries()) {
+    try {
+      await (timeoutMs === undefined ? task()
+        : withDeadline((async () => task())(), timeoutMs, task.label ?? `cleanup task ${index + 1}`));
+    } catch (error) { errors.push(error); }
   }
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, `${errors.length} cleanup tasks failed`);
 }
 
 // Drain routes while the server still answers, then close context and browser (reverse registration), then the server.
-function teardownBrowserTest({ page, browserCleanups, server }) {
-  return runCleanups([() => page?.unrouteAll({ behavior: 'wait' }), ...[...browserCleanups].reverse(), () => server.close()]);
+// Every step is bounded by taskMs, so a stuck drain surfaces as a deadline error and the later steps still run.
+function teardownBrowserTest({ page, browserCleanups, server, taskMs = 5_000 }) {
+  const drain = Object.assign(() => page?.unrouteAll({ behavior: 'wait' }), { label: 'route drain' });
+  return runCleanups([drain, ...[...browserCleanups].reverse(), () => server.close()], { timeoutMs: taskMs });
 }
 
 // The language selector is labelled in the language of the page.
@@ -777,6 +782,18 @@ test('AC3 cleanup runs every task in order and keeps every failure', async () =>
   await runCleanups([]);
 });
 
+test('AC3 teardown surfaces a stuck drain deadline and still runs every cleanup step', async () => {
+  const order = [];
+  const closeFailure = new Error('context close failed');
+  const page = { unrouteAll: async () => { order.push('drain'); await new Promise(() => {}); } };
+  const browserCleanups = [() => { order.push('browser'); }, () => { order.push('context'); throw closeFailure; }];
+  const server = { close: async () => { order.push('server'); } };
+  await assert.rejects(teardownBrowserTest({ page, browserCleanups, server, taskMs: 20 }),
+    error => error instanceof AggregateError && error.errors.length === 2
+      && /^route drain exceeded 20ms$/.test(error.errors[0].message) && error.errors[1] === closeFailure);
+  assert.deepEqual(order, ['drain', 'context', 'browser', 'server']);
+});
+
 test('AC3 teardown keeps an injected cleanup failure and still closes browser and server', async t => {
   const server = await startServer();
   const browserCleanups = [];
@@ -802,17 +819,8 @@ test('AC2 teardown drains a parked route.fetch before closing the context', asyn
   let page;
   let teardown;
   const teardownOnce = () => teardown ??= teardownBrowserTest({ page, browserCleanups, server });
-  // Runs after pass or fail: release the route, then force-close anything a hung teardown left open, keeping the failure.
-  t.after(async () => {
-    gate.resolve();
-    try {
-      await withDeadline(teardownOnce(), 15_000, 'teardown');
-    } catch (error) {
-      await runCleanups([() => page?.context().browser()?.close(), () => server.close()])
-        .catch(forced => { throw new AggregateError([error, forced], 'teardown and forced close failed'); });
-      throw error;
-    }
-  });
+  // Runs after pass or fail: release the route, then the bounded shared teardown closes everything and keeps every error.
+  t.after(() => { gate.resolve(); return teardownOnce(); });
   page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
   await page.route('**/api/dashboard**', async route => {
     try {
@@ -832,7 +840,7 @@ test('AC2 teardown drains a parked route.fetch before closing the context', asyn
   const draining = teardownOnce();
   assert.equal(page.isClosed(), false);
   gate.resolve();
-  await withDeadline(draining, 15_000, 'teardown');
+  await withDeadline(draining, 30_000, 'teardown');
   assert.ifError(outcome.error);
   assert.equal(outcome.status, 200);
   assert.equal(outcome.closedAfter, false);
@@ -850,39 +858,47 @@ test('AC3 live fixture response error stays visible while page and context are o
   let page;
   let teardown;
   const teardownOnce = () => teardown ??= teardownBrowserTest({ page, browserCleanups, server });
-  t.after(() => withDeadline(teardownOnce(), 15_000, 'teardown'));
+  t.after(() => teardownOnce());
   page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
   await page.route(url => url.pathname === '/api/results' && url.searchParams.get('probe') === 'ac3', async route => {
-    // A real loopback response that is not JSON (the served HTML shell), so fulfillListPage's own response.json() fails.
-    const invalid = {
-      fetch: () => route.fetch({ url: `${server.origin}/` }),
-      request: () => route.request(),
-      fulfill: options => route.fulfill(options)
-    };
     try {
-      await fulfillListPage(invalid, [{ id: 1 }]);
-      outcome.error = new Error('fulfillListPage unexpectedly accepted a non-JSON response');
+      // A real loopback response that is not JSON (the served HTML shell), so fulfillListPage's own response.json() fails.
+      const invalid = {
+        fetch: () => route.fetch({ url: `${server.origin}/` }),
+        request: () => route.request(),
+        fulfill: options => route.fulfill(options)
+      };
+      try {
+        await fulfillListPage(invalid, [{ id: 1 }]);
+        outcome.error = new Error('fulfillListPage unexpectedly accepted a non-JSON response');
+      } catch (error) {
+        outcome.error = error;
+      }
+      outcome.pageOpen = !page.isClosed();
+      outcome.browserConnected = page.context().browser().isConnected();
     } catch (error) {
-      outcome.error = error;
+      outcome.handlerError = error;
+    } finally {
+      // Always settle the intercepted request and release the signal, even if the checks above threw.
+      try { await route.abort('failed'); } catch (error) { outcome.abortError = error; } finally { captured.resolve(); }
     }
-    outcome.pageOpen = !page.isClosed();
-    outcome.browserConnected = page.context().browser().isConnected();
-    // Settle the intercepted request so nothing stays parked, then report.
-    await route.abort('failed').catch(error => { outcome.abortError = error; });
-    captured.resolve();
   });
   await page.goto(`${server.origin}/`, { waitUntil: 'domcontentloaded' });
-  const settled = await page.evaluate(url => fetch(url).then(() => 'fulfilled', () => 'rejected'),
+  const evaluating = page.evaluate(url => fetch(url).then(() => 'fulfilled', () => 'rejected'),
     `${server.origin}/api/results?probe=ac3&page=1&size=10`);
-  await withDeadline(captured.promise, 10_000, 'invalid fixture response');
+  const [settled] = await Promise.all([
+    withDeadline(evaluating, 10_000, 'in-page fetch'),
+    withDeadline(captured.promise, 10_000, 'invalid fixture response')
+  ]);
   // The original parsing error is still visible, and page, context and browser are still open.
   assert.equal(settled, 'rejected');
   assert.ok(outcome.error instanceof SyntaxError, `expected the original SyntaxError, got ${outcome.error}`);
+  assert.ifError(outcome.handlerError);
   assert.ifError(outcome.abortError);
   assert.equal(outcome.pageOpen, true);
   assert.equal(outcome.browserConnected, true);
   assert.equal(page.isClosed(), false);
-  await withDeadline(teardownOnce(), 15_000, 'teardown');
+  await withDeadline(teardownOnce(), 30_000, 'teardown');
   assert.equal(page.isClosed(), true);
   await assert.rejects(fetch(server.origin));
 });
