@@ -118,7 +118,7 @@ func (s *Transport) sendSMTP(ctx context.Context, conn net.Conn, host, to, passw
 // withSMTP is the bounded handshake shared by delivery and Preflight: one deadline of at most 10 seconds (earlier when
 // ctx says so), the connection closed on cancellation, an explicit Hello("localhost") (the same EHLO/HELO greeting
 // net/smtp sends by default), STARTTLS whenever offered (system roots, TLS 1.2+) and PLAIN auth only with a password.
-// tlsNegotiated reports whether STARTTLS completed, and stays true when AUTH or run fails afterwards. Failures are
+// tlsNegotiated reports whether the TLS handshake completed, including when encrypted EHLO, AUTH or run fails afterwards. Failures are
 // smtpStage values or run's error; delivery collapses all of them to ErrSend.
 func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password string, run func(*smtp.Client) error) (tlsNegotiated bool, err error) {
 	deadline := time.Now().Add(10 * time.Second)
@@ -141,7 +141,8 @@ func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password 
 	}
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-			return false, sessionStage(err, errTLS)
+			state, _ := client.TLSConnectionState()
+			return state.HandshakeComplete, sessionStage(err, errTLS)
 		}
 		tlsNegotiated = true
 	}

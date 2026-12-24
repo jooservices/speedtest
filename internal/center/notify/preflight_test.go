@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -42,12 +43,12 @@ func probeRelayTLS(t *testing.T, replies map[string]string, cert *tls.Certificat
 			seen <- ""
 			return
 		}
-		seen <- probeExchange(conn, replies, cert)
+		seen <- probeExchange(conn, replies, cert, nil)
 	}()
 	return listener.Addr().String(), seen
 }
 
-func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certificate) string {
+func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certificate, onQuit func()) string {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(conn, probeReply("greeting", "220 fixture\r\n", replies)); err != nil {
@@ -64,6 +65,9 @@ func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certifica
 		verb, _, _ := strings.Cut(strings.TrimSpace(line), " ")
 		verb = strings.ToUpper(verb)
 		commands = append(commands, verb)
+		if verb == "QUIT" && onQuit != nil {
+			onQuit()
+		}
 		answer := probeCommandReply(verb, secure, replies)
 		if !writeProbeAnswer(conn, verb, answer) {
 			return strings.Join(commands, " ")
@@ -87,7 +91,7 @@ func probeReply(key, fallback string, replies map[string]string) string {
 
 func probeCommandReply(verb string, secure bool, replies map[string]string) string {
 	if secure && verb == "EHLO" {
-		return probeFallback(verb)
+		return probeReply("secure-EHLO", probeFallback(verb), replies)
 	}
 	return probeReply(verb, probeFallback(verb), replies)
 }
@@ -242,16 +246,7 @@ func TestJOOST241PreflightSTARTTLSHandshakeFailure(t *testing.T) {
 // Re-run the real client in a child to keep root-certificate test settings local to that process.
 func TestJOOST241PreflightSTARTTLSTrustAndEnvelope(t *testing.T) {
 	if addr := os.Getenv(envJoost241RelayAddr); addr != "" {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil || host != "127.0.0.1" {
-			t.Fatal("SMTP TLS fixture must be on IPv4 loopback")
-		}
-		result := os.Getenv("JOOST241_TLS_EXPECT")
-		want := PreflightResult{Result: result, OK: result == "envelope_accepted", STARTTLS: result != "tls_failed"}
-		tr := Transport{SMTPAddr: addr, SMTPFrom: "sender@example.com"}
-		if got := tr.Preflight(t.Context(), "recipient@example.test", ""); got != want {
-			t.Fatalf("result = %+v, want %+v", got, want)
-		}
+		verifyPreflightTLSChild(t, addr)
 		return
 	}
 	server := httptest.NewTLSServer(nil)
@@ -268,18 +263,33 @@ func TestJOOST241PreflightSTARTTLSTrustAndEnvelope(t *testing.T) {
 	}
 	emptyDir := t.TempDir()
 	for _, tt := range []struct {
-		result, roots, mail, transcript string
+		name, result, roots, mail, auth, secureHello, transcript string
+		negotiated                                               bool
 	}{
-		{"tls_failed", emptyFile, "250 ok\r\n", "EHLO STARTTLS"},
-		{"sender_rejected", certFile, "550 sender refused\r\n", "EHLO STARTTLS EHLO MAIL RSET QUIT"},
-		{"envelope_accepted", certFile, "250 ok\r\n", "EHLO STARTTLS EHLO MAIL RCPT RSET QUIT"},
+		{name: "untrusted handshake", result: "tls_failed", roots: emptyFile, transcript: "EHLO STARTTLS"},
+		{name: "trusted handshake with refused encrypted EHLO", result: "tls_failed", roots: certFile, secureHello: "550 secure EHLO refused\r\n", transcript: "EHLO STARTTLS EHLO", negotiated: true},
+		{name: "sender refused", result: "sender_rejected", roots: certFile, mail: "550 sender refused\r\n", transcript: "EHLO STARTTLS EHLO MAIL RSET QUIT", negotiated: true},
+		{name: "trusted handshake with AUTH refused", result: "authentication_failed", roots: certFile, auth: "535 authentication refused\r\n", transcript: "EHLO STARTTLS EHLO AUTH * QUIT", negotiated: true},
+		{name: "envelope accepted", result: "envelope_accepted", roots: certFile, transcript: "EHLO STARTTLS EHLO MAIL RCPT RSET QUIT", negotiated: true},
 	} {
-		t.Run(tt.result, func(t *testing.T) {
-			addr, seen := probeRelayTLS(t, map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": "220 ready\r\n", "MAIL": tt.mail}, &cert)
+		t.Run(tt.name, func(t *testing.T) {
+			replies := map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": "220 ready\r\n"}
+			if tt.mail != "" {
+				replies["MAIL"] = tt.mail
+			}
+			if tt.secureHello != "" {
+				replies["secure-EHLO"] = tt.secureHello
+			}
+			password := ""
+			if tt.auth != "" {
+				replies["AUTH"] = tt.auth
+				password = "fixture-password"
+			}
+			addr, seen := probeRelayTLS(t, replies, &cert)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestJOOST241PreflightSTARTTLSTrustAndEnvelope$", "-test.count=1")
-			cmd.Env = []string{"SSL_CERT_FILE=" + tt.roots, "SSL_CERT_DIR=" + emptyDir, envJoost241RelayAddr + "=" + addr, "JOOST241_TLS_EXPECT=" + tt.result}
+			cmd.Env = []string{"SSL_CERT_FILE=" + tt.roots, "SSL_CERT_DIR=" + emptyDir, envJoost241RelayAddr + "=" + addr, "JOOST241_TLS_EXPECT=" + tt.result, "JOOST241_TLS_STARTTLS=" + strconv.FormatBool(tt.negotiated), "JOOST241_TLS_PASSWORD=" + password}
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("child preflight failed: %v\n%s", err, out)
 			}
@@ -287,6 +297,24 @@ func TestJOOST241PreflightSTARTTLSTrustAndEnvelope(t *testing.T) {
 				t.Fatalf("commands = %q, want %q", commands, tt.transcript)
 			}
 		})
+	}
+}
+
+func verifyPreflightTLSChild(t *testing.T, addr string) {
+	t.Helper()
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		t.Fatal("SMTP TLS fixture must be on IPv4 loopback")
+	}
+	result := os.Getenv("JOOST241_TLS_EXPECT")
+	want := PreflightResult{Result: result, OK: result == "envelope_accepted", STARTTLS: os.Getenv("JOOST241_TLS_STARTTLS") == "true"}
+	password := os.Getenv("JOOST241_TLS_PASSWORD")
+	tr := Transport{SMTPAddr: addr, SMTPFrom: "sender@example.com"}
+	if password != "" {
+		tr.SMTPUser = "fixture-user"
+	}
+	if got := tr.Preflight(t.Context(), "recipient@example.test", password); got != want {
+		t.Fatalf("result = %+v, want %+v", got, want)
 	}
 }
 
@@ -298,6 +326,8 @@ func TestJOOST241PreflightStageDeadlines(t *testing.T) {
 		{"EHLO", "", "", "EHLO", map[string]string{"EHLO": probeSilent}},
 		{"STARTTLS", "", "", "EHLO STARTTLS", map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": probeSilent}},
 		{"AUTH", "fixture", "fixture", "EHLO AUTH", map[string]string{"AUTH": probeSilent}},
+		{"MAIL", "", "", "EHLO MAIL", map[string]string{"MAIL": probeSilent}},
+		{"RCPT", "", "", "EHLO MAIL RCPT", map[string]string{"RCPT": probeSilent}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			addr, seen := probeRelay(t, tt.replies)
@@ -367,5 +397,36 @@ func TestJOOST241PreflightCancelAfterEHLO(t *testing.T) {
 	got := receiveWithin(t, done, "canceled preflight")
 	if want := (PreflightResult{Result: "connection_failed"}); got != want {
 		t.Fatalf("result = %+v, want %+v", got, want)
+	}
+}
+
+func TestJOOST241PreflightQuitStallKeepsEnvelopeRefusal(t *testing.T) {
+	for _, tc := range []struct{ name, mail, rcpt, want, commands string }{
+		{"sender refused", "550 sender refused\r\n", "250 ok\r\n", "sender_rejected", "EHLO MAIL RSET QUIT"},
+		{"recipient refused", "250 ok\r\n", "550 recipient refused\r\n", "recipient_rejected", "EHLO MAIL RCPT RSET QUIT"},
+		{"accepted envelope", "250 ok\r\n", "250 ok\r\n", "connection_failed", "EHLO MAIL RCPT RSET QUIT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = server.Close()
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			commands := make(chan string, 1)
+			go func() {
+				replies := map[string]string{"MAIL": tc.mail, "RCPT": tc.rcpt, "QUIT": probeSilent}
+				commands <- probeExchange(server, replies, nil, cancel)
+			}()
+			tr := Transport{SMTPFrom: "sender@example.com"}
+			got := tr.preflightConn(ctx, client, "localhost", "recipient@example.test", "")
+			if want := (PreflightResult{Result: tc.want}); got != want {
+				t.Errorf("result = %+v, want %+v", got, want)
+			}
+			if seen := receiveWithin(t, commands, "relay session"); seen != tc.commands {
+				t.Fatalf("commands = %q, want %q", seen, tc.commands)
+			}
+		})
 	}
 }

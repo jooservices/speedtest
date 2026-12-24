@@ -28,7 +28,7 @@ const (
 const preflightTimeout = 15 * time.Second
 
 // PreflightResult is the complete, sanitized outcome of a preflight. Only envelope_accepted is OK. STARTTLS reports
-// whether STARTTLS completed in this session, also when a later step failed.
+// whether the TLS handshake completed in this session, also when a later step failed.
 type PreflightResult struct {
 	Result   string `json:"result"`
 	OK       bool   `json:"ok"`
@@ -62,15 +62,16 @@ func (s *Transport) preflightConn(ctx context.Context, conn net.Conn, host, to, 
 		_ = client.Quit()
 		return probeErr
 	})
-	// A canceled or expired probe may have been cut at any step, so it never reports success.
-	if ctx.Err() != nil {
-		return PreflightResult{Result: string(errConnection), STARTTLS: negotiated}
+	var stage smtpStage
+	if err != nil && !errors.As(err, &stage) {
+		stage = errConnection
 	}
-	if err != nil {
-		var stage smtpStage
-		if !errors.As(err, &stage) {
-			stage = errConnection
-		}
+	// Cleanup can outlast the deadline after the relay has already refused the envelope.
+	// Keep that observed refusal, but never report success after cancellation.
+	if ctx.Err() != nil && stage != errSender && stage != errRecipient {
+		stage = errConnection
+	}
+	if stage != "" {
 		return PreflightResult{Result: string(stage), STARTTLS: negotiated}
 	}
 	return PreflightResult{Result: "envelope_accepted", OK: true, STARTTLS: negotiated}

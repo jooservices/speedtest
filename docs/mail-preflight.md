@@ -1,6 +1,6 @@
 # Mail preflight
 
-`center mail-preflight` checks whether the configured SMTP relay accepts an envelope from the center.
+`speedtest-center mail-preflight` checks whether the configured SMTP relay accepts an envelope from the center.
 
 - SMTP address, sender and user come from the center configuration (`config.LoadCenter()`), so run it with the same
   environment as the center service.
@@ -14,14 +14,25 @@
 
 ## Usage
 
-```sh
-# Relay without authentication
-printf '{"recipient":"oncall@example.net"}' | center mail-preflight
+For the [systemd installation](deployment.md#install), a transient unit uses the same environment file and installed binary as the service.
 
-# Relay with an SMTP user: pass the password on stdin, never as an argument
+```sh
+mail_preflight() {
+  systemd-run --user --quiet --wait --collect --pipe \
+    --property="EnvironmentFile=$HOME/.local/opt/speedtest-center/.env" \
+    "$HOME/.local/opt/speedtest-center/speedtest-center" mail-preflight
+}
+
+# Relay without authentication
+printf '{"recipient":"oncall@example.net"}' | mail_preflight
+
+# Relay with an SMTP user. Pass the password on stdin.
 jq -nc --arg recipient oncall@example.net --rawfile password /path/to/smtp-password \
-  '{recipient: $recipient, password: ($password | rtrimstr("\n"))}' | center mail-preflight
+  '{recipient: $recipient, password: ($password | rtrimstr("\n"))}' | mail_preflight
 ```
+
+For the documented Docker deployment, pipe the JSON into `docker exec -i speedtest-center speedtest-center mail-preflight`.
+The command reads the service environment directly. A standalone shell must export the service settings before invoking the binary.
 
 Output is one JSON line, for example:
 
@@ -36,16 +47,17 @@ The exit code is 0 only for `envelope_accepted`, otherwise 1.
 | `invalid_config` | bad or missing input, configuration that cannot be loaded, invalid sender/recipient/address, or a configured user without a password |
 | `connection_refused` | nothing is listening at the SMTP address |
 | `connection_failed` | dial failure, timeout, dropped connection or cancellation |
-| `smtp_greeting` | the relay greeting or EHLO/HELO failed |
-| `tls_failed` | STARTTLS was offered but could not be completed |
+| `smtp_greeting` | the relay greeting or initial EHLO/HELO failed |
+| `tls_failed` | the relay refused STARTTLS, the TLS handshake failed, or the encrypted EHLO failed |
 | `authentication_failed` | AUTH was refused or not possible |
 | `sender_rejected` | the relay refused `MAIL FROM` |
 | `recipient_rejected` | the relay refused `RCPT TO` for the given recipient |
 | `envelope_accepted` | the relay accepted the sender and the given recipient in this session |
 
 `envelope_accepted` confirms that the relay accepted the envelope during the probe. Verify delivery separately with
-a receiver receipt. `starttls_negotiated` reports whether STARTTLS completed in this session and stays `true`
-when a later step such as AUTH, `MAIL FROM` or `RCPT TO` is rejected.
+a receiver receipt. `starttls_negotiated` reports whether the TLS handshake completed. It stays `true` if the
+encrypted EHLO, AUTH, `MAIL FROM` or `RCPT TO` subsequently fails. A received envelope refusal remains reportable
+if cleanup stalls. Cancellation before a refusal or after envelope acceptance reports `connection_failed`.
 
 The probe reports the result code and TLS status on stdout. Inspect the relay logs for additional detail.
 
