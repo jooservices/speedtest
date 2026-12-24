@@ -34,17 +34,14 @@ const (
 func (r *Reader) Update(ctx context.Context, settings UpdaterSettings) error {
 	r.updateMu.Lock()
 	defer r.updateMu.Unlock()
-	enabled, err := settings.AutoUpdate(ctx)
+	current, err := settings.Read(ctx)
 	if err != nil {
 		return errors.New("cannot read GeoLite2 update setting")
 	}
-	if !enabled {
+	if !current.AutoUpdate {
 		return nil
 	}
-	key, err := settings.LicenseKey(ctx)
-	if err != nil {
-		return errors.New("cannot read GeoLite2 licence key")
-	}
+	key := current.LicenseKey
 	if strings.TrimSpace(key) == "" {
 		r.keyMissing.Do(func() { r.log.Warn("GeoLite2 licence key missing; automatic updates disabled until configured") })
 		return nil
@@ -59,7 +56,8 @@ func (r *Reader) Update(ctx context.Context, settings UpdaterSettings) error {
 	return errors.Join(failures...)
 }
 
-// Run performs an initial check and then checks weekly until cancellation.
+// Run performs an initial check, then checks weekly and after each committed
+// settings change signal until cancellation. Each check reads settings again.
 // It blocks so the application controls cancellation and joins its goroutine.
 func (r *Reader) Run(ctx context.Context, settings UpdaterSettings) {
 	r.run(ctx, settings, UpdateInterval)
@@ -75,6 +73,7 @@ func (r *Reader) run(ctx context.Context, settings UpdaterSettings, interval tim
 		}
 	}
 	check()
+	changes := settingsChanges(settings)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -82,6 +81,8 @@ func (r *Reader) run(ctx context.Context, settings UpdaterSettings, interval tim
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			check()
+		case <-changes:
 			check()
 		}
 	}
