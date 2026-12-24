@@ -367,7 +367,7 @@ See [Monitoring](operations.md#monitoring) for the full alert and runbook mappin
 | Center readiness | public `/readyz` and the internal center probe | HTTP 200 indicates readiness. Check an absent response separately from an HTTP error. | command center |
 | Built-in node offline alert | node status in the center | latest eligible observation plus 3 schedule intervals | enabled scheduled nodes |
 | `speedtest_nodes_offline` | exporter | no heartbeat for 5 minutes by default (collector `OfflineAfter`) | enabled nodes |
-| `speedtest_last_result_age_seconds` | exporter, rule `speedtest-no-results` | `> 7200` seconds (twice the default interval) | fleet-wide newest result; `-1` when no sample |
+| `speedtest_last_result_age_seconds` | exporter, rule `speedtest-no-results` | `> 7200` seconds | fleet-wide newest result; `-1` when no sample |
 
 The built-in alert and the exporter metric use different clocks (schedule intervals and heartbeat) and can disagree for the same node. The [exporter collector](../internal/center/metrics/metrics.go) defines the default and the empty-data sentinel. The [monitoring manifest](../deploy/observability/provision_openobserve.py) defines the fleet rule.
 
