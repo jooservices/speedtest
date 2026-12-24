@@ -565,49 +565,63 @@ func (s *Store) QueueRun(ctx context.Context, id, commandID string) (map[string]
 	return s.queueCommand(ctx, id, "run_now", "", commandID)
 }
 
-func (s *Store) queueCommand(ctx context.Context, id, typ, version, commandID string) (map[string]any, error) {
-	if !commandTypes[typ] || (typ == "update_agent" && (strings.TrimSpace(version) == "" || len(version) > 64)) || (typ != "update_agent" && version != "") {
-		return nil, ErrInvalid
+func validQueueCommand(typ, version string) bool {
+	if !commandTypes[typ] {
+		return false
 	}
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return nil, err
+	if typ == "update_agent" {
+		return strings.TrimSpace(version) != "" && len(version) <= 64
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	_, n, err := s.one(ctx, tx, id, true)
-	if err != nil {
-		return nil, err
+	return version == ""
+}
+
+// existingRunCommand returns (cmd, true, err) when the client-supplied command ID
+// already names a run_now command on this node; (nil, false, nil) means "not found,
+// continue queueing". Any other query error is reported as handled.
+func existingRunCommand(ctx context.Context, tx pgx.Tx, id, commandID string) (map[string]any, bool, error) {
+	if commandID == "" {
+		return nil, false, nil
 	}
-	if commandID != "" {
-		cmd, err := scanCommand(tx.QueryRow(ctx, `SELECT `+commandColumns+` FROM agent_commands WHERE id=$1 AND node_id=$2 AND type='run_now'`, commandID, id))
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return cmd, err
-		}
+	cmd, err := scanCommand(tx.QueryRow(ctx, `SELECT `+commandColumns+` FROM agent_commands WHERE id=$1 AND node_id=$2 AND type='run_now'`, commandID, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
 	}
+	return cmd, true, err
+}
+
+func requireRunNowAllowed(ctx context.Context, tx pgx.Tx, id string, runnable bool) error {
+	if !runnable {
+		return ErrConflict
+	}
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM agent_commands WHERE node_id=$1 AND type='run_now' AND status IN ('pending','running')`, id).Scan(&open); err != nil {
+		return err
+	}
+	if open > 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// applyCommandEffect performs the per-type precondition check or node update, inside tx.
+func applyCommandEffect(ctx context.Context, tx pgx.Tx, id, typ string, runnable bool) error {
 	switch typ {
 	case "run_now":
-		if !n.Enabled || !n.ScheduleOn {
-			return nil, ErrConflict
-		}
-		var open int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM agent_commands WHERE node_id=$1 AND type='run_now' AND status IN ('pending','running')`, id).Scan(&open); err != nil {
-			return nil, err
-		}
-		if open > 0 {
-			return nil, ErrConflict
-		}
+		return requireRunNowAllowed(ctx, tx, id, runnable)
 	case "pause", "resume":
-		if _, err := tx.Exec(ctx, `UPDATE nodes SET enabled=$2, config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id, typ == "resume"); err != nil {
-			return nil, err
-		}
+		_, err := tx.Exec(ctx, `UPDATE nodes SET enabled=$2, config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id, typ == "resume")
+		return err
 	case "update_config":
-		if _, err := tx.Exec(ctx, `UPDATE nodes SET config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id); err != nil {
-			return nil, err
-		}
+		_, err := tx.Exec(ctx, `UPDATE nodes SET config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id)
+		return err
 	}
+	return nil
+}
+
+func insertCommand(ctx context.Context, tx pgx.Tx, id, typ, version, commandID string) (map[string]any, error) {
 	if commandID == "" {
-		commandID, err = newUUID()
-		if err != nil {
+		var err error
+		if commandID, err = newUUID(); err != nil {
 			return nil, err
 		}
 	}
@@ -621,6 +635,32 @@ func (s *Store) queueCommand(ctx context.Context, id, typ, version, commandID st
 		if errors.As(err, &duplicate) && duplicate.Code == "23505" && duplicate.ConstraintName == "agent_commands_pkey" {
 			return nil, ErrConflict
 		}
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func (s *Store) queueCommand(ctx context.Context, id, typ, version, commandID string) (map[string]any, error) {
+	if !validQueueCommand(typ, version) {
+		return nil, ErrInvalid
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, n, err := s.one(ctx, tx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	if cmd, handled, err := existingRunCommand(ctx, tx, id, commandID); handled {
+		return cmd, err
+	}
+	if err := applyCommandEffect(ctx, tx, id, typ, n.Enabled && n.ScheduleOn); err != nil {
+		return nil, err
+	}
+	cmd, err := insertCommand(ctx, tx, id, typ, version, commandID)
+	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

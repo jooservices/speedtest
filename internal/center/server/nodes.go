@@ -347,8 +347,8 @@ func isInstallTokenPath(path string) bool {
 
 func handleReissueInstallToken(service NodeCredentialService, limiter *nodeRateLimiter, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != 4 || parts[0] != "api" || parts[1] != "nodes" || parts[2] == "" || parts[3] != "install-token" {
+	nodeID, ok := installTokenNodeID(r.URL.Path)
+	if !ok {
 		writeNotFoundProblem(w, r)
 		return
 	}
@@ -368,7 +368,6 @@ func handleReissueInstallToken(service NodeCredentialService, limiter *nodeRateL
 	if !ok {
 		return
 	}
-	nodeID := parts[2]
 	token, name, err := service.ReissuePendingInstallToken(r.Context(), nodeID, principal, key)
 	if err != nil {
 		writeServiceError(w, r, err)
