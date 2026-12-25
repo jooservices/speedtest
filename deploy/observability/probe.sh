@@ -53,7 +53,7 @@ URL="${PROBE_URL:-http://127.0.0.1:18090}"
 DIR="${PROBE_DATA_DIR:-/}"
 TIMEOUT="${PROBE_TIMEOUT:-5}"
 INTERVAL="${PROBE_INTERVAL:-60}"
-FMT='%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{errormsg}|%{num_connects}'
+FMT='%{http_code}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{num_connects}'
 
 # dec VALUE: strip leading zeros into $N ("0" stays "0") so shell arithmetic never reads octal.
 dec() { N=$1; while :; do case "$N" in 0?*) N=${N#0};; *) break;; esac; done; }
@@ -161,7 +161,7 @@ phase_stage() {
   fi
 }
 
-# classify: uses rc and the c_* fields from curl's write-out (c_msg is read only to keep the fields aligned, never classified or logged); sets code, DNS..TOTAL, PHASES, OUTCOME, STAGE, FAMILY.
+# classify: uses rc and the c_* fields from curl's write-out; sets code, DNS..TOTAL, PHASES, OUTCOME, STAGE, FAMILY.
 classify() {
   case "$rc" in
     0) FAMILY=none;;
@@ -261,7 +261,7 @@ probe_once() {
     if [ "$SCHEME" = https ]; then fmt="$FMT"'\n%{certs}'; fi
     out=$(curl -s -g -o /dev/null -m "$TIMEOUT" -w "$fmt" "$BASE/readyz" 2>/dev/null)
     rc=$?
-    c_code=""; c_dns=""; c_conn=""; c_app=""; c_first=""; c_total=""; c_msg=""
+    c_code=""; c_dns=""; c_conn=""; c_app=""; c_first=""; c_total=""
     IFS= read -r wline <<EOF
 $out
 EOF
@@ -274,7 +274,7 @@ EOF
           *) dec "$nc_raw"; NC=$N; wline=${wline%|*};;
         esac;;
     esac
-    IFS='|' read -r c_code c_dns c_conn c_app c_first c_total c_msg <<EOF
+    IFS='|' read -r c_code c_dns c_conn c_app c_first c_total _ <<EOF
 $wline
 EOF
     classify
