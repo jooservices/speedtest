@@ -16,6 +16,7 @@ import (
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/sched"
 	"github.com/jooservices/speedtest/internal/shared/enginecap"
+	"github.com/jooservices/speedtest/internal/shared/slotevidence"
 )
 
 // ErrEngineUnavailable holds measurements until the requested CLI is installed
@@ -47,6 +48,9 @@ type Controller struct {
 	Client    Client
 	Scheduler Scheduler
 	Logger    *slog.Logger
+
+	// SlotEvidence supplies heartbeat evidence and an ack to run only after the heartbeat succeeds.
+	SlotEvidence func() (*slotevidence.Heartbeat, func())
 
 	// ApplyConfig atomically applies measurement settings and schedule when composed.
 	ApplyConfig func(AgentConfig, sched.Schedule) error
@@ -181,12 +185,19 @@ func (c *Controller) heartbeat(ctx context.Context) {
 	if c.UpdateResult != nil {
 		hb.UpdateResult = c.UpdateResult()
 	}
+	var ackSkips func()
+	if c.SlotEvidence != nil {
+		hb.SlotEvidence, ackSkips = c.SlotEvidence()
+	}
 	err := c.Client.Heartbeat(ctx, hb)
 	if err != nil {
 		if ctx.Err() == nil {
 			c.Logger.Warn("heartbeat failed", "error", err.Error())
 		}
 		return
+	}
+	if ackSkips != nil {
+		ackSkips()
 	}
 	if c.HeartbeatOK != nil {
 		c.HeartbeatOK()

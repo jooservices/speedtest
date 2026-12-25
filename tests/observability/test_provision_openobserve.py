@@ -6,9 +6,13 @@ import os
 import pathlib
 import re
 import sys
+import runpy
+import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPEC = importlib.util.spec_from_file_location("provision", pathlib.Path(__file__).resolve().parents[2] / "deploy/observability/provision_openobserve.py")
@@ -47,6 +51,144 @@ def evaluate_stale_rule(rule: dict, samples: dict[str, float], now: float) -> di
     return held
 
 
+_CANARY = "synthetic-canary-7f3e9a"
+_SCRIPT = pathlib.Path(SPEC.origin)
+
+
+class _RecordingClient:
+    """A client that records every call and fails the test if one is made."""
+    org = "org"
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, path, body=None):
+        self.calls.append((method, path))
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+class ClientAndGuardTests(unittest.TestCase):
+    def client(self):
+        return provision.Client(f"http://{_CANARY}.invalid", "org", "synthetic-user", f"{_CANARY}-password")
+
+    def assert_masked(self, caught, expected):
+        message = str(caught.exception.code)
+        self.assertEqual(message, expected)
+        self.assertNotIn(_CANARY, message)
+        self.assertNotIn("/api/", message)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_http_400_reports_method_status_and_category_only_and_closes_the_error(self):
+        body = io.BytesIO(json.dumps({"error": _CANARY, "key": _CANARY}).encode())
+        error = urllib.error.HTTPError(f"http://{_CANARY}.invalid/api/{_CANARY}", 400, "Bad Request", {}, body)
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(SystemExit) as caught:
+                self.client().call("POST", f"/api/{_CANARY}/alerts", {"key": _CANARY})
+        self.assert_masked(caught, "OpenObserve POST failed: HTTP 400 (alerts)")
+        self.assertTrue(body.closed)
+
+    def test_http_error_names_only_a_fixed_resource_category(self):
+        cases = [("POST", f"/api/{_CANARY}/alerts/templates", "templates"),
+                 ("PUT", f"/api/{_CANARY}/alerts/templates/{_CANARY}", "templates"),
+                 ("PUT", f"/api/{_CANARY}/alerts/destinations/{_CANARY}", "destinations"),
+                 ("GET", f"/api/v2/{_CANARY}/alerts", "alerts"),
+                 ("PUT", f"/api/v2/{_CANARY}/alerts/{_CANARY}", "alerts"),
+                 ("DELETE", f"/api/{_CANARY}/dashboards/{_CANARY}?folder={_CANARY}", "dashboards"),
+                 ("GET", f"/api/{_CANARY}/streams?type={_CANARY}", "streams"),
+                 ("GET", "/api/streams/dashboards", "dashboards"),
+                 ("GET", f"/api/alerts/{_CANARY}", "resource"),
+                 ("GET", f"/api/{_CANARY}/{_CANARY}/alerts", "resource"),
+                 ("GET", "/", "resource")]
+        for method, path, category in cases:
+            with self.subTest(path=path):
+                body = io.BytesIO(json.dumps({"error": _CANARY}).encode())
+                error = urllib.error.HTTPError(f"http://{_CANARY}.invalid{path}", 404, _CANARY, {}, body)
+                with mock.patch("urllib.request.urlopen", side_effect=error):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.client().call(method, path, {"key": _CANARY})
+                self.assert_masked(caught, f"OpenObserve {method} failed: HTTP 404 ({category})")
+                self.assertTrue(body.closed)
+
+    def test_transport_error_hides_url_path_and_exception(self):
+        error = OSError(f"connection refused for {_CANARY}")
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(SystemExit) as caught:
+                self.client().call("GET", f"/api/{_CANARY}/alerts")
+        self.assert_masked(caught, "OpenObserve is not reachable (GET request failed)")
+
+    def test_an_empty_stream_response_keeps_every_alert(self):
+        for responses, kind in (({"logs": None, "metrics": []}, "logs"), ({"logs": [], "metrics": None}, "metrics")):
+            with self.subTest(kind=kind):
+                client = mock.Mock(org="org")
+                client.call.side_effect = lambda method, path, body=None, r=responses: (
+                    {"list": []} if path == "/api/v2/org/alerts" else r[path.rsplit("=", 1)[1]])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertFalse(provision.reconcile_alerts(client, ["destination"]))
+                self.assertEqual({call.args[0] for call in client.call.call_args_list}, {"GET"})
+                self.assertIn(f"the {kind} stream list could not be read, so no alert was created", out.getvalue())
+                self.assertNotIn("waiting for data", out.getvalue())
+
+    def test_env_file_readable_by_others_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "provision.env")
+            path.write_text("SYNTHETIC_PROVISION_KEY=synthetic\n")
+            path.chmod(0o640)
+            with mock.patch.dict(os.environ, {}):
+                os.environ.pop("SYNTHETIC_PROVISION_KEY", None)
+                with self.assertRaises(SystemExit) as caught:
+                    provision.read_env_file(str(path))
+                self.assertNotIn("SYNTHETIC_PROVISION_KEY", os.environ)
+        self.assertEqual(caught.exception.code, f"Refusing {path}: it must be a regular file readable only by its owner.")
+
+    def test_env_file_symlink_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp, "target.env")
+            target.write_text("SYNTHETIC_PROVISION_KEY=synthetic\n")
+            target.chmod(0o600)
+            link = pathlib.Path(tmp, "link.env")
+            link.symlink_to(target)
+            with mock.patch.dict(os.environ, {}):
+                os.environ.pop("SYNTHETIC_PROVISION_KEY", None)
+                with self.assertRaises(SystemExit) as caught:
+                    provision.read_env_file(str(link))
+                self.assertNotIn("SYNTHETIC_PROVISION_KEY", os.environ)
+        self.assertEqual(caught.exception.code, f"Refusing {link}: it must be a regular file readable only by its owner.")
+
+    def test_dashboard_body_rejects_a_non_dict_detail(self):
+        for full in ([], "dashboard", None, 5):
+            with self.subTest(full=full):
+                self.assertIsNone(provision._dashboard_body(full, "d1"))
+
+    def test_apply_skips_an_alert_row_without_id(self):
+        client = _RecordingClient()
+        alert = provision.ALERTS[0]
+        result = provision.reconcile_alert(client, alert, {"name": alert["name"]}, [provision.UNROUTED_DESTINATION])
+        self.assertEqual(result, "skipped: the alert list gave no id to update")
+        self.assertEqual(client.calls, [])
+
+    def test_verify_keeps_an_alert_row_without_id(self):
+        client = _RecordingClient()
+        row = {"name": provision.ALERTS[0]["name"], "enabled": True}
+        self.assertIs(provision._with_routing(client, row), row)
+        self.assertEqual(client.calls, [])
+
+    def test_main_module_runs_a_dry_run_in_process(self):
+        before = dict(os.environ)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True), \
+                mock.patch.object(sys, "argv", [str(_SCRIPT)]), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("network used")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                runpy.run_path(str(_SCRIPT), run_name="__main__")
+        self.assertEqual(caught.exception.code, 0)
+        self.assertTrue(out.getvalue().strip())
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(dict(os.environ), before)
+
+
 class DashboardTests(unittest.TestCase):
     def test_every_panel_has_a_unique_id_a_query_and_a_place(self):
         panels = provision.dashboard()["tabs"][0]["panels"]
@@ -66,6 +208,85 @@ class DashboardTests(unittest.TestCase):
 
     def test_dashboard_is_json(self):
         json.dumps(provision.dashboard())
+
+
+NOTIFICATION_RULES = ("speedtest-notifications-failing", "speedtest-notifications-stuck",
+                      "speedtest-notifications-receipt-delayed", "speedtest-notifications-uncertain")
+
+
+def alert_named(name: str) -> dict:
+    return next(alert for alert in provision.ALERTS if alert["name"] == name)
+
+
+def rule_holds(rule: dict, value: float) -> bool:
+    """Whether the rule's operator and threshold hold for the value its query returns."""
+    operators = {">": lambda left, right: left > right, ">=": lambda left, right: left >= right}
+    return operators[rule["operator"]](value, rule["threshold"])
+
+
+class NotificationRuleTests(unittest.TestCase):
+    def test_the_four_notification_rules_exist_and_the_total_is_sixteen(self):
+        self.assertEqual(len(provision.ALERTS), 16)
+        for name in NOTIFICATION_RULES:
+            self.assertEqual(alert_named(name)["stream_type"], "metrics", name)
+
+    def test_AC1_held_and_scheduled_deliveries_do_not_make_the_stuck_rule_hold(self):
+        rule = alert_named("speedtest-notifications-stuck")
+        self.assertEqual(rule["promql"], "speedtest_notification_deliveries_overdue")
+        self.assertEqual(rule["stream"], "speedtest_notification_deliveries_overdue")
+        self.assertNotIn("pending", rule["promql"])
+        self.assertEqual((rule["operator"], rule["threshold"]), (">", 0))
+        # Five pending messages, all held by quiet hours or waiting for a future retry: none is overdue.
+        self.assertFalse(rule_holds(rule, 0))
+        self.assertTrue(rule_holds(rule, 1))
+
+    def test_AC2_a_delayed_receipt_fires_on_its_own_rule_and_a_repeated_terminal_state_counts_once(self):
+        delayed = alert_named("speedtest-notifications-receipt-delayed")
+        stuck = alert_named("speedtest-notifications-stuck")
+        self.assertEqual(delayed["promql"], "speedtest_notification_oldest_submitted_age_seconds")
+        self.assertEqual((delayed["operator"], delayed["threshold"]), (">", 600))
+        # Nothing pending or overdue, one message submitted 601 s ago without a receipt.
+        self.assertTrue(rule_holds(delayed, 601))
+        self.assertFalse(rule_holds(stuck, 0))
+        self.assertFalse(rule_holds(delayed, 600))
+        self.assertFalse(rule_holds(delayed, 0))
+        self.assertEqual(delayed["stream"], "speedtest_notification_oldest_submitted_age_seconds")
+        uncertain = alert_named("speedtest-notifications-uncertain")
+        self.assertEqual(uncertain["promql"], "increase(speedtest_notification_delivery_uncertain_total[15m])")
+        self.assertEqual(uncertain["stream"], "speedtest_notification_delivery_uncertain_total")
+        self.assertEqual((uncertain["operator"], uncertain["threshold"]), (">", 0))
+        # The Go integration tests show that a duplicate or out-of-order terminal state leaves the counter unchanged.
+        # Here only the rule's comparison is checked. An increase() result of 0 does not fire and a positive result does.
+        self.assertFalse(rule_holds(uncertain, 0))
+        self.assertTrue(rule_holds(uncertain, 1))
+
+    def test_AC3_the_failing_rule_follows_the_durable_counter_not_the_failed_rows(self):
+        rule = alert_named("speedtest-notifications-failing")
+        self.assertEqual(rule["promql"], "increase(speedtest_notification_delivery_failures_total[15m])")
+        self.assertEqual(rule["stream"], "speedtest_notification_delivery_failures_total")
+        self.assertNotIn("deliveries_failed", rule["promql"])
+        self.assertEqual((rule["operator"], rule["threshold"]), (">", 0))
+        # The Go integration tests show that deleting an old failed row leaves the durable counter unchanged.
+        # Here only the rule's comparison is checked. Any positive increase() result fires and 0 does not.
+        self.assertTrue(rule_holds(rule, 1))
+        self.assertFalse(rule_holds(rule, 0))
+
+    def test_the_backlog_panel_shows_pending_and_overdue_and_keeps_the_old_series(self):
+        panels = provision.dashboard()["tabs"][0]["panels"]
+        queries = [q["query"] for p in panels for q in p["queries"]]
+        for metric in ("speedtest_notification_deliveries_pending", "speedtest_notification_deliveries_failed",
+                       "speedtest_notification_outbox_pending", "speedtest_notification_oldest_pending_age_seconds",
+                       "speedtest_notification_deliveries_overdue", "speedtest_notification_oldest_submitted_age_seconds",
+                       "speedtest_notification_delivery_failures_total", "speedtest_notification_delivery_uncertain_total"):
+            self.assertTrue(any(metric in query for query in queries), metric)
+        by_id = {p["id"]: [q["query"] for q in p["queries"]] for p in panels}
+        for query in ("speedtest_notification_deliveries_pending", "speedtest_notification_deliveries_overdue",
+                      "speedtest_notification_deliveries_failed", "speedtest_notification_outbox_pending",
+                      "increase(speedtest_notification_delivery_failures_total[15m])",
+                      "increase(speedtest_notification_delivery_uncertain_total[15m])"):
+            self.assertIn(query, by_id["Panel_ID5"])
+        for query in ("speedtest_notification_oldest_pending_age_seconds", "speedtest_notification_oldest_submitted_age_seconds"):
+            self.assertIn(query, by_id["Panel_ID6"])
 
 
 class AlertTests(unittest.TestCase):
@@ -147,9 +368,10 @@ class AlertTests(unittest.TestCase):
         The hour of silence after provisioning is operational and is recorded on the ticket."""
         bodies = [provision.alert_body(alert, ["speedtest-telegram"]) for alert in provision.ALERTS]
         # The count is read from the script, not pinned here: splitting the stale rule by cadence made
-        # it fourteen, and the documentation states the same number (asserted below).
+        # it fourteen, the JOOST-222 notification rules made it sixteen, and the documentation states the
+        # same number (asserted below).
         self.assertEqual(len(bodies), len(provision.ALERTS))
-        self.assertGreaterEqual(len(bodies), 14)
+        self.assertGreaterEqual(len(bodies), 16)
         documentation = (pathlib.Path(__file__).resolve().parents[2] / "docs/observability.md").read_text(encoding="utf-8")
         self.assertIn(f"{len(provision.ALERTS)} alert rules", documentation, "the documented rule count differs from the script")
         for body in bodies:
@@ -207,8 +429,10 @@ class FakeOpenObserve:
         self.destinations = []
         self.alerts = []
         self.detail_failures = set()
+        self.detail_bodies = {}
         self.dashboards = []
         self.streams = {"logs": [], "metrics": []}
+        self.streams_bodies = {}
         self.requests = []
         self.alerts_body = _GENERATED
         self.destinations_body = _GENERATED
@@ -237,6 +461,9 @@ class FakeOpenObserve:
 
             def do_DELETE(self):
                 self._dispatch("DELETE")
+
+            def do_PATCH(self):
+                self._dispatch("PATCH")
 
             def _dispatch(self, method):
                 length = int(self.headers.get("Content-Length", "0") or 0)
@@ -283,6 +510,8 @@ class FakeOpenObserve:
             return self._destinations(method, rest[2:], body)
         if rest == ["streams"] and method == "GET":
             kind = (query.get("type") or ["logs"])[0]
+            if kind in self.streams_bodies:
+                return 200, self.streams_bodies[kind]
             return 200, {"list": [{"name": name} for name in self.streams.get(kind, [])]}
         return 404, {"error": "not found", "rest": rest, "method": method}
 
@@ -294,86 +523,311 @@ class FakeOpenObserve:
         return self._named(self.destinations, method, extra, body)
 
     def _named(self, collection, method, extra, body):
-        if method == "GET" and not extra:
+        if not extra:
+            return self._named_collection(collection, method, body)
+        if len(extra) == 1:
+            return self._named_item(collection, method, urllib.parse.unquote(extra[0]), body)
+        return 404, {"error": "bad route", "method": method}
+
+    @staticmethod
+    def _named_collection(collection, method, body):
+        if method == "GET":
             return 200, [dict(item) if isinstance(item, dict) else item for item in collection]
-        if method == "POST" and not extra:
+        if method == "POST":
             collection.append(dict(body))
             return 200, collection[-1]
-        if method == "PUT" and len(extra) == 1:
-            name = urllib.parse.unquote(extra[0])
-            for item in collection:
-                if item.get("name") == name:
-                    item.clear()
-                    item.update(body)
-                    return 200, item
-            return 404, {"error": "missing", "name": name}
         return 404, {"error": "bad route", "method": method}
+
+    @staticmethod
+    def _named_item(collection, method, name, body):
+        if method not in ("GET", "PUT"):
+            return 404, {"error": "bad route", "method": method}
+        found = next((item for item in collection if item.get("name") == name), None)
+        if found is None:
+            return 404, {"error": "missing", "name": name}
+        if method == "GET":
+            return 200, dict(found)
+        found.clear()
+        found.update(body)
+        return 200, found
 
     def _alerts_route(self, method, rest, body):
         if rest[:1] != ["alerts"]:
             return 404, {"error": "not alerts"}
         extra = rest[1:]
-        if method == "GET" and not extra:
-            if self.alerts_body is _GENERATED:
-                # Measured against the real installation on 2026-12-16: the alert list omits "destinations"
-                # entirely and only the per-alert route carries it. The fake has to do the same, or a
-                # verification that reads routing from the list row passes here and fails on every real
-                # installation.
-                rows = []
-                for item in self.alerts:
-                    if not isinstance(item, dict):
-                        rows.append(item)
-                        continue
-                    rows.append({k: v for k, v in item.items() if k != "destinations"})
-                return 200, {"list": rows}
-            return 200, self.alerts_body
-        if method == "GET" and len(extra) == 1:
-            alert_id = urllib.parse.unquote(extra[0])
-            if alert_id in self.detail_failures:
-                return 500, {"error": "detail read failed", "alert_id": alert_id}
-            for item in self.alerts:
-                if isinstance(item, dict) and item.get("alert_id") == alert_id:
-                    return 200, dict(item)
-            return 404, {"error": "missing alert", "alert_id": alert_id}
-        if method == "POST" and not extra:
+        if not extra:
+            return self._alerts_collection(method, body)
+        if len(extra) == 1:
+            return self._alert_item(method, urllib.parse.unquote(extra[0]), body)
+        return 404, {"error": "bad alert route", "method": method}
+
+    def _alerts_collection(self, method, body):
+        if method == "GET":
+            return self._alerts_list()
+        if method == "POST":
             self._alert_seq += 1
             item = dict(body)
             item["alert_id"] = f"a{self._alert_seq}"
             self.alerts.append(item)
             return 200, item
-        if method == "PUT" and len(extra) == 1:
-            alert_id = urllib.parse.unquote(extra[0])
-            for item in self.alerts:
-                if item.get("alert_id") == alert_id:
-                    item.clear()
-                    item.update(body)
-                    item["alert_id"] = alert_id
-                    return 200, item
-            return 404, {"error": "missing alert", "alert_id": alert_id}
         return 404, {"error": "bad alert route", "method": method}
 
+    def _alerts_list(self):
+        if self.alerts_body is not _GENERATED:
+            return 200, self.alerts_body
+        # Measured against the real installation on 2026-12-16: the alert list omits "destinations"
+        # entirely and only the per-alert route carries it. The fake has to do the same, or a
+        # verification that reads routing from the list row passes here and fails on every real
+        # installation.
+        return 200, {"list": [self._alert_row(item) for item in self.alerts]}
+
+    @staticmethod
+    def _alert_row(item):
+        if not isinstance(item, dict):
+            return item
+        return {k: v for k, v in item.items() if k != "destinations"}
+
+    def _alert_item(self, method, alert_id, body):
+        if method == "GET":
+            return self._alert_detail(alert_id)
+        if method == "PUT":
+            return self._alert_replace(alert_id, body)
+        return 404, {"error": "bad alert route", "method": method}
+
+    def _alert_detail(self, alert_id):
+        if alert_id in self.detail_failures:
+            return 500, {"error": "detail read failed", "alert_id": alert_id}
+        if alert_id in self.detail_bodies:
+            return 200, self.detail_bodies[alert_id]
+        for item in self.alerts:
+            if isinstance(item, dict) and item.get("alert_id") == alert_id:
+                return 200, dict(item)
+        return 404, {"error": "missing alert", "alert_id": alert_id}
+
+    def _alert_replace(self, alert_id, body):
+        for item in self.alerts:
+            if item.get("alert_id") == alert_id:
+                item.clear()
+                item.update(body)
+                item["alert_id"] = alert_id
+                return 200, item
+        return 404, {"error": "missing alert", "alert_id": alert_id}
+
     def _dashboards(self, method, extra, body):
-        if method == "GET" and not extra:
+        if not extra:
+            return self._dashboards_collection(method, body)
+        if len(extra) == 1:
+            return self._dashboard_item(method, urllib.parse.unquote(extra[0]), body)
+        return 404, {"error": "bad dashboard route", "method": method}
+
+    def _dashboards_collection(self, method, body):
+        if method == "GET":
             listed = [{"title": item.get("title"), "dashboard_id": item["dashboard_id"]} for item in self.dashboards]
             return 200, {"dashboards": listed}
-        if method == "POST" and not extra:
+        if method == "POST":
             self._dashboard_seq += 1
             item = dict(body)
             item["dashboard_id"] = f"d{self._dashboard_seq}"
             self.dashboards.append(item)
             return 200, {"dashboard_id": item["dashboard_id"]}
-        if method == "DELETE" and len(extra) == 1:
-            dash_id = urllib.parse.unquote(extra[0])
-            kept = [item for item in self.dashboards if item.get("dashboard_id") != dash_id]
-            if len(kept) == len(self.dashboards):
-                return 404, {"error": "missing dashboard", "dashboard_id": dash_id}
-            self.dashboards = kept
-            return 200, {}
         return 404, {"error": "bad dashboard route", "method": method}
+
+    def _dashboard_item(self, method, dash_id, body):
+        if method == "DELETE":
+            return self._dashboard_delete(dash_id)
+        if method not in ("GET", "PUT"):
+            return 404, {"error": "bad dashboard route", "method": method}
+        item = next((item for item in self.dashboards if item.get("dashboard_id") == dash_id), None)
+        if item is None:
+            return 404, {"error": "missing dashboard", "dashboard_id": dash_id}
+        if method == "PUT":
+            item.clear()
+            item.update(body)
+            item["dashboard_id"] = dash_id
+        return 200, self._dashboard_envelope(item, dash_id)
+
+    @staticmethod
+    def _dashboard_envelope(item, dash_id):
+        # As on v5 installations: the list carries only a summary, the detail wraps the dashboard in "v5".
+        stored = {k: v for k, v in item.items() if k != "dashboard_id"}
+        # Observed on OpenObserve 1.1.2: every slot v1..v8 is present, unused ones null, plus envelope metadata.
+        return {"version": 5, **dict.fromkeys(_SLOTS), "v5": {**stored, "dashboardId": dash_id},
+                "hash": f"h-{dash_id}", "updatedAt": 1766448000000000}
+
+    def _dashboard_delete(self, dash_id):
+        kept = [item for item in self.dashboards if item.get("dashboard_id") != dash_id]
+        if len(kept) == len(self.dashboards):
+            return 404, {"error": "missing dashboard", "dashboard_id": dash_id}
+        self.dashboards = kept
+        return 200, {}
 
 
 def _missing_lines():
     return "".join(f"missing: {alert['name']}\n" for alert in provision.ALERTS)
+
+
+class FakeDashboardClient:
+    """Pure in-memory client for reconcile_dashboard: canned GET bodies by id, every call recorded, optional POST failure."""
+    org = "default"
+
+    def __init__(self, listing, details=None, fail_post=False):
+        self.listing, self.details, self.fail_post, self.calls = listing, details or {}, fail_post, []
+
+    def call(self, method, path, body=None):
+        self.calls.append((method, urllib.parse.urlsplit(path).path))
+        if method == "GET":
+            tail = self.calls[-1][1].rsplit("/", 1)[-1]
+            return self.listing if tail == "dashboards" else self.details.get(tail)
+        if method == "POST" and self.fail_post:
+            raise SystemExit("POST failed")
+        return {}
+
+
+_LIST = "/api/default/dashboards"
+_OURS = {"dashboards": [{"title": provision.DASHBOARD_TITLE, "dashboard_id": "d1"}]}
+_SLOTS = [f"v{n}" for n in range(1, 9)]
+
+
+def _envelope(body, **extra):
+    """A dashboard detail shaped as OpenObserve 1.1.2 returns it: version 5, slots v1..v8, hash and updatedAt."""
+    return {"version": 5, **dict.fromkeys(_SLOTS), "v5": body, "hash": "h1", "updatedAt": 1766448000000000, **extra}
+
+
+def _current(**changes):
+    return {**provision.dashboard(), "dashboardId": "d1", **changes}
+
+
+class AlertDefaultTests(unittest.TestCase):
+    """The nested defaults OpenObserve 1.1.2 adds to stored alerts match; any other value at those paths is drift."""
+
+    def stored(self, kind):
+        want = provision.alert_body(next(a for a in provision.ALERTS if a["kind"] == kind), ["speedtest-x"])
+        have = json.loads(json.dumps(want))
+        have.update({"org_id": "default", "creates_incident": False, "tz_offset": 0, "workflows": []})
+        have["trigger_condition"]["align_time"] = True
+        if kind == "promql":
+            have["query_condition"]["promql_condition"]["ignore_case"] = False
+        return want, have
+
+    def matches(self, want, have):
+        before = json.loads(json.dumps(have))
+        result = provision._matches(want, provision._stored_alert(want, have))
+        self.assertEqual(have, before)
+        return result
+
+    def test_observed_defaults_match_without_mutation(self):
+        for kind in ("sql", "promql"):
+            with self.subTest(kind=kind):
+                self.assertTrue(self.matches(*self.stored(kind)))
+
+    def test_other_values_at_default_paths_are_drift(self):
+        drifts = [("sql", ("trigger_condition", "align_time"), 1), ("sql", ("trigger_condition", "align_time"), False),
+                  ("promql", ("trigger_condition", "align_time"), "true"),
+                  ("promql", ("query_condition", "promql_condition", "ignore_case"), 0),
+                  ("promql", ("query_condition", "promql_condition", "ignore_case"), True)]
+        for kind, path, value in drifts:
+            with self.subTest(kind=kind, path=path, value=value):
+                want, have = self.stored(kind)
+                provision._dig(have, path[:-1])[path[-1]] = value
+                self.assertFalse(self.matches(want, have))
+
+    def test_ignore_case_is_drift_on_a_sql_alert(self):
+        want, have = self.stored("sql")
+        have["query_condition"]["promql_condition"] = {"ignore_case": False}
+        self.assertFalse(self.matches(want, have))
+
+    def test_a_defined_value_is_compared_not_dropped(self):
+        want, have = self.stored("sql")
+        want["trigger_condition"]["align_time"] = False
+        self.assertFalse(self.matches(want, have))
+
+
+class DashboardReconcileTests(unittest.TestCase):
+    def reconcile(self, listing, details=None, fail_post=False):
+        client = FakeDashboardClient(listing, details, fail_post)
+        return client, provision.reconcile_dashboard(client)
+
+    def assert_kept(self, listing, details=None, read=()):
+        """Only the listing (and the named details) were read; nothing was written."""
+        client, result = self.reconcile(listing, details)
+        self.assertTrue(result.startswith("kept"), result)
+        self.assertEqual(client.calls, [("GET", _LIST), *(("GET", f"{_LIST}/{did}") for did in read)])
+
+    def test_unusable_dashboard_detail_mutates_no_dashboard(self):
+        stored = provision.dashboard()
+        key = next(k for k, v in stored.items() if k != "title" and v not in (None, "", [], {}))
+        drifted = {**stored, key: "drifted"}
+        cases = [{}, {"v5": {}}, {"v5": None}, {"title": provision.DASHBOARD_TITLE}, {"v5": {"title": "unrelated"}}, {"error": "test"},
+                 {"version": 5, "v5": {**drifted, "dashboardId": "d-other"}},
+                 {"version": 8, "v5": {**stored, "dashboardId": "d1"}, "v8": {"title": "unrelated"}},
+                 {"version": 8, "v5": {**stored, "dashboardId": "d1"}, "v8": None}]
+        for detail in cases:
+            with self.subTest(detail=detail):
+                self.assert_kept(_OURS, {"d1": detail}, ("d1",))
+
+    def test_malformed_dashboard_list_mutates_no_dashboard(self):
+        cases = [{"dashboards": "oops"}, ["not", "a", "listing"], {"error": "test"}, None, {"dashboards": [None]},
+                 {"dashboards": [{"title": provision.DASHBOARD_TITLE}]}]
+        for listing in cases:
+            with self.subTest(listing=listing):
+                self.assert_kept(listing)
+
+    def test_untitled_listing_row_mutates_no_dashboard(self):
+        for row in ({"dashboard_id": "d1"}, {"title": "", "dashboard_id": "d1"}, {"title": None, "dashboard_id": "d2"}):
+            with self.subTest(row=row):
+                self.assert_kept({"dashboards": [*_OURS["dashboards"], row]})
+                self.assert_kept({"dashboards": [row]})
+
+    def test_duplicate_listing_id_is_read_and_deleted_once(self):
+        listing = {"dashboards": _OURS["dashboards"] * 2}
+        client, result = self.reconcile(listing, {"d1": _envelope(_current())})
+        self.assertEqual(result, "unchanged")
+        self.assertEqual(client.calls, [("GET", _LIST), ("GET", f"{_LIST}/d1")])
+        client, result = self.reconcile(listing, {"d1": _envelope(_current(tabs=[]))})
+        self.assertEqual(result, "replaced")
+        self.assertEqual(client.calls, [("GET", _LIST), ("GET", f"{_LIST}/d1"), ("POST", _LIST), ("DELETE", f"{_LIST}/d1")])
+
+    def test_observed_envelope_reads_the_declared_slot(self):
+        client, result = self.reconcile(_OURS, {"d1": _envelope(_current())})
+        self.assertEqual(result, "unchanged")
+        self.assertEqual(client.calls, [("GET", _LIST), ("GET", f"{_LIST}/d1")])
+
+    def test_observed_envelope_drift_is_replaced(self):
+        client, result = self.reconcile(_OURS, {"d1": _envelope(_current(tabs=[]))})
+        self.assertEqual(result, "replaced")
+        self.assertEqual(client.calls, [("GET", _LIST), ("GET", f"{_LIST}/d1"), ("POST", _LIST), ("DELETE", f"{_LIST}/d1")])
+
+    def test_bad_declared_slot_mutates_no_dashboard(self):
+        valid = _current()
+        cases = [_envelope(None, v8=valid), _envelope({"title": "unrelated"}, v8=valid), _envelope(valid, version=6),
+                 _envelope(valid, version="5"), _envelope(valid, version=True), _envelope(valid, version=None)]
+        for detail in cases:
+            with self.subTest(detail=detail):
+                self.assert_kept(_OURS, {"d1": detail}, ("d1",))
+
+    def test_flat_and_unversioned_details_still_match(self):
+        for detail in (_current(), {"v4": {"title": "older"}, "v5": _current()}):
+            with self.subTest(detail=detail):
+                client, result = self.reconcile(_OURS, {"d1": detail})
+                self.assertEqual(result, "unchanged")
+                self.assertEqual(client.calls, [("GET", _LIST), ("GET", f"{_LIST}/d1")])
+
+    def test_failed_post_leaves_the_previous_dashboard(self):
+        stale = {"d1": {**provision.dashboard(), "dashboardId": "d1", "tabs": []}}
+        self.assertEqual(self.reconcile(_OURS, stale)[0].calls[-1], ("DELETE", f"{_LIST}/d1"))
+        client = FakeDashboardClient(_OURS, stale, fail_post=True)
+        with self.assertRaises(SystemExit):
+            provision.reconcile_dashboard(client)
+        self.assertEqual(client.calls, [("GET", _LIST), ("GET", f"{_LIST}/d1"), ("POST", _LIST)])
+
+
+class DashboardFolderTests(unittest.TestCase):
+    def test_dashboard_listing_is_scoped_to_our_folder(self):
+        client = FakeDashboardClient({"dashboards": []})
+        seen, call = [], client.call
+        client.call = lambda method, path, body=None: seen.append((method, path)) or call(method, path, body)
+        provision.reconcile_dashboard(client)
+        self.assertEqual(seen[0], ("GET", f"{_LIST}?folder={provision.FOLDER}"))
 
 
 class InstallationTests(unittest.TestCase):
@@ -439,6 +893,26 @@ class InstallationTests(unittest.TestCase):
             if alert["stream"] not in bucket:
                 bucket.append(alert["stream"])
 
+    def writes(self):
+        """Every request that is not a read, with its actual method, so a PATCH or DELETE counts as much as a POST."""
+        return [(method, path) for method, path, _ in self.fake.requests if method != "GET"]
+
+    def state(self):
+        return ([(item["name"], item["alert_id"]) for item in self.fake.alerts], [item["dashboard_id"] for item in self.fake.dashboards],
+                [item["name"] for item in self.fake.destinations], [item["name"] for item in self.fake.templates])
+
+    def assert_reapply_is_quiet(self):
+        """Another --apply against an installation that already matches writes nothing and keeps every ID."""
+        before = self.state()
+        self.assertEqual([name for name, _ in before[0]], [alert["name"] for alert in provision.ALERTS])
+        self.assertEqual(len(before[1]), 1)
+        self.fake.requests.clear()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.state(), before)
+        return out
+
     def test_dry_run_does_not_call_the_server(self):
         self.env()
         code, out = self.cli()
@@ -474,19 +948,224 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in self.fake.alerts], [alert["name"] for alert in provision.ALERTS])
         self.assertEqual([item["name"] for item in self.fake.destinations], [_UNROUTED])
         self.assertEqual([item["name"] for item in self.fake.templates], [_UNROUTED])
+        self.assert_reapply_is_quiet()
+
+    def test_reapply_with_telegram_writes_nothing_and_never_exposes_the_token(self):
+        token = "123456:synthetic-bot-token"
+        self.env(TELEGRAM_BOT_TOKEN=token, TELEGRAM_CHAT_ID="-1001")
+        self.seed_streams()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertNotIn("WARNING:", out)
+        self.assertEqual([item["name"] for item in self.fake.destinations], [_REAL_DESTINATION])
+        self.assertEqual([item["name"] for item in self.fake.templates], [_REAL_DESTINATION])
+        paths = [path for _, path, _ in self.fake.requests]
+        out += self.assert_reapply_is_quiet()
+        paths += [path for _, path, _ in self.fake.requests]
+        self.assertNotIn(token, out)
+        self.assertEqual([path for path in paths if token in path], [])
+
+    def test_reapply_after_one_alert_drifts_puts_only_that_alert(self):
+        self.env()
+        self.seed_streams()
+        self.assertEqual(self.cli("--apply")[0], 0)
+        drifted = self.fake.alerts[0]
+        # The list omits destinations, so this drift is only visible through the alert's own detail route.
+        drifted["destinations"] = ["speedtest-drifted"]
         self.fake.requests.clear()
-        second, _ = self.cli("--apply")
-        self.assertEqual(second, 0)
-        self.assertEqual([item["name"] for item in self.fake.alerts], [alert["name"] for alert in provision.ALERTS])
-        self.assertEqual([item["name"] for item in self.fake.destinations], [_UNROUTED])
-        self.assertEqual([item["name"] for item in self.fake.templates], [_UNROUTED])
-        posts = [path for method, path, _ in self.fake.requests if method == "POST" and path != "/api/default/dashboards"]
-        puts = [path for method, path, _ in self.fake.requests if method == "PUT"]
-        self.assertEqual(posts, [])
-        self.assertEqual(sorted(puts), sorted(
-            [f"/api/v2/default/alerts/{item['alert_id']}" for item in self.fake.alerts]
-            + [f"/api/default/alerts/destinations/{_UNROUTED}", f"/api/default/alerts/templates/{_UNROUTED}"]
-        ))
+        code, _ = self.cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.writes(), [("PUT", f"/api/v2/default/alerts/{drifted['alert_id']}")])
+        self.assertEqual(drifted["destinations"], [_UNROUTED])
+        self.assert_reapply_is_quiet()
+
+    def _installed(self):
+        """One completed --apply against the fake from setUp."""
+        self.env()
+        self.seed_streams()
+        self.assertEqual(self.cli("--apply")[0], 0)
+        self.assertEqual(len(self.fake.dashboards), 1)
+
+    def _assert_nested_drift_repaired(self, find, drift, path):
+        self._installed()
+        expected = json.loads(json.dumps(find()))
+        drift(find())
+        self.fake.requests.clear()
+        self.assertEqual(self.cli("--apply")[0], 0)
+        self.assertEqual(self.writes(), [("PUT", path)])
+        self.assertEqual(find(), expected)
+        self.assert_reapply_is_quiet()
+
+    def _unrouted_destination(self):
+        return next(item for item in self.fake.destinations if item.get("name") == _UNROUTED)
+
+    def test_reapply_repairs_an_extra_destination_header(self):
+        self._assert_nested_drift_repaired(self._unrouted_destination,
+                                           lambda item: item.__setitem__("headers", {"X-Override": "1"}),
+                                           f"/api/default/alerts/destinations/{_UNROUTED}")
+
+    def test_reapply_repairs_alert_context_attributes(self):
+        self._assert_nested_drift_repaired(lambda: self.fake.alerts[0],
+                                           lambda item: item.__setitem__("context_attributes", {"route": "elsewhere"}),
+                                           "/api/v2/default/alerts/a1")
+
+    def _add_server_defaults(self):
+        """What OpenObserve 1.1.2 returns for alerts it stored: top-level extras plus two nested defaults."""
+        for item in self.fake.alerts:
+            item.update({"creates_incident": False, "keep_firing_for": 0, "notify_on_recovery": False, "org_id": "default",
+                         "pending_period_sec": 0, "recovery_destinations": [], "row_template_type": "String",
+                         "tz_offset": 0, "workflows": []})
+            item["trigger_condition"]["align_time"] = True
+            if item["query_condition"]["type"] == "promql":
+                item["query_condition"]["promql_condition"]["ignore_case"] = False
+
+    def test_apply_writes_nothing_from_a_malformed_alert_list_row(self):
+        self._installed()
+        for body in ({"list": [None]}, {"list": [{}]}, [None], {"list": [{"name": ""}]}):
+            with self.subTest(body=body):
+                self.fake.alerts_body = body
+                self.fake.requests.clear()
+                code, out = self.cli("--apply")
+                self.assertEqual((code, self.writes()), (1, []))
+                self.assertIn("the alert list could not be read", out)
+
+    def test_apply_keeps_an_alert_whose_detail_is_malformed(self):
+        self._installed()
+        name = provision.ALERTS[0]["name"]
+        for body in ({}, {"error": "fixture"}, [], {**self.fake.alerts[0], "name": "other"}):
+            with self.subTest(body=body):
+                self.fake.detail_bodies["a1"] = body
+                self.fake.requests.clear()
+                code, out = self.cli("--apply")
+                self.assertEqual((code, self.writes()), (1, []))
+                self.assertIn(f"alert {name} kept: the alert could not be read", out)
+
+    def test_apply_writes_nothing_from_a_malformed_template_or_destination_list(self):
+        self._installed()
+        cases = [("destinations_body", body) for body in ({"error": "fixture"}, [None], [{}], [{"name": ""}])]
+        cases.append(("templates", [None]))
+        for attr, value in cases:
+            with self.subTest(attr=attr, value=value):
+                original = getattr(self.fake, attr)
+                setattr(self.fake, attr, value)
+                self.fake.requests.clear()
+                code, out = self.cli("--apply")
+                setattr(self.fake, attr, original)
+                self.assertEqual((code, self.writes()), (1, []))
+                self.assertIn("list could not be read", out)
+
+    def test_apply_keeps_an_alert_whose_detail_read_fails(self):
+        self._installed()
+        self.fake.detail_failures.add("a1")
+        self.fake.requests.clear()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn(f"alert {provision.ALERTS[0]['name']} kept: the alert could not be read", out)
+        self.assertEqual(self.writes(), [])
+
+    def test_apply_creates_nothing_from_a_malformed_alert_list(self):
+        self._installed()
+        self.fake.alerts_body = {"error": "unexpected"}
+        self.fake.requests.clear()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("the alert list could not be read", out)
+        self.assertEqual(self.writes(), [])
+
+    def test_apply_writes_no_alert_from_a_malformed_stream_list(self):
+        self._installed()
+        self.fake.alerts.clear()
+        bodies = ({"error": "fixture"}, {"list": None}, {"list": {}}, "fixture", [None], [{}], [{"name": ""}], [{"name": 7}],
+                  {"list": [{"type": "logs"}]})
+        for kind in ("logs", "metrics"):
+            for body in bodies:
+                with self.subTest(kind=kind, body=body):
+                    self.fake.streams_bodies = {kind: body}
+                    self.fake.requests.clear()
+                    code, out = self.cli("--apply")
+                    self.fake.streams_bodies = {}
+                    self.assertEqual((code, self.writes()), (1, []))
+                    self.assertIn(f"alerts kept: the {kind} stream list could not be read", out)
+                    self.assertNotIn("waiting for data", out)
+                    self.assertEqual(self.fake.alerts, [])
+
+    def test_apply_waits_on_valid_empty_stream_lists_in_both_shapes(self):
+        self._installed()
+        self.fake.alerts.clear()
+        for body in ([], {"list": []}):
+            with self.subTest(body=body):
+                self.fake.streams_bodies = {"logs": body, "metrics": body}
+                self.fake.requests.clear()
+                code, out = self.cli("--apply")
+                self.fake.streams_bodies = {}
+                self.assertEqual((code, self.writes()), (0, []))
+                self.assertNotIn("stream list could not be read", out)
+                self.assertIn("waiting for data", out)
+                for alert in provision.ALERTS:
+                    self.assertIn(alert["name"], out)
+                self.assertEqual(self.fake.alerts, [])
+
+    def test_apply_accepts_an_empty_alert_list_in_both_shapes(self):
+        self.env()
+        self.seed_streams()
+        for body in ([], {"list": []}):
+            with self.subTest(body=body):
+                self.fake.alerts_body = body
+                self.fake.requests.clear()
+                code, _ = self.cli("--apply")
+                self.assertEqual(code, 0)
+                created = [w for w in self.writes() if w == ("POST", "/api/v2/default/alerts")]
+                self.assertEqual(len(created), len(provision.ALERTS))
+
+    def test_apply_keeps_duplicate_managed_alerts(self):
+        self._installed()
+        self.fake.alerts.append({**self.fake.alerts[0], "alert_id": "dup"})
+        stored = json.loads(json.dumps(self.fake.alerts))
+        self.fake.requests.clear()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn(f"alert {provision.ALERTS[0]['name']} kept: the alert list holds this name more than once", out)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.fake.alerts, stored)
+
+    def test_apply_fails_when_the_dashboard_is_kept(self):
+        self.env()
+        self.seed_streams()
+        original = provision.reconcile_dashboard
+        provision.reconcile_dashboard = lambda c: "kept: the existing dashboard could not be read, so nothing was deleted or replaced"
+        self.addCleanup(setattr, provision, "reconcile_dashboard", original)
+        for args in (("--apply", "--dashboard-only"), ("--apply",)):
+            with self.subTest(args=args):
+                code, out = self.cli(*args)
+                self.assertEqual(code, 1)
+                self.assertIn("dashboard kept:", out)
+
+    def test_reapply_over_observed_server_defaults_writes_nothing(self):
+        self._installed()
+        self._add_server_defaults()
+        stored = json.loads(json.dumps(self.fake.alerts))
+        self.assert_reapply_is_quiet()
+        self.assert_reapply_is_quiet()
+        self.assertEqual(self.fake.alerts, stored)
+
+    def test_reapply_repairs_align_time_one(self):
+        def drift(item):
+            self._add_server_defaults()
+            item["trigger_condition"]["align_time"] = 1
+        self._assert_nested_drift_repaired(lambda: self.fake.alerts[0], drift, "/api/v2/default/alerts/a1")
+
+    def test_reapply_repairs_promql_ignore_case_zero(self):
+        index = next(i for i, a in enumerate(provision.ALERTS) if a["kind"] == "promql")
+
+        def drift(item):
+            self._add_server_defaults()
+            item["query_condition"]["promql_condition"]["ignore_case"] = 0
+        self._assert_nested_drift_repaired(lambda: self.fake.alerts[index], drift, f"/api/v2/default/alerts/a{index + 1}")
+
+    def test_reapply_repairs_an_added_query_condition_field(self):
+        self._assert_nested_drift_repaired(lambda: self.fake.alerts[0],
+                                           lambda item: item["query_condition"].__setitem__("vrl_function", "abc"),
+                                           "/api/v2/default/alerts/a1")
 
     def test_apply_updates_a_changed_rule_in_place(self):
         self.env()
