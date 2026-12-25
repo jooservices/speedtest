@@ -149,8 +149,8 @@ func TestSlotEvidenceOptOutRecordsNoMetadata(t *testing.T) {
 	if hb, ack := l.slotEvidence(); hb != nil || ack != nil {
 		t.Fatalf("opted-out evidence = %+v", hb)
 	}
-	if err := l.spoolSlotResult("ookla", "", slotTestResult(t), nil); err != nil {
-		t.Fatal(err)
+	if recorded, err := l.spoolSlotResult("ookla", "", slotTestResult(t), nil); err != nil || !recorded {
+		t.Fatalf("recorded = %v, error = %v; want true, nil", recorded, err)
 	}
 	if got := slotTestResults(t, l); len(got) != 1 || got[0].Slot != nil {
 		t.Fatalf("opted-out results = %+v", got)
@@ -160,8 +160,8 @@ func TestSlotEvidenceOptOutRecordsNoMetadata(t *testing.T) {
 func TestScheduledResultPersistsSlotMetadata(t *testing.T) {
 	l := newSlotTestLoop(t, "2.1")
 	ev := &slotevidence.Slot{Revision: "2.1", Minute: unixMinute(slotTestBase)}
-	if err := l.spoolSlotResult("ookla", "", slotTestResult(t), ev); err != nil {
-		t.Fatal(err)
+	if recorded, err := l.spoolSlotResult("ookla", "", slotTestResult(t), ev); err != nil || !recorded {
+		t.Fatalf("recorded = %v, error = %v; want true, nil", recorded, err)
 	}
 	got := slotTestResults(t, l)
 	if len(got) != 1 || got[0].Slot == nil || *got[0].Slot != *ev {
@@ -257,14 +257,14 @@ func TestSuppressedRateLimitedSlotResultRecordsSkip(t *testing.T) {
 	res.Status, res.FailureClass = report.StatusFailed, failureclass.RateLimited
 	minute := unixMinute(slotTestBase)
 	first := &slotevidence.Slot{Revision: "2.1", Minute: minute}
-	if err := l.spoolSlotResult("ookla", "", res, first); err != nil {
-		t.Fatal(err)
+	if recorded, err := l.spoolSlotResult("ookla", "", res, first); err != nil || !recorded {
+		t.Fatalf("recorded = %v, error = %v; want true, nil", recorded, err)
 	}
 	if !l.rateLimits.Blocked("ookla") {
 		t.Fatal("precondition: provider backoff not active")
 	}
-	if err := l.spoolSlotResult("ookla", "", res, &slotevidence.Slot{Revision: "2.1", Minute: minute + 1}); err != nil {
-		t.Fatal(err)
+	if recorded, err := l.spoolSlotResult("ookla", "", res, &slotevidence.Slot{Revision: "2.1", Minute: minute + 1}); err != nil || recorded {
+		t.Fatalf("recorded = %v, error = %v; want false, nil", recorded, err)
 	}
 	if got := slotTestResults(t, l); len(got) != 1 || got[0].Slot == nil || *got[0].Slot != *first {
 		t.Fatalf("results = %+v, want only first rate-limited slot", got)

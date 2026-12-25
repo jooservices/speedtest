@@ -94,13 +94,13 @@ func assign(destination, value any) error {
 }
 
 func snapshotRow() rowStub {
-	return rowStub{values: []any{int64(0), int64(0), float64(-1), int64(0), int64(0), int64(0), int64(0), float64(0), int64(0)}}
+	return rowStub{values: []any{int64(0), int64(0), float64(-1), int64(0), int64(0), int64(0), int64(0), float64(0), int64(0), int64(0), float64(0), int64(0), int64(0)}}
 }
 
 func TestCollectAndWriteBandwidthGauges(t *testing.T) {
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.FixedZone("local", 7*60*60))
 	db := &querierStub{
-		row: rowStub{values: []any{int64(4), int64(1), float64(12), int64(20), int64(2), int64(3), int64(1), float64(5), int64(6)}},
+		row: rowStub{values: []any{int64(4), int64(1), float64(12), int64(20), int64(2), int64(3), int64(1), float64(5), int64(6), int64(0), float64(0), int64(0), int64(0)}},
 		rows: []pgx.Rows{
 			&rowsStub{values: [][]any{{"node-1", "ookla", float64(1690)}}},
 			&rowsStub{values: [][]any{{"global", "", float64(0.9)}, {"node", "node-1", float64(0.8)}}},
@@ -149,4 +149,60 @@ func TestCollectPropagatesQueryErrors(t *testing.T) {
 			t.Fatalf("collect error = %v", err)
 		}
 	})
+}
+
+func TestAC1AC2AC3CollectDeliveryMetrics(t *testing.T) {
+	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name        string
+		grace, want time.Duration
+	}{
+		{name: "default", want: 10 * time.Minute},
+		{name: "negative", grace: -time.Minute, want: 10 * time.Minute},
+		{name: "custom", grace: 3 * time.Minute, want: 3 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &querierStub{
+				row:  rowStub{values: []any{int64(0), int64(0), float64(-1), int64(0), int64(0), int64(2), int64(0), float64(0), int64(0), int64(1), float64(900), int64(3), int64(2)}},
+				rows: []pgx.Rows{&rowsStub{}, &rowsStub{}},
+			}
+			s, err := (Collector{DB: db, DeliveryGrace: tc.grace, Now: func() time.Time { return now }}).Collect(context.Background())
+			if err != nil || s.DeliveriesOverdue != 1 || s.OldestSubmittedAgeSeconds != 900 || s.DeliveryFailuresTotal != 3 || s.DeliveryUncertainTotal != 2 {
+				t.Fatalf("snapshot = %+v, err = %v", s, err)
+			}
+			if len(db.rowArgs) != 3 {
+				t.Fatalf("query args = %v", db.rowArgs)
+			}
+			if got, ok := db.rowArgs[2].(time.Time); !ok || !got.Equal(now.Add(-tc.want)) {
+				t.Fatalf("overdue cutoff = %v", db.rowArgs[2])
+			}
+		})
+	}
+}
+
+func TestAC1AC2AC3WriteDeliveryMetrics(t *testing.T) {
+	var output bytes.Buffer
+	Snapshot{DeliveriesFailed: 4, DeliveriesOverdue: 2, OldestSubmittedAgeSeconds: 612.5, DeliveryFailuresTotal: 7, DeliveryUncertainTotal: 1}.Write(&output)
+	text := output.String()
+	for _, want := range []string{
+		"# TYPE speedtest_notification_deliveries_failed gauge\nspeedtest_notification_deliveries_failed 4\n",
+		"# TYPE speedtest_notification_deliveries_overdue gauge\nspeedtest_notification_deliveries_overdue 2\n",
+		"# TYPE speedtest_notification_oldest_submitted_age_seconds gauge\nspeedtest_notification_oldest_submitted_age_seconds 612.5\n",
+		"# TYPE speedtest_notification_delivery_failures_total counter\nspeedtest_notification_delivery_failures_total 7\n",
+		"# TYPE speedtest_notification_delivery_uncertain_total counter\nspeedtest_notification_delivery_uncertain_total 1\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("metrics missing %q in %s", want, text)
+		}
+	}
+	for _, name := range []string{"speedtest_notification_delivery_failures_total", "speedtest_notification_delivery_uncertain_total"} {
+		if strings.Count(text, "# TYPE "+name+" ") != 1 {
+			t.Fatalf("%s TYPE lines in %s", name, text)
+		}
+	}
+	output.Reset()
+	Snapshot{}.Write(&output)
+	if !strings.Contains(output.String(), "\nspeedtest_notification_oldest_submitted_age_seconds 0\n") {
+		t.Fatalf("zero submitted age missing in %s", output.String())
+	}
 }
