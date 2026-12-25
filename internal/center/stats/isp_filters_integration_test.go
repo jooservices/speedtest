@@ -178,4 +178,35 @@ func TestSummaryKeepsEmptyPeriodsAndNodesIntegration(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("half-open overlapping periods", func(t *testing.T) {
+		q := base
+		q.From = from.Add(time.Hour)
+		q.To = q.From.Add(time.Minute)
+		q.PreviousTo = q.To
+		row := summaries(t, q)[statsISPNode]
+		for _, period := range []NodeSummary{row.Current, row.Previous} {
+			if period.Count != 1 || period.Down.N != 1 || period.Down.Mean == nil || *period.Down.Mean != 100 {
+				t.Fatalf("expected only the result inside both windows: %+v", period)
+			}
+		}
+	})
+	t.Run("primary engine per node", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `UPDATE nodes SET primary_engine = 'librespeed' WHERE id = $1`, emptyNode); err != nil {
+			t.Fatal("set second node engine:", err)
+		}
+		result, err := pool.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,jitter_ms,loss_percent,server_id,server,ip,threads,engine)
+			SELECT $1,$2,ts,status,down_mbps,up_mbps,ping_ms,jitter_ms,loss_percent,server_id,server,ip,threads,'librespeed'
+			FROM results WHERE node_id = $3 ORDER BY ts,id LIMIT 1`,
+			"00000000-0000-4000-8000-0000000000e7", emptyNode, statsISPNode)
+		if err != nil || result.RowsAffected() != 1 {
+			t.Fatalf("seed LibreSpeed result: %v, %v", result, err)
+		}
+		rows := summaries(t, base)
+		ookla := rows[statsISPNode].Current
+		librespeed := rows[emptyNode].Current
+		if ookla.Count != 2 || librespeed.Count != 1 || librespeed.Down.Mean == nil || *librespeed.Down.Mean != 100 {
+			t.Fatalf("expected both primary engines in one response: Ookla %+v, LibreSpeed %+v", ookla, librespeed)
+		}
+	})
 }
