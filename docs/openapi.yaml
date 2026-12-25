@@ -700,6 +700,57 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/NodeInput"
+  /api/nodes/creation-receipt:
+    get:
+      operationId: getNodeCreationReceipt
+      deprecated: true
+      x-canonical-path: "/api/v1/nodes/creation-receipt"
+      tags:
+        - Nodes
+      summary: Resolve an existing node creation
+      description: Owner session only. The receipt uses the SHA-256 fingerprint of the
+        original creation key. It returns only the node ID from the same owner's
+        unexpired creation when the node still exists.
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: X-Node-Creation-Receipt
+          in: header
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{64}$'
+      responses:
+        "200":
+          description: The node created by that request
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      code:
+                        const: 200
+                      data:
+                        type: object
+                        required: [nodeId]
+                        properties:
+                          nodeId:
+                            type: string
+                            format: uuid
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/agent/tokens:
     post:
       operationId: createEnrollmentToken

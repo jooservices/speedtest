@@ -49,17 +49,18 @@
   }
   function saveSetup(value) { writeSetup(setupKey(), value ? setupRecord(value) : null); }
 
+  var CREATION_FINGERPRINT = /^[0-9a-f]{64}$/;
   function pendingSetup() {
     var value = readSetup(pendingSetupKey());
-    if (!value || typeof value.name !== 'string' || !value.name) return null;
-    return { name: value.name, startedAt: value.startedAt };
+    if (!value || typeof value.fingerprint !== 'string' || !CREATION_FINGERPRINT.test(value.fingerprint)) return null;
+    return { fingerprint: value.fingerprint, startedAt: value.startedAt };
   }
   function savePendingSetup(value) {
-    writeSetup(pendingSetupKey(), value ? { name: value.name, startedAt: value.startedAt } : null);
+    writeSetup(pendingSetupKey(), value ? { fingerprint: value.fingerprint, startedAt: value.startedAt } : null);
   }
   function clearPendingSetup(attempt) {
     var pending = pendingSetup();
-    if (!pending || pending.name !== attempt.name || pending.startedAt !== attempt.startedAt) return false;
+    if (!pending || pending.fingerprint !== attempt.fingerprint || pending.startedAt !== attempt.startedAt) return false;
     savePendingSetup(null);
     return true;
   }

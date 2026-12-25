@@ -19,6 +19,7 @@ const (
 
 // NodeCredentialService is the persistent credential API used by the HTTP server.
 type NodeCredentialService interface {
+	CreationReceipt(context.Context, string, string) (string, error)
 	CreateNode(context.Context, nodes.Input, string, string) (json.RawMessage, bool, error)
 	Enroll(context.Context, string, string, string, string) (map[string]any, error)
 	RotateCredential(context.Context, string, string, string) (json.RawMessage, bool, error)
@@ -116,6 +117,8 @@ const (
 	ownerBurst             = 400
 )
 
+const creationReceiptPath = "/api/nodes/creation-receipt"
+
 func newAPIHandler(service NodeCredentialService, perMinute int, ownerAuth *serverAuth, agentStore agentapi.Store) http.Handler {
 	limiter := newNodeRateLimiter(perMinute, defaultAgentBurst)
 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +215,43 @@ func isCredentialAPIPath(path string) bool {
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	return len(parts) == 4 && parts[0] == "api" && parts[1] == "nodes" && parts[3] == "credential"
+}
+
+func newCreationReceiptHandler(service NodeCredentialService, perMinute int, auth *serverAuth) http.Handler {
+	limiter := newNodeRateLimiter(perMinute, defaultAgentBurst)
+	read := auth.requireOwnerSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleCreationReceipt(service, limiter, w, r)
+	}))
+	return getOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		read.ServeHTTP(w, r)
+	}))
+}
+
+func handleCreationReceipt(service NodeCredentialService, limiter *nodeRateLimiter, w http.ResponseWriter, r *http.Request) {
+	if service == nil {
+		writeAPIProblem(w, r, http.StatusServiceUnavailable, "Service unavailable", "The API service is not configured.")
+		return
+	}
+	principal, err := ownerPrincipal(r)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	if !allowRate(limiter, "owner:"+principal, w, r) {
+		return
+	}
+	values := r.Header.Values("X-Node-Creation-Receipt")
+	if len(values) != 1 {
+		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "A creation receipt reference is required.")
+		return
+	}
+	id, err := service.CreationReceipt(r.Context(), principal, values[0])
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, "Node creation receipt", map[string]string{"nodeId": id})
 }
 
 func handleCreateNode(service NodeCredentialService, limiter *nodeRateLimiter, w http.ResponseWriter, r *http.Request) {

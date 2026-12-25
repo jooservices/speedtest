@@ -696,6 +696,8 @@
     'Node name': 'Tên node',
     'Node name cannot be empty': 'Tên node không được để trống',
     'Node not found': 'Không tìm thấy node',
+    'Discard previous setup': 'Bỏ thiết lập trước đó',
+    'The previous setup has no confirmed node. Retry or discard it to start again.': 'Thiết lập trước đó chưa có node được xác nhận. Thử lại hoặc bỏ thiết lập để bắt đầu lại.',
     'Node settings': 'Cài đặt node',
     'Node settings changed elsewhere. Reload this page and try again.': 'Cài đặt node đã được sửa ở nơi khác. Hãy tải lại trang này và thử lại.',
     'Nodes': 'Node',

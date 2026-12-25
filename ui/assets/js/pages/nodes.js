@@ -131,9 +131,8 @@
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
     var startedAt = Date.now(), resumedCommand = '', resumedWait = false;
-    var pending = real && ST.session.pendingNodeSetup();
-    var accepted = pending && ST.nodes().find(function (node) { return node.name === pending.name; });
-    var recovering = real && (accepted ? { nodeId: accepted.id, commandId: '', startedAt: pending.startedAt } : ST.session.nodeSetup());
+    var pending = real && ST.session.pendingNodeSetup(), resuming = false;
+    var recovering = real && ST.session.nodeSetup();
     function rememberSetup(commandID, notification) {
       if (!real) return;
       if (notification === undefined) {
@@ -144,13 +143,59 @@
       if (notification) setup.notification = { channel: notification.channel, id: notification.id };
       ST.session.saveNodeSetup(setup);
     }
-    function resumeSetup() {
-      created = { id: recovering.nodeId };
-      startedAt = recovering.startedAt;
-      resumedCommand = recovering.commandId;
-      resumedWait = !recovering.commandId && !recovering.notification;
-      if (accepted && ST.session.clearPendingNodeSetup(pending)) rememberSetup('');
+    function adoptSetup(setup, fromReceipt) {
+      created = { id: setup.nodeId };
+      startedAt = setup.startedAt;
+      resumedCommand = setup.commandId;
+      resumedWait = !setup.commandId && !setup.notification;
+      if (fromReceipt) rememberSetup(setup.commandId, setup.notification || null);
       step = 3; render();
+    }
+    function discardPendingSetup() {
+      if (pending) ST.session.clearPendingNodeSetup(pending);
+      pending = null;
+      render();
+    }
+    function resumeSetup(event) {
+      if (resuming) return;
+      if (!pending) {
+        if (recovering) adoptSetup(recovering, false);
+        return;
+      }
+      var attempt = pending, ownerID = ST.session.user()?.id;
+      var button = event.currentTarget;
+      resuming = true; button.disabled = true; error(null);
+      ST.api.creationReceipt(attempt.fingerprint).then(function (reply) {
+        if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+        resuming = false; button.disabled = false;
+        var id = reply.data?.nodeId;
+        if (!id) {
+          error(tr('The command center returned an invalid response. Please retry.'));
+          return;
+        }
+        if (!ST.session.clearPendingNodeSetup(attempt)) return;
+        pending = null;
+        var saved = ST.session.nodeSetup();
+        if (saved && saved.nodeId === id) adoptSetup(saved, false);
+        else adoptSetup({ nodeId: id, commandId: '', startedAt: attempt.startedAt }, true);
+      }, function (failure) {
+        if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+        resuming = false; button.disabled = false;
+        error(failure.status === 404 ? tr('The previous setup has no confirmed node. Retry or discard it to start again.') : failure.message);
+      });
+    }
+    function forgetSavedSetup(nodeID) {
+      var saved = ST.session.nodeSetup();
+      if (saved && saved.nodeId === nodeID) ST.session.saveNodeSetup(null);
+      if (recovering && recovering.nodeId === nodeID) recovering = null;
+    }
+    function clearMissingNode() {
+      forgetSavedSetup(created.id);
+      created = null; enrolled = null; resumedCommand = ''; resumedWait = false;
+      d.createSig = null; d.createKey = null;
+      token = ST.settings().enrollToken;
+      startedAt = Date.now();
+      step = 0; render(); error(tr('Node not found'));
     }
 
     function setSteps() { Array.prototype.forEach.call(steps.children, function (s, i) { s.className = i <= step ? 'done' : ''; }); }
@@ -162,7 +207,8 @@
       var down = U.input(d.down, function (v) { d.down = v; }, { type: 'number', min: 1, placeholder: '1000', inputmode: 'decimal', 'aria-label': tr('Expected download') });
       var up = U.input(d.up, function (v) { d.up = v; }, { type: 'number', min: 1, placeholder: '1000', inputmode: 'decimal', 'aria-label': tr('Expected upload') });
       return h('div', { class: 'stack' },
-        recovering ? U.btn(tr('Resume existing setup'), { onClick: resumeSetup }) : null,
+        recovering || pending ? U.btn(tr('Resume existing setup'), { onClick: resumeSetup }) : null,
+        pending ? U.btn(tr('Discard previous setup'), { onClick: discardPendingSetup }) : null,
         U.field(tr('Node name'), name, tr('A short name you will recognise.')),
         U.field(tr('What does it measure?'), label, tr('Optional. For example the provider and plan, or “All connections”.')),
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(down, 'Mbps')), U.field(tr('Expected upload'), U.suffix(up, 'Mbps'))),
@@ -473,6 +519,7 @@
             return;
           }
           if (node.enabled) {
+            forgetSavedSetup(created.id);
             U.clear(content);
             content.appendChild(h('p', null, tr('Speed tests are already enabled. Open the node to see its results.')));
             return;
@@ -490,7 +537,11 @@
           ST.reviewNodeSchedule(created.id).then(function (schedule) {
             if (panel.isConnected) showChoice(engines, schedule);
           }, showFailure);
-        }, showFailure);
+        }, function (failure) {
+          if (!panel.isConnected) return;
+          if (failure.status === 404) clearMissingNode();
+          else showFailure();
+        });
       }
       function showRetry(message) {
         U.clear(content);
@@ -590,23 +641,35 @@
       return null;
     }
     // In real mode the node is created on the center as soon as it is described: that is what issues its one-time enrolment key.
-    function createNode(button) {
+    async function createNode(button) {
       button.disabled = true; error(null);
       var payload = { name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up, enabled: false }, sig = JSON.stringify(payload);
       // Same description, same key: a retry after a lost reply replays the one created node instead of making another. Memory only, never persisted.
       if (d.createSig !== sig) { d.createSig = sig; d.createKey = ST.api && typeof ST.api.key === 'function' ? ST.api.key() : null; }
-      // The unique name lets a reload find a committed node without retaining its token or replay key.
-      var attempt = { name: payload.name, startedAt: startedAt };
-      ST.session.savePendingNodeSetup(attempt);
-      ST.addNode(payload, d.createKey || undefined).then(function (data) {
+      var key = d.createKey, ownerID = ST.session.user()?.id;
+      var fingerprint = await ST.api.creationFingerprint(key).catch(function () { return null; });
+      if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+      var attempt = fingerprint ? { fingerprint: fingerprint, startedAt: startedAt } : null;
+      if (attempt) {
+        pending = attempt;
+        ST.session.savePendingNodeSetup(attempt);
+      }
+      ST.addNode(payload, key || undefined).then(function (data) {
+        if (ST.session.user()?.id !== ownerID) return;
         enrolled = data; created = data.node; token = data.token;
-        if (ST.session.clearPendingNodeSetup(attempt)) rememberSetup('');
-        step++; render();
+        if (!attempt || ST.session.clearPendingNodeSetup(attempt)) {
+          pending = null;
+          rememberSetup('');
+        }
+        if (body.isConnected) { step++; render(); }
       }, function (failure) {
-        button.disabled = false;
+        if (ST.session.user()?.id !== ownerID) return;
         var status = failure.status;
-        if (status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429) ST.session.clearPendingNodeSetup(attempt);
-        error(status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
+        if (attempt && status >= 400 && status < 500 && status !== 408 && status !== 429 && ST.session.clearPendingNodeSetup(attempt)) pending = null;
+        if (body.isConnected) {
+          button.disabled = false;
+          error(status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
+        }
       });
     }
     var back, next;

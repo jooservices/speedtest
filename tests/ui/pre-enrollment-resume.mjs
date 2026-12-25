@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chromium } from 'playwright';
 
 import { trackCoverage } from '../lib/v8cov.mjs';
@@ -105,8 +106,30 @@ try {
   const recoveredName = 'Test lost create';
   let acceptedNode;
   let acceptedCreates = 0;
+  let receiptFingerprint;
+  let conflicts = 0;
+  let competingNode;
+  let receiptReads = 0;
+  const conflictName = 'Concurrent node creation';
+  const competingID = '00000000-0000-4000-8000-000000000250';
+  const deletedID = '00000000-0000-4000-8000-000000000251';
+  await page.route(createURL + '/creation-receipt', route => {
+    assert.equal(route.request().method(), 'GET');
+    const proof = route.request().headers()['x-node-creation-receipt'];
+    receiptReads++;
+    if (proof === receiptFingerprint) return route.fulfill({ json: envelope({ nodeId: recoveredID }) });
+    return route.fulfill({ status: 404, contentType: 'application/problem+json',
+      json: { title: 'Not found', status: 404, detail: 'No receipt' } });
+  });
   await page.route(url => url.origin === server.origin && url.pathname === '/api/nodes', async route => {
     if (route.request().method() === 'POST') {
+      if (route.request().postDataJSON()?.name === conflictName) {
+        conflicts++;
+        competingNode = { ...acceptedNode, id: competingID, name: conflictName, enabled: false };
+        return route.fulfill({ status: 409, contentType: 'application/problem+json',
+          json: { title: 'Conflict', status: 409, detail: 'Node name already exists' } });
+      }
+      receiptFingerprint = createHash('sha256').update(route.request().headers()['idempotency-key']).digest('hex');
       const response = await route.fetch();
       assert.equal(response.status(), 201);
       const { node } = (await response.json()).data;
@@ -118,6 +141,7 @@ try {
     const response = await route.fetch();
     const json = await response.json();
     json.data.push(acceptedNode);
+    if (competingNode) json.data.push(competingNode);
     return route.fulfill({ response, json });
   });
   await page.route(createURL + '/' + recoveredID, route =>
@@ -138,8 +162,8 @@ try {
   const lostRequest = await dropped;
   assert.equal(acceptedCreates, 1);
   const pending = await page.evaluate(() => JSON.parse(sessionStorage.getItem('speedtest.node-create.' + ST.session.user().id)));
-  assert.deepEqual(Object.keys(pending).sort(), ['name', 'startedAt']);
-  assert.equal(pending.name, recoveredName);
+  assert.deepEqual(Object.keys(pending).sort(), ['fingerprint', 'startedAt']);
+  assert.equal(pending.fingerprint, receiptFingerprint);
   const createKey = lostRequest.headers()['idempotency-key'];
   assert.ok(createKey);
   const browserStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
@@ -157,6 +181,7 @@ try {
   assert.equal(await page.evaluate(() => ST.session.nodeSetup()?.nodeId), recoveredID);
   assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
   assert.equal(acceptedCreates, 1);
+  assert.equal(receiptReads, 1, 'recovery reads only one creation receipt');
   assert.ok(server.control.requests.slice(requestsAfterCreate).every(request => request.method === 'GET'),
     'resume sends no second create, install, notification, or test request');
 
@@ -171,6 +196,49 @@ try {
   assert.equal(await create.getByRole('button', { name: 'Resume existing setup' }).count(), 0,
     'an unmatched pending name leaves the new node form available');
   assert.equal(acceptedCreates, 1);
+
+  await page.evaluate(() => ST.session.savePendingNodeSetup({ fingerprint: '0'.repeat(64), startedAt: Date.now() }));
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
+  await create.getByRole('button', { name: 'Resume existing setup' }).click();
+  await create.getByText('The previous setup has no confirmed node. Retry or discard it to start again.').waitFor();
+  assert.equal(receiptReads, 2);
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()?.fingerprint), '0'.repeat(64),
+    'an unresolved receipt can be retried if the original server request is still in flight');
+  await create.getByRole('button', { name: 'Discard previous setup' }).click();
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
+
+  await create.getByLabel('Node name').fill(conflictName);
+  await create.getByLabel('Expected download').fill('100');
+  await create.getByLabel('Expected upload').fill('50');
+  await create.getByRole('button', { name: 'Continue' }).click();
+  await create.getByText('A node with this name already exists. Choose another name.').waitFor();
+  assert.equal(conflicts, 1, 'the stale node list allowed the request and the server rejected it');
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
+  assert.ok(await page.evaluate(nodeID => ST.nodes().some(node => node.id === nodeID), competingID));
+  assert.equal(await create.getByRole('button', { name: 'Resume existing setup' }).count(), 0,
+    'the same name alone cannot recover another node');
+
+  let missingReads = 0;
+  await page.route(createURL + '/' + deletedID, async route => {
+    missingReads++;
+    await route.fulfill({ status: 404, contentType: 'application/problem+json',
+      json: { title: 'Not found', status: 404, detail: 'Node was deleted' } });
+  });
+  await page.evaluate(id => ST.session.saveNodeSetup({ nodeId: id, commandId: '', startedAt: Date.now() }), deletedID);
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
+  await create.getByRole('button', { name: 'Resume existing setup' }).click();
+  await create.getByText('Node not found').waitFor();
+  assert.equal(await page.evaluate(() => ST.session.nodeSetup()), null);
+  assert.equal(await create.getByRole('button', { name: 'Resume existing setup' }).count(), 0);
+  assert.equal(missingReads, 1, 'deleted nodes return to a fresh form instead of looping on refresh');
+  assert.equal(acceptedCreates, 1, 'recovery never repeats a create');
 
   assert.deepEqual(pageErrors, []);
   console.log('PASS pre-enrollment resume: explicit issuance, safe command, same-key retry and removal after enrollment');

@@ -42,6 +42,10 @@ func (f *fakeNodeCredentialService) CreateNode(_ context.Context, input nodes.In
 	}
 	return json.RawMessage(`{"node":{"id":"00000000-0000-4000-8000-000000000001"},"token":"one-time","expiresAt":"2026-11-04T00:00:00Z"}`), false, nil
 }
+func (f *fakeNodeCredentialService) CreationReceipt(context.Context, string, string) (string, error) {
+	return "", nodes.ErrNotFound
+}
+
 func (f *fakeNodeCredentialService) Enroll(_ context.Context, token, name, host, agent string) (map[string]any, error) {
 	if f.enrollErr != nil {
 		return nil, f.enrollErr

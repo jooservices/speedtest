@@ -47,6 +47,9 @@ func newOwnerNodesHandler(store OwnerNodesStore, auth *serverAuth) http.Handler 
 // ownerNodesRoute reports whether the request belongs to the owner node API. Creating a node and the
 // credential routes stay with the enrolment handler.
 func ownerNodesRoute(path string) bool {
+	if path == creationReceiptPath {
+		return false
+	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) < 2 || parts[0] != "api" || parts[1] != "nodes" {
 		return false
