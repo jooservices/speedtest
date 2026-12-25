@@ -8,6 +8,18 @@ import (
 
 const backgroundReserve = 0.2
 
+const (
+	freeIPAPIWindowKey    = "freeipapi-window"
+	freeIPAPIMaxPerMinute = 60
+)
+
+func freeIPAPIMinuteLimit(configured int) int {
+	if configured == 0 || configured > freeIPAPIMaxPerMinute {
+		return freeIPAPIMaxPerMinute
+	}
+	return configured
+}
+
 type providerPurposeKey struct{}
 
 func withProviderPurpose(ctx context.Context, purpose budget.Purpose) context.Context {
@@ -24,6 +36,7 @@ func providerPurpose(ctx context.Context) budget.Purpose {
 
 // NewBudgetBroker builds the documented per-provider quota policy over a durable store.
 func NewBudgetBroker(cfg ProviderConfig, store budget.Store) (*budget.Broker, error) {
+	freeIPAPILimit := freeIPAPIMinuteLimit(cfg.FreeIPAPIRequestsPerMinute)
 	limits := map[string]budget.Limit{
 		"ip-api":        {PerMinute: cfg.IPAPIRequestsPerMinute, PerDay: cfg.IPAPIRequestsPerDay},
 		"ip-api-batch":  {PerMinute: 15, MinuteWindow: true},
@@ -31,9 +44,11 @@ func NewBudgetBroker(cfg ProviderConfig, store budget.Store) (*budget.Broker, er
 		"ipwho":         {PerMinute: cfg.IPWhoRequestsPerMinute, PerDay: cfg.IPWhoRequestsPerDay},
 		"ipapi-co":      {PerMinute: cfg.IPAPICoRequestsPerMinute, PerDay: cfg.IPAPICoRequestsPerDay},
 		"ipgeolocation": {PerMinute: cfg.IPGeoRequestsPerMinute, PerDay: cfg.IPGeoRequestsPerDay},
-		"freeipapi":     {PerMinute: cfg.FreeIPAPIRequestsPerMinute, PerDay: cfg.FreeIPAPIRequestsPerDay},
-		"geojs":         {PerMinute: cfg.GeoJSRequestsPerMinute, PerDay: cfg.GeoJSRequestsPerDay},
-		"ripestat":      {PerMinute: cfg.RIPEStatRequestsPerMinute, PerDay: cfg.RIPEStatRequestsPerDay},
+		"freeipapi":     {PerMinute: freeIPAPILimit, PerDay: cfg.FreeIPAPIRequestsPerDay},
+		// Keep the cross-process pacing state across midnight without changing the per-day usage row.
+		freeIPAPIWindowKey: {PerMinute: freeIPAPILimit, MinuteWindow: true},
+		"geojs":            {PerMinute: cfg.GeoJSRequestsPerMinute, PerDay: cfg.GeoJSRequestsPerDay},
+		"ripestat":         {PerMinute: cfg.RIPEStatRequestsPerMinute, PerDay: cfg.RIPEStatRequestsPerDay},
 	}
 	return budget.New(limits, store, backgroundReserve)
 }

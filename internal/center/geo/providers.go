@@ -572,10 +572,14 @@ func (c *providerCore) requestWithQuota(ctx context.Context, method, endpoint, t
 	}
 	if c.budget != nil {
 		var allowed bool
-		if quotaProvider == "ip-api-batch" {
-			allowed, err = c.budget.AllowTogether(ctx, providerPurpose(ctx), c.name, quotaProvider)
-		} else {
-			allowed, err = c.budget.Allow(ctx, quotaProvider, providerPurpose(ctx))
+		purpose := providerPurpose(ctx)
+		switch quotaProvider {
+		case "ip-api-batch":
+			allowed, err = c.budget.AllowTogether(ctx, purpose, c.name, quotaProvider)
+		case "freeipapi":
+			allowed, err = c.budget.AllowTogether(ctx, purpose, quotaProvider, freeIPAPIWindowKey)
+		default:
+			allowed, err = c.budget.Allow(ctx, quotaProvider, purpose)
 		}
 		if err != nil {
 			return nil, 0, errors.New("cannot reserve provider quota")
