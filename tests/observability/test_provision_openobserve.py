@@ -210,6 +210,85 @@ class DashboardTests(unittest.TestCase):
         json.dumps(provision.dashboard())
 
 
+NOTIFICATION_RULES = ("speedtest-notifications-failing", "speedtest-notifications-stuck",
+                      "speedtest-notifications-receipt-delayed", "speedtest-notifications-uncertain")
+
+
+def alert_named(name: str) -> dict:
+    return next(alert for alert in provision.ALERTS if alert["name"] == name)
+
+
+def rule_holds(rule: dict, value: float) -> bool:
+    """Whether the rule's operator and threshold hold for the value its query returns."""
+    operators = {">": lambda left, right: left > right, ">=": lambda left, right: left >= right}
+    return operators[rule["operator"]](value, rule["threshold"])
+
+
+class NotificationRuleTests(unittest.TestCase):
+    def test_the_four_notification_rules_exist_and_the_total_is_sixteen(self):
+        self.assertEqual(len(provision.ALERTS), 16)
+        for name in NOTIFICATION_RULES:
+            self.assertEqual(alert_named(name)["stream_type"], "metrics", name)
+
+    def test_AC1_held_and_scheduled_deliveries_do_not_make_the_stuck_rule_hold(self):
+        rule = alert_named("speedtest-notifications-stuck")
+        self.assertEqual(rule["promql"], "speedtest_notification_deliveries_overdue")
+        self.assertEqual(rule["stream"], "speedtest_notification_deliveries_overdue")
+        self.assertNotIn("pending", rule["promql"])
+        self.assertEqual((rule["operator"], rule["threshold"]), (">", 0))
+        # Five pending messages, all held by quiet hours or waiting for a future retry: none is overdue.
+        self.assertFalse(rule_holds(rule, 0))
+        self.assertTrue(rule_holds(rule, 1))
+
+    def test_AC2_a_delayed_receipt_fires_on_its_own_rule_and_a_repeated_terminal_state_counts_once(self):
+        delayed = alert_named("speedtest-notifications-receipt-delayed")
+        stuck = alert_named("speedtest-notifications-stuck")
+        self.assertEqual(delayed["promql"], "speedtest_notification_oldest_submitted_age_seconds")
+        self.assertEqual((delayed["operator"], delayed["threshold"]), (">", 600))
+        # Nothing pending or overdue, one message submitted 601 s ago without a receipt.
+        self.assertTrue(rule_holds(delayed, 601))
+        self.assertFalse(rule_holds(stuck, 0))
+        self.assertFalse(rule_holds(delayed, 600))
+        self.assertFalse(rule_holds(delayed, 0))
+        self.assertEqual(delayed["stream"], "speedtest_notification_oldest_submitted_age_seconds")
+        uncertain = alert_named("speedtest-notifications-uncertain")
+        self.assertEqual(uncertain["promql"], "increase(speedtest_notification_delivery_uncertain_total[15m])")
+        self.assertEqual(uncertain["stream"], "speedtest_notification_delivery_uncertain_total")
+        self.assertEqual((uncertain["operator"], uncertain["threshold"]), (">", 0))
+        # The Go integration tests show that a duplicate or out-of-order terminal state leaves the counter unchanged.
+        # Here only the rule's comparison is checked. An increase() result of 0 does not fire and a positive result does.
+        self.assertFalse(rule_holds(uncertain, 0))
+        self.assertTrue(rule_holds(uncertain, 1))
+
+    def test_AC3_the_failing_rule_follows_the_durable_counter_not_the_failed_rows(self):
+        rule = alert_named("speedtest-notifications-failing")
+        self.assertEqual(rule["promql"], "increase(speedtest_notification_delivery_failures_total[15m])")
+        self.assertEqual(rule["stream"], "speedtest_notification_delivery_failures_total")
+        self.assertNotIn("deliveries_failed", rule["promql"])
+        self.assertEqual((rule["operator"], rule["threshold"]), (">", 0))
+        # The Go integration tests show that deleting an old failed row leaves the durable counter unchanged.
+        # Here only the rule's comparison is checked. Any positive increase() result fires and 0 does not.
+        self.assertTrue(rule_holds(rule, 1))
+        self.assertFalse(rule_holds(rule, 0))
+
+    def test_the_backlog_panel_shows_pending_and_overdue_and_keeps_the_old_series(self):
+        panels = provision.dashboard()["tabs"][0]["panels"]
+        queries = [q["query"] for p in panels for q in p["queries"]]
+        for metric in ("speedtest_notification_deliveries_pending", "speedtest_notification_deliveries_failed",
+                       "speedtest_notification_outbox_pending", "speedtest_notification_oldest_pending_age_seconds",
+                       "speedtest_notification_deliveries_overdue", "speedtest_notification_oldest_submitted_age_seconds",
+                       "speedtest_notification_delivery_failures_total", "speedtest_notification_delivery_uncertain_total"):
+            self.assertTrue(any(metric in query for query in queries), metric)
+        by_id = {p["id"]: [q["query"] for q in p["queries"]] for p in panels}
+        for query in ("speedtest_notification_deliveries_pending", "speedtest_notification_deliveries_overdue",
+                      "speedtest_notification_deliveries_failed", "speedtest_notification_outbox_pending",
+                      "increase(speedtest_notification_delivery_failures_total[15m])",
+                      "increase(speedtest_notification_delivery_uncertain_total[15m])"):
+            self.assertIn(query, by_id["Panel_ID5"])
+        for query in ("speedtest_notification_oldest_pending_age_seconds", "speedtest_notification_oldest_submitted_age_seconds"):
+            self.assertIn(query, by_id["Panel_ID6"])
+
+
 class AlertTests(unittest.TestCase):
     def test_names_are_unique_and_every_alert_has_a_runbook_entry(self):
         names = [a["name"] for a in provision.ALERTS]
@@ -289,9 +368,10 @@ class AlertTests(unittest.TestCase):
         The hour of silence after provisioning is operational and is recorded on the ticket."""
         bodies = [provision.alert_body(alert, ["speedtest-telegram"]) for alert in provision.ALERTS]
         # The count is read from the script, not pinned here: splitting the stale rule by cadence made
-        # it fourteen, and the documentation states the same number (asserted below).
+        # it fourteen, the JOOST-222 notification rules made it sixteen, and the documentation states the
+        # same number (asserted below).
         self.assertEqual(len(bodies), len(provision.ALERTS))
-        self.assertGreaterEqual(len(bodies), 14)
+        self.assertGreaterEqual(len(bodies), 16)
         documentation = (pathlib.Path(__file__).resolve().parents[2] / "docs/observability.md").read_text(encoding="utf-8")
         self.assertIn(f"{len(provision.ALERTS)} alert rules", documentation, "the documented rule count differs from the script")
         for body in bodies:

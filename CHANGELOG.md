@@ -13,6 +13,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-249: Interval and enable changes now open a review before saving. The review shows daily tests, the measured 30-day traffic estimate and difference, and the shared budget check. Unknown evidence is labelled; see [docs/operations.md](docs/operations.md).
 - JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
+- JOOST-222: add notification metrics for overdue deliveries, oldest submitted age and durable failed and uncertain transition counters, backed by migration 00043, with matching offline alert rules.
 - JOOST-252: monthly reports attribute each sample to the ISP plan and node targets in effect at the time it was taken, with per-period plan quality and coverage and new `evidence.csv` and `periods.csv` exports. History starts at upgrade; earlier samples show as unknown.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
