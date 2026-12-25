@@ -117,3 +117,65 @@ func assertFilteredDistribution(t *testing.T, store *Store, ctx context.Context,
 		t.Fatalf("distribution filtered to %v: %+v %v", q.ISPIDs, rows, err)
 	}
 }
+
+func TestSummaryKeepsEmptyPeriodsAndNodesIntegration(t *testing.T) {
+	pool, ctx, store := openStatsIntegrationStore(t)
+	from := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
+	seedStatsISPs(t, ctx, pool, from)
+	const emptyNode = "00000000-0000-4000-8000-0000000000e6"
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES ($1,'ISP-filter-empty',1000,100)`, emptyNode); err != nil {
+		t.Fatal("seed empty node:", err)
+	}
+	base := Query{NodeIDs: []string{statsISPNode, emptyNode}, NodesSet: true, From: from, To: from.Add(6 * time.Hour),
+		PreviousFrom: from.Add(-6 * time.Hour), PreviousTo: from, Metric: Download, Timezone: "UTC"}
+	summaries := func(t *testing.T, q Query) map[string]SummaryComparison {
+		t.Helper()
+		rows, err := store.Summary(ctx, q)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("summary must keep both selected nodes: %+v %v", rows, err)
+		}
+		byNode := map[string]SummaryComparison{}
+		for _, row := range rows {
+			byNode[row.NodeID] = row
+		}
+		if _, present := byNode[statsISPNode]; !present {
+			t.Fatalf("summary omitted populated node: %+v", rows)
+		}
+		if _, present := byNode[emptyNode]; !present {
+			t.Fatalf("summary omitted empty node: %+v", rows)
+		}
+		return byNode
+	}
+	requireEmpty := func(t *testing.T, label string, s NodeSummary) {
+		t.Helper()
+		if s.Count != 0 || s.OK != 0 || s.Failed != 0 || s.RateLimited != 0 || s.IPCount != 0 || s.Down.N != 0 ||
+			s.Down.Mean != nil || s.Down.Min != nil || s.Down.Max != nil || s.Down.Std != nil ||
+			s.SuccessRate != nil || s.DownPct != nil || s.Stability != nil {
+			t.Fatalf("%s must be zero-count with null metrics: %+v", label, s)
+		}
+	}
+	t.Run("present and empty periods", func(t *testing.T) {
+		got := summaries(t, base)
+		cur := got[statsISPNode].Current
+		if cur.Count != 2 || cur.IPCount != 2 || cur.Down.N != 2 || cur.Down.Mean == nil || *cur.Down.Mean != 500 || cur.SuccessRate == nil {
+			t.Fatalf("populated current period = %+v", cur)
+		}
+		requireEmpty(t, "populated node previous period", got[statsISPNode].Previous)
+		requireEmpty(t, "empty node current period", got[emptyNode].Current)
+		requireEmpty(t, "empty node previous period", got[emptyNode].Previous)
+	})
+	for name, scope := range map[string]func(*Query){
+		"explicit engine without results": func(q *Query) { q.Engine = "librespeed" },
+		"named ISP without matches":       func(q *Query) { q.ISP = "No Such Provider" },
+		"empty ISP UUID scope":            func(q *Query) { q.ISPsSet, q.ISPIDs = true, []string{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := base
+			scope(&q)
+			for id, row := range summaries(t, q) {
+				requireEmpty(t, id+" current", row.Current)
+				requireEmpty(t, id+" previous", row.Previous)
+			}
+		})
+	}
+}
