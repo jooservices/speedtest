@@ -61,6 +61,87 @@
     return { key: key, pending: true };
   }
 
+  // The newer of the center's latest result and the loaded range, only for the engine on display.
+  function freshest(n, snapshot, local) {
+    var remote = snapshot && (snapshot.engine || 'ookla') === (ST.selectedEngine || n.primaryEngine || 'ookla') ? snapshot : null;
+    return !remote ? local || null : !local || remote.ts >= local.ts ? remote : local;
+  }
+
+  // A series as a percentage of the denominator it is labelled with; null when either input is missing.
+  function seriesPct(value, denominator) {
+    return Number.isFinite(value) && Number.isFinite(denominator) && denominator > 0 ? value * 100 / denominator : null;
+  }
+
+  // true: an enabled floor for this node and engine is crossed (equality follows its operator); false: none is;
+  // null: none applies, or one has an unclear scope, operator, value or missing input.
+  function floorCrossed(n, r, metric, pct) {
+    var crossed = null, unclear = false;
+    ST.rules().forEach(function (rule) {
+      if (!rule || !rule.enabled || rule.metric !== metric || (rule.engine && rule.engine !== (r.engine || 'ookla'))) return;
+      if (rule.nodes !== 'all' && !Array.isArray(rule.nodes)) { unclear = true; return; }
+      if ((rule.nodes !== 'all' && rule.nodes.indexOf(n.id) < 0) || rule.op === '>' || rule.op === '>=' || rule.op === '=') return;
+      if ((rule.op !== '<' && rule.op !== '<=') || !Number.isFinite(rule.value) || rule.value <= 0 || rule.value > 100 || pct == null) { unclear = true; return; }
+      crossed = crossed || (rule.op === '<' ? pct < rule.value : pct <= rule.value);
+    });
+    return unclear ? null : crossed;
+  }
+
+  // Billed only when the assigned plan belongs to the ISP the result was measured on and advertises this exact denominator.
+  function billedSeries(n, r, expectedKey, advertisedKey) {
+    var plan = r && ST.nodePlan ? ST.nodePlan(n) : null;
+    return !!(plan && ST.resultISP(r) === n.isp.id && plan[advertisedKey] === n[expectedKey]);
+  }
+
+  // Each displayed series as a percentage of the denominator it is labelled with: 'plan' when billed, otherwise 'expected'.
+  function readings(n, r) {
+    return [['down', 'expectedDown', 'advertisedDown'], ['up', 'expectedUp', 'advertisedUp']].map(function (s) {
+      return { key: s[0], pct: r ? seriesPct(r[s[0]], n[s[1]]) : null, ref: billedSeries(n, r, s[1], s[2]) ? 'plan' : 'expected' };
+    });
+  }
+
+  function belowText(x) {
+    if (x.key === 'down') return x.ref === 'plan' ? tr('Download below your plan') : tr('Download below expected speed');
+    return x.ref === 'plan' ? tr('Upload below your plan') : tr('Upload below expected speed');
+  }
+
+  function pctText(x) {
+    var values = { percent: F.num(x.pct, 0) };
+    if (x.key === 'down') return x.ref === 'plan' ? tr('Download {percent}% of your plan', values) : tr('Download {percent}% of expected', values);
+    return x.ref === 'plan' ? tr('Upload {percent}% of your plan', values) : tr('Upload {percent}% of expected', values);
+  }
+
+  // One chip per series whose applicable floor is crossed, naming the series and its reference; none means no claim.
+  function belowChips(n, r, list) {
+    return list.filter(function (x) { return floorCrossed(n, r, x.key + '_pct', x.pct) === true; })
+      .map(function (x) { return U.chip(belowText(x), 'warn', 'alert'); });
+  }
+
+  // Every percentage states its series and reference; No data when neither series has one.
+  function pctCaption(list) {
+    var parts = list.filter(function (x) { return x.pct != null; }).map(pctText);
+    return parts.length ? parts.join(' · ') : tr('No data');
+  }
+
+  // The failure time and the age of older figures are separate facts; each is stated when it applies.
+  function figuresAge(last, ok) {
+    var parts = [];
+    if (last && last.status === 'failed') parts.push(tr('Failed {time}', { time: F.rel(last.ts) }));
+    if (ok && last && (ok.id !== last.id || ok.ts !== last.ts)) parts.push(tr('Last good result, {time}', { time: F.rel(ok.ts) }));
+    return parts.length ? h('div', { class: 'hint' }, parts.join(' · ')) : null;
+  }
+
+  // Paused and offline from the center override every test outcome. Shared with the Nodes list.
+  function connectivityChip(n, last) {
+    if (!n.enabled || n.status === 'paused') return U.chip(tr('Paused'), '', 'pause');
+    if (n.status === 'offline') return U.chip(tr('Not reporting'), 'warn', 'alert');
+    if (last && last.status === 'failed') return U.chip(tr('Last test failed'), 'crit', 'x');
+    if (last && last.status === 'degraded') return U.chip(tr('Degraded'), 'warn', 'alert');
+    return U.chip(tr('Online'), 'good', 'check');
+  }
+  ST.connectivityChip = connectivityChip;
+  // Shared with the Nodes list so both show the same latest test for the selected engine.
+  ST.freshestResult = freshest;
+
   ST.sevInfo = function (sev) {
     return { crit: { cls: 'crit', icon: 'alert', label: tr('Critical') }, warn: { cls: 'warn', icon: 'alert', label: tr('Warning') }, info: { cls: 'info', icon: 'info', label: tr('Info') } }[sev] || { cls: 'info', icon: 'info', label: sev };
   };
@@ -112,37 +193,41 @@
     }
     tiles.appendChild(tile(tr('Download vs. expected'), 'down', cur.down == null ? '—' : F.num(cur.down, 0), '%', delta(cur.down, prev.down, true), tr('Average of each node’s download compared with the speed you expect from it'), 'down', function (v) { return v == null ? '—' : F.num(v, 0); }, true));
     tiles.appendChild(tile(tr('Upload vs. expected'), 'up', cur.up == null ? '—' : F.num(cur.up, 0), '%', delta(cur.up, prev.up, true), tr('Average of each node’s upload compared with the speed you expect from it'), 'up', function (v) { return v == null ? '—' : F.num(v, 0); }, true));
-    tiles.appendChild(tile(tr('Median latency'), 'activity', cur.ping == null ? '—' : F.num(cur.ping, 1), 'ms', delta(cur.ping, prev.ping, false), null, 'ping', function (v) { return v == null ? '—' : F.num(v, 1); }, false));
+    tiles.appendChild(tile(tr('Median latency'), 'activity', cur.ping == null ? '—' : F.num(cur.ping, 1), 'ms', delta(cur.ping, prev.ping, false), null, 'ping', function (v) { return v == null ? '—' : F.num(v, 1); }, false, tr('Lower is better')));
     tiles.appendChild(tile(tr('Tests succeeded'), 'check', cur.success == null ? '—' : F.num(cur.success, 1), '%', delta(cur.success, prev.success, true), tr('{count} tests in this range', { count: F.num(cur.count) }), 'success', function (v) { return v == null ? '—' : F.num(v, 1); }, true, rateLimitedText(cur)));
     tiles.appendChild(tile(tr('IP changes'), 'swap', F.count(cur.ips), cur.ips === 1 ? tr('change') : tr('changes'),
       h('span', { class: 'row wrap', style: 'gap:8px' }, delta(cur.ips, prev.ips, false), h('a', { href: '#/network', class: 'hint' }, tr('See history'))), null, 'ips', F.count, false));
     root.appendChild(tiles);
+    root.appendChild(h('p', { class: 'hint' }, tr('The tiles above and each card’s Avg are for the selected period. Card speeds and percentages come from the latest successful test, its address and time from the latest test, and its sparkline from the last 24 hours.')));
 
     /* ---- node cards ---- */
     var cards = h('div', { class: 'grid cols-3 mb' });
+    // Stable per-node keys let the app's refresh restore focus to the same card or Run button after a data redraw.
+    var focusMark = function (el, key) { el.setAttribute('data-dashboard-focus', key); return el; };
     nodes.forEach(function (n) {
-      var last = ST.latest(n.id), ok = ST.latestOk(n.id), sum = S.nodeSummary(n.id, from, now), color = ST.nodeColor(n);
+      var last = freshest(n, n.latest, ST.latest(n.id)), ok = freshest(n, n.latestGood, ST.latestOk(n.id)), sum = S.nodeSummary(n.id, from, now), color = ST.nodeColor(n);
       var down24 = ST.results({ nodeIds: [n.id], from: now - 24 * ST.HOUR }).map(function (r) { return r.down; });
       var geo = last ? ST.geo(last.ip) : null;
-      var failedNow = last && last.status === 'failed';
-      var pct = ok ? ok.down / n.expectedDown * 100 : null;
-      var statusChip = !n.enabled ? U.chip(tr('Paused'), '', 'pause') : failedNow ? U.chip(tr('Last test failed'), 'crit', 'x') : (last && last.status === 'degraded') ? U.chip(tr('Degraded'), 'warn', 'alert') : U.chip(tr('Online'), 'good', 'check');
-      var card = h('article', { class: 'card node-card', tabindex: 0, role: 'link', onClick: function (e) { if (e.target.closest('button')) return; location.hash = '#/nodes/' + n.id; },
+      var seriesList = readings(n, ok);
+      var isCurrent = !!(ok && last && ok.id === last.id && ok.ts === last.ts) && n.enabled && n.status !== 'paused' && n.status !== 'offline';
+      var statusChip = connectivityChip(n, last), speedChips = isCurrent ? belowChips(n, ok, seriesList) : [];
+      var card = h('article', { class: 'card node-card', tabindex: 0, role: 'link', 'data-dashboard-focus': 'card:' + n.id, onClick: function (e) { if (e.target.closest('button')) return; location.hash = '#/nodes/' + n.id; },
         onKeydown: function (e) { if (e.key === 'Enter' && e.target === e.currentTarget) location.hash = '#/nodes/' + n.id; } },
         h('div', { class: 'node-top' },
           h('div', null, h('div', { class: 'node-name' }, U.dot(color), n.name, h('span', { style: 'font-weight:500' }, n.label)), h('div', { class: 'node-meta' }, tr('Expected {down} down · {up} up', { down: F.speed(n.expectedDown), up: F.speed(n.expectedUp) }))),
-          statusChip),
+          h('div', { class: 'row wrap', style: 'gap:6px' }, statusChip, speedChips)),
+        figuresAge(last, ok),
         h('div', { class: 'speeds' },
           h('div', null, h('div', { class: 'speed-big tabnum' }, F.speedParts(ok && ok.down).v, h('small', null, F.speedParts(ok && ok.down).u)), h('div', { class: 'speed-cap' }, U.icon('down', 12), tr('Download'))),
           h('div', null, h('div', { class: 'speed-big tabnum' }, F.speedParts(ok && ok.up).v, h('small', null, F.speedParts(ok && ok.up).u)), h('div', { class: 'speed-cap' }, U.icon('up', 12), tr('Upload'))),
           h('div', null, h('div', { class: 'speed-big tabnum' }, ok ? F.num(ok.ping, 0) : '—', h('small', null, 'ms')), h('div', { class: 'speed-cap' }, tr('Ping')))),
         h('div', null, U.meter(ok && ok.down, n.expectedDown, color),
-          h('div', { class: 'meter-cap' }, h('span', null, pct == null ? tr('No data') : tr('{percent}% of expected', { percent: F.num(pct, 0) })), h('span', null, tr('Avg {speed}', { speed: F.speed(sum.down.mean) })))),
+          h('div', { class: 'meter-cap' }, h('span', null, pctCaption(seriesList)), h('span', null, tr('Avg {speed}', { speed: F.speed(sum.down.mean) })))),
         C_spark(down24, color),
         h('div', { class: 'node-foot' },
           h('span', { class: 'row', style: 'gap:5px;min-width:0' }, U.icon('pin', 13), h('span', { class: 'mono', style: 'overflow:hidden;text-overflow:ellipsis' }, last ? last.ip : '—'), geo ? h('span', { class: 'muted' }, geo.city) : null),
           h('span', { class: 'row', style: 'gap:6px' }, h('span', { class: 'muted' }, last ? F.rel(last.ts) : tr('never')),
-            ST.can.write() ? U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: n.name }), onClick: function () { U.runTestDialog([n.id]); } }) : null)));
+            ST.can.write() ? focusMark(U.btn('', { icon: 'play', size: 'sm', title: tr('Run a test on {name}', { name: n.name }), onClick: function () { U.runTestDialog([n.id]); } }), 'run:' + n.id) : null)));
       cards.appendChild(card);
     });
     if (ST.can.write()) cards.appendChild(h('a', { class: 'card node-card', href: '#/nodes', style: 'place-items:center;align-content:center;text-align:center;color:var(--text-2);text-decoration:none;min-height:220px;border-style:dashed' },
@@ -151,8 +236,6 @@
     // One credit for the node-card city; the speed-test server's city is unrelated to it.
     var cityCredit = nodes.map(function (n) { var l = ST.latest(n.id); return l ? U.dbipCredit(ST.geo(l.ip), ['city']) : null; }).filter(Boolean)[0];
     if (cityCredit) root.appendChild(h('p', { class: 'hint' }, cityCredit));
-
-    ST.bandwidth.panel(root);
 
     /* ---- comparison chart ---- */
     var chartHost = h('div'), sparseHost = h('div'), legendHost = h('div'), tableMode = false;
@@ -232,6 +315,9 @@
     root.appendChild(h('div', { class: 'grid cols-main mt' },
       U.card(tr('Latest results'), null, h('div', { style: 'margin:-8px -18px -18px' }, resTable), [h('a', { class: 'btn sm', href: '#/history' }, tr('All results'))]),
       U.card(tr('Open alerts'), null, evList, [h('a', { class: 'btn sm', href: '#/alerts' }, tr('Manage'))])));
+
+    // The usage ledger stays on the dashboard, after the comparison chart and latest results.
+    ST.bandwidth.panel(root);
   };
 
   function C_spark(values, color) { return h('div', { 'aria-hidden': 'true' }, ST.charts.spark(values, color)); }
@@ -262,7 +348,7 @@
         [tr('Data used'), tr('{down} down · {up} up · {total} total', { down: F.bytes(r.bytesDown), up: F.bytes(r.bytesUp), total: F.bytes(F.bytesTotal(r.bytesDown, r.bytesUp)) })], [tr('Duration'), F.num(r.duration, 0) + ' s'], [tr('Connections'), r.threads],
         [tr('Test server'), srv.name + ', ' + srv.city + ' (#' + srv.id + ')'], [tr('Public IP'), h('span', { class: 'mono' }, r.ip)],
         [tr('Location'), geo ? h('div', null, geo.city + ', ' + geo.country + ' · ' + geo.isp + ' (AS' + geo.asn + ')', locationCredit(geo)) : tr('Unknown')], [tr('Started by'), r.manual ? tr('You (manual test)') : tr('Schedule')]]),
-      h('div', null, h('div', { class: 'label', style: 'margin-bottom:6px' }, tr('Raw result')), U.code(json)));
+      h('details', { class: 'raw-result' }, h('summary', { class: 'label', style: 'margin-bottom:6px;cursor:pointer' }, tr('Raw result')), U.code(json)));
     U.drawer({ title: tr('Result details'), body: body });
   };
 })();

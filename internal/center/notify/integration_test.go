@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -397,40 +398,281 @@ func TestAttemptDeadlineAndConfigurationRepair(t *testing.T) {
 	}
 }
 
-func TestWorkersDoNotStarveSmallConnectionPool(t *testing.T) {
-	p, ctx := database(t)
-	cfg := p.Config().Copy()
-	cfg.MaxConns = 2
-	limited, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(limited.Close)
-	var count atomic.Int32
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); w.WriteHeader(204) }))
-	defer remote.Close()
-	prefs := preferences(t, limited, remote.URL)
-	worker := &Store{DB: limited, Settings: prefs, Sender: &Transport{}}
-	for i := 0; i < 8; i++ {
-		if _, err := worker.Test(ctx, "webhook"); err != nil {
-			t.Fatal(err)
+// JOOST-274 fixed inputs. Every small-pool scenario uses identical values so phases compare.
+const (
+	smallPoolMaxConns   = 2
+	smallPoolWorkers    = 8
+	smallPoolDeliveries = 8
+	smallPoolBound      = 3 * time.Second
+)
+
+// smallPoolStat is the subset of pgxpool.Stat compared before and after the dispatch phase.
+type smallPoolStat struct {
+	acquires, emptyAcquires, canceledAcquires int64
+	acquired                                  int32
+	emptyAcquireWait                          time.Duration
+}
+
+func readSmallPoolStat(p *pgxpool.Pool) smallPoolStat {
+	s := p.Stat()
+	return smallPoolStat{acquires: s.AcquireCount(), emptyAcquires: s.EmptyAcquireCount(), canceledAcquires: s.CanceledAcquireCount(), acquired: s.AcquiredConns(), emptyAcquireWait: s.EmptyAcquireWaitTime()}
+}
+
+func smallPoolMs(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+// smallPoolReceiver is the local webhook receiver. It counts arrivals and completions and can delay
+// or block before answering. It drains the body without inspecting headers, address or payload.
+type smallPoolReceiver struct {
+	arrived, completed atomic.Int32
+	handlerNanos       atomic.Int64
+	delay              time.Duration
+	block              chan struct{}
+}
+
+func (r *smallPoolReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	start := time.Now()
+	defer func() { r.handlerNanos.Add(int64(time.Since(start))) }()
+	r.arrived.Add(1)
+	_, _ = io.Copy(io.Discard, req.Body)
+	if r.block != nil {
+		select {
+		case <-r.block:
+		case <-req.Context().Done():
+			return
 		}
 	}
-	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+	if r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	w.WriteHeader(http.StatusNoContent)
+	r.completed.Add(1)
+}
+
+// smallPoolFixture is the setup phase: database, two-connection pool, receiver and queued deliveries.
+type smallPoolFixture struct {
+	admin, pool *pgxpool.Pool
+	worker      *Store
+	receiver    *smallPoolReceiver
+	queued      []Delivery
+	setup       time.Duration
+}
+
+func newSmallPoolFixture(t *testing.T, receiver *smallPoolReceiver) *smallPoolFixture {
+	t.Helper()
+	start := time.Now()
+	admin, ctx := database(t)
+	cfg := admin.Config().Copy()
+	cfg.MaxConns = smallPoolMaxConns
+	limited, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal("cannot open limited pool")
+	}
+	t.Cleanup(limited.Close)
+	remote := httptest.NewServer(receiver)
+	t.Cleanup(remote.Close)
+	if receiver.block != nil {
+		t.Cleanup(func() { close(receiver.block) })
+	}
+	f := &smallPoolFixture{admin: admin, pool: limited, receiver: receiver}
+	f.worker = &Store{DB: limited, Settings: preferences(t, limited, remote.URL), Sender: &Transport{}}
+	for range smallPoolDeliveries {
+		d, err := f.worker.Test(ctx, "webhook")
+		if err != nil {
+			t.Fatal("fixture could not queue delivery")
+		}
+		f.queued = append(f.queued, d)
+	}
+	f.setup = time.Since(start)
+	return f
+}
+
+// smallPoolResult holds the delivery-service phase and its committed outcome.
+type smallPoolResult struct {
+	elapsed, verifyElapsed                           time.Duration
+	before, after                                    smallPoolStat
+	maxConns                                         int32
+	dispatchErrors, deadlineErrors, readErrors       int
+	distinct, sent, notSent, singleAttempt, attempts int
+	duplicates                                       int
+}
+
+func (r smallPoolResult) canceledAcquireDelta() int64 {
+	return r.after.canceledAcquires - r.before.canceledAcquires
+}
+
+// run is the delivery-service phase only: eight workers and one bounded context.
+func (f *smallPoolFixture) run(t *testing.T) smallPoolResult {
+	t.Helper()
+	r := smallPoolResult{maxConns: f.pool.Stat().MaxConns(), before: readSmallPoolStat(f.pool)}
+	bounded, cancel := context.WithTimeout(t.Context(), smallPoolBound)
 	defer cancel()
+	start := time.Now()
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	var errs, deadlines atomic.Int32
+	for range smallPoolWorkers {
 		wg.Go(func() {
-			if _, err := worker.Dispatch(bounded); err != nil {
-				t.Error("small pool dispatch", err)
+			if _, err := f.worker.Dispatch(bounded); err != nil {
+				errs.Add(1)
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					deadlines.Add(1)
+				}
 			}
 		})
 	}
 	wg.Wait()
-	if count.Load() != 8 {
-		t.Fatalf("small pool sent %d, want 8", count.Load())
+	r.elapsed = time.Since(start)
+	r.after = readSmallPoolStat(f.pool)
+	r.dispatchErrors, r.deadlineErrors = int(errs.Load()), int(deadlines.Load())
+	return r
+}
+
+// verify reads the committed state of every queued delivery by identity.
+func (f *smallPoolFixture) verify(t *testing.T, r *smallPoolResult) {
+	t.Helper()
+	start := time.Now()
+	seen := make(map[string]bool, len(f.queued))
+	duplicateIDs := 0
+	for _, q := range f.queued {
+		if seen[q.ID] {
+			duplicateIDs++
+			continue
+		}
+		seen[q.ID] = true
+		d, err := f.worker.Delivery(t.Context(), q.ID)
+		if err != nil {
+			r.readErrors++
+			continue
+		}
+		r.attempts += int(d.Attempts)
+		if d.Attempts == 1 {
+			r.singleAttempt++
+		}
+		if d.Status == "sent" && d.Error == nil {
+			r.sent++
+		} else {
+			r.notSent++
+		}
+	}
+	r.distinct = len(seen)
+	r.duplicates = duplicateIDs + max(0, int(f.receiver.arrived.Load())-r.distinct)
+	r.verifyElapsed = time.Since(start)
+}
+
+// verdict is the acceptance check. It reports names and counts only.
+func (r smallPoolResult) verdict(rec *smallPoolReceiver) error {
+	var problems []string
+	check := func(name string, got, want int) {
+		if got != want {
+			problems = append(problems, fmt.Sprintf("%s=%d want %d", name, got, want))
+		}
+	}
+	if r.elapsed > smallPoolBound {
+		problems = append(problems, fmt.Sprintf("dispatchMs=%.1f over bound", smallPoolMs(r.elapsed)))
+	}
+	check("receiverArrived", int(rec.arrived.Load()), smallPoolDeliveries)
+	check("receiverCompleted", int(rec.completed.Load()), smallPoolDeliveries)
+	check("distinctDeliveries", r.distinct, smallPoolDeliveries)
+	check("committedSent", r.sent, smallPoolDeliveries)
+	check("singleAttempt", r.singleAttempt, smallPoolDeliveries)
+	check("duplicates", r.duplicates, 0)
+	check("dispatchErrors", r.dispatchErrors, 0)
+	check("readErrors", r.readErrors, 0)
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// report emits one phase summary with a wall-clock timestamp for comparison to host I/O.
+func (r smallPoolResult) report(t *testing.T, scenario string, f *smallPoolFixture) {
+	t.Helper()
+	out := slog.New(slog.NewJSONHandler(t.Output(), nil))
+	out.Info("JOOST-274 small pool phase", "scenario", scenario,
+		"maxConns", r.maxConns, "workers", smallPoolWorkers, "deliveries", smallPoolDeliveries, "boundMs", smallPoolMs(smallPoolBound),
+		"setupMs", smallPoolMs(f.setup), "dispatchMs", smallPoolMs(r.elapsed), "verifyMs", smallPoolMs(r.verifyElapsed),
+		"acquiredBefore", r.before.acquired, "acquiredAfter", r.after.acquired, "acquireDelta", r.after.acquires-r.before.acquires,
+		"emptyAcquireDelta", r.after.emptyAcquires-r.before.emptyAcquires, "canceledAcquireDelta", r.canceledAcquireDelta(),
+		"acquireWaitMs", smallPoolMs(r.after.emptyAcquireWait-r.before.emptyAcquireWait),
+		"receiverArrived", f.receiver.arrived.Load(), "receiverCompleted", f.receiver.completed.Load(),
+		"receiverHandlerMs", smallPoolMs(time.Duration(f.receiver.handlerNanos.Load())),
+		"distinctDeliveries", r.distinct, "committedSent", r.sent, "notSent", r.notSent, "singleAttempt", r.singleAttempt, "attempts", r.attempts,
+		"dispatchErrors", r.dispatchErrors, "deadlineErrors", r.deadlineErrors, "readErrors", r.readErrors, "duplicates", r.duplicates)
+
+}
+
+func TestWorkersDoNotStarveSmallConnectionPool(t *testing.T) {
+	f := newSmallPoolFixture(t, &smallPoolReceiver{})
+	r := f.run(t)
+	f.verify(t, &r)
+	r.report(t, "idle-receiver", f)
+	if err := r.verdict(f.receiver); err != nil {
+		t.Fatal("small pool dispatch:", err)
 	}
 	t.Log("PASS: eight concurrent dispatchers send through a two-connection pool without starvation")
+}
+
+// Negative control: both pool connections are held for the whole bound, so dispatch is deliberately
+// blocked. The verdict must fail, and the delay must be attributed to the pool, not the receiver.
+func TestSmallPoolMeasurementFailsWhenPoolIsHeld(t *testing.T) {
+	f := newSmallPoolFixture(t, &smallPoolReceiver{})
+	var held []*pgxpool.Conn
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			for _, c := range held {
+				c.Release()
+			}
+		})
+	}
+	t.Cleanup(release)
+	for range smallPoolMaxConns {
+		c, err := f.pool.Acquire(t.Context())
+		if err != nil {
+			t.Fatal("cannot hold pool connection")
+		}
+		held = append(held, c)
+	}
+	r := f.run(t)
+	release()
+	f.verify(t, &r)
+	r.report(t, "held-pool", f)
+	if r.verdict(f.receiver) == nil {
+		t.Fatal("verdict passed although every pool connection was held")
+	}
+	if r.canceledAcquireDelta() == 0 || f.receiver.arrived.Load() != 0 || r.before.acquired != smallPoolMaxConns {
+		t.Fatalf("pool wait not attributed: canceledAcquireDelta=%d receiverArrived=%d acquiredBefore=%d", r.canceledAcquireDelta(), f.receiver.arrived.Load(), r.before.acquired)
+	}
+}
+
+// Attribution control: a delayed local receiver must show up as receiver time with no canceled acquires.
+// Empty acquisitions and receiver time distinguish queueing on the pool from receiver delay.
+func TestSmallPoolMeasurementAttributesDelayedReceiver(t *testing.T) {
+	const delay = 250 * time.Millisecond
+	f := newSmallPoolFixture(t, &smallPoolReceiver{delay: delay})
+	r := f.run(t)
+	f.verify(t, &r)
+	r.report(t, "delayed-receiver", f)
+	if err := r.verdict(f.receiver); err != nil {
+		t.Fatal("delayed receiver dispatch:", err)
+	}
+	if handler := time.Duration(f.receiver.handlerNanos.Load()); handler < smallPoolDeliveries*delay || r.canceledAcquireDelta() != 0 {
+		t.Fatalf("receiver delay not attributed: receiverHandlerMs=%.1f canceledAcquireDelta=%d", smallPoolMs(handler), r.canceledAcquireDelta())
+	}
+}
+
+// Negative control: a receiver that never answers within the bound must fail the verdict, with arrivals
+// recorded and no completed sends.
+func TestSmallPoolMeasurementFailsWhenReceiverBlocks(t *testing.T) {
+	f := newSmallPoolFixture(t, &smallPoolReceiver{block: make(chan struct{})})
+	r := f.run(t)
+	f.verify(t, &r)
+	r.report(t, "blocked-receiver", f)
+	if r.verdict(f.receiver) == nil {
+		t.Fatal("verdict passed although the receiver was blocked")
+	}
+	if f.receiver.arrived.Load() == 0 || f.receiver.completed.Load() != 0 {
+		t.Fatalf("receiver block not attributed: receiverArrived=%d receiverCompleted=%d", f.receiver.arrived.Load(), f.receiver.completed.Load())
+	}
 }
 
 // Quiet hours hold alert deliveries (not test messages), let critical alerts through when allowed, and release the

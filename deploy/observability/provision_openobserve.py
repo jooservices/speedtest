@@ -43,6 +43,18 @@ def read_env_file(path: str | None) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
+# Fixed names for the kind of resource a route addresses. Only these values ever reach an error message.
+_RESOURCES = {("alerts", "templates"): "templates", ("alerts", "destinations"): "destinations",
+              ("alerts",): "alerts", ("dashboards",): "dashboards", ("streams",): "streams"}
+
+
+def _resource(path: str) -> str:
+    """The fixed category of the route after the org; nothing from the path itself is returned."""
+    parts = [part for part in path.split("?", 1)[0].split("/") if part]
+    rest = parts[3:] if parts[1:2] == ["v2"] else parts[2:]
+    return _RESOURCES.get(tuple(rest[:2])) or _RESOURCES.get(tuple(rest[:1]), "resource")
+
+
 class Client:
     def __init__(self, url: str, org: str, user: str, password: str):
         self.url, self.org = url.rstrip("/"), org
@@ -56,19 +68,28 @@ class Client:
             with urllib.request.urlopen(req, timeout=20) as res:
                 raw = res.read()
         except urllib.error.HTTPError as error:
-            detail = error.read().decode(errors="replace")[:300]
-            raise SystemExit(f"OpenObserve {method} {path} failed: HTTP {error.code} {detail}") from None
-        except OSError as error:
-            raise SystemExit(f"OpenObserve is not reachable at {self.url}: {error}") from None
+            status = error.code
+            error.close()
+            raise SystemExit(f"OpenObserve {method} failed: HTTP {status} ({_resource(path)})") from None
+        except OSError:
+            raise SystemExit(f"OpenObserve is not reachable ({method} request failed)") from None
         return json.loads(raw) if raw else None
 
 
-def ensure(c: "Client", kind: str, name: str, body: dict) -> None:
-    """Create a template or destination, or update it when it already exists."""
+def ensure(c: "Client", kind: str, name: str, body: dict) -> bool:
+    """Create a template or destination, update it when it differs, and leave it alone when it already matches.
+    False, with nothing written, when the list cannot be trusted."""
     base = f"/api/{c.org}/alerts/{kind}"
-    existing = c.call("GET", base) or []
-    names = {item.get("name") for item in (existing if isinstance(existing, list) else existing.get("list", []))}
-    c.call("PUT" if name in names else "POST", f"{base}/{name}" if name in names else base, body)
+    listed = _named_rows(c.call("GET", base))
+    if listed is None:
+        print(f"{kind} kept: the {kind} list could not be read, so nothing was created or changed")
+        return False
+    rows = [row for row in listed if row["name"] == name]
+    if not rows:
+        c.call("POST", base, body)
+    elif not _matches(body, rows[0]):
+        c.call("PUT", f"{base}/{name}", body)
+    return True
 
 
 # ---------------------------------------------------------------- dashboard
@@ -103,9 +124,16 @@ def dashboard() -> dict:
         panel(4, "Age of the newest result (seconds)", "line", [("speedtest_last_result_age_seconds", "speedtest_last_result_age_seconds")], 12, 7, "seconds", "Rises when no node reports."),
         panel(5, "Notification backlog", "line", [
             ("speedtest_notification_deliveries_pending", "speedtest_notification_deliveries_pending"),
+            ("speedtest_notification_deliveries_overdue", "speedtest_notification_deliveries_overdue"),
             ("speedtest_notification_deliveries_failed", "speedtest_notification_deliveries_failed"),
-            ("speedtest_notification_outbox_pending", "speedtest_notification_outbox_pending")], 0, 14, "short"),
-        panel(6, "Oldest pending notification (seconds)", "line", [("speedtest_notification_oldest_pending_age_seconds", "speedtest_notification_oldest_pending_age_seconds")], 12, 14, "seconds"),
+            ("speedtest_notification_outbox_pending", "speedtest_notification_outbox_pending"),
+            ("increase(speedtest_notification_delivery_failures_total[15m])", "speedtest_notification_delivery_failures_total"),
+            ("increase(speedtest_notification_delivery_uncertain_total[15m])", "speedtest_notification_delivery_uncertain_total")], 0, 14, "short",
+              "Pending includes held messages and scheduled retries; overdue counts only messages past their retry time plus the grace period."),
+        panel(6, "Oldest pending and submitted notification (seconds)", "line", [
+            ("speedtest_notification_oldest_pending_age_seconds", "speedtest_notification_oldest_pending_age_seconds"),
+            ("speedtest_notification_oldest_submitted_age_seconds", "speedtest_notification_oldest_submitted_age_seconds")], 12, 14, "seconds",
+              "Submitted age waits for a delivery receipt; for messages submitted before the upgrade it is a lower bound."),
         panel(7, "Database pool", "line", [("speedtest_db_pool_acquired_connections", "speedtest_db_pool_acquired_connections"), ("speedtest_db_pool_max_connections", "speedtest_db_pool_max_connections")], 0, 21, "short"),
         panel(8, "Seconds since each background job last succeeded", "line", [("time() - speedtest_job_last_success_timestamp_seconds", "speedtest_job_last_success_timestamp_seconds")], 12, 21, "seconds"),
         panel(9, "Errors in the logs", "bar", [("SELECT histogram(_timestamp, '5 minutes') AS ts, count(*) AS errors FROM \"speedtest_logs\" WHERE level = 'ERROR' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 28, "short", columns=("ts", ["errors"])),
@@ -141,8 +169,10 @@ ALERTS = [
     promql_alert("speedtest-latency-p95", "http_request_duration_seconds_bucket", "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))", ">", 1.0, 10, "p95 request latency above one second. Runbook: docs/operations.md#slow-requests"),
     promql_alert("speedtest-no-results", "speedtest_last_result_age_seconds", "speedtest_last_result_age_seconds", ">", 7200, 5, "No result arrived for two hours (twice the default interval). Runbook: docs/operations.md#no-results"),
     promql_alert("speedtest-nodes-offline", "speedtest_nodes_offline", "speedtest_nodes_offline", ">=", 1, 10, "One or more nodes stopped reporting. Runbook: docs/operations.md#nodes-offline"),
-    promql_alert("speedtest-notifications-failing", "speedtest_notification_deliveries_failed", "increase(speedtest_notification_deliveries_failed[15m])", ">", 0, 5, "Notification deliveries failed. Runbook: docs/operations.md#notifications-stuck"),
-    promql_alert("speedtest-notifications-stuck", "speedtest_notification_oldest_pending_age_seconds", "speedtest_notification_oldest_pending_age_seconds", ">", 600, 5, "A notification has waited more than ten minutes. Runbook: docs/operations.md#notifications-stuck"),
+    promql_alert("speedtest-notifications-failing", "speedtest_notification_delivery_failures_total", "increase(speedtest_notification_delivery_failures_total[15m])", ">", 0, 5, "A notification delivery failed in the last 15 minutes. Runbook: docs/operations.md#notifications-stuck"),
+    promql_alert("speedtest-notifications-stuck", "speedtest_notification_deliveries_overdue", "speedtest_notification_deliveries_overdue", ">", 0, 5, "A pending notification is more than ten minutes past its retry time; held messages and scheduled retries do not count. Runbook: docs/operations.md#notifications-stuck"),
+    promql_alert("speedtest-notifications-receipt-delayed", "speedtest_notification_oldest_submitted_age_seconds", "speedtest_notification_oldest_submitted_age_seconds", ">", 600, 5, "A submitted notification has had no delivery receipt for more than ten minutes. Runbook: docs/operations.md#notifications-receipt-delayed"),
+    promql_alert("speedtest-notifications-uncertain", "speedtest_notification_delivery_uncertain_total", "increase(speedtest_notification_delivery_uncertain_total[15m])", ">", 0, 5, "A notification delivery outcome became uncertain in the last 15 minutes; do not resend it blindly. Runbook: docs/operations.md#notifications-uncertain"),
     promql_alert("speedtest-db-pool-exhausted", "speedtest_db_pool_acquired_connections", "speedtest_db_pool_acquired_connections / speedtest_db_pool_max_connections", ">=", 0.9, 5, "The database pool is almost fully used. Runbook: docs/operations.md#database-pool"),
     promql_alert("speedtest-job-stale", "speedtest_job_last_success_timestamp_seconds", "time() - (speedtest_job_last_success_timestamp_seconds{job=~\"alerts|notification\"} > 0)", ">", 900, 5, "A loop that runs continuously has not succeeded for 15 minutes. Runbook: docs/operations.md#background-jobs"),
     promql_alert("speedtest-daily-job-stale", "speedtest_job_last_success_timestamp_seconds", "time() - (speedtest_job_last_success_timestamp_seconds{job=~\"retention|geo_backfill\"} > 0)", ">", 93600, 5, "A loop that runs once a day has not succeeded for 26 hours. Runbook: docs/operations.md#background-jobs"),
@@ -165,15 +195,267 @@ def alert_body(a: dict, destinations: list[str]) -> dict:
                                   "frequency": 1, "cron": "", "frequency_type": "minutes", "silence": a["silence"]}}
 
 
+def _listing(payload) -> list | None:
+    """Alerts come back as {"list": [...]}; destinations come back as a list. Any other shape gives None."""
+    rows = payload.get("list") if isinstance(payload, dict) else payload
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
+
+
 def _records(payload) -> list:
-    """Alerts come back as {"list": [...]}; destinations come back as a list. Both shapes are accepted."""
-    if isinstance(payload, list):
-        rows = payload
-    elif isinstance(payload, dict) and isinstance(payload.get("list"), list):
-        rows = payload["list"]
-    else:
-        rows = []
-    return [row for row in rows if isinstance(row, dict)]
+    """The rows of _listing, or [] for any other shape."""
+    return _listing(payload) or []
+
+
+def _named_rows(payload) -> list | None:
+    """The rows of a list read before a write. None unless the shape is known and every row is an object with a name."""
+    rows = payload.get("list") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return None
+    if not all(isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] for row in rows):
+        return None
+    return rows
+
+
+# Top-level fields the server assigns or maintains. A defined body never sets them, so they are not compared.
+SERVER_MANAGED = frozenset({"alert_id", "id", "dashboardId", "dashboard_id", "owner", "created", "updated", "created_at",
+                            "updated_at", "last_edited_by", "last_triggered_at", "last_satisfied_at", "hash"})
+
+
+def _empty(value) -> bool:
+    return value is None or (isinstance(value, (str, list, dict)) and not value)
+
+
+def _same_map(want: dict, have) -> bool:
+    """Nested maps match on their full key sets: a key on either side must match, and an omitted key equals an empty one."""
+    return isinstance(have, dict) and all(_same(want.get(k), have.get(k)) for k in set(want) | set(have))
+
+
+def _same(want, have) -> bool:
+    """True when `have` equals `want`. Nested maps are strict (extra non-empty keys differ); omitted empty equals empty."""
+    if _empty(want) and _empty(have):
+        return True
+    if isinstance(want, dict):
+        return _same_map(want, have)
+    if isinstance(want, list):
+        return isinstance(have, list) and len(want) == len(have) and all(map(_same, want, have))
+    if isinstance(want, bool) or isinstance(have, bool):
+        return want is have
+    return want == have
+
+
+def _matches(want: dict, have) -> bool:
+    return isinstance(have, dict) and all(_same(v, have.get(k)) for k, v in want.items() if k not in SERVER_MANAGED)
+
+
+# Nested defaults OpenObserve 1.1.2 adds to every stored alert, as (path, key, value). Each is ignored only at that path,
+# only with exactly that value and only when the defined body leaves it unset, so align_time 1 or false still differs.
+ALERT_DEFAULTS = ((("trigger_condition",), "align_time", True),)
+PROMQL_ALERT_DEFAULTS = ((("query_condition", "promql_condition"), "ignore_case", False),)
+
+
+def _dig(d, path: tuple):
+    for key in path:
+        d = d.get(key) if isinstance(d, dict) else None
+    return d
+
+
+def _without(have: dict, path: tuple, key: str, value) -> dict:
+    """A copy of `have` without the key at `path` when it holds exactly `value` (true is not 1). `have` is never changed."""
+    inner = _dig(have, path)
+    if not isinstance(inner, dict) or inner.get(key) is not value:
+        return have
+    copy = outer = dict(have)
+    for step in path:
+        outer[step] = dict(outer[step])
+        outer = outer[step]
+    del outer[key]
+    return copy
+
+
+def _stored_alert(want: dict, have: dict) -> dict:
+    """`have` without the observed server defaults that `want` leaves unset; any other value still counts as drift."""
+    promql = _dig(want, ("query_condition", "type")) == "promql"
+    for path, key, value in ALERT_DEFAULTS + (PROMQL_ALERT_DEFAULTS if promql else ()):
+        if _dig(want, (*path, key)) is None:
+            have = _without(have, path, key, value)
+    return have
+
+
+def _read(c: "Client", path: str):
+    """GET that returns None instead of exiting, so an incomplete read leads to an update or to no change, never a delete."""
+    try:
+        return c.call("GET", path)
+    except (SystemExit, Exception):
+        return None
+
+
+def _dashboard_summary(d: dict) -> tuple:
+    """(title, id) of one listed dashboard. The v5 list carries only a summary, flat or wrapped in \"v5\"."""
+    v5 = d.get("v5") if isinstance(d.get("v5"), dict) else {}
+    return d.get("title") or v5.get("title"), d.get("dashboard_id") or d.get("dashboardId") or v5.get("dashboardId")
+
+
+def _listing_summaries(listing) -> list | None:
+    """(title, id) of every listed dashboard, or None when the listing is malformed or any row has no title."""
+    rows = listing.get("dashboards") if isinstance(listing, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(d, dict) for d in rows):
+        return None
+    summaries = [_dashboard_summary(d) for d in rows]
+    return summaries if all(isinstance(title, str) and title for title, _ in summaries) else None
+
+
+def _dashboard_ids(listing) -> list | None:
+    """Unique ids, in listed order, of dashboards titled DASHBOARD_TITLE, or None when the listing is incomplete
+    (malformed, a row without a title, or one of ours without an id). A duplicated id is read and deleted once."""
+    summaries = _listing_summaries(listing)
+    if summaries is None:
+        return None
+    ours = [did for title, did in summaries if title == DASHBOARD_TITLE]
+    return list(dict.fromkeys(ours)) if all(isinstance(did, str) and did for did in ours) else None
+
+
+def _dashboard_detail(c: "Client", did: str):
+    """The body of one dashboard in its declared version (see _envelope_body), or None when unreadable."""
+    return _dashboard_body(_read(c, f"/api/{c.org}/dashboards/{did}?folder={FOLDER}"), did)
+
+
+def _envelope_body(full: dict):
+    """The dashboard inside {"version": 5, "v1": null, ..., "v5": {...}, ..., "v8": null, "hash": ..., "updatedAt": ...}.
+    An explicit "version" is authoritative: its slot or nothing, never another slot. Without "version" the newest vN
+    is used, and without any vN the flat body itself."""
+    slots = [k for k in full if k[:1] == "v" and k[1:].isdigit()]
+    if not slots:
+        return full
+    if "version" not in full:
+        return full[max(slots, key=lambda k: int(k[1:]))]
+    version = full["version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None
+    return full.get(f"v{version}")
+
+
+def _dashboard_body(full, did: str):
+    """The body from _envelope_body. None unless it is our titled dashboard with tabs and this id, so a bad declared
+    slot is never replaced by another one."""
+    if not isinstance(full, dict):
+        return None
+    body = _envelope_body(full)
+    if not isinstance(body, dict) or body.get("title") != DASHBOARD_TITLE or not isinstance(body.get("tabs"), list):
+        return None
+    own = body.get("dashboardId") or body.get("dashboard_id")
+    return body if own in (None, "", did) else None
+
+
+def _read_dashboards(c: "Client", base: str) -> tuple:
+    """Return (ids, details, reason); reason is non-empty when the listing or a same-titled dashboard was unreadable."""
+    ids = _dashboard_ids(c.call("GET", f"{base}?folder={FOLDER}"))
+    if ids is None:
+        return None, None, "kept: the dashboard list could not be read, so nothing was deleted or replaced"
+    details = {did: _dashboard_detail(c, did) for did in ids}
+    if any(detail is None for detail in details.values()):
+        return None, None, "kept: the existing dashboard could not be read, so nothing was deleted or replaced"
+    return ids, details, ""
+
+
+def _matching_id(want: dict, details: dict):
+    """The id of the first dashboard that already matches ours, or None."""
+    return next((did for did, detail in details.items() if _matches(want, detail)), None)
+
+
+def _delete_others(c: "Client", base: str, ids: list, keep) -> None:
+    for did in ids:
+        if did != keep:
+            c.call("DELETE", f"{base}/{did}?folder={FOLDER}")
+
+
+def _dashboard_outcome(keep, ids: list) -> str:
+    if keep is not None:
+        return "unchanged"
+    return "replaced" if ids else "created"
+
+
+def reconcile_dashboard(c: "Client") -> str:
+    """Keep a matching dashboard; otherwise create ours, then remove the old ones. Nothing changes unless the listing
+    and every same-titled dashboard were read completely."""
+    want, base = dashboard(), f"/api/{c.org}/dashboards"
+    ids, details, reason = _read_dashboards(c, base)
+    if reason:
+        return reason
+    keep = _matching_id(want, details)
+    if keep is None:
+        # Create first: a failed POST exits before any delete, so the old dashboard survives.
+        c.call("POST", f"{base}?folder={FOLDER}", want)
+    _delete_others(c, base, ids, keep)
+    return _dashboard_outcome(keep, ids)
+
+
+def reconcile_alert(c: "Client", a: dict, row: dict | None, destinations: list[str]) -> str:
+    """Create, update in place, or leave one alert. Routing comes from the per-alert route; the list omits it."""
+    body = alert_body(a, destinations)
+    if row is None:
+        c.call("POST", f"/api/v2/{c.org}/alerts", body)
+        return "created"
+    alert_id = row.get("alert_id") or row.get("id")
+    if not alert_id:
+        return "skipped: the alert list gave no id to update"
+    have = _read(c, f"/api/v2/{c.org}/alerts/{alert_id}")
+    stored = _stored_alert(body, have) if isinstance(have, dict) and "error" not in have else None
+    if not isinstance(stored, dict) or stored.get("name") != a["name"]:
+        return "kept: the alert could not be read or did not carry its name, so it was not changed"
+    if _matches(body, stored):
+        return "unchanged"
+    c.call("PUT", f"/api/v2/{c.org}/alerts/{alert_id}", body)
+    return "updated"
+
+
+def _by_name(rows: list) -> tuple[dict, set]:
+    """The first row per name, plus the names the list returns more than once."""
+    current, twice = {}, set()
+    for row in rows:
+        name = row.get("name")
+        if name in current:
+            twice.add(name)
+        current.setdefault(name, row)
+    return current, twice
+
+
+def _streams(c: "Client") -> dict | None:
+    """Stream names per type. None, after saying which list failed, when a list cannot be trusted."""
+    streams = {}
+    for kind in ("logs", "metrics"):
+        rows = _named_rows(c.call("GET", f"/api/{c.org}/streams?type={kind}"))
+        if rows is None:
+            print(f"alerts kept: the {kind} stream list could not be read, so no alert was created or changed")
+            return None
+        streams[kind] = {row["name"] for row in rows}
+    return streams
+
+
+def reconcile_alerts(c: "Client", destinations: list[str]) -> bool:
+    """Reconcile every defined alert. False when one was kept or skipped; alerts waiting for a stream do not count."""
+    rows = _named_rows(c.call("GET", f"/api/v2/{c.org}/alerts"))
+    if rows is None:
+        print("alerts kept: the alert list could not be read, so no alert was created or changed")
+        return False
+    current, twice = _by_name(rows)
+    streams = _streams(c)
+    if streams is None:
+        return False
+    pending, ok = [], True
+    for a in ALERTS:
+        if a["name"] in twice:
+            result = "kept: the alert list holds this name more than once, so nothing was changed or deleted"
+        elif a["stream"] not in streams[a["stream_type"]]:
+            # OpenObserve only accepts an alert on a stream that exists; it appears with the first data point.
+            pending.append(a["name"])
+            continue
+        else:
+            result = reconcile_alert(c, a, current.get(a["name"]), destinations)
+        print("alert", a["name"], result)
+        ok &= not result.startswith(("kept:", "skipped:"))
+    if pending:
+        print("waiting for data before these alerts can be created (run this script again later):", ", ".join(pending))
+    return ok
 
 
 def verify_installation(c: "Client") -> int:
@@ -249,87 +531,106 @@ def _report_rule(name: str, current: dict | None, known: set[str]) -> int:
     return problems
 
 
-def main() -> int:
+def _settings() -> dict:
+    """Connection and destination settings from the environment (secrets are never printed)."""
+    bot, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
+    return {
+        "url": os.environ.get("OPENOBSERVE_URL", "http://127.0.0.1:15080"),
+        "org": os.environ.get("OPENOBSERVE_ORG", "default"),
+        "webhook": os.environ.get("SPEEDTEST_ALERT_WEBHOOK_URL", ""),
+        "bot": bot,
+        "chat": chat,
+    }
+
+
+def _dry_run(cfg: dict) -> int:
+    print(f"dry run against {cfg['url']} org {cfg['org']}")
+    print(f"dashboard: {DASHBOARD_TITLE} ({len(dashboard()['tabs'][0]['panels'])} panels)")
+    telegram = "yes" if cfg["bot"] and cfg["chat"] else "no (token not supplied)"
+    print(f"destinations: webhook={'yes' if cfg['webhook'] else 'no'} telegram={telegram}")
+    for a in ALERTS:
+        print(f"alert: {a['name']} [{a['kind']}] period {a['period']} min")
+    return 0
+
+
+def _client(cfg: dict, verify: bool) -> "Client":
+    user, password = os.environ.get("OPENOBSERVE_USER", ""), os.environ.get("OPENOBSERVE_PASSWORD", "")
+    if not user or not password:
+        mode = "--verify" if verify else "--apply"
+        sys.exit(f"OPENOBSERVE_USER and OPENOBSERVE_PASSWORD are required with {mode} (they are never printed).")
+    return Client(cfg["url"], cfg["org"], user, password)
+
+
+def _destination(c: "Client", name: str, url: str, text: str) -> bool:
+    """Reconcile the template and the destination called name; False when either failed."""
+    return bool(ensure(c, "templates", name, {"name": name, "body": text, "type": "http", "title": ""})
+                and ensure(c, "destinations", name, {"name": name, "url": url, "method": "post", "skip_tls_verify": False, "template": name, "headers": {}, "type": "http"}))
+
+
+def _wanted_destinations(cfg: dict) -> list[tuple[str, str, str]]:
+    """Telegram or a webhook when supplied, as (name, url, template body)."""
+    wanted = []
+    if cfg["webhook"]:
+        wanted.append(("speedtest-webhook", cfg["webhook"], json.dumps({"text": "Speedtest alert {alert_name}: {alert_description}"})))
+    if cfg["bot"] and cfg["chat"]:
+        wanted.append(("speedtest-telegram", f"https://api.telegram.org/bot{cfg['bot']}/sendMessage",
+                       json.dumps({"chat_id": cfg["chat"], "text": "Speedtest alert {alert_name}\n{alert_description}"})))
+    return wanted
+
+
+def _reconcile_destinations(c: "Client", cfg: dict) -> tuple[list[str], list[str]]:
+    """Return (destination names, names that could not be reconciled)."""
+    wanted = _wanted_destinations(cfg)
+    unrouted = not wanted
+    if unrouted:
+        # OpenObserve refuses an alert without a destination. Until a real one is supplied the alerts point at a
+        # destination that cannot deliver: they evaluate and show their state in OpenObserve, nothing reaches a person.
+        # OpenObserve's SSRF guard rejects private and unresolvable hosts, so the placeholder is a public address that
+        # ignores the call; the body carries no alert text.
+        wanted = [(UNROUTED_DESTINATION, "https://example.com/", json.dumps({"alert": "unrouted"}))]
+    broken = [name for name, url, text in wanted if not _destination(c, name, url, text)]
+    if unrouted:
+        print("WARNING: no real destination configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, or SPEEDTEST_ALERT_WEBHOOK_URL, and run again): alerts are evaluated but delivered nowhere")
+    return [name for name, _url, _text in wanted], broken
+
+
+def _apply(c: "Client", cfg: dict, dashboard_only: bool) -> int:
+    # Dashboard: leave a matching one alone, otherwise replace the one with our title.
+    status = reconcile_dashboard(c)
+    print("dashboard", status)
+    settled = not status.startswith("kept:")
+    if dashboard_only:
+        return 0 if settled else 1
+    destinations, broken = _reconcile_destinations(c, cfg)
+    # Alerts.
+    if broken:
+        print("alerts kept: a destination could not be reconciled, so no alert was created or changed")
+        return 1
+    settled &= reconcile_alerts(c, destinations)
+    return 0 if settled else 1
+
+
+def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--verify", action="store_true", help="compare the defined alerts with the installation and exit non-zero when they differ")
     ap.add_argument("--env-file")
     ap.add_argument("--dashboard-only", action="store_true", help="skip destinations and alerts (production alerts run in Prometheus/Alertmanager)")
-    args = ap.parse_args()
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = _parse_args()
     read_env_file(args.env_file)
-    url = os.environ.get("OPENOBSERVE_URL", "http://127.0.0.1:15080")
-    org = os.environ.get("OPENOBSERVE_ORG", "default")
-    webhook = os.environ.get("SPEEDTEST_ALERT_WEBHOOK_URL", "")
-    bot, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
+    cfg = _settings()
     if args.verify and (args.apply or args.dashboard_only):
         sys.exit("--verify only reads the installation; do not combine it with --apply or --dashboard-only.")
     if not args.apply and not args.verify:
-        print(f"dry run against {url} org {org}")
-        print(f"dashboard: {DASHBOARD_TITLE} ({len(dashboard()['tabs'][0]['panels'])} panels)")
-        print(f"destinations: webhook={'yes' if webhook else 'no'} telegram={'yes' if bot and chat else 'no (token not supplied)'}")
-        for a in ALERTS:
-            print(f"alert: {a['name']} [{a['kind']}] period {a['period']} min")
-        return 0
-    user, password = os.environ.get("OPENOBSERVE_USER", ""), os.environ.get("OPENOBSERVE_PASSWORD", "")
-    if not user or not password:
-        if args.verify:
-            sys.exit("OPENOBSERVE_USER and OPENOBSERVE_PASSWORD are required with --verify (they are never printed).")
-        sys.exit("OPENOBSERVE_USER and OPENOBSERVE_PASSWORD are required with --apply (they are never printed).")
-    c = Client(url, org, user, password)
+        return _dry_run(cfg)
+    c = _client(cfg, args.verify)
     if args.verify:
         return verify_installation(c)
-
-    # Dashboard: replace the one with our title.
-    existing = c.call("GET", f"/api/{org}/dashboards") or {}
-    for d in existing.get("dashboards", []):
-        did = d.get("dashboard_id") or d.get("dashboardId") or (d.get("v5") or {}).get("dashboardId")
-        title = d.get("title") or (d.get("v5") or {}).get("title")
-        if title == DASHBOARD_TITLE and did:
-            c.call("DELETE", f"/api/{org}/dashboards/{did}?folder={FOLDER}")
-    c.call("POST", f"/api/{org}/dashboards?folder={FOLDER}", dashboard())
-    print("dashboard created")
-
-    # Destinations. Telegram or a webhook when supplied; otherwise a placeholder that cannot deliver.
-    destinations: list[str] = []
-
-    def destination(name: str, url: str, text: str) -> None:
-        ensure(c, "templates", name, {"name": name, "body": text, "type": "http", "title": ""})
-        ensure(c, "destinations", name, {"name": name, "url": url, "method": "post", "skip_tls_verify": False, "template": name, "headers": {}, "type": "http"})
-        destinations.append(name)
-
-    if args.dashboard_only:
-        return 0
-    if webhook:
-        destination("speedtest-webhook", webhook, json.dumps({"text": "Speedtest alert {alert_name}: {alert_description}"}))
-    if bot and chat:
-        destination("speedtest-telegram", f"https://api.telegram.org/bot{bot}/sendMessage",
-                    json.dumps({"chat_id": chat, "text": "Speedtest alert {alert_name}\n{alert_description}"}))
-    if not destinations:
-        # OpenObserve refuses an alert without a destination. Until a real one is supplied the alerts point at a
-        # destination that cannot deliver: they evaluate and show their state in OpenObserve, nothing reaches a person.
-        # OpenObserve's SSRF guard rejects private and unresolvable hosts, so the placeholder is a public address that
-        # ignores the call; the body carries no alert text.
-        destination(UNROUTED_DESTINATION, "https://example.com/", json.dumps({"alert": "unrouted"}))
-        print("WARNING: no real destination configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, or SPEEDTEST_ALERT_WEBHOOK_URL, and run again): alerts are evaluated but delivered nowhere")
-
-    # Alerts.
-    current = {a["name"]: a for a in (c.call("GET", f"/api/v2/{org}/alerts") or {}).get("list", [])}
-    streams = {t: {x["name"] for x in (c.call("GET", f"/api/{org}/streams?type={t}") or {}).get("list", [])} for t in ("logs", "metrics")}
-    pending = []
-    for a in ALERTS:
-        if a["stream"] not in streams[a["stream_type"]]:
-            # OpenObserve only accepts an alert on a stream that exists; it appears with the first data point.
-            pending.append(a["name"])
-            continue
-        body = alert_body(a, destinations)
-        if a["name"] in current:
-            c.call("PUT", f"/api/v2/{org}/alerts/{current[a['name']]['alert_id']}", body)
-        else:
-            c.call("POST", f"/api/v2/{org}/alerts", body)
-        print("alert", a["name"])
-    if pending:
-        print("waiting for data before these alerts can be created (run this script again later):", ", ".join(pending))
-    return 0
+    return _apply(c, cfg, args.dashboard_only)
 
 
 if __name__ == "__main__":

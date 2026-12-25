@@ -125,12 +125,20 @@ func assertEvidenceText(t *testing.T, csvNote string, pdf []byte, mail string) {
 // The SQL integration case checks the timestamps. This unit case verifies that the
 // report rebuild replaces previous totals and never adds either independent count.
 func TestAC3LateSnapshotReplacesGapOnly(t *testing.T) {
+	// Positions follow the scan order in Store.scanRows; plan columns now come from periodSQL.
+	const (
+		testsCol               = 5
+		failuresCol            = 6
+		downtimeMinCol         = 11
+		estimatedEmptySlotsCol = 12
+		heartbeatAlertsCol     = 13
+	)
 	row := mainRow("ISP", "n1", nil, nil, nil)
-	row[8], row[9], row[15], row[16] = 3, 2, 1, 1
+	row[testsCol], row[failuresCol], row[estimatedEmptySlotsCol], row[heartbeatAlertsCol] = 3, 2, 1, 1
 	db := &fakePool{main: [][]any{row}}
 	store := Store{DB: db, Now: func() time.Time { return now }}
 	for _, minutes := range []int{180, 150, 150} {
-		row[14] = minutes
+		row[downtimeMinCol] = minutes
 		got, err := store.Build(t.Context(), "2026-10", "", "")
 		if err != nil {
 			t.Fatal(err)

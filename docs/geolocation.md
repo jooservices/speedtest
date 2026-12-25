@@ -90,13 +90,28 @@ new directories 0700; downloaded databases and secrets are ignored by Git.
 Environment variables must be exported by the caller (`.env` is configuration
 input for the deployment environment, not parsed by this package).
 
-`UpdaterSettings` has `LicenseKey(context.Context) (string, error)` and
-`AutoUpdate(context.Context) (bool, error)`. The environment adapter reads the
-current values on every check. JOOST-31 can provide stored Settings without
-changing this package. `Run` checks on startup and every seven days; disabling
-auto-update prevents all downloads but keeps existing lookups working. A missing
-key produces a single warning per reader and skips downloads. Set a key and
-leave auto-update enabled to recover on the next check, or call `Update` once.
+`UpdaterSettings` has `Read(context.Context) (UpdaterConfig, error)`;
+`UpdaterConfig` carries `LicenseKey` and `AutoUpdate`, and every check calls
+`Read` again. `EnvironmentSettings` reads `SPEEDTEST_GEOLITE2_LICENSE_KEY` and
+`SPEEDTEST_GEOLITE2_AUTO_UPDATE` (default `true`; a non-boolean value is a read
+error and skips that check). JOOST-31 stored Settings use `StoredSettings` with
+the environment as fallback: before the first Settings save the environment
+values apply, but a stored key replaces the environment key; after a save the
+saved `geoAutoUpdate` applies and an empty stored key falls back to the
+environment key. Without `APP_KEY` only the environment adapter is used.
+
+`Run` checks on startup, every seven days (`UpdateInterval`) and after each
+Settings change signal. The settings store sends that signal after a committed
+save that carries `geoKey`, writes the first Settings document or alters
+`geoAutoUpdate`. The signal is in-process only, carries no values and holds at
+most one pending wake-up, so several saves before the next check coalesce into
+one check, which reads current settings. Other center processes and the
+environment adapter receive no signal; they see changes at the next weekly
+check or after a restart. Disabling auto-update stops GeoLite2 downloads but
+keeps existing lookups working; it does not control DB-IP Lite. With
+auto-update enabled, a missing key produces a single warning per reader and
+skips GeoLite2 downloads. Set a key and leave auto-update enabled to recover on
+the next check, or call `Update` once.
 
 The download origin is configurable. HTTPS is mandatory except loopback HTTP
 for tests. With `SPEEDTEST_GEOLITE2_ACCOUNT_ID`, the updater uses MaxMind's
@@ -184,7 +199,11 @@ disagree, a warning lists the competing countries (never the IP). Location sourc
 from the free DB-IP Lite files (same format, CC BY 4.0). It checks every 24 hours and replaces a file only when it is
 missing or older than 25 days, tries the previous month when the current month is not published yet, verifies the
 database before the atomic swap, and keeps the old file and reader when anything fails.
-It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPEEDTEST_GEO_DBIP_AUTO_UPDATE=true|false` overrides; with a MaxMind key the GeoLite2 updater runs instead.
+It is on by default in production (`APP_ENV=production`) and off elsewhere; `SPEEDTEST_GEO_DBIP_AUTO_UPDATE=true|false` overrides; the GeoLite2 updater runs independently.
+DB-IP reads the licence key through the same updater settings (stored Settings, then environment). A key present at start ends the DB-IP loop.
+DB-IP has no Settings change signal: a key saved later skips DB-IP checks from its next tick on, and checks resume if the key is removed.
+`geoAutoUpdate` does not control DB-IP: with a key and auto-update disabled neither updater downloads; without a key DB-IP runs whenever it is enabled.
+A failed settings read skips one DB-IP check and is logged; the loop continues.
 
 The City and ASN readers are independent, so one lookup can mix sources. Each
 offline field records `db-ip` or `geolite2` according to the loaded database edition.

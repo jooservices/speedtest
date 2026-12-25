@@ -14,6 +14,7 @@ import (
 
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/update"
+	"github.com/jooservices/speedtest/internal/shared/slotevidence"
 )
 
 // DefaultTimeout bounds each control request so an unreachable center never
@@ -27,6 +28,10 @@ type Heartbeat struct {
 	Uptime       int64         `json:"uptime"`
 	LastTest     *string       `json:"lastTest"`
 	UpdateResult *UpdateResult `json:"updateResult,omitempty"`
+
+	// SlotEvidence acknowledges the applied config revision and reports skipped
+	// slots. It is sent only when the center opted the agent in.
+	SlotEvidence *slotevidence.Heartbeat `json:"slotEvidence,omitempty"`
 }
 
 // UpdateResult is the outcome of the latest self-update, reported with the heartbeat.
@@ -70,7 +75,17 @@ type AgentConfig struct {
 	ExpectedUp   float64         `json:"expectedUp"`
 	Schedule     ScheduleInput   `json:"schedule"`
 	Quiet        QuietHours      `json:"quiet"`
+
+	// SlotEvidence opts the agent in to reporting slot evidence; absent means false.
+	SlotEvidence bool `json:"slotEvidence,omitempty"`
+
+	// installed is the controller's engine snapshot for this apply; never encoded or decoded.
+	installed []string
 }
+
+// InstalledEngines returns the engine snapshot captured for this apply, or nil
+// when none was captured and the caller must probe itself. Treat it as read-only.
+func (c AgentConfig) InstalledEngines() []string { return c.installed }
 
 // Command is one queued control command. status/phase/pct/resultId/error carry
 // progress and are ignored by the executor.

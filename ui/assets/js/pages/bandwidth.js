@@ -142,7 +142,180 @@
     return needed > 1440 ? { interval: null, status: 'infeasible' } : { interval: Math.max(5, needed), status: 'feasible' };
   }
 
+  function adviceKey(nodeId, engine, interval, budgetBytes) { return [nodeId, engine, interval, budgetBytes || 0].join('|'); }
+  // Wakes the panel refresh and every preview waiting for the same advice request.
+  function settleAdvice(result) {
+    result.loading = false;
+    if (result.refresh) result.refresh();
+    (result.waiters || []).splice(0).forEach(function (wake) { wake(result); });
+  }
+  function adviceSettled(state) {
+    return new Promise(function (resolve) {
+      if (!state.loading) resolve(state);
+      else (state.waiters = state.waiters || []).push(resolve);
+    });
+  }
+  function completeSample(r) { return (r.status === 'ok' || r.status === 'degraded') && r.bytesDown != null && r.bytesUp != null; }
+  function demoIncompleteCount(node, engine) {
+    return ST.results({ nodeIds: [node.id], engine: engine, from: Date.now() - 30 * 86400000 }).filter(function (r) { return !completeSample(r); }).length;
+  }
+  function demoCurrentInterval(node, engine) {
+    if (node.enabled === false) return null;
+    var saved = (ST.engineSchedules ? ST.engineSchedules(node) : []).filter(function (e) { return e.engine === engine; })[0];
+    if (saved) return saved.enabled ? +saved.interval : null;
+    return engine === (node.primaryEngine || 'ookla') ? +node.interval || null : null;
+  }
+  function demoBudgetStatus(monthly, state) {
+    if (!(state.budget > 0)) return 'noBudget';
+    if (monthly == null) return 'measurementsMissing';
+    if (!state.complete) return 'peerMeasurementsMissing';
+    if (state.remaining <= 0) return 'exhausted';
+    return monthly > state.remaining ? 'crossing' : 'within';
+  }
+  // Demo advice mirrors the additive center fields: sample counts, the saved interval and budget projections.
+  function demoProjection(node, engine, interval, values, state) {
+    var current = demoCurrentInterval(node, engine), avg = values.length ? ST.stats.mean(values) : null;
+    var proposed = avg == null ? null : avg * 43200 / interval, saved = avg == null || current == null ? null : avg * 43200 / current;
+    return { sampleCount: values.length, incompleteSampleCount: demoIncompleteCount(node, engine), currentIntervalMinutes: current, currentEstimatedBytesPerMonth: saved,
+      projectedMonthlyBytesChange: proposed == null || saved == null ? null : proposed - saved, proposedBudgetStatus: demoBudgetStatus(proposed, state),
+      currentBudgetStatus: current == null ? 'notScheduled' : demoBudgetStatus(saved, state) };
+  }
+
+  // Schedule change review. A change is { engine, from, to, wasOn, isOn }. Each review consults current advice in its own
+  // short-lived cache, so it never reuses figures from an earlier, cancelled or superseded review, and the advice panel
+  // entries stay untouched. The persisted schedule state (basis) guards the write against changes made elsewhere.
+  function scheduleBasis(node) {
+    var current = ST.node(node.id) || node;
+    if (!ST.demo && ST.engineScheduleSnapshot) return ST.engineScheduleSnapshot(current);
+    return JSON.stringify([current.interval, current.offset || 0, current.enabled, ST.engineSchedules ? ST.engineSchedules(current) : null]);
+  }
+  function quietWindow() {
+    var info = !ST.demo && ST.scheduleInfo ? ST.scheduleInfo() : null;
+    var quiet = info && info.rules ? info.rules.quiet : ST.settings();
+    return quiet && quiet.quietStart && quiet.quietEnd && quiet.quietStart !== quiet.quietEnd ? quiet : null;
+  }
+  function staleScheduleError() {
+    var error = /** @type {any} */ (new Error(tr('Schedules changed elsewhere. Reload and try again.')));
+    error.status = 412;
+    return error;
+  }
+  // Changes within one review share a request per interval; a new review always asks again.
+  function previewAdvice(node, change, requests) {
+    var interval = change.isOn ? change.to : (change.from || change.to);
+    return adviceSettled(ST.bandwidth.advice(node, change.engine, interval, 0, requests));
+  }
+  function prepareScheduleReview(node, changes) {
+    var basis = scheduleBasis(node), requests = {};
+    return Promise.all(changes.map(function (change) { return previewAdvice(node, change, requests); })).then(function (states) {
+      return { node: node, basis: basis, items: changes.map(function (change, i) { return { change: change, state: states[i] }; }) };
+    });
+  }
+  function dailySlots(on, interval) { return on ? Math.floor(1440 / interval) : 0; }
+  // Off schedules run no tests, so they are a measured zero; a missing average stays unknown.
+  function monthlyBytes(avg, on, interval) { return !on ? 0 : avg == null ? null : avg * 43200 / interval; }
+  function reviewBudget(item, proposed) {
+    var c = item.change, d = item.state.data;
+    if (!(proposed ? c.isOn : c.wasOn)) return 'notScheduled';
+    if (!d) return null;
+    return proposed || !c.isOn ? d.proposedBudgetStatus : d.currentBudgetStatus;
+  }
+  function reviewProjection(item) {
+    var c = item.change, d = item.state.data, avg = d && d.measurementAvailable ? d.averageBytesPerTest : null;
+    var current = monthlyBytes(avg, c.wasOn, c.from), proposed = monthlyBytes(avg, c.isOn, c.to);
+    return { current: current, proposed: proposed, delta: current == null || proposed == null ? null : proposed - current, currentBudget: reviewBudget(item, false), proposedBudget: reviewBudget(item, true) };
+  }
+  function combinedDelta(projections) {
+    return projections.reduce(function (sum, p) { return sum == null || p.delta == null ? null : sum + p.delta; }, 0);
+  }
+  function knownBytes(value) { return value == null ? tr('Unknown estimate') : F.bytes(value); }
+  function signedBytes(value) {
+    if (value == null) return tr('Unknown estimate');
+    return value === 0 ? F.bytes(0) : (value > 0 ? '+' : '−') + F.bytes(Math.abs(value));
+  }
+  function intervalText(on, interval) {
+    if (!interval) return tr('Schedule off');
+    return on ? tr('Every {count} minutes', { count: interval }) : tr('Schedule off · every {count} minutes', { count: interval });
+  }
+  function budgetText(status) {
+    switch (status) {
+      case 'noBudget': return tr('No shared budget configured');
+      case 'within': return tr('Within the shared budget');
+      case 'crossing': return tr('Crosses the shared budget');
+      case 'exhausted': return tr('Shared budget already used up');
+      case 'peerMeasurementsMissing': return tr('Unknown — another schedule in the budget has no measurements');
+      case 'measurementsMissing': return tr('Unknown — no measurements for this engine');
+      case 'notScheduled': return tr('No scheduled tests');
+      default: return tr('Budget check unavailable');
+    }
+  }
+  function evidenceText(state) {
+    var d = state.data;
+    if (state.error || !d) return tr('Advice is unavailable, so estimates are unknown. Check the connection before confirming.');
+    if (!(d.sampleCount > 0)) return tr('No complete measurements in the last 30 days. Estimates are unknown, not zero.');
+    return tr('Based on {complete} complete tests in the last 30 days. {incomplete} failed or incomplete tests are not counted.', { complete: d.sampleCount, incomplete: d.incompleteSampleCount == null ? '—' : d.incompleteSampleCount });
+  }
+  function reviewPair(label, current, proposed) {
+    return h('div', null, h('dt', null, label), h('dd', null, tr('Now: {current} · After: {proposed}', { current: current, proposed: proposed })));
+  }
+  function reviewItem(node, item, projection) {
+    var c = item.change;
+    return h('section', { class: 'card stack' },
+      h('h3', null, tr('{name} · {engine}', { name: node.name, engine: c.engine })),
+      h('dl', { class: 'stack' },
+        reviewPair(tr('How often'), intervalText(c.wasOn, c.from), intervalText(c.isOn, c.to)),
+        reviewPair(tr('Tests per continuous day'), String(dailySlots(c.wasOn, c.from)), String(dailySlots(c.isOn, c.to))),
+        reviewPair(tr('Estimated test data per month'), knownBytes(projection.current), knownBytes(projection.proposed)),
+        h('div', null, h('dt', null, tr('Change in test data per month')), h('dd', null, signedBytes(projection.delta))),
+        reviewPair(tr('Shared budget check'), budgetText(projection.currentBudget), budgetText(projection.proposedBudget))),
+      h('p', { class: 'hint' }, evidenceText(item.state)),
+      !c.wasOn && !c.isOn ? h('p', { class: 'hint' }, tr('This schedule is off, so no tests run until it is turned on.')) : null);
+  }
+  // Budget checks come per engine from the center; with several changes the combined delta is shown without a combined verdict.
+  function reviewBody(review) {
+    var quiet = quietWindow(), several = review.items.length > 1, projections = review.items.map(reviewProjection);
+    return h('div', { class: 'stack' },
+      review.items.map(function (item, i) { return reviewItem(review.node, item, projections[i]); }),
+      several ? h('p', null, h('b', null, tr('Combined change in test data per month: {delta}', { delta: signedBytes(combinedDelta(projections)) }))) : null,
+      several ? h('p', { class: 'hint' }, tr('Each budget check assumes the other engines keep their saved schedules. Together, these changes can use more of the shared budget than any single check shows.')) : null,
+      quiet ? h('p', { class: 'hint' }, tr('Pause hours ({start}–{end}) skip tests, so fewer tests may run than shown. Estimates assume a continuous day.', { start: quiet.quietStart, end: quiet.quietEnd })) : null,
+      h('p', { class: 'hint' }, tr('Estimates come from test traffic measured by this dashboard. They are not your provider’s charges; your provider may count data differently.')));
+  }
+  // Resolves true only for an explicit confirmation; Cancel, Close, Escape and the backdrop resolve false once.
+  function confirmScheduleReview(review) {
+    return new Promise(function (resolve) {
+      var answered = false;
+      function answer(layer, value) { if (answered) return; answered = true; layer.close(); resolve(value); }
+      U.modal({ title: tr('Review schedule change for {name}', { name: review.node.name }), body: reviewBody(review),
+        onClose: function () { if (!answered) { answered = true; resolve(false); } },
+        actions: function (l) { return [U.btn(tr('Cancel'), { onClick: function () { answer(l, false); } }), U.btn(tr('Confirm schedule change'), { variant: 'primary', onClick: function () { answer(l, true); } })]; } });
+    });
+  }
+  // The ticket is retired before the write, so a failed or repeated confirmation cannot replay it.
+  function commitReview(guard, ticket, review, commit) {
+    if (!guard.isLatest(ticket) || guard.committing) return Promise.resolve('superseded');
+    if (scheduleBasis(review.node) !== review.basis) return Promise.reject(staleScheduleError());
+    guard.retire(); guard.committing = true;
+    return Promise.resolve().then(commit).then(function () { return 'saved'; }).finally(function () { guard.committing = false; });
+  }
+
   ST.bandwidth = {};
+  ST.bandwidth.staleScheduleError = staleScheduleError;
+  // One guard per editor: only the newest staged draft may open the preview, and only once may it write.
+  ST.bandwidth.draftGuard = function () {
+    var latest = 0, guard = { committing: false };
+    guard.stage = function () { return ++latest; };
+    guard.isLatest = function (ticket) { return ticket === latest; };
+    guard.retire = function () { latest++; };
+    return guard;
+  };
+  // Resolves 'saved', 'cancelled', 'superseded' or 'busy'; nothing is written before the confirmation.
+  ST.bandwidth.reviewScheduleChange = function (guard, ticket, node, changes, commit) {
+    if (guard.committing) return Promise.resolve('busy');
+    return prepareScheduleReview(node, changes).then(function (review) {
+      if (!guard.isLatest(ticket) || guard.committing) return 'superseded';
+      return confirmScheduleReview(review).then(function (confirmed) { return confirmed ? commitReview(guard, ticket, review, commit) : 'cancelled'; });
+    });
+  };
   ST.bandwidth.draftInterval = function (nodeId, engine, fallback) { return adviceDraft(nodeId, engine, fallback).interval; };
   ST.bandwidth.setDraftInterval = function (nodeId, engine, interval) {
     var draft = adviceDraft(nodeId, engine, interval);
@@ -286,10 +459,11 @@
     });
     return { bytes: reserved, complete: complete };
   }
-  ST.bandwidth.advice = function (node, engine, interval, budgetBytes) {
-    var key = [node.id, engine, interval, budgetBytes || 0].join('|');
-    if (adviceCache[key]) return adviceCache[key];
-    var result = adviceCache[key] = /** @type {any} */ ({ loading: true });
+  // The advice panel shares adviceCache; a schedule review passes its own cache so its figures stay current.
+  ST.bandwidth.advice = function (node, engine, interval, budgetBytes, cache) {
+    var key = adviceKey(node.id, engine, interval, budgetBytes), store = cache || adviceCache;
+    if (store[key]) return store[key];
+    var result = store[key] = /** @type {any} */ ({ loading: true });
     if (ST.demo) {
       var since = Date.now() - 30 * 86400000, values = ST.results({ nodeIds: [node.id], engine: engine, from: since }).filter(function (r) {
         return (r.status === 'ok' || r.status === 'degraded') && r.bytesDown != null && r.bytesUp != null;
@@ -300,11 +474,12 @@
       var recommendation = available ? recommendInDemo(avg, budget) : { interval: null, status: 'unavailable' };
       result.loading = false; result.data = { averageBytesPerTest: avg, estimatedBytesPerDay: perDay, estimatedBytesPerMonth: perMonth, budgetBytes: total,
         measurementAvailable: available, sharedMeasurementsAvailable: shared.complete, sharedReservedBytes: shared.bytes, recommendedIntervalMinutes: recommendation.interval, recommendationStatus: recommendation.status };
+      Object.assign(result.data, demoProjection(node, engine, interval, values, { budget: total, remaining: total - shared.bytes, complete: shared.complete }));
     } else {
       var path = '/api/usage/advice?node=' + encodeURIComponent(node.id) + '&engine=' + engine + '&interval=' + interval;
       if (budgetBytes > 0) path += '&budgetBytes=' + encodeURIComponent(budgetBytes);
       ST.api.request(path)
-        .then(function (response) { result.loading = false; result.data = response.data; if (result.refresh) result.refresh(); }, function (error) { result.loading = false; result.error = error; if (result.refresh) result.refresh(); });
+        .then(function (response) { result.data = response.data; settleAdvice(result); }, function (error) { result.error = error; settleAdvice(result); });
     }
     return result;
   };

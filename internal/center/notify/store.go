@@ -327,7 +327,7 @@ func (s *Store) recordDelivery(ctx context.Context, tx pgx.Tx, d Delivery, o set
 			streak = 0
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8,hold_reason=$9 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak, o.holdReason()); err != nil {
+	if err := persistSettlement(ctx, tx, d, o, streak, now); err != nil {
 		return err
 	}
 	if d.EventID != nil && o.shouldEscalate(d.serviceRoute, streak) {
@@ -347,7 +347,7 @@ func (o settleOutcome) shouldEscalate(shared bool, streak int) bool {
 	return o.attemptErr != nil && o.attempts >= 3
 }
 
-// holdQuietHours is the only persisted hold reason (migration 00042 constraint).
+// holdQuietHours is the only persisted hold reason (delivery-hold migration constraint).
 const holdQuietHours = "quiet_hours"
 
 // holdReason is stored with every outcome: set for a pending quiet hold, cleared otherwise.

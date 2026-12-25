@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jooservices/speedtest/internal/center/dashboard"
 	"github.com/jooservices/speedtest/internal/center/nodes"
 	"github.com/jooservices/speedtest/internal/center/release"
 	"github.com/jooservices/speedtest/internal/shared/agentid"
@@ -222,6 +223,19 @@ func (s *Store) loadExtras(ctx context.Context, q interface {
 
 // List returns one page of nodes sorted by name then id, and the total count.
 func (s *Store) List(ctx context.Context, page, size int) ([]map[string]any, int, error) {
+	views, total, err := s.ListNodeViews(ctx, page, size)
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]map[string]any, len(views))
+	for i, view := range views {
+		out[i] = view.Node
+	}
+	return out, total, nil
+}
+
+// ListNodeViews returns the same page as List, with each node's identifier beside its view map.
+func (s *Store) ListNodeViews(ctx context.Context, page, size int) ([]dashboard.NodeView, int, error) {
 	var total int
 	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM nodes`).Scan(&total); err != nil {
 		return nil, 0, err
@@ -230,33 +244,53 @@ func (s *Store) List(ctx context.Context, page, size int) ([]map[string]any, int
 	if err != nil {
 		return nil, 0, err
 	}
+	list, err := scanNodePage(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	views, err := s.nodeViews(ctx, list)
+	if err != nil {
+		return nil, 0, err
+	}
+	return views, total, nil
+}
+
+func scanNodePage(rows pgx.Rows) ([]nodeRow, error) {
 	var list []nodeRow
 	for rows.Next() {
 		n, err := scanNode(rows)
 		if err != nil {
 			rows.Close()
-			return nil, 0, err
+			return nil, err
 		}
 		list = append(list, n)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
+	return list, nil
+}
+
+func (s *Store) nodeViews(ctx context.Context, list []nodeRow) ([]dashboard.NodeView, error) {
 	ids := make([]string, len(list))
 	for i, n := range list {
 		ids[i] = n.ID
 	}
 	ex, err := s.loadExtras(ctx, s.DB, ids)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
+	return buildNodeViews(s, ctx, list, ex), nil
+}
+
+func buildNodeViews(s *Store, ctx context.Context, list []nodeRow, ex extras) []dashboard.NodeView {
 	now := s.now()
-	out := make([]map[string]any, 0, len(list))
+	out := make([]dashboard.NodeView, 0, len(list))
 	for _, n := range list {
-		out = append(out, s.nodeView(ctx, s.DB, n, now, ex.latest[n.ID], ex.latestGood[n.ID], ex.ip[n.ID], ex.geo[n.ID], ex.isp[n.ID]))
+		out = append(out, dashboard.NodeView{ID: n.ID, Node: s.nodeView(ctx, s.DB, n, now, ex.latest[n.ID], ex.latestGood[n.ID], ex.ip[n.ID], ex.geo[n.ID], ex.isp[n.ID])})
 	}
-	return out, total, nil
+	return out
 }
 
 func (s *Store) one(ctx context.Context, q interface {

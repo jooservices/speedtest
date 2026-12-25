@@ -40,6 +40,21 @@ type Runner interface {
 	Run(context.Context) error
 }
 
+// SlotRunner is an optional Runner extension. For an enabled named engine
+// schedule with a non-empty Revision, the scheduler calls RunSlot instead of
+// RunEngine or Run, passing the original UTC slot before jitter.
+type SlotRunner interface {
+	RunSlot(ctx context.Context, sch Schedule, slot time.Time) error
+}
+
+// SlotSkipper is an optional Runner extension notified when an opted-in
+// schedule skips a slot. The range [from, through] is inclusive and in UTC:
+// it ends at the actual time when the slot expired, or at the slot itself when
+// jitter moved the run into quiet hours.
+type SlotSkipper interface {
+	SkipSlots(sch Schedule, from, through time.Time)
+}
+
 // QuietHours is a daily window in which scheduled tests are skipped. Start and
 // End are "HH:mm" in the window's own time zone; both empty means no quiet
 // window. A window may cross midnight.
@@ -84,6 +99,10 @@ type Schedule struct {
 	Offset   time.Duration
 	Enabled  bool
 	Quiet    QuietHours
+
+	// Revision identifies the schedule version. A named engine schedule with a
+	// non-empty Revision opts in to SlotRunner and SlotSkipper callbacks.
+	Revision string
 }
 
 // Validate rejects a schedule the scheduler cannot honour.
@@ -231,6 +250,16 @@ func (s *Scheduler) Resume() {
 	s.signalWake()
 }
 
+// ClearPause drops the pause latch atomically without enabling or otherwise
+// modifying the schedule, so a held (disabled) schedule stays disabled until a
+// new schedule is applied.
+func (s *Scheduler) ClearPause() {
+	s.mu.Lock()
+	s.paused = false
+	s.mu.Unlock()
+	s.signalWake()
+}
+
 // RunNow requests an immediate test. It is a manual override that ignores quiet
 // hours and the enabled flag, but it never starts a second test while one is
 // running.
@@ -310,23 +339,30 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			// wakeTimer: the slot is due; fall through.
 		}
 
-		// A timer and a config wake can become ready together. Recheck before
-		// running so a paused or replaced schedule cannot fire a stale slot.
-		if !s.hasSchedule(sch) {
-			continue
-		}
-		consumed[sch.Engine] = slot
-		actual := s.clock.Now()
-		if !actual.Before(slot.Add(sch.Interval)) {
-			s.logger.Warn("speed test slot expired; skipped", "slot", slot.UTC().Format(time.RFC3339))
-			consumed[sch.Engine] = actual
-			continue
-		}
-		if sch.Quiet.inQuiet(actual) {
-			continue
-		}
-		s.runScheduled(ctx, slot, sch)
+		s.fireDue(ctx, sch, slot, consumed)
 	}
+}
+
+// fireDue marks a due slot consumed and runs it, or records it as skipped when it expired or
+// falls in quiet hours. A timer and a config wake can become ready together, so it first
+// rechecks the schedule: a paused or replaced schedule cannot fire a stale slot.
+func (s *Scheduler) fireDue(ctx context.Context, sch Schedule, slot time.Time, consumed map[string]time.Time) {
+	if !s.hasSchedule(sch) {
+		return
+	}
+	consumed[sch.Engine] = slot
+	actual := s.clock.Now()
+	if !actual.Before(slot.Add(sch.Interval)) {
+		s.logger.Warn("speed test slot expired; skipped", "slot", slot.UTC().Format(time.RFC3339))
+		consumed[sch.Engine] = actual
+		s.skipSlots(sch, slot, actual)
+		return
+	}
+	if sch.Quiet.inQuiet(actual) {
+		s.skipSlots(sch, slot, slot)
+		return
+	}
+	s.runScheduled(ctx, slot, sch)
 }
 
 // wait blocks until the timer fires, a manual run is requested, the schedule
@@ -357,10 +393,15 @@ func (s *Scheduler) wait(ctx context.Context, d time.Duration) wake {
 	}
 }
 
-// runScheduled runs one test and logs any slot skipped because the test
-// overran its own slot.
+// runScheduled runs one test. For an unnamed schedule it logs any slot skipped
+// because the test overran its own slot. Named engines are slot-aware: a later
+// slot overlapped by this run still fires afterwards (see engineSlot), and
+// fireDue logs only a slot that truly expired, so no overrun log is emitted here.
 func (s *Scheduler) runScheduled(ctx context.Context, slot time.Time, sch Schedule) {
-	s.runOneEngine(ctx, "", sch.Engine)
+	s.runOneEngine(ctx, "", sch, slot)
+	if sch.Engine != "" {
+		return
+	}
 	finish := s.clock.Now()
 	next := nextSlot(finish, sch.Offset, sch.Interval)
 	skipped := int64(next.Sub(slot)/sch.Interval) - 1
@@ -374,31 +415,54 @@ func (s *Scheduler) runScheduled(ctx context.Context, slot time.Time, sch Schedu
 
 // runOne runs a single test, recording its start time. The run loop calls it
 // synchronously, so tests never overlap.
-func (s *Scheduler) runOne(ctx context.Context, id string) { s.runOneEngine(ctx, id, "") }
+func (s *Scheduler) runOne(ctx context.Context, id string) {
+	s.runOneEngine(ctx, id, Schedule{}, time.Time{})
+}
 
-func (s *Scheduler) runOneEngine(ctx context.Context, id, name string) {
+func (s *Scheduler) runOneEngine(ctx context.Context, id string, sch Schedule, slot time.Time) {
 	start := s.clock.Now()
 	s.mu.Lock()
 	s.lastRun = start
 	s.mu.Unlock()
 
 	s.logger.Info("speed test started", "at", start.UTC().Format(time.RFC3339))
-	var err error
-	if manual, ok := s.runner.(interface {
-		RunCommand(context.Context, string) error
-	}); ok && id != "" {
-		err = manual.RunCommand(ctx, id)
-	} else if runner, ok := s.runner.(interface {
-		RunEngine(context.Context, string) error
-	}); ok && name != "" {
-		err = runner.RunEngine(ctx, name)
-	} else {
-		err = s.runner.Run(ctx)
-	}
+	err := s.dispatch(ctx, id, sch, slot)
 	if err != nil && ctx.Err() == nil {
 		s.logger.Warn("speed test failed", "error", err.Error())
 	}
 	s.logger.Info("speed test finished", "at", s.clock.Now().UTC().Format(time.RFC3339))
+}
+
+// dispatch runs one test through the most specific runner capability: a manual
+// command id, a slot-aware schedule, a named engine, then the legacy Run.
+func (s *Scheduler) dispatch(ctx context.Context, id string, sch Schedule, slot time.Time) error {
+	if r, ok := s.runner.(interface {
+		RunCommand(context.Context, string) error
+	}); ok && id != "" {
+		return r.RunCommand(ctx, id)
+	}
+	if r, ok := s.runner.(SlotRunner); ok && sch.slotAware() {
+		return r.RunSlot(ctx, sch, slot.UTC())
+	}
+	if r, ok := s.runner.(interface {
+		RunEngine(context.Context, string) error
+	}); ok && sch.Engine != "" {
+		return r.RunEngine(ctx, sch.Engine)
+	}
+	return s.runner.Run(ctx)
+}
+
+// skipSlots reports the inclusive range [from, through] of skipped slots to a
+// SlotSkipper runner when sch opts in.
+func (s *Scheduler) skipSlots(sch Schedule, from, through time.Time) {
+	if r, ok := s.runner.(SlotSkipper); ok && sch.slotAware() {
+		r.SkipSlots(sch, from.UTC(), through.UTC())
+	}
+}
+
+// slotAware reports whether sch opts in to SlotRunner and SlotSkipper.
+func (sch Schedule) slotAware() bool {
+	return sch.Enabled && sch.Engine != "" && sch.Revision != ""
 }
 
 // parseHM parses an "HH:mm" string into minutes since midnight.

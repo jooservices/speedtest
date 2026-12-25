@@ -107,9 +107,10 @@ func backgroundServices(notifications *notify.Store, retention *jobs.Retention, 
 		}
 		if watcher.Reader != nil {
 			// GeoLite2 (weekly, needs a licence key) or DB-IP Lite (monthly, free): the first one configured wins.
-			if os.Getenv("SPEEDTEST_GEOLITE2_LICENSE_KEY") != "" {
-				go watcher.Reader.Run(ctx, geo.EnvironmentSettings{})
+			if dbip.MaxMind == nil {
+				dbip.MaxMind = geo.EnvironmentSettings{}
 			}
+			go watcher.Reader.Run(ctx, dbip.MaxMind)
 			go watcher.Reader.RunDBIP(ctx, dbip)
 			if os.Getenv("SPEEDTEST_GEO_IPINFO_TOKEN") != "" {
 				go watcher.Reader.RunIPInfo(ctx)
@@ -162,6 +163,7 @@ func buildServices(ctx context.Context, pool *pgxpool.Pool, cfg config.CenterCon
 		cleanup()
 		return services{}, nil, err
 	}
+	dbip.MaxMind = geoUpdaterSettings(preferences)
 	backfill, err := buildGeoBackfill(pool, watcher, operational, logger)
 	if err != nil {
 		cleanup()
@@ -207,6 +209,15 @@ func buildServices(ctx context.Context, pool *pgxpool.Pool, cfg config.CenterCon
 		Installer:          installerService,
 		Background:         backgroundServices(notifications, retention, usageStore, logger, mailer, backfill, watcher, dbip, alertStore, digest),
 	}, cleanup, nil
+}
+
+func geoUpdaterSettings(store settings.Store) geo.UpdaterSettings {
+	environment := geo.EnvironmentSettings{}
+	source, ok := store.(geo.StoredSettingsSource)
+	if !ok {
+		return environment
+	}
+	return geo.StoredSettings{Source: source, Fallback: environment}
 }
 
 // buildPreferences creates the settings store and the notification worker. Without APP_KEY nothing secret can be

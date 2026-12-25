@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
+	"github.com/jooservices/speedtest/internal/shared/slotevidence"
 )
 
 // Status values a result can report to the command center.
@@ -86,12 +88,17 @@ type Result struct {
 	Warnings             []string `json:"warnings,omitempty"`
 	ServerSelectionKnown bool     `json:"serverSelectionKnown,omitempty"`
 	PinnedServerID       *int64   `json:"pinnedServerId,omitempty"`
+
+	// Slot is the scheduled slot an opted-in scheduled result belongs to. It is
+	// omitted when nil so legacy results encode byte-for-byte as before, and it
+	// is never set on a manual result.
+	Slot *slotevidence.Slot `json:"slot,omitempty"`
 }
 
 // Validate checks that r satisfies the wire schema constraints, so an invalid
 // result is rejected here rather than quarantined by the center after transport.
 func (r Result) Validate() error {
-	if r.Engine != "" && r.Engine != "ookla" && r.Engine != "librespeed" {
+	if r.Engine != "" && !enginecap.Fleet(r.Engine) {
 		return errors.New("unsupported engine")
 	}
 	if !isUUID(r.ID) {
@@ -195,7 +202,24 @@ func (r Result) validateDetails() error {
 	if err := r.validateServerDetails(); err != nil {
 		return err
 	}
+	if err := r.validateSlot(); err != nil {
+		return err
+	}
 	return r.validateEngineDetails()
+}
+
+// validateSlot checks the optional slot evidence; a manual result never carries one.
+func (r Result) validateSlot() error {
+	if r.Slot == nil {
+		return nil
+	}
+	if r.Manual {
+		return errors.New("a manual result must not carry a slot")
+	}
+	if !r.Slot.Valid() {
+		return errors.New("invalid result slot")
+	}
+	return nil
 }
 
 func (r Result) validateTextDetails() error {

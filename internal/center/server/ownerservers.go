@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 // OwnerServersStore handles discovered server catalogs and per-engine pins.
@@ -119,7 +121,7 @@ func serveServerSelection(w http.ResponseWriter, r *http.Request, store OwnerSer
 
 func serverEngineQuery(w http.ResponseWriter, r *http.Request) (string, bool) {
 	values := r.URL.Query()["engine"]
-	if len(values) != 1 || len(r.URL.Query()) != 1 || values[0] != "ookla" && values[0] != "librespeed" {
+	if len(values) != 1 || len(r.URL.Query()) != 1 || !enginecap.Fleet(values[0]) {
 		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "engine must be ookla or librespeed.")
 		return "", false
 	}

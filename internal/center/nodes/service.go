@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jooservices/speedtest/internal/center/usage"
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 )
 
 const enrollmentLifetime = 24 * time.Hour
@@ -182,15 +183,17 @@ func (s *Service) createNodeTx(ctx context.Context, tx pgx.Tx, input Input) (any
 	}
 	var createdAt, expiresAt time.Time
 	err = tx.QueryRow(ctx, `
-		INSERT INTO nodes (id,name,label,provider,plan,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,threads,server_id,color_slot,enabled,auto_update,binding_interface,binding_source_ip,note)
-		VALUES ($1,$2,$3,$4,$5,$6::uuid,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		INSERT INTO nodes (id,name,label,provider,plan,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,threads,server_id,color_slot,enabled,auto_update,binding_interface,binding_source_ip,note,pending_default_engine)
+		VALUES ($1,$2,$3,$4,$5,$6::uuid,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+			(SELECT value#>>'{}' FROM settings WHERE key='engine' AND $12::integer IS NULL
+				AND value#>>'{}'<>'ookla' AND value#>>'{}'=ANY($19::text[])))
 		RETURNING created_at`, nodeID, input.Name, input.Label, input.Provider, input.Plan, input.ISPPlanID,
 		input.ExpectedDown, input.ExpectedUp, input.ExpectedDownPlanDefault, input.ExpectedUpPlanDefault, input.Threads, input.ServerID, colorSlot,
-		input.Enabled, input.AutoUpdate, input.Binding.Iface, input.Binding.SourceIP, input.Note).Scan(&createdAt)
+		input.Enabled, input.AutoUpdate, input.Binding.Iface, input.Binding.SourceIP, input.Note, enginecap.FleetNames()).Scan(&createdAt)
 	if err != nil {
 		return nil, translateDBError(err)
 	}
-	interval, offset, err := insertNodeSchedules(ctx, tx, nodeID)
+	interval, offset, err := insertNodeSchedules(ctx, tx, nodeID, input.ServerID)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +241,11 @@ func applyCreatePlanDefaults(ctx context.Context, tx interface {
 	return nil
 }
 
-func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID string) (int, int, error) {
+// insertNodeSchedules creates the default schedules and, for an explicit
+// server, the primary-engine pin in the same statement, so the legacy server_id
+// and the per-engine pin agree before any agent config is read. Only the newly
+// inserted node is touched; a nil server leaves the engine on auto selection.
+func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID string, serverID *int) (int, int, error) {
 	var interval, offset int
 	err := tx.QueryRow(ctx, `
 		WITH legacy AS (
@@ -248,9 +255,14 @@ func insertNodeSchedules(ctx context.Context, tx pgx.Tx, nodeID string) (int, in
 			INSERT INTO engine_schedules(node_id,engine,interval_minutes,offset_minutes,enabled,revision)
 			SELECT node_id,'ookla',interval_minutes,offset_minutes,enabled,revision FROM legacy
 			RETURNING node_id
+		), pin AS (
+			INSERT INTO node_engine_servers(node_id,engine,pinned_server_id)
+			SELECT n.id,n.primary_engine,$2::bigint FROM nodes n
+			WHERE n.id=$1 AND $2::bigint IS NOT NULL
+			RETURNING node_id
 		)
 		SELECT legacy.interval_minutes, legacy.offset_minutes
-		FROM legacy JOIN engine USING (node_id)`, nodeID).Scan(&interval, &offset)
+		FROM legacy JOIN engine USING (node_id)`, nodeID, serverID).Scan(&interval, &offset)
 	if err != nil {
 		return 0, 0, translateDBError(err)
 	}
@@ -466,6 +478,7 @@ func (s *Service) RotateEnrollmentKey(ctx context.Context, principal, idempotenc
 }
 
 type nodeRecord struct {
+	Engine       string
 	ID           string
 	Name         string
 	Label        string
@@ -493,12 +506,12 @@ type nodeRecord struct {
 func lockNode(ctx context.Context, tx pgx.Tx, id string) (nodeRecord, error) {
 	var n nodeRecord
 	err := tx.QueryRow(ctx, `
-		SELECT n.id::text,n.name,n.label,n.provider,n.plan,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.color_slot,n.enabled,n.auto_update,n.binding_interface,n.binding_source_ip::text,n.note,n.config_revision,s.interval_minutes,s.offset_minutes,s.enabled,n.host,n.agent,n.created_at
+		SELECT n.id::text,n.name,n.label,n.provider,n.plan,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.color_slot,n.enabled,n.auto_update,n.binding_interface,n.binding_source_ip::text,n.note,n.config_revision,s.interval_minutes,s.offset_minutes,s.enabled,n.host,n.agent,n.created_at,n.primary_engine
 		FROM nodes n JOIN schedules s ON s.node_id=n.id WHERE n.id=$1 FOR UPDATE OF n`, id).Scan(
 		&n.ID, &n.Name, &n.Label, &n.Provider, &n.Plan, &n.ExpectedDown, &n.ExpectedUp,
 		&n.Threads, &n.ServerID, &n.ColorSlot, &n.Enabled, &n.AutoUpdate, &n.BindingIface,
 		&n.BindingIP, &n.Note, &n.Revision, &n.Interval, &n.Offset, &n.ScheduleOn,
-		&n.Host, &n.Agent, &n.CreatedAt)
+		&n.Host, &n.Agent, &n.CreatedAt, &n.Engine)
 	return n, err
 }
 
@@ -526,7 +539,7 @@ func (n nodeRecord) agentConfig() map[string]any {
 		"expectedDown": n.ExpectedDown, "expectedUp": n.ExpectedUp,
 		"schedule": map[string]any{"interval": n.Interval, "offset": n.Offset, "enabled": n.ScheduleOn},
 		"quiet":    map[string]any{"quietStart": "", "quietEnd": "", "timezone": "UTC"},
-		"engine":   "ookla", "threads": n.Threads, "server": serverValue(input.ServerID),
+		"engine":   n.Engine, "threads": n.Threads, "server": serverValue(input.ServerID),
 		"binding":    map[string]any{"iface": n.BindingIface, "sourceIp": input.Binding.SourceIP},
 		"autoUpdate": n.AutoUpdate, "release": nil,
 	}

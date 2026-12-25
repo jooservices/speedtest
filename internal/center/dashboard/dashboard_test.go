@@ -9,23 +9,27 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/alerts"
-	"github.com/jooservices/speedtest/internal/center/ownerapi"
 	"github.com/jooservices/speedtest/internal/center/stats"
 )
 
 type fakeNodes struct {
 	total, calls int
 	err          error
+	views        []NodeView
 }
 
-func (f *fakeNodes) List(_ context.Context, page, size int) ([]map[string]any, int, error) {
+func (f *fakeNodes) ListNodeViews(_ context.Context, page, size int) ([]NodeView, int, error) {
 	f.calls++
 	if f.err != nil {
 		return nil, 0, f.err
 	}
-	var out []map[string]any
+	if f.views != nil {
+		return f.views, len(f.views), nil
+	}
+	var out []NodeView
 	for i := (page - 1) * size; i < page*size && i < f.total; i++ {
-		out = append(out, map[string]any{"id": fmt.Sprintf("n%03d", i), "name": fmt.Sprintf("node-%d", i)})
+		id := fmt.Sprintf("n%03d", i)
+		out = append(out, NodeView{ID: id, Node: map[string]any{"id": id, "name": fmt.Sprintf("node-%d", i)}})
 	}
 	return out, f.total, nil
 }
@@ -49,12 +53,12 @@ func (f *fakeStats) Series(_ context.Context, q stats.Query, percent bool, maxPo
 }
 
 type fakeResults struct {
-	filter ownerapi.ResultFilter
+	filter ResultFilter
 	size   int
 	err    error
 }
 
-func (f *fakeResults) ListResults(_ context.Context, filter ownerapi.ResultFilter, _, size int) ([]map[string]any, int, error) {
+func (f *fakeResults) ListForDashboard(_ context.Context, filter ResultFilter, _, size int) ([]map[string]any, int, error) {
 	f.filter, f.size = filter, size
 	return []map[string]any{{"id": "r1"}}, 1, f.err
 }
@@ -185,7 +189,7 @@ func assertSnapshotSparklineQuery(t *testing.T, f *fakeStats) {
 
 func assertSnapshotResultsQuery(t *testing.T, results *fakeResults) {
 	t.Helper()
-	if results.size != RecentResults || results.filter.Sort != "ts" || results.filter.Dir != "desc" || !results.filter.From.IsZero() {
+	if results.size != RecentResults || results.filter != (ResultFilter{Sort: "ts", Dir: "desc"}) {
 		t.Fatalf("latest results query = %+v size %d", results.filter, results.size)
 	}
 }

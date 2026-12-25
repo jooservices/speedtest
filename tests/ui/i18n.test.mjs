@@ -1,19 +1,53 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import axe from 'axe-core';
 import { runtime } from './runtime.mjs';
 import { envelope, startServer } from '../ui-fixtures/server.mjs';
 import { fileURLToPath } from 'node:url';
 import { scanSources, scanUiDirectory } from '../lib/dictionary-coverage.mjs';
 
-async function openBrowserPage(t, options = {}) {
+// registerCleanup(fn) is the explicit teardown hook. It defaults to t.after, so existing callers and options are unchanged.
+async function openBrowserPage(t, options = {}, registerCleanup = cleanup => t.after(cleanup)) {
   const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
     : await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ?
       { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
-  t.after(() => browser.close());
+  registerCleanup(() => browser.close());
   const context = await browser.newContext(options);
-  t.after(() => context.close());
+  registerCleanup(() => context.close());
   return context.newPage();
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function withDeadline(promise, ms, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms); });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+// Attempts every task in order. A failure never skips a later task and no earlier error is lost.
+async function runCleanups(tasks, { timeoutMs } = {}) {
+  const errors = [];
+  for (const [index, task] of tasks.entries()) {
+    try {
+      await (timeoutMs === undefined ? task()
+        : withDeadline((async () => task())(), timeoutMs, task.label ?? `cleanup task ${index + 1}`));
+    } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, `${errors.length} cleanup tasks failed`);
+}
+
+// Drain routes while the server still answers, then close context and browser (reverse registration), then the server.
+// Every step is bounded by taskMs, so a stuck drain surfaces as a deadline error and the later steps still run.
+function teardownBrowserTest({ page, browserCleanups, server, taskMs = 5_000 }) {
+  const drain = Object.assign(() => page?.unrouteAll({ behavior: 'wait' }), { label: 'route drain' });
+  return runCleanups([drain, ...[...browserCleanups].reverse(), () => server.close()], { timeoutMs: taskMs });
 }
 
 // The language selector is labelled in the language of the page.
@@ -138,6 +172,117 @@ test('JOOST-212 Settings tabs show the fade only at an overflowing edge', async 
       assert.equal(wide.endFade, 'none', `${language}/${theme} hides the fade when every tab fits`);
       assert.equal(wide.startFade, 'none');
     }
+  }
+});
+
+test('AC1 AC2 AC3 Settings tabs and theme remain selected through native activation and redraw in English and Vietnamese', async t => {
+  const locales = {
+    en: {
+      tabs: ['General', 'Speed test', 'Location', 'Notifications', 'Data', 'Bandwidth', 'Access', 'Activity log', 'Delivery history'],
+      theme: ['Dark', 'Light'], speed: 'Speed test program',
+    },
+    vi: {
+      tabs: ['Chung', 'Kiểm tra tốc độ', 'Vị trí', 'Thông báo', 'Dữ liệu', 'Băng thông', 'Truy cập', 'Nhật ký hoạt động', 'Lịch sử gửi'],
+      theme: ['Tối', 'Sáng'], speed: 'Chương trình kiểm tra tốc độ',
+    },
+  };
+  for (const [language, labels] of Object.entries(locales)) {
+    await t.test(language, async sub => {
+      const server = await startServer();
+      sub.after(server.close);
+      server.data.settings.language = language;
+      const page = await openBrowserPage(sub, { serviceWorkers: 'block' });
+      await page.context().route('**/*', route =>
+        new URL(route.request().url()).origin === server.origin ? route.continue() : route.abort('blockedbyclient'));
+      await page.context().addInitScript({ content: axe.source });
+      const errors = [];
+      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+      page.on('pageerror', error => errors.push(error.message));
+      const tabs = page.locator('#view .tabs');
+      const theme = page.locator('#view .seg');
+      const ready = () => page.waitForFunction(code =>
+        window.ST?.remote.status === 'ready' && document.documentElement.lang === code, language);
+
+      async function checkSelection(group, expectedLabels, selected) {
+        const buttons = group.getByRole('tab');
+        await buttons.last().waitFor();
+        assert.deepEqual(await buttons.allTextContents(), expectedLabels);
+        assert.deepEqual(await buttons.evaluateAll(elements => elements.map(button => ({
+          selected: button.getAttribute('aria-selected'), active: button.classList.contains('on'),
+        }))), expectedLabels.map((_, index) => ({ selected: String(index === selected), active: index === selected })));
+        assert.equal(await group.getByRole('tab', { selected: true }).count(), 1);
+      }
+
+      async function checkAccessibility() {
+        const violations = await page.evaluate(async () => {
+          const result = await window.axe.run(document.querySelector('#view'), {
+            runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
+          });
+          return result.violations.map(violation => violation.id);
+        });
+        assert.deepEqual(violations, []);
+      }
+
+      async function changeTheme(button, action, value) {
+        const previous = await button.elementHandle();
+        await action();
+        await page.waitForFunction(({ element, theme }) =>
+          !element.isConnected && window.ST.settings().theme === theme, { element: previous, theme: value });
+        assert.equal(server.data.settings.theme, value);
+      }
+
+      await page.goto(`${server.origin}/#/settings`);
+      await ready();
+      await checkSelection(tabs, labels.tabs, 0);
+      await checkSelection(theme, labels.theme, 0);
+      await checkAccessibility();
+
+      const speed = tabs.getByRole('tab', { name: labels.tabs[1], exact: true });
+      await speed.focus();
+      assert.equal(await speed.evaluate(button => document.activeElement === button), true);
+      await speed.press('Enter');
+      await page.getByText(labels.speed, { exact: true }).waitFor();
+      await checkSelection(tabs, labels.tabs, 1);
+      await checkAccessibility();
+
+      await tabs.getByRole('tab', { name: labels.tabs[0], exact: true }).click();
+      await checkSelection(tabs, labels.tabs, 0);
+      const light = theme.getByRole('tab', { name: labels.theme[1], exact: true });
+      await light.focus();
+      assert.equal(await light.evaluate(button => document.activeElement === button), true);
+      await changeTheme(light, () => light.press('Space'), 'light');
+      await checkSelection(theme, labels.theme, 1);
+      const dark = theme.getByRole('tab', { name: labels.theme[0], exact: true });
+      await changeTheme(dark, () => dark.click(), 'dark');
+      await checkSelection(theme, labels.theme, 0);
+
+      const rejectedLight = theme.getByRole('tab', { name: labels.theme[1], exact: true });
+      const rejectedButton = await rejectedLight.elementHandle();
+      await page.evaluate(() => {
+        const write = window.ST.setSettings;
+        window.ST.setSettings = patch => {
+          if (JSON.stringify(patch) !== '{"theme":"light"}') return write(patch);
+          window.ST.setSettings = write;
+          window.themeWriteRejected = true;
+          return Promise.reject(Object.assign(new Error('Settings write rejected'), { status: 500 }));
+        };
+      });
+      await rejectedLight.click();
+      await page.waitForFunction(() => window.themeWriteRejected === true);
+      await page.getByText('Settings write rejected', { exact: true }).waitFor();
+      await page.evaluate(() => { delete window.themeWriteRejected; });
+      assert.equal(await rejectedButton.evaluate(element => element.isConnected), true);
+      await checkSelection(theme, labels.theme, 0);
+      assert.equal(await page.evaluate(() => window.ST.settings().theme), 'dark');
+      assert.equal(server.data.settings.theme, 'dark');
+
+      await page.reload();
+      await ready();
+      await checkSelection(tabs, labels.tabs, 0);
+      await checkSelection(theme, labels.theme, 0);
+      await checkAccessibility();
+      assert.deepEqual(errors, []);
+    });
   }
 });
 
@@ -623,12 +768,176 @@ test('AC2 R3 Vietnamese pages localize UTC bandwidth dates, fractional locations
   assert.ok(!englishLocation.includes('1,000.5 km'));
 });
 
+test('AC3 cleanup runs every task in order and keeps every failure', async () => {
+  const order = [];
+  const first = new Error('first');
+  const second = new Error('second');
+  await assert.rejects(runCleanups([
+    async () => { order.push('drain'); throw first; },
+    async () => { order.push('context'); throw second; },
+    async () => { order.push('server'); },
+  ]), error => error instanceof AggregateError && error.errors[0] === first && error.errors[1] === second);
+  assert.deepEqual(order, ['drain', 'context', 'server']);
+  await assert.rejects(runCleanups([async () => { throw first; }, async () => {}]), error => error === first);
+  await runCleanups([]);
+});
+
+test('AC3 teardown surfaces a stuck drain deadline and still runs every cleanup step', async () => {
+  const order = [];
+  const closeFailure = new Error('context close failed');
+  const page = { unrouteAll: async () => { order.push('drain'); await new Promise(() => {}); } };
+  const browserCleanups = [() => { order.push('browser'); }, () => { order.push('context'); throw closeFailure; }];
+  const server = { close: async () => { order.push('server'); } };
+  await assert.rejects(teardownBrowserTest({ page, browserCleanups, server, taskMs: 20 }),
+    error => error instanceof AggregateError && error.errors.length === 2
+      && /^route drain exceeded 20ms$/.test(error.errors[0].message) && error.errors[1] === closeFailure);
+  assert.deepEqual(order, ['drain', 'context', 'browser', 'server']);
+});
+
+test('AC3 teardown keeps an injected cleanup failure and still closes browser and server', async t => {
+  const server = await startServer();
+  const browserCleanups = [];
+  const injected = new Error('injected cleanup failure');
+  let page;
+  let teardown;
+  const teardownOnce = () => teardown ??= teardownBrowserTest({ page, browserCleanups, server });
+  t.after(() => teardownOnce().catch(error => { if (error !== injected) throw error; }));
+  page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
+  browserCleanups.push(() => { throw injected; });
+  await assert.rejects(teardownOnce(), error => error === injected);
+  assert.equal(page.isClosed(), true);
+  assert.equal(page.context().browser().isConnected(), false);
+  await assert.rejects(fetch(server.origin));
+});
+
+test('AC2 teardown drains a parked route.fetch before closing the context', async t => {
+  const server = await startServer();
+  const browserCleanups = [];
+  const entered = deferred();
+  const drainEntered = deferred();
+  const gate = deferred();
+  const outcome = {};
+  const events = [];
+  let page;
+  let teardown;
+  const teardownOnce = () => teardown ??= teardownBrowserTest({ page, browserCleanups, server });
+  // Runs after pass or fail: release the route, then the bounded shared teardown closes everything and keeps every error.
+  t.after(() => { gate.resolve(); return teardownOnce(); });
+  page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
+  // Record milestones on the real objects; each wrapper delegates to the original method, so behavior is unchanged.
+  const trace = (target, name, label, onStart) => {
+    const original = target[name].bind(target);
+    target[name] = async (...args) => {
+      events.push(`${label}:start`);
+      onStart?.();
+      try { return await original(...args); } finally { events.push(`${label}:end`); }
+    };
+  };
+  const context = page.context();
+  trace(page, 'unrouteAll', 'drain', () => drainEntered.resolve());
+  trace(context, 'close', 'context-close');
+  trace(context.browser(), 'close', 'browser-close');
+  await page.route('**/api/dashboard**', async route => {
+    try {
+      events.push('handler:parked');
+      entered.resolve();
+      await gate.promise;
+      events.push('handler:resumed');
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      outcome.status = response.status();
+      outcome.closedAfter = page.isClosed();
+      events.push('handler:done');
+    } catch (error) {
+      outcome.error = error;
+      throw error;
+    }
+  });
+  await page.goto(`${server.origin}/#/`, { waitUntil: 'commit' });
+  await withDeadline(entered.promise, 10_000, 'parked route');
+  const draining = teardownOnce();
+  await withDeadline(drainEntered.promise, 10_000, 'teardown drain');
+  // Flush event-loop turns (no timers). A teardown that skipped the await would reach context close within these,
+  // while the handler is still blocked on the gate, so nothing but the drain start may be recorded yet.
+  for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['handler:parked', 'drain:start']);
+  assert.equal(page.isClosed(), false);
+  gate.resolve();
+  await withDeadline(draining, 30_000, 'teardown');
+  assert.ifError(outcome.error);
+  assert.equal(outcome.status, 200);
+  assert.equal(outcome.closedAfter, false);
+  assert.deepEqual(events, [
+    'handler:parked', 'drain:start', 'handler:resumed', 'handler:done', 'drain:end',
+    'context-close:start', 'context-close:end', 'browser-close:start', 'browser-close:end'
+  ]);
+  assert.equal(page.isClosed(), true);
+  assert.equal(page.context().browser().isConnected(), false);
+  await assert.rejects(fetch(server.origin));
+});
+
+
+test('AC3 live fixture response error stays visible while page and context are open', async t => {
+  const server = await startServer();
+  const browserCleanups = [];
+  const captured = deferred();
+  const outcome = {};
+  let page;
+  let teardown;
+  const teardownOnce = () => teardown ??= teardownBrowserTest({ page, browserCleanups, server });
+  t.after(() => teardownOnce());
+  page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
+  await page.route(url => url.pathname === '/api/results' && url.searchParams.get('probe') === 'ac3', async route => {
+    try {
+      // A real loopback response that is not JSON (the served HTML shell), so fulfillListPage's own response.json() fails.
+      const invalid = {
+        fetch: () => route.fetch({ url: `${server.origin}/` }),
+        request: () => route.request(),
+        fulfill: options => route.fulfill(options)
+      };
+      try {
+        await fulfillListPage(invalid, [{ id: 1 }]);
+        outcome.error = new Error('fulfillListPage unexpectedly accepted a non-JSON response');
+      } catch (error) {
+        outcome.error = error;
+      }
+      outcome.pageOpen = !page.isClosed();
+      outcome.browserConnected = page.context().browser().isConnected();
+    } catch (error) {
+      outcome.handlerError = error;
+    } finally {
+      // Always settle the intercepted request and release the signal, even if the checks above threw.
+      try { await route.abort('failed'); } catch (error) { outcome.abortError = error; } finally { captured.resolve(); }
+    }
+  });
+  await page.goto(`${server.origin}/`, { waitUntil: 'domcontentloaded' });
+  const evaluating = page.evaluate(url => fetch(url).then(() => 'fulfilled', () => 'rejected'),
+    `${server.origin}/api/results?probe=ac3&page=1&size=10`);
+  const [settled] = await Promise.all([
+    withDeadline(evaluating, 10_000, 'in-page fetch'),
+    withDeadline(captured.promise, 10_000, 'invalid fixture response')
+  ]);
+  // The original parsing error is still visible, and page, context and browser are still open.
+  assert.equal(settled, 'rejected');
+  assert.ok(outcome.error instanceof SyntaxError, `expected the original SyntaxError, got ${outcome.error}`);
+  assert.ifError(outcome.handlerError);
+  assert.ifError(outcome.abortError);
+  assert.equal(outcome.pageOpen, true);
+  assert.equal(outcome.browserConnected, true);
+  assert.equal(page.isClosed(), false);
+  await withDeadline(teardownOnce(), 30_000, 'teardown');
+  assert.equal(page.isClosed(), true);
+  await assert.rejects(fetch(server.origin));
+});
+
 for (const language of ['en', 'vi']) {
   test(`AC2 displayed counts preserve English and localize Vietnamese (${language})`, async t => {
     const server = await startServer();
-    t.after(server.close);
+    const browserCleanups = [];
+    let page;
+    t.after(() => teardownBrowserTest({ page, browserCleanups, server }));
     server.data.settings.language = language;
-    const page = await openBrowserPage(t);
+    page = await openBrowserPage(t, {}, cleanup => browserCleanups.push(cleanup));
     const total = 1234;
     const expected = language === 'vi' ? '1.234' : '1234';
     // Words the page shows come from the dictionary of the language under test, so only the numbers are spelled out here.

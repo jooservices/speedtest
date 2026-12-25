@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/center/auth"
 	"github.com/jooservices/speedtest/internal/center/report"
 	"github.com/jooservices/speedtest/internal/shared/config"
 )
@@ -484,5 +485,49 @@ func TestServeStartsBackgroundJobsAndStopsThem(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("serve = %v", err)
+	}
+}
+
+func TestStagingSeedOwnerEmail(t *testing.T) {
+	t.Setenv("STAGING_OWNER_PASSWORD", "a staging test password")
+	upper := []byte(auth.DefaultAdminEmail)
+	for i, c := range upper {
+		if 'a' <= c && c <= 'z' {
+			upper[i] = c - 'a' + 'A'
+		}
+	}
+	for _, email := range []string{auth.DefaultAdminEmail, " " + string(upper) + "\t"} {
+		t.Setenv("STAGING_OWNER_EMAIL", email)
+		if err := checkStagingOwnerEmail(); err != nil {
+			t.Fatal("documented default owner email rejected")
+		}
+	}
+	const mismatch = "STAGING_OWNER_EMAIL must be the documented default administrator email"
+	// Whitespace-only owner email must be treated as unset.
+	const whitespaceOnly = " \t"
+	for email, want := range map[string]string{
+		"":                              "STAGING_OWNER_EMAIL must be set",
+		whitespaceOnly:                  "STAGING_OWNER_EMAIL must be set",
+		"staging-owner@example.invalid": mismatch,
+		"x" + auth.DefaultAdminEmail:    mismatch,
+	} {
+		t.Setenv("STAGING_OWNER_EMAIL", email)
+		// Nil writer and no database: the refusal must happen before either is touched.
+		if err := seedStagingAdmin(t.Context(), nil); err == nil || err.Error() != want {
+			t.Fatal("conflicting staging owner email was not refused before database access")
+		}
+	}
+}
+
+func TestAC1StagingSeedPassword(t *testing.T) {
+	for _, password := range []string{"password", "short"} {
+		if _, err := stagingPasswordHash(password); err == nil {
+			t.Fatal("insecure staging password accepted")
+		}
+	}
+	password := "a staging test password"
+	hash, err := stagingPasswordHash(password)
+	if err != nil || !auth.VerifyPassword(password, hash) || auth.VerifyPassword(auth.DefaultAdminPassword, hash) {
+		t.Fatal("staging password hash did not preserve the configured credential")
 	}
 }

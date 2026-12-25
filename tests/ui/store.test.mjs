@@ -44,6 +44,64 @@ test('superseded and cancelled loads cannot overwrite the current snapshot', asy
   const third = ST.load(); ST.cancelLoad(); await third;
   assert.equal(ST.remote.status, 'idle');
 });
+test('ISP plans resolve the assigned plan once per ISP and a failed plan read falls back to no plan', async t => {
+  const { ST, data, control } = await setup(t);
+  const ispId = data.isp.id, plansPath = `/api/isps/${ispId}/plans`;
+  assert.equal(ST.nodePlan(null), null);
+  data.node.ispPlanId = 'plan-a'; data.node.isp = { id: ispId, name: data.isp.name };
+  assert.equal(ST.nodePlan(data.node), null);
+  const plans = [{ id: 'plan-b', ispId, name: 'Other plan' }, { id: 'plan-a', ispId: 'other-isp', name: 'Foreign plan' }, { id: 'plan-a', ispId: null, name: 'Fixture plan' }];
+  const request = ST.api.request;
+  ST.api.request = (path, options) => request.call(ST.api, path, options).then(response => path === plansPath ? { ...response, data: plans } : response);
+  const list = ST.api.list;
+  ST.api.list = (path, options) => list.call(ST.api, path, options).then(rows => path === '/api/nodes'
+    ? [...rows, { ...rows[0], id: 'node-same-isp', ispPlanId: 'plan-b' }, { ...rows[0], id: 'node-unassigned', ispPlanId: null }] : rows);
+  assert.equal(JSON.stringify(await ST.listISPPlans(ispId)), JSON.stringify(plans));
+  const planReads = () => control.requests.filter(r => r.path === plansPath).length;
+  assert.equal(planReads(), 1);
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(planReads(), 2, 'one plan read per ISP per snapshot');
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fixture plan');
+  assert.equal(ST.nodePlan(ST.node('node-same-isp')).id, 'plan-b');
+  assert.equal(ST.nodePlan(ST.node('node-unassigned')), null);
+  assert.equal(ST.nodePlan({ ...ST.node(data.node.id), isp: null }), null);
+  control.failPaths.add(plansPath);
+  await assert.rejects(ST.listISPPlans(ispId), error => error.status === 500);
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.nodes().length, 3);
+  assert.equal(ST.nodePlan(ST.node(data.node.id)), null);
+  assert.equal(ST.nodePlan(ST.node('node-same-isp')), null);
+  assert.ok(control.responses.some(r => r.path === plansPath && r.status === 500));
+  control.failPaths.delete(plansPath);
+  await ST.load();
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fixture plan');
+});
+test('a stale plan read cannot override the plans of a later refresh', async t => {
+  const { ST, data, control } = await setup(t);
+  const ispId = data.isp.id, plansPath = `/api/isps/${ispId}/plans`;
+  data.node.ispPlanId = 'plan-a'; data.node.isp = { id: ispId, name: data.isp.name };
+  const stale = [{ id: 'plan-a', ispId, name: 'Stale plan' }], fresh = [{ id: 'plan-a', ispId, name: 'Fresh plan' }];
+  let release, reached, calls = 0;
+  const held = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { reached = resolve; });
+  const request = ST.api.request;
+  ST.api.request = (path, options) => {
+    if (path !== plansPath) return request.call(ST.api, path, options);
+    calls++;
+    if (calls === 1) { reached(); return held.then(() => ({ data: stale })); }
+    return request.call(ST.api, path, options).then(response => ({ ...response, data: fresh }));
+  };
+  const first = ST.load(); await started;
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fresh plan');
+  release(); await first;
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.nodePlan(ST.node(data.node.id)).name, 'Fresh plan');
+  assert.equal(calls, 2);
+  assert.equal(control.requests.filter(r => r.path === plansPath).length, 1);
+});
 test('demo mode seeds and persists locally without making API calls', () => {
   const { ST, storage } = runtime('http://localhost', { demo: true, fetch: () => { throw Error('demo fetched API'); } });
   assert.equal(ST.nodes().length, 5); assert.ok(ST.results().length > 5000);
@@ -125,6 +183,7 @@ test('engine selector updates the selected engine and refreshes demo data', () =
   const field = ST.engineSelector();
   field.control.onChange('librespeed');
   assert.equal(field.label, 'Engine');
+  assert.equal(field.control.options.map(e => e.value + '/' + e.label).join(','), '/Primary engine,ookla/Ookla,librespeed/LibreSpeed');
   assert.equal(ST.selectedEngine, 'librespeed');
   assert.equal(ST.engineQuery(), '&engine=librespeed');
   assert.equal(refreshes, 1);
@@ -135,12 +194,237 @@ test('engine schedules use the primary engine for legacy nodes', () => {
   assert.equal(schedule.engine, 'ookla'); assert.equal(schedule.interval, 60);
   assert.equal(schedule.offset, 0); assert.equal(schedule.enabled, true);
 });
+test('AC1 switching to LibreSpeed refreshes the primary engine and only submits the selected row', async t => {
+  const { ST, data, control } = await setup(t);
+  data.node.primaryEngine = 'ookla';
+  await ST.load();
+  data.node.primaryEngine = 'librespeed';
+  data.schedules.nodes[0].engine = 'librespeed';
+  const row = { engine: 'librespeed', interval: 30, offset: 0, enabled: true };
+  await ST.saveEngineSchedules(data.node.id, [row]);
+  const request = control.requests.find(r => r.method === 'PUT');
+  assert.deepEqual(request.body, { engines: [row] });
+  assert.equal(ST.node(data.node.id).primaryEngine, 'librespeed');
+  assert.equal(ST.engineSchedules(data.node)[0].engine, 'librespeed');
+});
 test('remote engine schedules are filtered by node and include the default engine', async t => {
   const { ST, data } = await setup(t);
   await ST.load();
   const [schedule] = ST.engineSchedules({ id: data.node.id });
   assert.equal(schedule.engine, 'ookla'); assert.equal(schedule.interval, 30);
   assert.equal(ST.engineSchedules({ id: 'missing' }).length, 0);
+});
+test('demo activity pages the whole history at one asOf instant and narrows by every filter', async () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const event = ST.events().find(e => e.severity !== 'info');
+  assert.ok(event);
+  const all = await ST.listEvents({}, 1, 10);
+  assert.equal(all.asOf, null, 'an unpinned demo read is unbounded like the center, never pinned to the browser clock');
+  assert.equal(all.items.length, Math.min(10, all.total)); assert.equal(all.lastPage, Math.max(1, Math.ceil(all.total / 10)));
+  const asOf = new Date(event.ts).toISOString();
+  const narrowed = await ST.listEvents({ asOf, severity: event.severity, node: event.nodeId, ongoing: !event.resolvedAt, unacked: !event.acked }, 1, 500);
+  assert.equal(narrowed.asOf, asOf); assert.ok(narrowed.items.some(e => e.id === event.id));
+  assert.ok(narrowed.items.every(e => e.ts <= event.ts && e.severity === event.severity && e.nodeId === event.nodeId));
+  const empty = await ST.listEvents({ node: 'missing', isp: 'missing' }, 1, 10);
+  assert.equal(empty.items.length, 0); assert.equal(empty.total, 0); assert.equal(empty.lastPage, 1);
+});
+test('demo activity cursor reaches every alert once when an earlier row is acknowledged between pages', async () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const all = await ST.listEvents({ unacked: true }, 1, 500);
+  assert.ok(all.total >= 11 && all.total <= 500, 'the fixture needs more than two pages of unacknowledged alerts');
+  const filter = { unacked: true, asOf: all.asOf };
+  const first = await ST.listEvents(filter, 1, 5);
+  assert.equal(JSON.stringify(first.next), JSON.stringify({ ts: all.items[4].ts, id: all.items[4].id }));
+  ST.ack(first.items[2].id);
+  const offset = await ST.listEvents(filter, 2, 5);
+  assert.equal(offset.items[0].id, all.items[6].id, 'an offset over the live set skips a row');
+  const second = await ST.listEvents({ ...filter, cursor: first.next }, 2, 5);
+  assert.equal(JSON.stringify(second.items.map(e => e.id)), JSON.stringify(all.items.slice(5, 10).map(e => e.id)));
+  assert.equal(second.total, all.total, 'the numerator counts the rows shown before plus the rows after the cursor');
+  assert.equal(second.lastPage, Math.ceil(all.total / 5)); assert.equal(second.asOf, all.asOf);
+});
+test('demo selective acknowledgement previews the unacknowledged scope, confirms it once and ignores replays', async () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const target = ST.events().find(e => e.severity !== 'info');
+  ST.ack(target.id, false);
+  const scope = { severity: target.severity, node: target.nodeId };
+  const preview = await ST.previewAck(scope);
+  assert.ok(preview.ids.includes(target.id)); assert.ok(preview.ids.length <= 500);
+  assert.equal(preview.truncated, preview.total > 500); assert.ok(!Number.isNaN(Date.parse(preview.asOf)));
+  const confirmed = await ST.ackSelected({ ...scope, asOf: preview.asOf }, [target.id]);
+  assert.equal(JSON.stringify(confirmed), JSON.stringify({ acknowledged: 1, requested: 1 }));
+  assert.equal(ST.events().find(e => e.id === target.id).acked, true);
+  const replay = await ST.ackSelected({ ...scope, asOf: preview.asOf }, [target.id]);
+  assert.equal(JSON.stringify(replay), JSON.stringify({ acknowledged: 0, requested: 1 }));
+  const empty = await ST.previewAck({ node: 'missing' });
+  assert.equal(empty.total, 0); assert.equal(empty.ids.length, 0); assert.equal(empty.truncated, false);
+});
+test('demo preview pins 502 tied alerts ahead of the browser clock to the newest one while unpinned reads stay unbounded', async () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  // One fixed instant a day ahead of the browser clock, tied across every synthetic alert (demo ts are numeric ms).
+  const future = Date.now() + 864e5, base = ST.events()[0];
+  assert.ok(base);
+  const skewed = Array.from({ length: 502 }, (_, i) => ({ ...base, id: `skew-${String(i).padStart(3, '0')}`, severity: 'warn', nodeId: 'skew-node', ispId: null,
+    ts: future, resolvedAt: null, acked: false }));
+  ST.events().push(...skewed);
+  const newest = skewed.map(e => e.id).reverse(), scope = { node: 'skew-node' };
+  const preview = await ST.previewAck(scope);
+  assert.equal(preview.total, 502); assert.equal(preview.truncated, true); assert.equal(preview.ids.length, 500, '500 are selected');
+  assert.equal(JSON.stringify(preview.ids), JSON.stringify(newest.slice(0, 500)), 'the newest 500 with ties by ID, highest first');
+  assert.equal(preview.ids[0], 'skew-501'); assert.equal(preview.ids.at(-1), 'skew-002');
+  assert.equal(preview.asOf, new Date(future).toISOString(), 'pinned to the newest matching alert, not the earlier browser clock');
+  assert.equal(preview.total - preview.ids.length, 2, 'two alerts remain for the next round');
+  assert.equal(JSON.stringify(newest.slice(500)), JSON.stringify(['skew-001', 'skew-000']));
+  const unbounded = await ST.listEvents(scope, 1, 500);
+  assert.equal(unbounded.asOf, null); assert.equal(unbounded.total, 502, 'an unpinned read includes alerts stamped after the browser clock');
+  assert.equal(JSON.stringify(unbounded.items.map(e => e.id)), JSON.stringify(preview.ids));
+  const pinned = await ST.listEvents({ ...scope, asOf: preview.asOf }, 1, 500);
+  assert.equal(pinned.asOf, preview.asOf); assert.equal(pinned.total, 502);
+  const earlier = new Date(future - 1).toISOString();
+  const bounded = await ST.listEvents({ ...scope, asOf: earlier }, 1, 500);
+  assert.equal(bounded.asOf, earlier); assert.equal(bounded.total, 0, 'an explicit asOf excludes later alerts'); assert.equal(bounded.items.length, 0);
+});
+test('remote activity queries the whole history with empty and populated filters and validates pagination', async t => {
+  const { ST, data, control } = await setup(t);
+  await ST.load();
+  const empty = await ST.listEvents({}, 1, 25);
+  assert.equal(empty.items.length, 0); assert.equal(empty.total, 0); assert.equal(empty.lastPage, 1);
+  let query = control.requests.filter(r => r.path === '/api/alerts/events').at(-1).query;
+  assert.equal(query.get('state'), 'all'); assert.equal(query.get('page'), '1'); assert.equal(query.get('size'), '25');
+  assert.equal(query.get('asOf'), empty.asOf); assert.equal(query.has('severity'), false); assert.equal(query.has('unacked'), false);
+  assert.equal(empty.asOf, null, 'an unpinned read is unbounded, never bounded by the browser clock'); assert.equal(empty.next, null);
+  assert.equal(query.has('cursorTs'), false); assert.equal(query.has('cursorId'), false);
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  let override = response => ({ ...response, data: [data.event], meta: { pagination: { ...response.meta.pagination, total: 1 } } });
+  ST.api.request = async (path, options) => {
+    const response = await request.call(ST.api, path, options);
+    return path.startsWith('/api/alerts/events?') ? override(response) : response;
+  };
+  const asOf = data.event.ts;
+  const populated = await ST.listEvents({ asOf, severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, unacked: true }, 1, 10);
+  query = control.requests.filter(r => r.path === '/api/alerts/events').at(-1).query;
+  assert.equal(query.get('severity'), 'warn'); assert.equal(query.get('node'), data.node.id); assert.equal(query.get('isp'), data.isp.id);
+  assert.equal(query.get('ongoing'), 'false'); assert.equal(query.get('unacked'), 'true'); assert.equal(query.get('asOf'), asOf);
+  assert.equal(populated.total, 1); assert.equal(populated.lastPage, 1); assert.equal(populated.asOf, asOf);
+  assert.equal(populated.items[0].id, data.event.id); assert.equal(populated.items[0].ts, Date.parse(data.event.ts));
+  override = response => ({ ...response, meta: { pagination: { ...response.meta.pagination, current_page: 2 } } });
+  await assert.rejects(ST.listEvents({}, 1, 10), /pagination/);
+  ST.api.request = request; control.status = 500;
+  await assert.rejects(ST.listEvents({}, 1, 10));
+});
+test('remote activity continues after the raw cursor without a browser asOf and takes counts from the center', async t => {
+  const { ST, data, control } = await setup(t);
+  await ST.load();
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  ST.api.request = async (path, options) => {
+    const response = await request.call(ST.api, path, options);
+    return path.startsWith('/api/alerts/events?')
+      ? { ...response, data: [data.event], meta: { pagination: { ...response.meta.pagination, current_page: 2, total: 26, last_page: 2 } } } : response;
+  };
+  const cursor = { ts: '2026-01-02T03:04:05.123456789Z', id: data.event.id };
+  const page = await ST.listEvents({ unacked: true, cursor }, 2, 25);
+  const query = control.requests.filter(r => r.path === '/api/alerts/events').at(-1).query;
+  assert.equal(query.get('cursorTs'), cursor.ts, 'the cursor keeps nanosecond precision'); assert.equal(query.get('cursorId'), cursor.id);
+  assert.equal(query.get('page'), '2'); assert.equal(query.has('asOf'), false); assert.equal(page.asOf, null);
+  assert.equal(page.total, 26); assert.equal(page.lastPage, 2);
+  assert.equal(JSON.stringify(page.next), JSON.stringify({ ts: data.event.ts, id: data.event.id }), 'next carries the raw center timestamp');
+  assert.equal(page.items[0].ts, Date.parse(data.event.ts));
+});
+test('remote acknowledgement previews on its own route without a key and confirms IDs on the selection route with fresh keys', async t => {
+  const { ST, data, control } = await setup(t);
+  await ST.load();
+  const acks = () => control.requests.filter(r => r.path.startsWith('/api/alerts/acknowledgements'));
+  const on = route => acks().filter(r => r.path === `/api/alerts/acknowledgements/${route}`);
+  const scope = { severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, unacked: true, asOf: data.event.ts };
+  const fresh = await ST.previewAck({});
+  assert.deepEqual(fresh.ids, [data.event.id]); assert.equal(fresh.truncated, false);
+  assert.equal(acks().length, 1); assert.equal(on('preview').length, 1); assert.equal(on('preview')[0].method, 'POST'); assert.deepEqual(on('preview')[0].body, { preview: true });
+  assert.equal(on('preview')[0].headers['idempotency-key'], undefined, 'a preview changes nothing and carries no idempotency key');
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  let preview = { total: 1, ids: [data.event.id], truncated: false, asOf: data.event.ts };
+  const bodies = [], paths = [];
+  ST.api.request = (path, options) => options && options.body && options.body.preview
+    ? (bodies.push(options.body), paths.push(path), Promise.resolve({ data: preview })) : request.call(ST.api, path, options);
+  const previewed = await ST.previewAck(scope);
+  assert.equal(JSON.stringify(previewed), JSON.stringify(preview));
+  assert.equal(JSON.stringify(bodies[0]), JSON.stringify({ severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, asOf: data.event.ts, preview: true }));
+  assert.deepEqual(paths, ['/api/alerts/acknowledgements/preview']);
+  preview = { total: 1 };
+  await assert.rejects(ST.previewAck(scope), /invalid response/);
+  assert.equal(acks().length, 1, 'a preview sends no acknowledgement');
+  ST.api.request = request;
+  assert.equal(JSON.stringify(await ST.ackSelected({ ...scope, asOf: previewed.asOf }, previewed.ids)), JSON.stringify({ acknowledged: 1, requested: 1 }));
+  assert.equal(JSON.stringify(await ST.ackSelected({}, [])), JSON.stringify({ acknowledged: 0, requested: 0 }));
+  const confirms = on('selection');
+  assert.equal(confirms.length, 2); assert.equal(acks().filter(r => r.body && r.body.ids).length, 2, 'IDs go only to the selection route');
+  assert.deepEqual(confirms[0].body, { severity: 'warn', node: data.node.id, isp: data.isp.id, ongoing: false, asOf: data.event.ts, ids: [data.event.id] });
+  assert.deepEqual(confirms[1].body, { ids: [] });
+  assert.equal(confirms[0].headers['x-csrf-token'], 'fixture-csrf');
+  assert.ok(confirms[0].headers['idempotency-key']); assert.ok(confirms[1].headers['idempotency-key']);
+  assert.notEqual(confirms[0].headers['idempotency-key'], confirms[1].headers['idempotency-key']);
+  for (const reply of [{ requested: 1 }, { acknowledged: 2, requested: 1 }, { acknowledged: '1', requested: 1 }, { acknowledged: -1, requested: 1 }]) {
+    control.selectionReply = reply;
+    assert.equal(JSON.stringify(await ST.ackSelected(scope, [data.event.id])), JSON.stringify({ acknowledged: null, requested: 1 }), 'a wrong or missing count is not reported as acknowledged');
+  }
+  delete control.selectionReply;
+  control.failWrites = 1; control.failWriteStatus = 409;
+  await assert.rejects(ST.ackSelected(scope, [data.event.id]));
+  // An older center without the new routes fails; the client never falls back to the legacy acknowledge-everything route.
+  control.failWrites = 1; control.failWriteStatus = 404;
+  await assert.rejects(ST.ackSelected(scope, [data.event.id]));
+  paths.length = 0;
+  ST.api.request = path => (paths.push(path), Promise.reject(Object.assign(new Error('Not Found'), { status: 404 })));
+  await assert.rejects(ST.previewAck(scope));
+  ST.api.request = request;
+  assert.deepEqual(paths, ['/api/alerts/acknowledgements/preview']);
+  assert.equal(control.requests.filter(r => r.path === '/api/alerts/acknowledgements').length, 0, 'the legacy route is never called');
+});
+
+test('acknowledgement previews reject malformed ID batches and keep valid zero, partial and full replies', async t => {
+  const { ST } = await setup(t);
+  await ST.load();
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  const asOf = '2026-01-01T00:00:00.000Z';
+  const uuid = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const many = Array.from({ length: 501 }, (_, i) => i + 1);
+  let preview;
+  ST.api.request = () => Promise.resolve({ data: preview });
+  const malformed = [
+    ['matches without IDs', { total: 2, ids: [], truncated: true }],
+    ['matches without IDs or flag', { total: 2, ids: [] }],
+    ['duplicate integers', { total: 2, ids: [7, 7] }],
+    ['duplicate strings', { total: 2, ids: ['a', 'a'] }],
+    ['string and integer duplicates', { total: 2, ids: [7, '7'] }],
+    ['case-insensitive UUID duplicates', { total: 2, ids: [uuid, uuid.toUpperCase()] }],
+    ['empty ID', { total: 1, ids: [''] }],
+    ['blank ID', { total: 1, ids: ['  '] }],
+    ['negative ID', { total: 1, ids: [-1] }],
+    ['fractional ID', { total: 1, ids: [1.5] }],
+    ['null ID', { total: 1, ids: [null] }],
+    ['batch above 500', { total: 501, ids: many }],
+    ['truncated batch above 500', { total: 600, ids: many, truncated: true }],
+  ];
+  for (const [label, bad] of malformed) {
+    preview = { ...bad, asOf };
+    await assert.rejects(ST.previewAck({}), /invalid response/, label);
+  }
+  const valid = [
+    { total: 0, ids: [], truncated: false },
+    { total: 0, ids: [] },
+    { total: 3, ids: [1, '2'], truncated: true },
+    { total: 2, ids: [uuid, 'evt-1'], truncated: false },
+    { total: 2, ids: ['Evt-1', 'evt-1'], truncated: false },
+    { total: 500, ids: many.slice(0, 500), truncated: false },
+    { total: 900, ids: many.slice(0, 500), truncated: true },
+  ];
+  for (const good of valid) {
+    preview = { ...good, asOf };
+    assert.deepEqual(structuredClone(await ST.previewAck({})), { total: good.total, ids: good.ids, truncated: good.ids.length < good.total, asOf });
+  }
 });
 test('duration formatting includes days', () => {
   const { ST } = runtime('http://localhost', { demo: true });
@@ -337,6 +621,156 @@ test('remote schedules, rules, stagger, key rotation, agent update, manual tests
   assert.equal((await ST.testNotification('webhook')).status, 'sent');
   control.deliveryFails = true;
   assert.equal((await ST.testNotification('webhook')).status, 'failed');
+});
+
+test('a reviewed engine schedule save fails on 412 without refreshing the ETag or retrying', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const node = ST.node(data.node.id), path = '/api/schedules/' + data.node.id;
+  const row = ST.scheduleInfo().nodes.find(x => x.nodeId === data.node.id);
+  const reviewed = ST.engineScheduleSnapshot(node);
+  const request = ST.api.request, calls = [];
+  ST.api.request = async (p, options = {}) => {
+    if (p !== path) return request(p, options);
+    calls.push((options.method || 'GET') + ' ' + (options.ifMatch || ''));
+    if (!options.method) return { data: { ...row, engine: node.primaryEngine, engines: [row] }, etag: '"v1"' };
+    throw Object.assign(new Error('Precondition failed'), { status: 412 });
+  };
+  await assert.rejects(ST.saveEngineSchedules(data.node.id, [{ engine: 'ookla', interval: 60, offset: 0, enabled: true }], reviewed), error => error.status === 412);
+  assert.deepEqual(calls, ['GET ', 'PUT "v1"'], 'one read, one write, no retry with a refreshed ETag');
+});
+
+test('a reviewed engine schedule save is rejected before PUT when persisted schedules changed concurrently', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const node = ST.node(data.node.id), path = '/api/schedules/' + data.node.id;
+  const row = ST.scheduleInfo().nodes.find(x => x.nodeId === data.node.id);
+  const reviewed = ST.engineScheduleSnapshot(node);
+  const otherPrimary = node.primaryEngine === 'librespeed' ? 'ookla' : 'librespeed';
+  const cases = [
+    { primary: node.primaryEngine, engines: [{ ...row, config: { ...row.config, interval: row.config.interval + 15 } }] },
+    { primary: node.primaryEngine, engines: [row, { nodeId: data.node.id, engine: 'librespeed', config: { interval: 60, offset: 0, enabled: true } }] },
+    { primary: otherPrimary, engines: [row] }
+  ];
+  const request = ST.api.request, calls = [];
+  let persisted;
+  ST.api.request = async (p, options = {}) => {
+    if (p !== path) return request(p, options);
+    calls.push(options.method || 'GET');
+    if (!options.method) return { data: { ...persisted.engines[0], engine: persisted.primary, engines: persisted.engines }, etag: '"v2"' };
+    return { data: { ...row, engine: node.primaryEngine } };
+  };
+  for (const current of cases) {
+    persisted = current; calls.length = 0;
+    await assert.rejects(ST.saveEngineSchedules(data.node.id, [{ engine: 'ookla', interval: 60, offset: 0, enabled: true }], reviewed), error => error.status === 412);
+    assert.deepEqual(calls, ['GET'], 'the stale replacement is never sent');
+  }
+});
+
+test('a same-primary LibreSpeed schedule save updates cached node fields without reloading result history', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id, rules = ST.scheduleInfo().rules;
+  ST.node(id).primaryEngine = 'librespeed';
+  let live = [{ nodeId: id, engine: 'librespeed', config: { interval: 60, offset: 0, enabled: true } }];
+  const request = ST.api.request, calls = [];
+  ST.api.request = async (p, options = {}) => {
+    calls.push((options.method || 'GET') + ' ' + p);
+    if (p === '/api/schedules') return { data: { rules, nodes: live, clashes: [] }, etag: '"list"' };
+    if (p !== path) return request(p, options);
+    if (!options.method) return { data: { ...live[0], engines: live }, etag: '"v' + calls.length + '"' };
+    live = options.body.engines.map(e => ({ nodeId: id, engine: e.engine, config: { interval: e.interval, offset: e.offset, enabled: e.enabled } }));
+    return { data: live[0], etag: '"saved"' };
+  };
+  const rows = interval => [{ engine: 'librespeed', interval, offset: 0, enabled: true }];
+  await ST.saveEngineSchedules(id, rows(60));
+  assert.equal(ST.node(id).interval, 60);
+  await ST.saveEngineSchedules(id, rows(120), ST.engineScheduleSnapshot(ST.node(id)));
+  assert.equal(ST.node(id).interval, 120, 'the node no longer holds the interval cached before the save');
+  assert.equal(ST.node(id).offset, 0); assert.equal(ST.node(id).enabled, true);
+  assert.equal(ST.node(id).primaryEngine, 'librespeed');
+  assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120);
+  assert.equal(calls.some(c => c.includes('/api/results')), false, 'does not reload result history');
+});
+
+test('a same-primary engine save keeps the saved schedule when the schedule list refresh fails', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id;
+  ST.node(id).primaryEngine = 'librespeed';
+  const view = interval => ({ nodeId: id, engine: 'librespeed', config: { interval, offset: 0, enabled: true }, nextRun: null, upcoming: [], bytesPerDay: 0, bytesPerMonth: 0 });
+  let live = [view(60)];
+  const request = ST.api.request, calls = [];
+  ST.api.request = async (p, options = {}) => {
+    calls.push((options.method || 'GET') + ' ' + p);
+    if (p === '/api/schedules') throw Object.assign(new Error('list failed'), { status: 503 });
+    if (p !== path) return request(p, options);
+    if (options.method) live = options.body.engines ? options.body.engines.map(e => view(e.interval)) : [view(options.body.interval)];
+    return { data: { ...live[0], engines: live }, etag: '"v' + calls.length + '"' };
+  };
+  const rows = interval => [{ engine: 'librespeed', interval, offset: 0, enabled: true }];
+  await ST.saveEngineSchedules(id, rows(60));
+  assert.equal(ST.node(id).interval, 60);
+  const before = ST.engineScheduleSnapshot(ST.node(id));
+  await ST.saveEngineSchedules(id, rows(120), before);
+  assert.equal(ST.remote.status, 'error', 'the failed refresh is reported');
+  assert.equal(ST.node(id).interval, 120, 'the node takes the interval from the successful PUT');
+  assert.equal(ST.node(id).offset, 0); assert.equal(ST.node(id).enabled, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(ST.engineSchedules(ST.node(id)))), [{ engine: 'librespeed', interval: 120, offset: 0, enabled: true }], 'the engine list takes the rows from the successful PUT');
+  assert.equal(calls.some(c => c.includes('/api/results')), false, 'does not reload result history');
+  calls.length = 0;
+  await assert.rejects(ST.saveEngineSchedules(id, rows(60), before), error => error.status === 412);
+  assert.deepEqual(calls, ['GET ' + path], 'a draft reviewed before the save never overwrites it');
+  assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120);
+  ST.remote = null;
+  const saved = await ST.saveSchedule(id, { interval: 90, offset: 0, enabled: true });
+  assert.equal(saved.config.interval, 90, 'a basic save still resolves with the PUT response');
+  assert.equal(ST.remote.status, 'error');
+  assert.equal(ST.engineSchedules(ST.node(id))[0].interval, 120, 'a basic save keeps the cached list when the refresh fails');
+});
+
+test('schedule saves keep the cached node pause state when the schedule list refreshes', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id, rules = ST.scheduleInfo().rules;
+  ST.node(id).primaryEngine = 'librespeed';
+  ST.node(id).enabled = false;
+  const row = (interval, enabled) => ({ nodeId: id, engine: 'librespeed', config: { interval, offset: 0, enabled } });
+  let live = [row(60, true)];
+  const request = ST.api.request;
+  ST.api.request = async (p, options = {}) => {
+    if (p === '/api/schedules') return { data: { rules, nodes: live, clashes: [] }, etag: '"list"' };
+    if (p !== path) return request(p, options);
+    if (options.method) live = options.body.engines ? options.body.engines.map(e => row(e.interval, e.enabled)) : [row(options.body.interval, options.body.enabled)];
+    return { data: { ...live[0], engines: live }, etag: '"v1"' };
+  };
+  await ST.saveEngineSchedules(id, [{ engine: 'librespeed', interval: 120, offset: 0, enabled: true }]);
+  assert.equal(ST.node(id).interval, 120, 'the same-primary engine save updates the interval');
+  assert.equal(ST.node(id).enabled, false, 'the same-primary engine save keeps the node paused');
+  await ST.saveSchedule(id, { interval: 90, offset: 0, enabled: true });
+  assert.equal(ST.node(id).interval, 90, 'the basic save updates the interval');
+  assert.equal(ST.node(id).enabled, false, 'the basic save keeps the node paused');
+});
+
+test('an engine save keeps the cached node pause state when the schedule list refresh fails', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const id = data.node.id, path = '/api/schedules/' + id;
+  ST.node(id).primaryEngine = 'librespeed';
+  ST.node(id).enabled = false;
+  const view = interval => ({ nodeId: id, engine: 'librespeed', config: { interval, offset: 0, enabled: true }, nextRun: null, upcoming: [], bytesPerDay: 0, bytesPerMonth: 0 });
+  let live = [view(60)];
+  const request = ST.api.request;
+  ST.api.request = async (p, options = {}) => {
+    if (p === '/api/schedules') throw Object.assign(new Error('list failed'), { status: 503 });
+    if (p !== path) return request(p, options);
+    if (options.method) live = options.body.engines.map(e => view(e.interval));
+    return { data: { ...live[0], engines: live }, etag: '"v1"' };
+  };
+  await ST.saveEngineSchedules(id, [{ engine: 'librespeed', interval: 120, offset: 0, enabled: true }]);
+  assert.equal(ST.remote.status, 'error', 'the failed refresh is reported');
+  assert.equal(ST.node(id).interval, 120, 'the node takes the interval from the successful PUT');
+  assert.equal(ST.node(id).enabled, false, 'the node stays paused');
 });
 
 test('remote server catalogs poll discovery, preserve errors, and pin with the catalog ETag', async t => {
@@ -548,6 +982,27 @@ test('changing the password posts both passwords to the center', async t => {
   const call = control.requests.filter(r => r.path === '/api/auth/password' && r.method === 'POST').at(-1);
   assert.deepEqual(call.body, { currentPassword: 'current one', newPassword: 'a much longer new passphrase' });
 });
+test('a reviewed quick schedule edit rejects a changed primary and a 412 after the read, without retrying', async t => {
+  const { ST, data } = await setup(t);
+  await ST.load();
+  const node = ST.node(data.node.id), path = '/api/schedules/' + data.node.id;
+  const row = ST.scheduleInfo().nodes.find(x => x.nodeId === data.node.id);
+  const reviewed = ST.engineScheduleSnapshot(node);
+  const request = ST.api.request, calls = [];
+  let primary = node.primaryEngine === 'librespeed' ? 'ookla' : 'librespeed';
+  ST.api.request = async (p, options = {}) => {
+    if (p !== path) return request(p, options);
+    calls.push((options.method || 'GET') + ' ' + (options.ifMatch || ''));
+    if (!options.method) return { data: { ...row, engine: primary, engines: [row] }, etag: '"v1"' };
+    throw Object.assign(new Error('Precondition failed'), { status: 412 });
+  };
+  const tuple = { interval: 60, offset: 0, enabled: true };
+  await assert.rejects(ST.saveSchedule(data.node.id, tuple, reviewed), error => error.status === 412);
+  assert.deepEqual(calls, ['GET '], 'a successor primary is never overwritten');
+  primary = node.primaryEngine; calls.length = 0;
+  await assert.rejects(ST.saveSchedule(data.node.id, tuple, reviewed), error => error.status === 412);
+  assert.deepEqual(calls, ['GET ', 'PUT "v1"'], 'a change between read and write fails once without a refreshed retry');
+});
 test('ISP plans are requested for a known ISP and never requested without one', async t => {
   const { ST, control, data } = await setup(t);
   await ST.load();
@@ -644,6 +1099,18 @@ test('shared Telegram test polling preserves submitted and uncertain outcomes', 
   const waiting = await pending.ST.testNotification('telegram');
   assert.equal(waiting.status, 'pending', 'a recoverable delivery must not become a false failure');
   assert.match(waiting.error, /still pending/);
+});
+
+test('AC4 node details flag a missing primary only after explicit capabilities', () => {
+  const { ST } = runtime('http://localhost', { demo: true });
+  const node = { primaryEngine: 'ookla' };
+  assert.equal(ST.missingPrimary(node), false);
+  node.engines = ['librespeed'];
+  assert.equal(ST.missingPrimary(node), true);
+  node.primaryEngine = 'librespeed';
+  assert.equal(ST.missingPrimary(node), false);
+  node.engines = [];
+  assert.equal(ST.missingPrimary(node), true);
 });
 
 test('offline summaries explain the heartbeat policy for legacy and current rules', () => {

@@ -20,6 +20,7 @@ function notificationSettings() {
   const writes = [];
   const saves = [];
   const inputs = new Map();
+  const inputUpdates = new Map();
   const toggles = new Map();
   let revision = 1;
   let beforeLoad;
@@ -29,10 +30,18 @@ function notificationSettings() {
   let chooseChannel;
   const buttons = [];
   const toasts = [];
-  const element = () => ({
-    classList: { toggle() {} }, appendChild() {}, querySelectorAll: () => [],
-    addEventListener() {}, removeEventListener() {}, removeAttribute() {}, setAttribute() {},
-  });
+  const element = () => {
+    const attributes = new Map();
+    return {
+      value: '', checked: false,
+      classList: { toggle() {} }, appendChild() {}, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+      removeAttribute(name) { attributes.delete(name); },
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
+    };
+  };
+  const choiceControl = (items) => ({ ...element(), children: (Array.isArray(items) ? items : []).map(() => element()) });
   context.addEventListener = () => {};
   context.removeEventListener = () => {};
   ST.session.apply({ id: 'owner', role: 'owner' });
@@ -41,18 +50,30 @@ function notificationSettings() {
   ST.ui = {
     h(tag, attrs) {
       const node = element();
+      if (attrs && typeof attrs === 'object' && 'checked' in attrs) node.checked = Boolean(attrs.checked);
+      if (attrs && typeof attrs === 'object' && 'value' in attrs) node.value = attrs.value == null ? '' : String(attrs.value);
       if (attrs?.class === 'card card-pad') node.addEventListener = (event, callback) => { change = callback; };
       return node;
     },
-    tabs(items, active, select) { chooseTab = select; return element(); },
-    input(value, update, attrs) { inputs.set(attrs['aria-label'], update); return element(); },
+    tabs(items, active, select) { chooseTab = select; return choiceControl(items); },
+    seg(items) { return choiceControl(items); },
+    input(value, update, attrs) {
+      const node = element();
+      node.value = value == null ? '' : String(value);
+      for (const [name, attr] of Object.entries(attrs)) if (attr != null) node.setAttribute(name, attr);
+      inputs.set(attrs['aria-label'], node);
+      inputUpdates.set(attrs['aria-label'], update);
+      return node;
+    },
     toggle(value, update, label) { toggles.set(label, update); return element(); },
     select(options, value, update) {
       if (options.some(option => option.value === 'email')) chooseChannel = update;
-      return element();
+      const node = element();
+      node.value = value == null ? '' : String(value);
+      return node;
     },
     btn(label, options) { buttons.push({ label, click: options?.onClick }); return element(); },
-    pageHead: element, seg: element, rangeSelect: element, icon: element, field: element, callout: element,
+    pageHead: element, rangeSelect: element, icon: element, field: element, callout: element,
     clear() {}, toast(message) { toasts.push(message); },
   };
   ST.settings = () => rendered;
@@ -95,12 +116,13 @@ function notificationSettings() {
   chooseTab('notify');
   return {
     draw: () => ST.pages.settings(element()),
-    input: (label, value) => inputs.get(label)(value),
+    input: (label, value) => inputUpdates.get(label)(value),
     toggle: (label, value) => { toggles.get(label)(value); return saves.at(-1); },
     commit: () => { change(); return saves.at(-1); },
     state: () => current,
     writes, secrets, ST, toasts,
     clicks: label => buttons.filter(button => button.label === label).map(button => button.click),
+    inputs,
     chooseChannel: value => chooseChannel(value),
     holdReload() {
       const reached = Promise.withResolvers();
@@ -237,4 +259,63 @@ test('JOOST-264 a sent email test reports acceptance by the mail server while ot
 test('settings opts in to offlineDatabases metadata on the providers request', () => {
   assert.match(source, /ST\.api\.request\('\/api\/ip\/providers\?include=offlineDatabases'\)/);
   assert.doesNotMatch(source, /ST\.api\.request\('\/api\/ip\/providers'\)/);
+});
+
+test('JOOST-219 test overdue grace minutes accepts only whole minutes from 1 to 1440 before saving', async () => {
+  const settings = notificationSettings();
+  const { ST, toasts, inputs } = settings;
+  const settle = () => new Promise(setImmediate);
+  const error = 'Enter whole grace minutes from 1 to 1440.';
+  const updates = [];
+  ST.deliveryHistory = { refresh() {} };
+  ST.notificationEvents = async () => [{
+    key: 'test.overdue', category: 'tests', title: 'Test overdue',
+    description: 'No scheduled test result within the grace minutes after it was due.',
+    enabled: false, severity: 'warn', channels: ['telegram'], thresholds: { grace_minutes: 10 },
+  }];
+  ST.updateNotificationEvent = async (key, body) => { updates.push({ key, body }); return { enabled: false, ...body }; };
+  settings.draw();
+  await settle();
+  const grace = inputs.get('Grace minutes for Test overdue');
+  assert.ok(grace, 'grace minutes input is labelled for the event');
+  assert.equal(grace.getAttribute('type'), 'number');
+  assert.equal(grace.getAttribute('min'), '1');
+  assert.equal(grace.getAttribute('max'), '1440');
+  assert.equal(grace.getAttribute('step'), '1');
+  assert.equal(grace.getAttribute('aria-label'), 'Grace minutes for Test overdue');
+  assert.equal(Number(grace.value), 10);
+  const [save] = settings.clicks('Save event settings');
+  for (const value of ['', '  ', '2.5', '0', '1441', '-5', 'abc']) {
+    grace.value = value;
+    save();
+    await settle();
+    assert.equal(toasts.at(-1), error, `rejects ${JSON.stringify(value)}`);
+  }
+  assert.equal(updates.length, 0);
+  for (const value of ['1', '1440', '15']) {
+    grace.value = value;
+    save();
+    await settle();
+  }
+  assert.deepEqual(updates.map((update) => update.key), ['test.overdue', 'test.overdue', 'test.overdue']);
+  assert.deepEqual(updates.map((update) => structuredClone(update.body.thresholds)), [{ grace_minutes: 1 }, { grace_minutes: 1440 }, { grace_minutes: 15 }]);
+  assert.equal(toasts.at(-1), 'Event settings saved');
+});
+
+test('JOOST-219 grace minutes wording and overdue events are translated to Vietnamese', () => {
+  const vi = readFileSync(new URL('../../ui/assets/js/i18n-vi.js', import.meta.url), 'utf8');
+  for (const [en, translated] of [
+    ['Test overdue', 'Kiểm tra quá hạn'],
+    ['No scheduled test result within the grace minutes after it was due.', 'Không có kết quả kiểm tra theo lịch trong số phút ân hạn sau thời điểm đến hạn.'],
+    ['Tests back on schedule', 'Kiểm tra đã đúng lịch trở lại'],
+    ['A result arrived after an overdue alert.', 'Đã có kết quả sau cảnh báo quá hạn.'],
+    ['Grace minutes', 'Số phút ân hạn'],
+    ['Grace minutes for {title}', 'Số phút ân hạn cho {title}'],
+    ['Enter whole grace minutes from 1 to 1440.', 'Nhập số phút ân hạn là số nguyên từ 1 đến 1440.'],
+  ]) {
+    assert.ok(vi.includes(`'${en}': '${translated}'`), `Vietnamese for ${en}`);
+  }
+  for (const key of ['Grace minutes', 'Grace minutes for {title}', 'Enter whole grace minutes from 1 to 1440.']) {
+    assert.ok(source.includes(`tr('${key}'`), `settings uses ${key}`);
+  }
 });

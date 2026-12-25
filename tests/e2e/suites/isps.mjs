@@ -1,6 +1,147 @@
 // ISP page, filters and plans (JOOST-74).
 import { vi } from '../../lib/vi.mjs';
 
+// The fixture month (two months back, no other samples) bounds the seeded fixture history.
+const monthStart = month => `'${month}-01T00:00Z'::timestamptz`;
+const monthEnd = month => `('${month}-01T00:00Z'::timestamptz + interval '1 month')`;
+const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/;
+
+// Fixture history is one closed version per fixture node or plan covering exactly the fixture month, copied from the current
+// row. Existing history is never moved or rewritten; if any of it already starts before the month ends, the seed aborts
+// instead of overlapping it.
+function monthHistoryGuard(table, column, ids, month) {
+  return `DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM ${table} WHERE ${column} IN (${ids}) AND valid_from < ${monthEnd(month)}) THEN
+      RAISE EXCEPTION '${table}: fixture month overlaps existing history';
+    END IF;
+  END $$;`;
+}
+
+function seedMonthPlanVersion(planId, month) {
+  return `${monthHistoryGuard('isp_plan_versions', 'plan_id', `'${planId}'`, month)}
+  INSERT INTO isp_plan_versions(plan_id,isp_id,name,advertised_down_mbps,advertised_up_mbps,valid_from,valid_to,change_kind,closed_by)
+  SELECT id,isp_id,name,advertised_down_mbps,advertised_up_mbps,${monthStart(month)},${monthEnd(month)},'insert','update'
+  FROM isp_plans WHERE id='${planId}';`;
+}
+
+function seedMonthAssignments(ids, month) {
+  return `${monthHistoryGuard('node_plan_assignments', 'node_id', ids, month)}
+  INSERT INTO node_plan_assignments(node_id,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,valid_from,valid_to,change_kind,closed_by)
+  SELECT id,isp_plan_id,expected_down_mbps,expected_up_mbps,expected_down_isp_default,expected_up_isp_default,${monthStart(month)},${monthEnd(month)},'insert','update'
+  FROM nodes WHERE id IN (${ids});`;
+}
+
+const near = (actual, expected) => typeof actual === 'number' && Math.abs(actual - expected) < 0.01;
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Download and upload delivery are both compared with the billed plan (unknown without one) and with the node target.
+function assertTargetVsPlan(assert, p) {
+  for (const dir of ['Down', 'Up']) {
+    const avg = p[`avg${dir}Mbps`], plan = p[`plan${dir}Mbps`], target = p[`expected${dir}Mbps`];
+    const label = dir === 'Down' ? 'download' : 'upload';
+    assert.ok(plan === null ? p[`plan${dir}Percent`] === null : near(p[`plan${dir}Percent`], avg / plan * 100), `${label} delivery is compared with the billed plan`);
+    assert.ok(near(p[`expected${dir}Percent`], avg / target * 100), `${label} delivery is compared with the node target`);
+  }
+}
+
+// Every fixture sample of the planned node falls inside the fixture plan version that was in effect at sample time.
+function assertHistoricalCoverage(T, data) {
+  const { assert } = T;
+  assert.ok(data.planHistory, 'the monthly report carries plan history');
+  const row = data.rows.find(r => r.node === 'VM1');
+  assert.ok(row && Array.isArray(row.planPeriods) && row.planPeriods.length > 0, 'the planned node has plan periods');
+  assert.equal(row.unmatchedPlanTests, 0, 'every fixture sample matches the plan version in effect at sample time');
+  for (const p of row.planPeriods) {
+    assert.equal(p.quality, 'matched', 'the fixture period is matched to a plan version');
+    assert.ok(p.planVersion !== null && p.assignmentVersion !== null, 'the period names its plan and assignment versions');
+    assert.ok(p.plan.startsWith('PLAN-START') && p.planDownMbps === 500 && p.planUpMbps === 100, 'the version at sample time is the fixture plan');
+    assert.ok(Date.parse(p.effectiveFrom) <= Date.parse(p.firstSampleAt), 'the plan version starts before the first sample');
+    assert.ok(p.effectiveTo === null || Date.parse(p.effectiveTo) > Date.parse(p.lastSampleAt), 'the plan version is in effect at the last sample');
+    assert.ok(p.downSamples > 0 && p.upSamples > 0, 'the period has download and upload samples');
+    assertUtcPeriod(assert, p);
+    assertTargetVsPlan(assert, p);
+  }
+}
+
+// JOOST-252: period timestamps are serialized in UTC; nullable effective bounds are null or UTC.
+function assertUtcPeriod(assert, p) {
+  const utc = value => typeof value === 'string' && value.endsWith('Z') && !Number.isNaN(Date.parse(value));
+  assert.ok(utc(p.firstSampleAt) && utc(p.lastSampleAt), 'the period sample times are UTC');
+  assert.ok(p.effectiveFrom === null || utc(p.effectiveFrom), 'the period effectiveFrom is null or UTC');
+  assert.ok(p.effectiveTo === null || utc(p.effectiveTo), 'the period effectiveTo is null or UTC');
+}
+
+// The gap node has no plan but an assignment covering its samples: a real no-plan period, not unknown coverage.
+function assertNoPlanPeriods(T, row) {
+  const { assert } = T;
+  assert.ok(row && row.ispId === VIETTEL_ISP && Array.isArray(row.planPeriods) && row.planPeriods.length > 0, 'the node without a plan has attributed history periods');
+  for (const p of row.planPeriods) {
+    assert.ok(p.quality === 'no_plan' && p.plan === null && p.planVersion === null, 'the period is real no-plan coverage');
+    assert.ok(p.downSamples > 0 && p.upSamples > 0, 'the no-plan period has download and upload samples');
+    assert.ok(p.assignmentVersion !== null && p.expectedDownMbps === 500 && p.expectedUpMbps === 100 && p.expectedDownPlanDefault === false, 'the period uses the node target in effect at sample time');
+    assertUtcPeriod(assert, p);
+    assertTargetVsPlan(assert, p);
+  }
+}
+
+// Samples without an ISP are unknown_isp coverage, never no_plan; missing rates stay unknown instead of 0%.
+function assertUnknownIspPeriods(T, row) {
+  const { assert } = T;
+  assert.ok(row && row.ispId === null && Array.isArray(row.planPeriods) && row.planPeriods.length > 0, 'the unknown ISP row has history periods');
+  for (const p of row.planPeriods) {
+    assert.equal(p.quality, 'unknown_isp', 'samples without an ISP are unknown_isp, not no_plan');
+    assert.ok(p.plan === null && p.planDownPercent === null && p.planUpPercent === null, 'unknown ISP periods have no plan percentages');
+    for (const dir of ['Down', 'Up']) {
+      if (p[`avg${dir}Mbps`] === null) assert.equal(p[`expected${dir}Percent`], null, 'a missing rate is unknown, not 0%');
+    }
+  }
+}
+
+async function assertSharedEvidence(T, month, node) {
+  const { page, assert } = T;
+  const href = await page.getAttribute('[data-report-download="evidence.csv"]', 'href');
+  assert.ok(href.includes(`month=${month}`) && href.includes('format=evidence.csv'), 'the evidence download link points at the shareable report');
+  const shared = await T.download(() => page.click('[data-report-download="evidence.csv"]'));
+  for (const marker of ['PLAN-START', 'PLAN-END', E2E_PLAN, 'NODE-START', 'NODE-END', 'VM1', 'Gap fixture', '10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000079', node]) assert.ok(!shared.includes(marker), `the shareable evidence CSV omits ${marker}`);
+  assert.doesNotMatch(shared, IPV4, 'the shareable evidence CSV omits IP addresses');
+}
+
+// The owner's setup link for the node without a plan, the plan-versus-target evidence and the shareable evidence download, on
+// the desktop and the mobile layout. The viewport is restored so later scenarios keep their layout.
+async function checkPlanSetupLink(T, month, node, language) {
+  const { page, assert } = T;
+  const word = text => language === 'vi' ? vi(text) : text;
+  const prefix = text => escapeRegExp(word(text).split('{')[0]);
+  const history = summary => page.locator('[data-report-preview] details').filter({ has: page.locator('summary', { hasText: summary }) });
+  const original = page.viewportSize();
+  try {
+    for (const size of [original || { width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size);
+      await T.open('#/isps', word('ISPs'));
+      await T.choose(page.locator('select.report-month'), month);
+      await T.settled();
+      const planned = history('· VM1 ·');
+      await planned.locator('summary').click();
+      const plannedText = await planned.innerText();
+      assert.ok(plannedText.includes('PLAN-START'), `the ${size.width}px plan history names the plan in effect at sample time`);
+      assert.match(plannedText, new RegExp(prefix('Delivered vs billed plan: {down} down / {up} up. Delivered vs expected: {expDown} down / {expUp} up.') + '\\s*70'), `the ${size.width}px plan history shows delivery against the billed plan`);
+      assert.match(plannedText, new RegExp(prefix('Expected: {down} down ({downSource}) / {up} up ({upSource})')), `the ${size.width}px plan history shows the node target`);
+      const missing = history('· Gap fixture ·').filter({ has: page.locator('summary', { hasText: 'Viettel Việt Nam' }) });
+      await missing.locator('summary').click();
+      assert.ok((await missing.innerText()).includes(word('No ISP plan')), `the ${size.width}px plan history shows the no-plan period`);
+      const link = missing.locator(`a[href="#/nodes/${node}"]`);
+      assert.equal((await link.innerText()).trim(), word('Assign an ISP plan in {node} settings').replace('{node}', 'Gap fixture'), `the ${size.width}px owner setup link names the node`);
+      const box = await link.boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= size.width + 1, `the owner setup link fits the ${size.width}px layout`);
+      await assertSharedEvidence(T, month, node);
+      await link.click();
+      await T.eventually(() => new URL(page.url()).hash === `#/nodes/${node}`, 'the owner setup link opens the node page');
+    }
+  } finally {
+    if (original) await page.setViewportSize(original);
+  }
+}
+
 const VIETTEL_ISP = '22000000-0000-4000-8000-000000000001';
 const VNPT_ISP = '22000000-0000-4000-8000-000000000002';
 const E2E_PLAN = '23000000-0000-4000-8000-000000000001';
@@ -227,13 +368,17 @@ export function ispsSuite(T) {
       const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 2, 1)).toISOString().slice(0, 7);
       await seedMonthlyReport(T, month);
       await T.open('#/isps', 'ISPs');
-      await T.see('Monthly report');
+      const report = page.getByRole('heading', { name: 'Monthly report', exact: true });
+      await page.getByRole('button', { name: 'Monthly report', exact: true }).press('Enter');
+      await report.waitFor();
+      assert.equal(await report.evaluate(heading => heading === document.activeElement), true, 'monthly report navigation focuses its heading');
       await T.settled();
       await T.choose(T.page.locator('select.report-month'), month);
       await T.settled();
       const json = await T.api(`/api/reports/monthly?month=${month}`);
       T.assert(json.status === 200 && json.body.data.rows.length === 2, 'the known monthly fixture returns one row for each node');
       T.assert(json.body.data.month === month && json.body.data.partial === false, 'report covers the requested whole month');
+      assertHistoricalCoverage(T, json.body.data);
       const csv = await T.api(`/api/reports/monthly?month=${month}&format=csv`);
       T.assert(csv.status === 200 && csv.text.startsWith('month,isp,asn,node,plan') && csv.text.includes('Viettel Việt Nam'), 'report CSV contains its header and known Vietnamese row');
       const pdf = await T.api(`/api/reports/monthly?month=${month}&format=pdf`);
@@ -269,6 +414,12 @@ async function seedMonthlyReport(T, month) {
   T.db(`UPDATE isp_plans SET name='${planName}',advertised_down_mbps=500,advertised_up_mbps=100 WHERE id='${E2E_PLAN}'`);
   T.db(`UPDATE nodes SET isp_plan_id='${E2E_PLAN}',expected_down_mbps=500,expected_up_mbps=100 WHERE id='10000000-0000-4000-8000-000000000001'`);
   T.db(`INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps,isp_plan_id) VALUES ('10000000-0000-4000-8000-000000000079','${nodeName}',500,100,'${E2E_PLAN}')`);
+  // These edits open versions at the current time, after the samples. The fixture month gets closed versions copied from the
+  // edited plan and nodes, so the version in effect at sample time is the fixture plan and assignment.
+  T.db(`BEGIN;
+  ${seedMonthPlanVersion(E2E_PLAN, month)}
+  ${seedMonthAssignments(`'10000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000079'`, month)}
+  COMMIT;`);
   T.db(`INSERT INTO node_ip_history(id,node_id,ts,from_ip,to_ip,from_isp_id,to_isp_id) VALUES
     (gen_random_uuid(),'10000000-0000-4000-8000-000000000001','${day('01')}00:00:00Z',NULL,'203.0.113.12',NULL,'${VIETTEL_ISP}'),
     (gen_random_uuid(),'10000000-0000-4000-8000-000000000001','${day('06')}00:00:00Z','203.0.113.12','203.0.113.11','${VIETTEL_ISP}','${VIETTEL_ISP}'),
@@ -298,18 +449,41 @@ async function assertMeasurementEvidence(T, month) {
   T.assert(partial.partial && partial.evidence.through === partial.generatedAt, 'the current month ends at generation time');
   T.db(`INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES ('${node}','Gap fixture',500,100)`);
   try {
+    // The new node's only assignment opens now, after the samples; the fixture month gets a closed copy of it.
+    T.db(`BEGIN;
+    ${seedMonthAssignments(`'${node}'`, month)}
+    COMMIT;`);
     T.db(`INSERT INTO results(id,node_id,ts,status,threads,engine,error)
       VALUES (gen_random_uuid(),'${node}','${month}-01T00:00Z','failed',4,'ookla','timeout')`);
-    const reportRow = async () => (await T.api(path)).body.data.rows.find(row => row.nodeId === node);
+    const reportRow = async () => (await T.api(path)).body.data.rows.find(row => row.nodeId === node && row.ispId === null);
     const capped = await reportRow();
     T.assert(capped.ispId === null && capped.measurementGapMinutes === 1440, 'the unknown ISP row stops at the 24-hour cap');
+    assertUnknownIspPeriods(T, capped);
     T.db(`INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,server_id,server,ip,threads,engine)
       VALUES (gen_random_uuid(),'${node}','${month}-01T01:00Z','ok',100,50,10,9,'{"id":9,"name":"report fixture","city":"Hanoi"}'::jsonb,'203.0.113.12',4,'ookla')`);
     const late = await reportRow();
     T.assert(late.measurementGapMinutes === 60 && late.downtimeMinutes === 60 && late.failures === 1, 'a late result reduces both fields to 60 minutes');
+    assertUnknownIspPeriods(T, late);
+    T.assert.deepEqual(await reportRow(), late, 'repeated reports before the different ISP result preserve the same measurement evidence');
+    // A usable download and upload sample attributed to the ISP is real no-plan coverage in its own row.
+    T.db(`INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,server_id,server,ip,threads,engine,isp_id)
+      VALUES (gen_random_uuid(),'${node}','${month}-01T01:01Z','ok',120,60,10,9,'{"id":9,"name":"report fixture","city":"Hanoi"}'::jsonb,'203.0.113.12',4,'ookla','${VIETTEL_ISP}')`);
+    assertNoPlanPeriods(T, (await T.api(path)).body.data.rows.find(row => row.nodeId === node && row.ispId === VIETTEL_ISP));
+    // The different ISP result closes the unknown ISP run at its exact timestamp and changes nothing else
+    const closedAt = `${month}-01T01:01:00Z`;
+    const switched = structuredClone(late);
+    T.assert(switched.planPeriods[0].effectiveTo !== closedAt, 'the unknown ISP period ran past the different ISP result before it was inserted');
+    switched.planPeriods[0].effectiveTo = closedAt;
+    T.assert.deepEqual(await reportRow(), switched, 'the different ISP result closes only the unknown ISP period end at its exact timestamp');
     await checkEvidenceDownloads(T, month, 'en');
-    await T.inVietnamese(() => checkEvidenceDownloads(T, month, 'vi'));
-    T.assert.deepEqual(await reportRow(), late, 'repeated reports preserve the same measurement evidence');
+    await checkPlanSetupLink(T, month, node, 'en');
+    T.assert.deepEqual(await reportRow(), switched, 'English downloads preserve the same measurement evidence');
+    await T.inVietnamese(async () => {
+      await checkEvidenceDownloads(T, month, 'vi');
+      await checkPlanSetupLink(T, month, node, 'vi');
+      T.assert.deepEqual(await reportRow(), switched, 'Vietnamese downloads preserve the same measurement evidence');
+    });
+    T.assert.deepEqual(await reportRow(), switched, 'repeated reports preserve the same measurement evidence');
   } finally {
     T.db(`DELETE FROM nodes WHERE id='${node}'`);
   }
@@ -321,7 +495,7 @@ async function checkEvidenceDownloads(T, month, language) {
   await T.open('#/isps', word('ISPs'));
   await T.choose(page.locator('select.report-month'), month);
   const preview = page.locator('[data-report-preview]');
-  const row = preview.locator('tbody tr').filter({ hasText: 'Gap fixture' });
+  const row = preview.locator('tbody tr').filter({ hasText: 'Gap fixture' }).filter({ hasText: word('Unknown ISP') });
   await row.waitFor();
   assert.equal(await row.locator('td').nth(8).innerText(), '60');
   assert.equal(await row.locator('td').first().innerText(), word('Unknown ISP'));
@@ -374,7 +548,8 @@ async function assertMonthRace(page, T, month, assert) {
   releaseOld();
   await olderResponse;
   await T.settled();
-  assert.equal(await page.locator('[data-report-preview]').getByText('Selected month response').count(), 1, 'an older response cannot replace the selected month preview');
+  assert.equal(await page.locator('[data-report-preview] table').getByText('Selected month response').count(), 1, 'an older response cannot replace the selected month preview');
+  assert.equal(await page.locator('[data-report-preview] details summary').getByText('Selected month response').count(), 1, 'the selected month row is repeated once in plan history');
   assert.equal(await page.locator('[data-report-preview]').getByText('Older month response').count(), 0, 'the superseded month stays out of the preview');
   await page.unroute('**/api/reports/monthly*');
   await page.evaluate(() => { window.AbortController = window.__reportNativeAbort; delete window.__reportNativeAbort; });
@@ -382,11 +557,12 @@ async function assertMonthRace(page, T, month, assert) {
 
 function reportEnvelope(month, node) {
   return { success: true, code: 200, message: 'Success', meta: {}, errors: null, data: {
-    month, from: `${month}-01T00:00:00Z`, to: `${month}-02T00:00:00Z`, partial: false, engine: '', generatedAt: new Date().toISOString(),
+    month, from: `${month}-01T00:00:00Z`, to: `${month}-02T00:00:00Z`, partial: false, engine: '', generatedAt: new Date().toISOString(), timezone: 'UTC', planHistory: 'versioned_at_sample_time',
     evidence: { through: month + '-02T00:00:00Z', source: 'speed_tests', scope: 'node_engine', measurementIsp: 'failure_time', heartbeatScope: 'node_all_engines', heartbeatIsp: 'ip_history_then_event', capMinutes: 1440, rounding: 'nearest_minute_per_isp_node', availability: 'unknown', confirmedOutageIntervals: 0 },
     rows: [{ ispId: VIETTEL_ISP, isp: 'Test ISP', asn: 7552, nodeId: '10000000-0000-4000-8000-000000000079', node, plan: null,
       advertisedDownMbps: null, advertisedUpMbps: null, tests: 1, failures: 0, avgDownMbps: 200, p95DownMbps: 200, avgUpMbps: 50,
-      p95UpMbps: 50, deliveredPercent: null, worstHoursUtc: [], downtimeMinutes: 0, measurementGapMinutes: 0, estimatedEmptySlots: null, heartbeatAlerts: null, ipChanges: 0 }]
+      p95UpMbps: 50, deliveredPercent: null, worstHoursUtc: [], downtimeMinutes: 0, measurementGapMinutes: 0, estimatedEmptySlots: null, heartbeatAlerts: null, ipChanges: 0,
+      planPeriods: [], planCoverage: 'complete', unmatchedPlanTests: 0 }]
   } };
 }
 

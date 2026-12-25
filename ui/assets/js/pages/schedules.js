@@ -13,8 +13,12 @@
 
   // The half-typed pause window survives a redraw (a reload of the data); it resets when the center's values change.
   var quietDraft = null;
+  // One quick-edit guard outlives redraws, so only the newest staged interval can open a preview or write.
+  var quickGuardState = null;
+  function quickGuard() { return quickGuardState || (quickGuardState = ST.bandwidth.draftGuard()); }
 
   function failed(error) { U.toast(error.message, 'error'); }
+  function scheduleFailed(error) { U.toast(error.status === 412 ? tr('Schedules changed elsewhere. Reload and try again.') : error.message, 'error'); }
 
   ST.pages.schedules = function (root) {
     var nodes = ST.nodes(), s = ST.settings(), real = !ST.demo, info = real ? ST.scheduleInfo() : null;
@@ -40,12 +44,12 @@
         if (v) autoStagger(); else ST.emit('data');
         U.toast(v ? tr('Tests are now spread out') : tr('Tests may overlap'));
       }, tr('Keep tests from overlapping'))),
-      settingRow(tr('Maximum tests at the same time'), tr('Used when overlapping is allowed.'), U.select([1, 2, 3, 4, 5].map(function (x) { return { value: x, label: String(x) }; }), s.maxConcurrent, function (v) { if (real) { ST.saveScheduleRules({ maxConcurrent: +v }).then(function () { U.toast(tr('Saved')); }, failed); return; } ST.setSettings({ maxConcurrent: +v }, true); U.toast(tr('Saved')); })),
+      settingRow(tr('Maximum tests at the same time'), tr('The most nodes that can run a test at the same time when overlapping is allowed.'), U.select([1, 2, 3, 4, 5].map(function (x) { return { value: x, label: String(x) }; }), s.maxConcurrent, function (v) { if (real) { ST.saveScheduleRules({ maxConcurrent: +v }).then(function () { U.toast(tr('Saved')); }, failed); return; } ST.setSettings({ maxConcurrent: +v }, true); U.toast(tr('Saved')); })),
       settingRow(tr('Pause tests during these hours'), tr('Leave empty to test around the clock.'), h('div', { class: 'row' },
         U.input(quietDraft.start, function (v) { if (!real) ST.setSettings({ quietStart: v }, true); }, { type: 'time', 'aria-label': tr('Pause from'), onChange: function (e) { quiet(e.target.value, undefined); } }), h('span', { class: 'muted' }, tr('to')),
         U.input(quietDraft.end, function (v) { if (!real) ST.setSettings({ quietEnd: v }, true); }, { type: 'time', 'aria-label': tr('Pause until'), onChange: function (e) { quiet(undefined, e.target.value); } })))]
       : [settingRow(tr('Keep tests from overlapping'), tr('Shifts each node by a few minutes so two tests never compete for the same bandwidth. Recommended when one node measures a combination of the others.'), h('span', null, s.stagger ? tr('On') : tr('Off'))),
-        settingRow(tr('Maximum tests at the same time'), tr('Used when overlapping is allowed.'), h('span', null, String(s.maxConcurrent))),
+        settingRow(tr('Maximum tests at the same time'), tr('The most nodes that can run a test at the same time when overlapping is allowed.'), h('span', null, String(s.maxConcurrent))),
         settingRow(tr('Pause tests during these hours'), tr('Leave empty to test around the clock.'), h('span', null, quietText))])));
     // Both ends must be empty or both set; the center refuses anything else, so wait until the pair is complete.
     function quiet(start, end) {
@@ -66,24 +70,63 @@
 
     /* ---- per node ---- */
     var countdowns = [];
-    var rows = nodes.map(function (n) { return { n: n }; });
+    // Quick edits use the primary schedule shown at render time and send its reviewed snapshot. The store refuses the save
+    // once the persisted schedules differ, even when a failed reload left this page without a redraw.
+    function seenSchedule(n) {
+      var primary = n.primaryEngine || 'ookla';
+      var row = info.nodes.filter(function (x) { return x.nodeId === n.id && (x.engine || 'ookla') === primary; })[0];
+      if (!row || !row.config) return null;
+      return Object.freeze({ reviewed: ST.engineScheduleSnapshot(n), interval: +row.config.interval, offset: +(row.config.offset || 0), enabled: !!row.config.enabled });
+    }
+    function saveSeen(r, build) { commitSeen(r, build).then(null, scheduleFailed); }
+    function commitSeen(r, build) {
+      if (!r.seen) return Promise.reject(Object.assign(new Error(), { status: 412 }));
+      var edit = build(r.seen);
+      return ST.saveSchedule(r.n.id, edit.input, r.seen.reviewed).then(function () { U.toast(edit.message); });
+    }
+    var rows = nodes.map(function (n) { return { n: n, seen: real ? seenSchedule(n) : null }; });
+    // Real quick edits show the primary row the handlers save, not the possibly stale cached node values.
+    function shownInterval(r) { return r.seen ? r.seen.interval : r.n.interval; }
+    function shownOffset(r) { return r.seen ? r.seen.offset : r.n.offset || 0; }
+    // A quick choice is staged: the newest one opens the preview and the write runs once after confirmation.
+    function intervalChange(r, v) {
+      var on = r.n.enabled !== false && (!r.seen || r.seen.enabled);
+      return { engine: r.n.primaryEngine || 'ookla', from: shownInterval(r), to: v, wasOn: on, isOn: on };
+    }
+    function commitInterval(r, v) {
+      var message = tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(v).toLowerCase() });
+      if (real) return commitSeen(r, function (seen) { return { input: { interval: v, offset: Math.min(seen.offset, v - 1), enabled: seen.enabled }, message: message }; });
+      ST.updateNode(r.n.id, { interval: v, offset: Math.min(r.n.offset || 0, v - 1) }); U.toast(message);
+      return Promise.resolve();
+    }
+    function reviewInterval(r, select, status, v) {
+      var guard = quickGuard(), ticket = r.ticket = guard.stage();
+      var restore = function () { if (r.ticket !== ticket) return; status.textContent = ''; select.value = String(shownInterval(r)); };
+      if (v === shownInterval(r)) { restore(); return; }
+      if (real && !r.seen) { restore(); scheduleFailed({ status: 412 }); return; }
+      status.textContent = tr('Preparing the change preview…');
+      ST.bandwidth.reviewScheduleChange(guard, ticket, r.n, [intervalChange(r, v)], function () { return commitInterval(r, v); })
+        .then(function (outcome) { if (outcome === 'saved') status.textContent = ''; else restore(); }, function (error) { restore(); scheduleFailed(error); });
+    }
     function intervalSelect(r) {
-      var select = U.select(INTERVALS.map(function (m) { return { value: m, label: ivLabel(m) }; }), r.n.interval, function (v) {
-        if (real) { ST.saveSchedule(r.n.id, { interval: +v, offset: Math.min(r.n.offset || 0, +v - 1), enabled: byNode[r.n.id] ? byNode[r.n.id].config.enabled : true }).then(function () { U.toast(tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() })); }, failed); return; }
-        ST.updateNode(r.n.id, { interval: +v, offset: Math.min(r.n.offset || 0, +v - 1) }); U.toast(tr('{name}: {interval}', { name: r.n.name, interval: ivLabel(+v).toLowerCase() }));
+      var status = h('p', { class: 'hint', role: 'status', 'aria-live': 'polite' }), select = U.select(INTERVALS.map(function (m) { return { value: m, label: ivLabel(m) }; }), shownInterval(r), function (v) {
+        reviewInterval(r, select, status, +v);
       }, 'auto');
       select.setAttribute('aria-label', tr('How often for {name}', { name: r.n.name }));
-      return select;
+      return h('div', { class: 'stack' }, select, status);
     }
     var columns = [
       { key: 'n', label: tr('Node'), render: function (r) { return h('div', null, h('div', { class: 'row', style: 'font-weight:650' }, U.dot(ST.nodeColor(r.n)), r.n.name), h('div', { class: 'muted' }, r.n.label)); } },
       { key: 'iv', label: tr('How often'), render: function (r) { return write ? intervalSelect(r) : ivLabel(r.n.interval); } },
-      { key: 'off', label: tr('Starts at minute'), render: function (r) {
-        if (!write) return String(r.n.offset || 0);
-        return h('div', { style: 'width:90px' }, U.input(r.n.offset || 0, function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: r.n.interval - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
+      { key: 'off', label: tr('Start offset (minutes)'), render: function (r) {
+        if (!write) return String(shownOffset(r));
+        return h('div', { style: 'width:90px' }, U.input(shownOffset(r), function (v) { var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+v) || 0)); if (!real) { r.n.offset = x; ST.persist(); } }, { type: 'number', min: 0, max: shownInterval(r) - 1, 'aria-label': tr('Offset in minutes for {name}', { name: r.n.name }), onChange: function (e) {
           if (!real) { ST.emit('data'); return; }
-          var x = Math.max(0, Math.min(r.n.interval - 1, Math.round(+e.target.value) || 0));
-          ST.saveSchedule(r.n.id, { interval: r.n.interval, offset: x, enabled: byNode[r.n.id] ? byNode[r.n.id].config.enabled : true }).then(function () { U.toast(tr('{name} starts at minute {minute}', { name: r.n.name, minute: x })); }, failed);
+          var typed = Math.round(+e.target.value) || 0;
+          saveSeen(r, function (seen) {
+            var x = Math.max(0, Math.min(seen.interval - 1, typed));
+            return { input: { interval: seen.interval, offset: x, enabled: seen.enabled }, message: tr('{name} starts at minute {minute}', { name: r.n.name, minute: x }) };
+          });
         } }));
       } },
       { key: 'next', label: tr('Next test'), render: function (r) { var span = h('span', { class: 'tabnum' }); countdowns.push({ span: span, node: r.n }); return span; } },

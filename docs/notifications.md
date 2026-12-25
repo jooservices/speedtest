@@ -7,6 +7,39 @@ Alertmanager, Loki and Grafana are not notification transports
 catalog in `internal/center/catalog` is the source for event keys, defaults,
 channels, thresholds and channel templates. PostgreSQL stores owner overrides.
 
+## Acknowledging alerts in Activity
+
+Alerts → Activity opens with Acknowledgement set to Only unacknowledged, so an
+incident that was acknowledged earlier and is still ongoing is hidden. To find
+it, set Ongoing to Only ongoing and Acknowledgement to Only acknowledged.
+Choose Acknowledged or not to see every alert, and keep Any importance and
+Any ISP to avoid narrowing the list further. Use Previous page and Next page to
+move through the results. The line between them shows the page, the number of
+pages and how many alerts match. Rows keep their current Ongoing or Resolved
+status, which can still change after an alert is acknowledged.
+
+To acknowledge everything that matches the current filters, the owner selects
+Acknowledge all. Speedtest first checks which unacknowledged alerts match,
+without changing anything, and shows Acknowledge matching alerts? with the
+number found. If none match, it says so and nothing changes. Cancel closes the
+dialog without changes. One confirmation covers at most 500 alerts, newest
+first; when more match, the dialog shows the total, says the first 500 are
+acknowledged now, and Acknowledge all can be repeated for the rest. The confirm
+button, for example Acknowledge 12, acknowledges only the alerts listed in that
+dialog, never alerts that start matching later. Before sending, Speedtest
+rechecks that Activity still shows the same filters; if they changed, the
+dialog closes without changes. The command center then acknowledges only the
+listed alerts that are still unacknowledged and still match, and the message
+reports the result, for example 12 alerts acknowledged, or 10 of 12 alerts
+acknowledged when the others changed elsewhere. If the command center runs an
+older version that cannot check a selection first, Acknowledge all shows an
+error and acknowledges nothing; update the command center or acknowledge alerts
+one at a time with Acknowledge. Confirmed alerts are marked
+acknowledged. This action sends no notifications through any channel. Acknowledge
+all is unavailable when no alerts are unacknowledged or when Acknowledgement is
+set to Only acknowledged. Viewers can use the filters and pages but do not see
+Acknowledge all, Acknowledge or Reopen.
+
 ## Event catalog and settings
 
 Settings → Notifications lists each event and lets the owner set its global
@@ -39,7 +72,11 @@ Success and quality messages include the measured download, upload, ping, jitter
 and loss, each configured limit, and whether the measurement is within that
 limit. A failed-test message includes its classified failure reason. Recovery
 messages include the alert onset in the owner's time zone and the elapsed time.
-The node-online event reports the offline duration.
+The node-online event reports the offline duration. When `test.manual_finished`
+is enabled, a provider-limited manual test emits one `test.manual_finished`
+event that shows its classified reason. Delivery respects the configured
+channels and quiet hours, and the test does not affect failure or recovery
+streaks.
 
 Bandwidth budget events use the event's `monthly_gb` threshold and its `percent` threshold (the share of the budget that raises the event; default 80 for the first event and 100 for the second, so any share can be chosen). Set a positive
 value in Settings to enable each budget calculation; a zero or missing budget

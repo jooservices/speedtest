@@ -248,6 +248,8 @@ func writeOwnerError(w http.ResponseWriter, r *http.Request, err error) {
 			Status: http.StatusPreconditionFailed, Detail: "ETag does not match.", TraceID: requestIDFromContext(r.Context())})
 	case errors.Is(err, ownerapi.ErrConflict):
 		writeAPIProblem(w, r, http.StatusConflict, "Conflict", "The request conflicts with current resource state.")
+	case errors.Is(err, ownerapi.ErrEngineUnavailable):
+		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "Select an installed engine (ookla or librespeed). Check the agent installation and wait for its heartbeat.")
 	case errors.Is(err, ownerapi.ErrInvalid):
 		writeAPIProblem(w, r, http.StatusUnprocessableEntity, "Validation failed", "The request is invalid.")
 	default:

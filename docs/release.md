@@ -221,10 +221,12 @@ including failed reads. It validates SemVer, nonempty commit, RFC3339 build time
 64-digit hexadecimal hashes and the fixed artifact name of every entry. A regular
 file is required only for an artifact the center serves: the two agent binaries
 and `speedtest-agent.service`. A center or migrator entry is accepted and is not
-advertised. A manifest that names no served artifact is rejected. Missing or
-invalid manifests produce a warning once per refresh and no update indicator;
-they never make node/configuration responses fail. Validation checks the
-inventory; the updater still verifies the downloaded bytes against its hash.
+advertised. A manifest that names no served artifact is rejected. Until the
+first successful load, there is no automatic update indicator. On later failures
+the catalog keeps its last validated manifest for both node and configuration
+responses. An unreadable manifest never fails these API requests.
+See [refresh and recovery](agent-update.md#manifest-refresh) for
+warning fields and download verification.
 
 Agents identify themselves as `speedtest-agent/<version> (<goos>/<goarch>)` in
 enrollment and control. The existing node agent column retains this string; owner

@@ -34,6 +34,8 @@ const usageSamples = 200
 
 type scheduleRow struct {
 	Engine       string
+	Primary      bool
+	Installed    []string
 	NodeID       string
 	NodeEnabled  bool
 	Interval     int
@@ -52,7 +54,7 @@ type queryer interface {
 func scheduleETag(revision int64) string { return fmt.Sprintf(`"schedule-%d"`, revision) }
 
 func (s *Store) scheduleRows(ctx context.Context, q queryer, lock bool, ids ...string) ([]scheduleRow, error) {
-	query := `SELECT n.id::text, n.enabled, s.engine, s.interval_minutes, s.offset_minutes, s.enabled, s.revision,
+	query := `SELECT n.id::text, n.enabled, s.engine, s.engine=n.primary_engine, n.installed_engines, s.interval_minutes, s.offset_minutes, s.enabled, s.revision,
 		COALESCE((SELECT avg(COALESCE(t.bytes_down,0) + COALESCE(t.bytes_up,0)) FROM (
 			SELECT r.bytes_down, r.bytes_up FROM results r WHERE r.node_id = n.id AND r.engine=s.engine AND r.status <> 'failed'
 			ORDER BY r.ts DESC, r.id DESC LIMIT ` + fmt.Sprint(usageSamples) + `) t), 0)
@@ -65,6 +67,9 @@ func (s *Store) scheduleRows(ctx context.Context, q queryer, lock bool, ids ...s
 	query += ` ORDER BY n.id,s.engine`
 	if lock {
 		query += ` FOR UPDATE OF s`
+		if len(ids) > 0 {
+			query += `,n`
+		}
 	}
 	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
@@ -74,7 +79,7 @@ func (s *Store) scheduleRows(ctx context.Context, q queryer, lock bool, ids ...s
 	var out []scheduleRow
 	for rows.Next() {
 		var r scheduleRow
-		if err := rows.Scan(&r.NodeID, &r.NodeEnabled, &r.Engine, &r.Interval, &r.Offset, &r.Enabled, &r.Revision, &r.AverageBytes); err != nil {
+		if err := rows.Scan(&r.NodeID, &r.NodeEnabled, &r.Engine, &r.Primary, &r.Installed, &r.Interval, &r.Offset, &r.Enabled, &r.Revision, &r.AverageBytes); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -215,7 +220,7 @@ func (s *Store) Schedule(ctx context.Context, id string) (map[string]any, string
 	primary := 0
 	for i, r := range rows {
 		views = append(views, s.scheduleView(r, rules.Quiet, s.now()))
-		if r.Engine == "ookla" {
+		if r.Primary {
 			primary = i
 		}
 	}
@@ -230,18 +235,26 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 		return nil, "", ErrNotFound
 	}
 	if in.Engines != nil {
-		return s.replaceEngines(ctx, id, in.Engines, ifMatch)
-	}
-	if in.Interval < schedules.MinInterval || in.Interval > schedules.MaxInterval || in.Offset < 0 {
+		if err := validateEngines(in.Engines); err != nil {
+			return nil, "", err
+		}
+	} else if in.Interval < schedules.MinInterval || in.Interval > schedules.MaxInterval || in.Offset < 0 {
 		return nil, "", ErrInvalid
 	}
-	slot := schedules.Clamp(in.Interval, in.Offset)
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return nil, "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := usage.LockBudgetEvaluation(ctx, tx); err != nil {
+		return nil, "", err
+	}
+	// Lock the node row before any schedule row, matching Heartbeat (node, then schedules).
+	// An explicit owner schedule edit always wins over a pending new-node engine default.
+	// The clear rolls back with a stale or rejected request, so the marker survives it.
+	if _, err := tx.Exec(ctx, `WITH locked AS (SELECT id FROM nodes WHERE id=$1 FOR UPDATE)
+ UPDATE nodes n SET pending_default_engine=NULL FROM locked
+ WHERE n.id=locked.id AND n.pending_default_engine IS NOT NULL`, id); err != nil {
 		return nil, "", err
 	}
 	rows, err := s.scheduleRows(ctx, tx, true, id)
@@ -254,23 +267,44 @@ func (s *Store) ReplaceSchedule(ctx context.Context, id string, in ScheduleInput
 	if ifMatch != nodeScheduleETag(rows) {
 		return nil, "", ErrStale
 	}
-	if err := s.publishWidenedSchedules(ctx, tx, id, rows, []EngineSchedule{{Engine: "ookla", Interval: slot.Interval, Enabled: in.Enabled}}); err != nil {
-		return nil, "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE schedules SET interval_minutes=$2, offset_minutes=$3, enabled=$4, revision=revision+1, updated_at=now() WHERE node_id=$1`,
-		id, slot.Interval, slot.Offset, in.Enabled); err != nil {
-		return nil, "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET interval_minutes=$2,offset_minutes=$3,enabled=$4,revision=revision+1 WHERE node_id=$1 AND engine='ookla'`, id, slot.Interval, slot.Offset, in.Enabled); err != nil {
-		return nil, "", err
-	}
-	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
+	if err := s.editSchedule(ctx, tx, id, rows, in); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, "", err
 	}
 	return s.Schedule(ctx, id)
+}
+
+// editSchedule writes an owner edit, reapplies current budgets, and then copies the
+// effective primary tuple and revision into the legacy mirror in the same transaction.
+// This is the only mirror sync of an edit. It runs once, after reconciliation, so the
+// mirror reflects the final primary schedule. Any failure aborts the whole transaction.
+func (s *Store) editSchedule(ctx context.Context, tx pgx.Tx, id string, rows []scheduleRow, in ScheduleInput) error {
+	if err := s.applySchedule(ctx, tx, id, rows, in); err != nil {
+		return err
+	}
+	if err := usage.ReconcileScheduleEdit(ctx, tx, id, s.now()); err != nil {
+		return err
+	}
+	return syncMirrors(ctx, tx, &id)
+}
+
+func (s *Store) applySchedule(ctx context.Context, tx pgx.Tx, id string, rows []scheduleRow, in ScheduleInput) error {
+	for _, row := range rows {
+		if !row.Primary {
+			continue
+		}
+		engines, err := scheduleInput(in, row.Engine, row.Installed)
+		if err != nil {
+			return err
+		}
+		if err := s.publishWidenedSchedules(ctx, tx, id, rows, engines); err != nil {
+			return err
+		}
+		return writeEngineSchedules(ctx, tx, id, row.Engine, engines, in.Engines != nil)
+	}
+	return ErrNotFound
 }
 
 func (s *Store) publishWidenedSchedules(ctx context.Context, tx pgx.Tx, node string, current []scheduleRow, next []EngineSchedule) error {
@@ -309,8 +343,17 @@ func upsertSetting(ctx context.Context, tx pgx.Tx, key string, value any) error 
 	return err
 }
 
-// applyStagger rewrites the offsets of every node and reports how many changed.
+// applyStagger respreads the offsets of every engine and aligns the legacy mirrors.
 func applyStagger(ctx context.Context, tx pgx.Tx, rows []scheduleRow) error {
+	if err := staggerOffsets(ctx, tx, rows); err != nil {
+		return err
+	}
+	return syncMirrors(ctx, tx, nil)
+}
+
+// staggerOffsets respreads the offsets of each engine's nodes. Only rows whose
+// offset changes are written, so a repeated stagger is a no-op.
+func staggerOffsets(ctx context.Context, tx pgx.Tx, rows []scheduleRow) error {
 	groups := map[string][]scheduleRow{}
 	for _, r := range rows {
 		groups[r.Engine] = append(groups[r.Engine], r)
@@ -335,12 +378,6 @@ func staggerEngine(ctx context.Context, tx pgx.Tx, rows []scheduleRow, engine st
 	sort.Strings(ids)
 	for _, id := range ids {
 		if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET offset_minutes=$2, revision=revision+1 WHERE node_id=$1 AND engine=$3 AND offset_minutes <> $2`, id, offsets[id], engine); err != nil {
-			return err
-		}
-		if engine != "ookla" {
-			continue
-		}
-		if _, err := tx.Exec(ctx, `UPDATE schedules SET offset_minutes=$2, revision=revision+1, updated_at=now() WHERE node_id=$1 AND offset_minutes <> $2`, id, offsets[id]); err != nil {
 			return err
 		}
 	}
@@ -378,14 +415,11 @@ func (s *Store) ReplaceRules(ctx context.Context, in ScheduleRules, ifMatch stri
 		}
 	}
 	if in.Stagger {
-		if err := applyStagger(ctx, tx, rows); err != nil {
+		if err := staggerOffsets(ctx, tx, rows); err != nil {
 			return nil, "", err
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE engine_schedules SET revision=revision+1`); err != nil {
-		return nil, "", err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE schedules SET revision=revision+1, updated_at=now()`); err != nil {
+	if err := advanceFleet(ctx, tx); err != nil {
 		return nil, "", err
 	}
 	data, newTag, _, _, err := s.collection(ctx, tx, false)
@@ -429,7 +463,8 @@ func (s *Store) Stagger(ctx context.Context, ifMatch string) (map[string]any, st
 }
 
 func nodeScheduleETag(rows []scheduleRow) string {
-	if len(rows) == 1 {
+	// Keep legacy tags for the original single-engine schedule only.
+	if len(rows) == 1 && rows[0].Engine == "ookla" {
 		return scheduleETag(rows[0].Revision)
 	}
 	return collectionETag(rows, nil)

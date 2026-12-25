@@ -86,6 +86,39 @@ try {
   await page.getByRole('button', { name: 'Retry', exact: true }).click();
   await ispSelect().waitFor();
 
+  // Mounts an isolated ST.ui.seg and records class|aria-selected per tab after each restore scenario.
+  const recordSegRestoreStates = () => page.evaluate(() => {
+    const host = document.body.appendChild(document.createElement('div'));
+    try {
+      const restores = [];
+      const control = host.appendChild(ST.ui.seg(['a', 'b', 'c'], 'a', (value, restore) => restores.push(restore)));
+      const tabs = [...control.querySelectorAll('[role="tab"]')];
+      const snapshot = () => tabs.map(tab => `${tab.className}|${tab.getAttribute('aria-selected')}`).join(',');
+      const states = [snapshot()];
+      tabs[1].click();
+      states.push(snapshot());
+      restores[0]('a');
+      states.push(snapshot());
+      tabs[1].click();
+      tabs[2].click();
+      restores[1]('a');
+      states.push(snapshot());
+      host.remove();
+      restores[2]('a');
+      states.push(snapshot());
+      return states;
+    } finally {
+      host.remove();
+    }
+  });
+  assert.deepEqual(await recordSegRestoreStates(), [
+    'on|true,|false,|false',
+    '|false,on|true,|false',
+    'on|true,|false,|false',
+    '|false,|false,on|true',
+    '|false,|false,on|true'
+  ]);
+
   for (const route of routes) {
     // Delay each bootstrap so loading is observable on every route.
     server.control.delay = 50;
@@ -109,11 +142,84 @@ try {
     assert.equal(await page.getByText('Something went wrong', { exact: true }).count(), 0);
     server.control.empty = false;
   }
+  // JOOST-219: slot coverage export on the live fixture UI. Only /api/results/slots is intercepted (loopback page.route).
+  await goto('/history', false);
+  const isSlotUrl = url => url.pathname === '/api/results/slots';
+  const slotCsv = 'node,engine,slot,status\nnode-contract,librespeed,2026-01-01T00:00:00Z,ok\n';
+  const slotRequests = [];
+  let slotMode = 'fail';
+  await page.route(isSlotUrl, async route => {
+    slotRequests.push({ method: route.request().method(), url: new URL(route.request().url()) });
+    if (typeof slotMode === 'function') return slotMode(route);
+    if (slotMode === 'fail') { slotMode = 'ok'; return route.fulfill({ status: 500, contentType: 'text/plain', body: 'fixture failure' }); }
+    return route.fulfill({ status: 200, contentType: 'text/csv', body: slotCsv });
+  });
+  const nowMs = await page.evaluate(() => Math.floor(Date.now() / 60000) * 60000);
+  const utc = ms => new Date(ms).toISOString().slice(0, 16);
+  const day = 86400000;
+  const openSlotButton = page.getByRole('button', { name: 'Export slot coverage', exact: true });
+  const slotDialog = page.getByRole('dialog');
+  const slotFrom = slotDialog.getByLabel('From (UTC)', { exact: true });
+  const slotTo = slotDialog.getByLabel('To (UTC)', { exact: true });
+  const slotSubmit = slotDialog.getByRole('button', { name: 'Download CSV', exact: true });
+  const slotAlert = slotDialog.getByRole('alert');
+  const slotAlertText = async () => { const text = (await slotAlert.innerText()).trim(); assert.equal(await slotAlert.count(), 1); return text; };
+  await openSlotButton.click();
+  await slotDialog.waitFor();
+  await slotDialog.getByLabel('Coverage node', { exact: true }).selectOption(server.data.node.id);
+  await slotDialog.getByLabel('Coverage engine', { exact: true }).selectOption('librespeed');
+  for (const [start, end, message] of [
+    ['', utc(nowMs - day), 'Enter both UTC times.'],
+    [utc(nowMs - day), utc(nowMs - day), 'The end must be after the start.'],
+    [utc(nowMs - 40 * day), utc(nowMs - day), 'The range can be at most 31 days.'],
+    [utc(nowMs - day), utc(nowMs + 2 * day), 'The end cannot be in the future.']
+  ]) {
+    await slotFrom.fill(start);
+    await slotTo.fill(end);
+    await slotSubmit.click();
+    assert.equal(await slotAlertText(), message);
+    assert.equal(slotRequests.length, 0, `request sent for invalid window: ${message}`);
+  }
+  const slotStart = utc(nowMs - 2 * day), slotEnd = utc(nowMs - day);
+  const slotExpected = [['node', server.data.node.id], ['engine', 'librespeed'], ['from', `${slotStart}:00.000Z`], ['to', `${slotEnd}:00.000Z`]];
+  await slotFrom.fill(slotStart);
+  await slotTo.fill(slotEnd);
+  await slotSubmit.click();
+  assert.equal(await slotAlertText(), 'Could not export slot coverage. Please retry.');
+  assert.equal(slotRequests.length, 1, 'invalid windows must not have sent requests');
+  assert.equal(slotRequests[0].method, 'GET');
+  assert.deepEqual([...slotRequests[0].url.searchParams], slotExpected);
+  assert.equal(await slotSubmit.isEnabled(), true);
+  const [slotFile] = await Promise.all([page.waitForEvent('download'), slotSubmit.click()]);
+  assert.equal(slotFile.suggestedFilename(), `speedtest-slot-coverage-librespeed-${slotStart.slice(0, 10)}.csv`);
+  const slotChunks = [];
+  for await (const chunk of await slotFile.createReadStream()) slotChunks.push(chunk);
+  assert.equal(Buffer.concat(slotChunks).toString('utf8'), slotCsv);
+  await slotDialog.waitFor({ state: 'hidden' });
+  assert.equal(slotRequests.length, 2);
+  assert.deepEqual([...slotRequests[1].url.searchParams], slotExpected);
+  // Closing while a request is pending aborts it and leaves no error behind.
+  const slotHeld = new Promise(resolve => { slotMode = resolve; });
+  await openSlotButton.click();
+  await slotDialog.waitFor();
+  await slotFrom.fill(slotStart);
+  await slotTo.fill(slotEnd);
+  const slotAborted = page.waitForEvent('requestfailed', request => isSlotUrl(new URL(request.url())));
+  await slotSubmit.click();
+  const heldRoute = await slotHeld;
+  assert.equal(await slotSubmit.isDisabled(), true);
+  await slotDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await slotDialog.waitFor({ state: 'hidden' });
+  await slotAborted;
+  await heldRoute.abort().catch(() => {});
+  await page.unroute(isSlotUrl);
+  assert.equal(slotRequests.length, 3);
+  assert.equal(await page.getByText('Could not export slot coverage. Please retry.', { exact: true }).count(), 0);
   // HTTP errors deliberately emit browser resource errors; those are expected only in the error scenarios above.
   const unexpected = diagnostics.filter(message => !message.includes('Failed to load resource: the server responded with a status of 500'));
   assert.deepEqual(unexpected, []);
   server.control.status = 401;
-  await page.goto(`${server.origin}/#/history`);
+  await page.reload();
   await page.waitForURL('**/#/signin');
   await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor();
   await coverage.finish('smoke');

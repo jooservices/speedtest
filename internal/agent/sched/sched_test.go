@@ -479,6 +479,50 @@ func TestRunNowWhileDisabled(t *testing.T) {
 	}
 }
 
+func TestClearPauseKeepsHeldScheduleDisabled(t *testing.T) {
+	clock := &fakeClock{now: epoch0000}
+	runner := newRecordingRunner(clock, false)
+	sch := Schedule{Interval: time.Minute, Enabled: true}
+	s, _, cancel := startScheduler(t, sch, clock, runner)
+	defer cancel()
+
+	waitFor(t, func() bool { return clock.pending() > 0 })
+
+	s.Pause()
+	s.ClearPause()
+	held := s.Schedule()
+	if held.Enabled {
+		t.Fatal("schedule enabled after ClearPause")
+	}
+	if held.Interval != time.Minute {
+		t.Fatalf("interval = %v after ClearPause, want %v", held.Interval, time.Minute)
+	}
+	s.mu.Lock()
+	paused := s.paused
+	s.mu.Unlock()
+	if paused {
+		t.Fatal("pause latch still set after ClearPause")
+	}
+	clock.advance(3 * time.Minute)
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-runner.started:
+		t.Fatal("test ran while held schedule disabled")
+	default:
+	}
+
+	s.SetSchedule(sch)
+	if !s.Schedule().Enabled {
+		t.Fatal("replacement schedule not enabled")
+	}
+	waitFor(t, func() bool { return clock.pending() > 0 })
+	clock.advance(30 * time.Second) // next slot after 00:03:30 is 00:04:00
+
+	if got := awaitRun(t, runner.started); !got.Equal(time.Unix(240, 0)) {
+		t.Fatalf("replacement run at %v, want 00:04:00", got)
+	}
+}
+
 func TestPauseAndResume(t *testing.T) {
 	clock := &fakeClock{now: epoch0000}
 	runner := newRecordingRunner(clock, false)

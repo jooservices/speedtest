@@ -13,16 +13,28 @@ INTERVAL="${STAGING_INTERVAL_MINUTES:-60}"
 case "$INTERVAL" in ''|0*|*[!0-9]*) die "STAGING_INTERVAL_MINUTES must be an integer" ;; esac
 if [ "$INTERVAL" -lt 5 ] || [ "$INTERVAL" -gt 1440 ]; then die "STAGING_INTERVAL_MINUTES must be 5..1440"; fi
 ENGINE="${STAGING_ENGINE:-ookla}"
-case "$ENGINE" in ookla|librespeed) ;; *) die "STAGING_ENGINE must be ookla or librespeed" ;; esac
+case "$ENGINE" in
+  ookla) binary="${SPEEDTEST_OOKLA_BINARY:-speedtest}" ;;
+  librespeed) binary="${SPEEDTEST_LIBRESPEED_BINARY:-librespeed-cli}" ;;
+  *) die "STAGING_ENGINE must be ookla or librespeed" ;;
+esac
 # name:startMinuteOffset ...; the default spreads the three nodes evenly inside the interval (valid down to 5 minutes).
 NODES="${STAGING_NODES:-VM1:0 VM2:$((INTERVAL / 3)) VM3:$((INTERVAL * 2 / 3))}"
 EXPECTED_DOWN="${STAGING_EXPECTED_DOWN_MBPS:-500}"
 EXPECTED_UP="${STAGING_EXPECTED_UP_MBPS:-500}"
-CENTER="http://127.0.0.1:${PORT}"
-BIND="${STAGING_BIND:-0.0.0.0}"
-export APP_ENV="${APP_ENV:-local}" SPEEDTEST_HTTP_ADDR="${BIND}:${PORT}"
+BIND="${STAGING_BIND:-127.0.0.1}"
+# The port and bind end up in URLs and the listen address, so staging-endpoint.py (installed next to this script)
+# accepts only a port number and a literal IP and prints the client host and listen address; any failure stops here.
+endpoint="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/staging-endpoint.py" "$BIND" "$PORT" 2>&1)" || die "${endpoint:-staging-endpoint.py failed}"
+read -r HOST LISTEN <<<"$endpoint"
+[ -n "$LISTEN" ] || die "staging-endpoint.py returned no endpoint"
+CENTER="http://${HOST}:${PORT}"
+export APP_ENV="${APP_ENV:-local}" SPEEDTEST_HTTP_ADDR="$LISTEN"
 
 for spec in $NODES; do
+  if [ ! -f "$STATE/agents/${spec%%:*}/enrolled" ] && ! type -P "$binary" >/dev/null; then
+    die "Missing $ENGINE executable. Install its CLI or configure the engine binary before creating nodes."
+  fi
   off="${spec##*:}"
   case "$off" in ''|*[!0-9]*) die "node ${spec%%:*}: offset must be a whole number of minutes" ;; esac
   if [ "$off" -ge "$INTERVAL" ]; then die "node ${spec%%:*}: offset ${off} must be below the ${INTERVAL}-minute interval"; fi
@@ -42,12 +54,13 @@ log "applying migrations"
 : > "$STATE/.env"
 (cd "$STATE" && speedtest-migrate up)
 
-log "starting the command center on ${CENTER}"
-speedtest-center seed-admin
+log "starting the command center"
+speedtest-center seed-admin --password-env STAGING_OWNER_PASSWORD
 speedtest-center &
 center_pid=$!
 for _ in $(seq 1 60); do curl -fsS "${CENTER}/healthz" >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS "${CENTER}/healthz" >/dev/null 2>&1 || die "the command center did not become healthy"
+log "bound address ${SPEEDTEST_HTTP_ADDR}"
 
 jar="$STATE/.jar"
 api() { # method path [json] -> body on stdout; uses jar, csrf, same-origin header
@@ -65,19 +78,7 @@ login() { # email password
   [ -n "$csrf" ]
 }
 
-if [ ! -f "$STATE/owner-ready" ]; then
-  log "setting the owner password"
-  if login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" 2>/dev/null; then
-    log "owner password already set"
-  else
-    login "$STAGING_OWNER_EMAIL" "password" || die "cannot sign in with the default owner account"
-    out="$(api POST /api/auth/password "$(jq -nc --arg c password --arg n "$STAGING_OWNER_PASSWORD" '{currentPassword:$c,newPassword:$n}')")"
-    login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" || die "password change failed: $(printf '%s' "$out" | head -c 200)"
-  fi
-  touch "$STATE/owner-ready"
-else
-  login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" || die "cannot sign in as the owner"
-fi
+login "$STAGING_OWNER_EMAIL" "$STAGING_OWNER_PASSWORD" || die "cannot sign in as the owner"
 
 agent_pids=()
 for spec in $NODES; do
@@ -90,9 +91,9 @@ for spec in $NODES; do
     if [ -z "$token" ] || [ -z "$node_id" ]; then die "node ${name} was not created: $(printf '%s' "$created" | head -c 300)"; fi
     SPEEDTEST_AGENT_CONFIG="$dir/config.yaml" SPEEDTEST_AGENT_CREDENTIAL="$dir/credential" \
       speedtest-agent enroll --center "$CENTER" --token "$token" --name "$name" --host "docker-staging"
-    psql_run -c "UPDATE schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1 WHERE node_id='${node_id}'" \
-             -c "UPDATE engine_schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1 WHERE node_id='${node_id}' AND engine='${ENGINE}'" \
-             -c "UPDATE nodes SET config_revision=config_revision+1 WHERE id='${node_id}'"
+    psql_run --single-transaction -c "UPDATE schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1 WHERE node_id='${node_id}'" \
+             -c "UPDATE engine_schedules SET interval_minutes=${INTERVAL}, offset_minutes=${offset}, revision=revision+1, engine='${ENGINE}' WHERE node_id='${node_id}' AND engine='ookla'" \
+             -c "UPDATE nodes SET config_revision=config_revision+1, primary_engine='${ENGINE}', installed_engines=ARRAY['${ENGINE}'] WHERE id='${node_id}'"
     printf 'name: %s\nengine: %s\ninterval: %sm\nexpected_download_mbps: %s\nexpected_upload_mbps: %s\n' "$name" "$ENGINE" "$INTERVAL" "$EXPECTED_DOWN" "$EXPECTED_UP" > "$dir/config.yaml"
     touch "$dir/enrolled"
   fi

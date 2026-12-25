@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	_ "modernc.org/sqlite" // Pure Go keeps the agent independent of CGO.
 )
 
@@ -89,7 +90,8 @@ func Open(cfg SpoolConfig, logger *slog.Logger) (*Spool, error) {
  CREATE TABLE IF NOT EXISTS command_state(id TEXT PRIMARY KEY, payload BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS rate_limit_state(engine TEXT PRIMARY KEY, deadline INTEGER NOT NULL, attempt INTEGER NOT NULL, recorded INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS pending(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, ts INTEGER NOT NULL, payload BLOB NOT NULL);
- CREATE TABLE IF NOT EXISTS quarantine(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,ts INTEGER NOT NULL,payload BLOB NOT NULL);`)
+ CREATE TABLE IF NOT EXISTS quarantine(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,ts INTEGER NOT NULL,payload BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS skip_state(seq INTEGER PRIMARY KEY AUTOINCREMENT, engine TEXT NOT NULL, revision TEXT NOT NULL, from_minute INTEGER NOT NULL, through_minute INTEGER NOT NULL, UNIQUE(engine,revision,from_minute,through_minute));`)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -228,7 +230,7 @@ func (s *Spool) RateLimitStates() (map[string]RateLimitState, error) {
 		if err := rows.Scan(&engine, &deadline, &state.Attempt, &recorded); err != nil {
 			return nil, err
 		}
-		if (engine != "ookla" && engine != "librespeed") || deadline <= 0 || state.Attempt < 1 || recorded != 1 {
+		if !enginecap.Fleet(engine) || deadline <= 0 || state.Attempt < 1 || recorded != 1 {
 			return nil, errors.New("invalid durable rate-limit state")
 		}
 		state.Deadline = time.Unix(0, deadline).UTC()

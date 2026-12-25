@@ -32,6 +32,12 @@ func TestClassify(t *testing.T) {
 		{"POST", "/api/settings/enrolment-key", "settings.enrolment_key", "", true},
 		{"POST", "/api/auth/password", "auth.password", "", true},
 		{"PUT", "/api/alerts/events/" + id + "/ack", "alert.ack", id, true},
+		{"POST", "/api/alerts/acknowledgements", "alert.ack_all", "", true},
+		{"POST", "/api/alerts/acknowledgements/selection", "alert.ack_selected", "", true},
+		{"POST", "/api/alerts/acknowledgements/preview", "", "", false}, // a read-only preview is never audited as a change
+		{"GET", "/api/alerts/acknowledgements/selection", "", "", false},
+		{"POST", "/api/alerts/acknowledgements/selection/" + id, "", "", false},
+		{"POST", "/api/alerts/acknowledgements/previews", "", "", false},
 		{"POST", "/api/notifications/test/webhook", "notification.test", "webhook", true},
 		{"PATCH", "/api/notifications/events/test.success", "notification.event.update", "test.success", true},
 		{"POST", "/api/notifications/events/test.success/tests/webhook", "notification.event.test", "test.success/webhook", true},

@@ -158,6 +158,7 @@ var rules = []rule{
 	{"DELETE", "/api/alerts/rules/{id}", "alert.rule.delete", "alert_rule", "Deleted an alert rule"},
 	{"PUT", "/api/alerts/events/{id}/ack", "alert.ack", "alert_event", "Acknowledged or reopened an alert"},
 	{"POST", "/api/alerts/acknowledgements", "alert.ack_all", "alert_event", "Acknowledged all alerts"},
+	{"POST", "/api/alerts/acknowledgements/selection", "alert.ack_selected", "alert_event", "Acknowledged selected alerts"},
 	{"PUT", "/api/settings", "settings.update", "settings", "Changed settings"},
 	{"PATCH", "/api/settings", "settings.update", "settings", "Changed settings"},
 	{"POST", "/api/settings/enrolment-key", "settings.enrolment_key", "settings", "Generated a new enrolment key"},

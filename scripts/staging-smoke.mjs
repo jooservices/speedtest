@@ -59,12 +59,17 @@ async function pollMeasurement({ call, nodeId, commandId, started, timeoutMs, no
     } else if (command.status !== 'pending') {
       throw failure('unknown command status');
     }
-    await sleep(POLL_MS);
+    await sleepBeforeNextPoll(sleep, timeoutMs - (now() - started));
   }
 
   if (!delivered) throw failure('command delivery was not acknowledged before the deadline');
   if (!measuring) throw failure('measurement did not start before the deadline');
   throw failure('measurement did not complete before the deadline');
+}
+
+// The last sleep ends exactly at the deadline, and a response that arrives after it adds no sleep and no poll.
+async function sleepBeforeNextPoll(sleep, remainingMs) {
+  if (remainingMs > 0) await sleep(Math.min(POLL_MS, remainingMs));
 }
 
 async function terminalMeasurement(call, command, failure, started) {
@@ -95,7 +100,15 @@ async function terminalMeasurement(call, command, failure, started) {
   return { node: command.nodeId, result: result.id };
 }
 
+// The deadline must be a finite positive number of milliseconds, checked before any request is made.
+function assertTimeout(timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new SmokeError('config: timeoutMs must be a finite positive number of milliseconds');
+  }
+}
+
 export async function smoke({ baseUrl, email, password, timeoutMs, fetchImpl = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  assertTimeout(timeoutMs);
   const jar = new Map();
   const call = async (path, init = {}) => {
     const response = await fetchImpl(baseUrl + path, { ...init, headers: { cookie: cookieHeader(jar), ...(init.headers ?? {}) } });

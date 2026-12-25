@@ -2,12 +2,14 @@
 package alerts
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jooservices/speedtest/internal/center/catalog"
@@ -63,24 +65,78 @@ type Rule struct {
 
 // Event is an alert's durable history row.
 type Event struct {
-	ID         string  `json:"id"`
-	RuleID     *string `json:"ruleId"`
-	NodeID     *string `json:"nodeId"`
-	ISPID      *string `json:"ispId"`
-	Severity   string  `json:"severity"`
-	TS         string  `json:"ts"`
-	ResolvedAt *string `json:"resolvedAt"`
-	Title      string  `json:"title"`
-	Detail     string  `json:"detail"`
-	Acked      bool    `json:"acked"`
+	ID         string            `json:"id"`
+	RuleID     *string           `json:"ruleId"`
+	NodeID     *string           `json:"nodeId"`
+	ISPID      *string           `json:"ispId"`
+	Severity   string            `json:"severity"`
+	TS         string            `json:"ts"`
+	ResolvedAt *string           `json:"resolvedAt"`
+	Title      string            `json:"title"`
+	Detail     string            `json:"detail"`
+	Acked      bool              `json:"acked"`
+	Schedule   *ScheduleActivity `json:"schedule,omitempty"`
 }
 
-// EventFilter selects alert activity without changing its stable ordering.
+// ScheduleActivity is the narrow public projection of a test.overdue or test.on_schedule event: only what Alert
+// Activity needs for age, expected time and engine. Event and Kind are stable codes the client localizes.
+type ScheduleActivity struct {
+	Event  string `json:"event"`
+	Engine string `json:"engine"`
+	DueAt  string `json:"dueAt"`
+	Kind   string `json:"kind"`
+}
+
+var scheduleKinds = map[string]bool{"late": true, "never_measured": true}
+
+// scheduleProjection validates the row's schedule column. Unrelated or incomplete events, including rows written
+// before due_at_utc existed, yield nil so the field is omitted.
+func scheduleProjection(raw []byte) *ScheduleActivity {
+	if len(raw) == 0 {
+		return nil
+	}
+	var s ScheduleActivity
+	if json.Unmarshal(raw, &s) != nil {
+		return nil
+	}
+	if s.Event != "test.overdue" && s.Event != "test.on_schedule" {
+		return nil
+	}
+	due, err := time.Parse(time.RFC3339, s.DueAt)
+	if err != nil || s.Engine == "" || strings.TrimSpace(s.Engine) != s.Engine || !scheduleKinds[s.Kind] {
+		return nil
+	}
+	s.DueAt = due.UTC().Format(time.RFC3339)
+	return &s
+}
+
+// EventFilter selects alert activity without changing its stable ordering. State "open" keeps the historical
+// unacknowledged-only view. Ongoing (unresolved) and Unacked are independent: "" matches any, otherwise "true" or
+// "false". A non-zero AsOf bounds ts so new events cannot enter a fixed set. A non-zero CursorTS with CursorID makes
+// ListEvents continue strictly after that (ts, id) in newest-first order: acknowledging, resolving or adding events
+// before the cursor then cannot shift or hide the remaining pages, as an offset over the live set would.
 type EventFilter struct {
 	State    string
 	Severity string
 	NodeID   string
 	ISPID    string
+	Ongoing  string
+	Unacked  string
+	AsOf     time.Time
+	CursorTS time.Time
+	CursorID string
+}
+
+// MaxAckIDs bounds one selective acknowledgement preview or confirmation.
+const MaxAckIDs = 500
+
+// AckPreview is the unacknowledged scope a selective acknowledgement would change, newest first. AsOf pins the
+// scope so a confirmation with the same filter cannot include events that arrived after the preview.
+type AckPreview struct {
+	Total     int      `json:"total"`
+	IDs       []string `json:"ids"`
+	Truncated bool     `json:"truncated"`
+	AsOf      string   `json:"asOf"`
 }
 
 var severities = map[string]bool{"info": true, "warn": true, "crit": true}

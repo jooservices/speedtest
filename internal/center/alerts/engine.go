@@ -83,7 +83,8 @@ type ruleForEvaluation struct {
 // change signal in the result's transaction. Duplicate result replays never
 // reach this hook because agentapi.Postgres rejects them before calling hooks.
 func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result) error {
-	if result.Status == "failed" && result.FailureClass == failureclass.RateLimited {
+	rateLimited := result.Status == "failed" && result.FailureClass == failureclass.RateLimited
+	if rateLimited && !result.Manual {
 		return nil
 	}
 	// The result was validated at ingestion, so its timestamp parses; the stored value is only a fallback.
@@ -92,6 +93,9 @@ func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, r
 		if err := tx.QueryRow(ctx, `SELECT ts FROM results WHERE id=$1 AND node_id=$2`, result.ID, node).Scan(&ts); err != nil {
 			return err
 		}
+	}
+	if rateLimited {
+		return s.emitTestOutcome(ctx, tx, node, result, ts)
 	}
 	if err := s.evaluateResult(ctx, tx, node, result, ts); err != nil {
 		return err
@@ -122,10 +126,11 @@ func (s *Store) AfterResultStored(ctx context.Context, tx pgx.Tx, node string, r
 // re-checks the committed row. No streak is written for a replaced configuration. The shared rule-set lock taken
 // first also makes it wait for a replacement of a rule its snapshot would not match (see ruleSetLockKey).
 func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, result agentapi.Result, ts time.Time) error {
-	if err := lockRuleSetShared(ctx, tx); err != nil {
-		return err
-	}
-	rows, err := tx.Query(ctx, `SELECT r.id::text,r.name,r.metric,r.op,
+	// The shared lock and the rule read are pipelined in one round trip but stay two ordered statements: the server
+	// runs the read only after the lock is granted, so it takes its own READ COMMITTED snapshot after the lock.
+	pending := &pgx.Batch{}
+	pending.Queue(`SELECT pg_advisory_xact_lock_shared($1)`, ruleSetLockKey)
+	pending.Queue(`SELECT r.id::text,r.name,r.metric,r.op,
 		CASE WHEN r.node_ids IS NULL AND r.engine IS NULL AND es.thresholds_updated_at>r.updated_at
 			THEN COALESCE((es.thresholds->>CASE WHEN r.metric='failed' THEN 'for_tests' ELSE r.metric END)::float8,r.value)
 			ELSE r.value END,
@@ -141,27 +146,10 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 		WHERE r.enabled AND COALESCE(r.engine,n.primary_engine)=$2 AND r.metric NOT IN ('ip_changed','offline')
 		AND (r.node_ids IS NULL OR $1=ANY(r.node_ids))
 		ORDER BY (r.node_ids IS NULL),(r.engine IS NULL),r.id FOR SHARE OF r`, node, measurementEngine(result.Engine))
+	rules, err := readEvaluationRules(tx.SendBatch(ctx, pending))
 	if err != nil {
 		return err
 	}
-	var rules []ruleForEvaluation
-	for rows.Next() {
-		var current ruleForEvaluation
-		var all bool
-		if err := rows.Scan(&current.ID, &current.Name, &current.Metric, &current.Op, &current.Value,
-			&current.ForTests, &all, &current.NodeIDs, &current.Severity, &current.Channels,
-			&current.Enabled, &current.Revision, &current.ExpectedDown, &current.ExpectedUp); err != nil {
-			rows.Close()
-			return err
-		}
-		current.AllNodes = all
-		rules = append(rules, current)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
 	batch, _ := ctx.Value(ruleEvaluationBatchKey{}).(*ruleEvaluationBatch)
 	for _, rule := range rules {
 		if batch != nil && !batch.accept(rule.ID, ts) {
@@ -173,6 +161,46 @@ func (s *Store) evaluateResult(ctx context.Context, tx pgx.Tx, node string, resu
 		}
 	}
 	return nil
+}
+
+// readEvaluationRules consumes the lock statement and the rule read of the batch, then closes it.
+func readEvaluationRules(results pgx.BatchResults) ([]ruleForEvaluation, error) {
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	rows, err := results.Query()
+	if err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	rules, err := scanEvaluationRules(rows)
+	if err != nil {
+		_ = results.Close()
+		return nil, err
+	}
+	if err := results.Close(); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+// scanEvaluationRules reads every rule row and always closes rows before returning.
+func scanEvaluationRules(rows pgx.Rows) ([]ruleForEvaluation, error) {
+	defer rows.Close()
+	var rules []ruleForEvaluation
+	for rows.Next() {
+		var current ruleForEvaluation
+		var all bool
+		if err := rows.Scan(&current.ID, &current.Name, &current.Metric, &current.Op, &current.Value,
+			&current.ForTests, &all, &current.NodeIDs, &current.Severity, &current.Channels,
+			&current.Enabled, &current.Revision, &current.ExpectedDown, &current.ExpectedUp); err != nil {
+			return nil, err
+		}
+		current.AllNodes = all
+		rules = append(rules, current)
+	}
+	return rules, rows.Err()
 }
 
 func metricObservation(rule Rule, result agentapi.Result, expectedDown, expectedUp float64) (hit, observed bool) {
@@ -201,12 +229,12 @@ func metricObservation(rule Rule, result agentapi.Result, expectedDown, expected
 		if result.Down == nil || expectedDown <= 0 {
 			return false, false
 		}
-		value = *result.Down / expectedDown * 100
+		value = *result.Down * 100 / expectedDown
 	case "up_pct":
 		if result.Up == nil || expectedUp <= 0 {
 			return false, false
 		}
-		value = *result.Up / expectedUp * 100
+		value = *result.Up * 100 / expectedUp
 	case "ping":
 		if result.Ping == nil {
 			return false, false
@@ -776,6 +804,11 @@ func (s *Store) Loop(ctx context.Context) {
 			ok = false
 			s.logger().ErrorContext(ctx, "alert offline check failed", "error", err)
 			errtrack.CaptureError(err, map[string]string{"loop": "alerts", "step": "offline-check"})
+		}
+		if err := s.EvaluateSlotOverdue(ctx); err != nil {
+			ok = false
+			s.logger().ErrorContext(ctx, "alert slot overdue check failed", "error", err)
+			errtrack.CaptureError(err, map[string]string{"loop": "alerts", "step": "slot-overdue"})
 		}
 		if s.ObserveRun != nil {
 			s.ObserveRun(ok)

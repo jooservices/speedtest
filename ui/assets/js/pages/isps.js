@@ -124,7 +124,12 @@
     }
     U.clear(root);
     root.appendChild(ST.engineSelector());
-    root.appendChild(U.pageHead(tr('ISPs'), tr('Providers inferred from ASN data, with speed and reliability in the selected range.')));
+    var reportHeading = ST.demo ? null : h('h2', { class: 'section-title', tabindex: '-1' }, tr('Monthly report'));
+    var reportJump = reportHeading && U.btn(tr('Monthly report'), { size: 'sm', onClick: function () {
+      reportHeading.scrollIntoView({ block: 'start' });
+      reportHeading.focus({ preventScroll: true });
+    } });
+    root.appendChild(U.pageHead(tr('ISPs'), tr('Providers inferred from ASN data, with speed and reliability in the selected range.'), reportJump));
     root.appendChild(h('div', { class: 'card' }, U.table({
       columns: [
         { key: 'pick', label: tr('Compare'), render: function (r) {
@@ -152,7 +157,7 @@
     if (state.selected) selectedStatus.textContent = tr('Selected ISP: {name} (AS{asn})', { name: state.selected.name, asn: state.selected.asn });
     drawTrend(trendHost, state.selected);
     redrawCompare();
-    if (!ST.demo) root.appendChild(reportCard());
+    if (reportHeading) root.appendChild(reportCard(reportHeading));
   }
 
 
@@ -219,10 +224,126 @@
       h('p', null, tr('Heartbeat alerts apply to the node across all engines. Do not sum across engines. Use IP history at alert opening, then the recorded ISP only if history is absent.')));
   }
 
-  function reportCard() {
+  /* ---------- Plan history evidence (JOOST-252) ---------- */
+  // Shows API figures as sent. Missing values stay unknown and are never recomputed.
+  function unknownOr(value, format) { return value == null ? tr('Unknown') : format(value); }
+  function planSpeed(value) { return unknownOr(value, F.speed); }
+  function planPercent(value) { return unknownOr(value, function (v) { return F.num(v, 0) + '%'; }); }
+  function planBoundary(value, fallback) { return value ? formatBoundary(value) : fallback; }
+  function periodEnd(p) { return planBoundary(p.effectiveTo, p.effectiveFrom ? tr('no end recorded') : tr('Unknown')); }
+
+  function expectedSource(fromPlan) {
+    if (fromPlan === true) return tr('plan default');
+    if (fromPlan === false) return tr('personal target');
+    return tr('source unknown');
+  }
+
+  function qualityText(quality) {
+    switch (quality) {
+      case 'matched': return tr('Matched the plan in effect when these tests ran.');
+      case 'no_plan': return tr('No ISP plan was assigned when these tests ran.');
+      case 'isp_mismatch': return tr('The assigned plan belonged to a different ISP than these tests.');
+      case 'unknown_history': return tr('Plan history is unknown for these tests.');
+      case 'unknown_isp': return tr('The ISP is unknown for these tests.');
+      default: return tr('Unknown');
+    }
+  }
+
+  function periodLines(p) {
+    return [
+      tr('Plan in effect (UTC): {from} to {to}. Samples (UTC): {first} to {last}.', {
+        from: planBoundary(p.effectiveFrom, tr('Unknown')), to: periodEnd(p),
+        first: planBoundary(p.firstSampleAt, tr('Unknown')), last: planBoundary(p.lastSampleAt, tr('Unknown'))
+      }),
+      tr('Assignment version {assignment} · plan version {plan}', { assignment: unknownOr(p.assignmentVersion, String), plan: unknownOr(p.planVersion, String) }),
+      tr('Billed plan: {down} down / {up} up', { down: planSpeed(p.planDownMbps), up: planSpeed(p.planUpMbps) }),
+      tr('Expected: {down} down ({downSource}) / {up} up ({upSource})', {
+        down: planSpeed(p.expectedDownMbps), downSource: expectedSource(p.expectedDownPlanDefault),
+        up: planSpeed(p.expectedUpMbps), upSource: expectedSource(p.expectedUpPlanDefault)
+      }),
+      tr('Tests {tests} · failed {failures} · download samples {down} · upload samples {up} · distinct servers {servers}', {
+        tests: p.tests, failures: p.failures, down: p.downSamples, up: p.upSamples, servers: p.distinctServers
+      }),
+      tr('Download avg {avg} · p95 {p95}. Upload avg {avgUp} · p95 {p95Up}.', {
+        avg: planSpeed(p.avgDownMbps), p95: planSpeed(p.p95DownMbps), avgUp: planSpeed(p.avgUpMbps), p95Up: planSpeed(p.p95UpMbps)
+      }),
+      tr('Delivered vs billed plan: {down} down / {up} up. Delivered vs expected: {expDown} down / {expUp} up.', {
+        down: planPercent(p.planDownPercent), up: planPercent(p.planUpPercent),
+        expDown: planPercent(p.expectedDownPercent), expUp: planPercent(p.expectedUpPercent)
+      })
+    ];
+  }
+
+  function periodItem(p, engine) {
+    var item = h('li', { style: 'margin-bottom:8px' },
+      h('p', null, h('strong', null, p.plan || tr('No ISP plan')), ' · ', tr('Engine'), ': ', p.engine || engine, ' · ', qualityText(p.quality)));
+    periodLines(p).forEach(function (line) { item.appendChild(h('p', null, line)); });
+    return item;
+  }
+
+  function needsPlan(row) {
+    var periods = Array.isArray(row.planPeriods) ? row.planPeriods : [];
+    return row.unmatchedPlanTests > 0 || periods.some(function (p) { return p.quality !== 'matched'; });
+  }
+
+  function plainClick(e) { return e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey); }
+
+  // Owners get a real link (new tabs keep working); a plain click also asks the node page to open Settings once.
+  function planFixAction(row) {
+    if (!ST.can.write() || !row.nodeId) return h('p', null, tr('Ask the owner to assign an ISP plan in node settings.'));
+    var link = h('a', { href: '#/nodes/' + row.nodeId }, tr('Assign an ISP plan in {node} settings', { node: row.node }));
+    link.addEventListener('click', function (e) { if (plainClick(e) && ST.openNodePlan) ST.openNodePlan(row.nodeId); });
+    return h('p', null, link, ' ', tr('Assigning a plan now applies from now on and does not change past periods.'));
+  }
+
+  function coverageText(row) {
+    return tr('Plan coverage: {coverage} · tests without a matching plan: {count}', {
+      coverage: row.planCoverage || tr('Unknown'),
+      count: Number.isInteger(row.unmatchedPlanTests) ? row.unmatchedPlanTests : tr('Unknown')
+    });
+  }
+
+  function rowPlanHistory(row, engine) {
+    var title = (row.ispId === null ? tr('Unknown ISP') : row.isp) + ' · ' + row.node;
+    var details = h('details', { style: 'margin-top:8px' }, h('summary', null, title + ' · ' + coverageText(row)));
+    if (!Array.isArray(row.planPeriods)) {
+      details.appendChild(h('p', { class: 'muted' }, tr('Plan history unavailable for this row. Per-period percentages are unknown.')));
+      return details;
+    }
+    var list = h('ul', { style: 'padding-left:16px' });
+    row.planPeriods.forEach(function (p) { list.appendChild(periodItem(p, engine)); });
+    details.appendChild(list);
+    if (needsPlan(row)) {
+      details.appendChild(h('p', null, tr('Some tests have no matching plan, so their plan percentages are unknown.')));
+      details.appendChild(planFixAction(row));
+    }
+    return details;
+  }
+
+  function planHistoryNote(data) {
+    if (!data.planHistory) return tr('This report has no plan history. Per-period percentages are unknown.');
+    return tr('Plan history: {mode}. Time zone: {timezone}. Each period uses the plan in effect when its tests ran; later plan changes do not rewrite past periods. ISP and node totals above are not split by period.', {
+      mode: data.planHistory, timezone: data.timezone || 'UTC'
+    });
+  }
+
+  function planHistorySection(data) {
+    var engine = data.engine || tr('Primary engine');
+    var section = h('section', { style: 'margin-top:12px;overflow-wrap:anywhere' },
+      h('h3', null, tr('Plan history evidence')),
+      h('p', { class: 'muted' }, planHistoryNote(data)));
+    var legacy = !data.planHistory && !data.rows.some(function (row) { return Array.isArray(row.planPeriods); });
+    if (legacy) return section;
+    data.rows.forEach(function (row) { section.appendChild(rowPlanHistory(row, engine)); });
+    return section;
+  }
+
+  function reportCard(heading) {
     var months = lastMonths(12), month = months[1], host = h('div', { 'data-report-preview': '' });
     var csv = h('a', { class: 'btn', download: '', 'data-report-download': 'csv' }, tr('Download CSV'));
     var pdf = h('a', { class: 'btn', download: '', 'data-report-download': 'pdf' }, tr('Download PDF'));
+    var evidenceCsv = h('a', { class: 'btn', download: '', 'data-report-download': 'evidence.csv' }, tr('Download evidence CSV (shareable)'));
+    var periodsCsv = ST.can.write() ? h('a', { class: 'btn', download: '', 'data-report-download': 'periods.csv' }, tr('Download plan periods CSV (private)')) : null;
     var requestGeneration = 0, controller = null;
     function path(format) { return '/api/reports/monthly?month=' + encodeURIComponent(month) + '&format=' + format + ST.engineQuery(); }
     function load() {
@@ -231,15 +352,21 @@
       controller = new AbortController();
       csv.setAttribute('href', path('csv'));
       pdf.setAttribute('href', path('pdf'));
+      evidenceCsv.removeAttribute('href');
+      evidenceCsv.style.display = 'none';
+      if (periodsCsv) { periodsCsv.removeAttribute('href'); periodsCsv.style.display = 'none'; }
       U.clear(host);
       host.appendChild(h('div', { class: 'muted' }, tr('Loading report…')));
       ST.api.request(path('json'), { signal: controller.signal }).then(function (res) {
         if (generation !== requestGeneration) return;
         var data = res.data || { rows: [] };
+        if (data.evidence) { evidenceCsv.setAttribute('href', path('evidence.csv')); evidenceCsv.style.display = ''; }
+        if (periodsCsv && data.planHistory) { periodsCsv.setAttribute('href', path('periods.csv')); periodsCsv.style.display = ''; }
         U.clear(host);
         if (data.partial) host.appendChild(h('p', { class: 'muted' }, tr('This month is not over yet; figures cover the days so far.')));
         host.appendChild(reportEvidence(data));
         host.appendChild(U.table({ columns: reportColumns(), rows: data.rows, empty: U.empty(tr('No data for this month'), tr('Pick another month, or wait for more results.')) }));
+        if (Array.isArray(data.rows) && data.rows.length) host.appendChild(planHistorySection(data));
       }).catch(function (err) {
         if (generation !== requestGeneration || err.name === 'AbortError') return;
         U.clear(host);
@@ -252,9 +379,10 @@
     var picker = U.select(monthOptions, month, function (v) { month = v; load(); }, 'report-month');
     load();
     return h('div', { class: 'card', style: 'margin-top:16px' },
-      h('h2', { class: 'section-title' }, tr('Monthly report')),
+      heading,
       h('p', { class: 'muted' }, tr('Compare speeds against the plan and review failed tests, measurement gaps and IP changes by ISP and node.')),
-      h('div', { class: 'row', style: 'gap:8px;align-items:center;margin-bottom:12px' }, U.field(tr('Month'), picker), csv, pdf),
+      h('div', { class: 'row', style: 'gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px' }, U.field(tr('Month'), picker), csv, pdf, evidenceCsv, periodsCsv),
+      h('p', { class: 'muted', style: 'overflow-wrap:anywhere' }, tr('Evidence CSV is redacted to an allowlist and can be shared. Plan periods CSV contains private plan and target details; do not share it.')),
       host);
   }
 

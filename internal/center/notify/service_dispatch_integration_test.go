@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -493,5 +494,89 @@ func TestSharedTelegramMigrationRollbackGuard(t *testing.T) {
 	var columnExists bool
 	if err := p.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='notification_deliveries' AND column_name='service_receipt_id')`).Scan(&columnExists); err != nil || !columnExists {
 		t.Fatal("migration reapply did not restore receipt column", err)
+	}
+}
+
+func TestAC2SharedTelegramConflictSettlesWithoutRepeatPost(t *testing.T) {
+	const deliveryID = "30000000-0000-4000-8000-000000000071"
+	for _, tc := range []struct {
+		name   string
+		seeded bool
+	}{
+		{"seeded control", true},
+		{"missing seed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ctx := database(t)
+			var posts atomic.Int32
+			var mu sync.Mutex
+			var keys []string
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+					mu.Lock()
+					keys = append(keys, r.Header.Get("Idempotency-Key"))
+					mu.Unlock()
+				}
+				w.WriteHeader(http.StatusConflict)
+			}))
+			defer remote.Close()
+			service := &ServiceClient{URL: remote.URL, Key: "producer-key", DestinationID: "10000000-0000-4000-8000-000000000001"}
+			binding := service.bindingHash()
+			now := time.Now().UTC()
+			execute(t, p, `INSERT INTO notification_deliveries(id,channel,status,service_route,service_may_have_posted,service_text,service_destination_id,service_binding_hash,created_at,next_attempt_at)
+				VALUES($1,'telegram','pending',true,true,'alert text',$2,$3,$4,$4)`, deliveryID, service.DestinationID, binding[:], now)
+			worker := &Store{DB: p, Settings: escalationSettings{}, Sender: forbiddenDirectSender{t}, Service: service, Now: func() time.Time { return now }}
+			if !tc.seeded {
+				// Missing-seed case: the terminal outcome must persist and the transition must still be counted.
+				execute(t, p, `DELETE FROM notification_delivery_transitions WHERE outcome='uncertain'`)
+			}
+			before, err := worker.Delivery(ctx, deliveryID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := worker.Dispatch(ctx); !ok || err != nil {
+				t.Fatalf("conflict dispatch: ok=%t err=%v", ok, err)
+			}
+			mu.Lock()
+			if posts.Load() != 1 || len(keys) != 1 || keys[0] != deliveryID {
+				t.Errorf("first dispatch: posts=%d keys=%v, want one POST keyed %s", posts.Load(), keys, deliveryID)
+			}
+			mu.Unlock()
+			var status string
+			var mayHavePosted bool
+			if err := p.QueryRow(ctx, `SELECT status,service_may_have_posted FROM notification_deliveries WHERE id=$1`, deliveryID).Scan(&status, &mayHavePosted); err != nil {
+				t.Fatal(err)
+			}
+			if status != "uncertain" || !mayHavePosted {
+				t.Fatalf("status=%s may_have_posted=%t, want uncertain and true", status, mayHavePosted)
+			}
+			// A later dispatch must not add another POST at the same key. This shows no repeat POST, not absence of duplicate delivery.
+			now = now.Add(time.Hour)
+			if _, err := worker.Dispatch(ctx); err != nil {
+				t.Fatalf("second dispatch: %v", err)
+			}
+			mu.Lock()
+			if posts.Load() != 1 || len(keys) != 1 || keys[0] != deliveryID {
+				t.Errorf("second dispatch: posts=%d keys=%v, want one POST keyed %s", posts.Load(), keys, deliveryID)
+			}
+			mu.Unlock()
+			if got, err := worker.Delivery(ctx, deliveryID); err != nil || got.Status != "uncertain" {
+				t.Fatalf("uncertain status did not persist: %+v %v", got, err)
+			}
+			if total := trTotal(t, p, "uncertain"); total != 1 {
+				t.Fatalf("uncertain counter=%d, want 1", total)
+			}
+			if total := trTotal(t, p, "failed"); total != 0 {
+				t.Fatalf("failed counter=%d, want 0", total)
+			}
+			if tc.seeded {
+				// Replaying the stale pre-dispatch snapshot must be rejected.
+				stale := settleOutcome{status: "uncertain", last: &now, next: now, attempts: before.Attempts + 1}
+				if err := trSettle(ctx, p, before, stale, now); !errors.Is(err, ErrStaleSettlement) {
+					t.Fatalf("second settlement of a stale snapshot: %v, want ErrStaleSettlement", err)
+				}
+			}
+		})
 	}
 }
