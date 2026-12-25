@@ -66,9 +66,18 @@ const SKIPPED = /\b(?:test|it|describe)(?:\.describe)?\.(?:skip|todo|fixme)\s*\(
 const PLACEHOLDER = /\$\{[^}]*\}|["'`]\s*\+\s*[\w.[\]()]+\s*\+\s*["'`]|["'`]\s*\+\s*[\w.[\]()]+|%[sdv]/g;
 const ROUTE = /\/[\w.{}%~-]+(?:\/[\w.{}%~-]+)*/g;
 
+// Go test files: backtick strings are raw and there are no regex literals. Set by evidence() for one scan.
+let rawBackticks = false;
+
 // Index after the string or template opening at i. A template's ${...} expression is scanned as code, so a nested
 // string or template inside it never ends the outer one. Iterative, linear in the text, no recursion.
-function skipString(text, i) {
+// A Go backtick string is raw: it ends at the next backtick. holes, when given, receives [start, end] of each
+// top-level ${...} of a template (end is missing when unterminated), so request search can read its code.
+function skipString(text, i, holes) {
+  if (rawBackticks && text[i] === '`') {
+    const close = text.indexOf('`', i + 1);
+    return close < 0 ? text.length : close + 1;
+  }
   const open = [text[i]];
   let j = i + 1, code = '';
   while (j < text.length && open.length) {
@@ -78,12 +87,12 @@ function skipString(text, i) {
       const skip = commentEnd(text, j), re = skip < 0 ? regexEnd(text, j, code) : -1;
       if (skip >= 0 || re >= 0) { if (re >= 0) code = (code + '/').slice(-1000); j = skip >= 0 ? skip : re; continue; }
       if (c === '{' || QUOTES.includes(c)) open.push(c);
-      else if (c === '}') open.pop();
+      else if (c === '}') { open.pop(); if (holes && open.length === 1) holes.at(-1).push(j); }
       code = (code + c).slice(-1000);
       j++;
     } else if (c === top) { open.pop(); j++; }
     else if (c === '\\') j += 2;
-    else if (top === '`' && c === '$' && text[j + 1] === '{') { open.push('{'); j += 2; code = ''; }
+    else if (top === '`' && c === '$' && text[j + 1] === '{') { open.push('{'); j += 2; code = ''; if (holes && open.length === 2) holes.push([j]); }
     else j++;
   }
   return j;
@@ -121,7 +130,7 @@ function operandPosition(before) {
 }
 // Index after a regex literal opening at i in operand position (judged from the text scanned so far, strings blanked), else -1.
 function regexEnd(text, i, before) {
-  if (text[i] !== '/' || !operandPosition(before)) return -1;
+  if (rawBackticks || text[i] !== '/' || !operandPosition(before)) return -1;
   REGEX_LITERAL.lastIndex = i;
   return REGEX_LITERAL.test(text) ? REGEX_LITERAL.lastIndex : -1;
 }
@@ -159,18 +168,33 @@ function dropSkipped(code) {
   }
   return out;
 }
-// Same-length copy with string contents blanked, so names inside strings never match as calls.
-function mask(code) {
+// Same-length copy with string contents blanked, so names inside strings never match as calls. With search set (request
+// search only), the code of a template's ${...} interpolations stays visible with its comments blanked and its own
+// strings, templates and regex bodies blanked, so a call executed there is found; argument parsers use the default.
+function mask(code, search = false) {
   let out = '', i = 0;
   while (i < code.length) {
+    const comment = search && code[i] === '/' ? commentEnd(code, i) : -1;
+    if (comment >= 0) { out += code.slice(i, comment).replace(/[^\n]/g, ' '); i = comment; continue; }
     const re = regexEnd(code, i, out);
     if (re >= 0) { out += '/' + ' '.repeat(re - i - 1); i = re; continue; }
     if (!QUOTES.includes(code[i])) { out += code[i++]; continue; }
-    const j = Math.min(skipString(code, i), code.length);
-    out += code[i] + ' '.repeat(Math.max(0, j - i - 2)) + (j - i > 1 ? code[j - 1] : '');
+    const holes = [], j = Math.min(skipString(code, i, search ? holes : undefined), code.length);
+    out += holes.length ? maskTemplate(code, i, j, holes) : code[i] + ' '.repeat(Math.max(0, j - i - 2)) + (j - i > 1 ? code[j - 1] : '');
     i = j;
   }
   return out;
+}
+// A template whose ${...} code stays visible: text blanked, each interpolation masked as code in search mode.
+function maskTemplate(code, i, j, holes) {
+  let out = code[i], k = i + 1;
+  for (const [a, b] of holes) {
+    const end = b ?? j;
+    out += ' '.repeat(Math.max(0, a - 2 - k)) + '${' + mask(code.slice(a, end), true);
+    k = end;
+    if (b !== undefined) { out += '}'; k = b + 1; }
+  }
+  return k < j ? out + ' '.repeat(Math.max(0, j - 1 - k)) + code[j - 1] : out;
 }
 function splitArgs(args, separator = ',') {
   const masked = mask(args), out = [];
@@ -323,7 +347,9 @@ function bindings(code, masked, at, loops) {
       if (outsideLoopBinding(loops, from + m.index, at, n)) continue;
       touch(n);
       if (m[1] || /^\w+\s*:=/.test(m[0])) stack.at(-1)?.decl.add(n);
-      out.set(n, code.slice(from + m.indices[3][0], from + m.indices[3][1]));
+      // Fold what is known now: a later write to a name this value used must not change the binding.
+      const raw = code.slice(from + m.indices[3][0], from + m.indices[3][1]);
+      out.set(n, literalValue(raw, out) ?? raw);
     } else {
       // Parameters (groups 3-6) shadow only while their function body is open at the call site.
       const p = m.slice(3).findIndex(g => g !== undefined);
@@ -371,17 +397,34 @@ function loopScopes(masked) {
     const close = start + callArgs(masked, start).length;
     const lexical = /^\s*(?:const|let)\s+/.exec(masked.slice(start, close));
     if (!lexical) continue;
-    const names = declNames(masked, start + lexical[0].length, close);
+    // A simple identifier before in/of is the only name declared: `for (const k in o, url)` leaves url alone.
+    const head = start + lexical[0].length, simple = /^([A-Za-z_$][\w$]*)\s+(?:in|of)(?![\w$])/.exec(masked.slice(head, close));
+    const names = simple ? [simple[1]] : declNames(masked, head, close);
     let body = close + 1;
     while (/\s/.test(masked[body] ?? '')) body++;
-    const end = masked[body] === '{'
-      ? body + callArgs(masked, body + 1, '{', '}').length + 2
-      : loopStatementEnd(masked, body);
+    const end = loopStatementEnd(masked, body);
     scopes.push({ start, close, end, names });
   }
   return scopes;
 }
+// End of the statement at start: a block, an if / else-if / else chain, or a simple statement ended by ';' or ASI.
+const IF_HEAD = /if\s*\(/y, ELSE = /else(?![\w$])/y;
 function loopStatementEnd(masked, start) {
+  if (masked[start] === '{') return start + 2 + callArgs(masked, start + 1, '{', '}').length;
+  IF_HEAD.lastIndex = start;
+  if (IF_HEAD.test(masked)) {
+    const open = IF_HEAD.lastIndex;
+    let body = open + callArgs(masked, open).length + 1;
+    while (/\s/.test(masked[body] ?? '')) body++;
+    const end = loopStatementEnd(masked, body);
+    let next = end;
+    while (/\s/.test(masked[next] ?? '')) next++;
+    ELSE.lastIndex = next;
+    if (!ELSE.test(masked)) return end;
+    next = ELSE.lastIndex;
+    while (/\s/.test(masked[next] ?? '')) next++;
+    return loopStatementEnd(masked, next);
+  }
   for (let i = start, depth = 0; i < masked.length; i++) {
     const c = masked[i];
     if ('([{'.includes(c)) depth++;
@@ -437,19 +480,21 @@ function inlinePrefix(arg, bound) {
   if (!lead || !bound.has(lead[1])) return arg;
   const value = bound.get(lead[1]), tail = arg.slice(lead[0].length);
   if (/^(["'`])https?:\/\/\1\s*\+\s*[A-Za-z_]\w*$/.test(value)) return tail;
-  const prefix = literalValue(value, bound);
+  const prefix = literalValue(value, NONE);
   if (!prefix) return '';
   return (prefix + arg.slice(lead[1].length)).replace(/(["'`])\s*\+\s*(["'`])/g, '');
 }
 const LITERAL = /^(["'`])(?:\\.|(?!\1)[^\\])*\1$/;
-// One merged literal when expr is only top-level '+' of literals and exactly bound names that fold the same way, else null.
-function literalValue(expr, bound, depth = 3) {
+// A binding is evaluated once, when recorded; names inside a captured value are never resolved again.
+const NONE = new Map();
+// One merged literal when expr is only top-level '+' of literals and bound names whose captured value is a literal, else null.
+function literalValue(expr, bound) {
   const parts = splitArgs(expr.trim(), '+').map(p => {
     if (LITERAL.test(p)) return p;
     const v = /^[A-Za-z_]\w*$/.test(p) && bound.get(p);
-    return typeof v === 'string' && depth > 0 ? literalValue(v, bound, depth - 1) : null;
+    return typeof v === 'string' ? literalValue(v, NONE) : null;
   });
-  return parts.every(Boolean) ? parts.reduce((a, b) => a.slice(0, -1) + b.slice(1)) : null;
+  return parts.every(Boolean) ? parts.reduce((a, b) => a.slice(0, -1) + b.slice(1, -1) + a[0]) : null;
 }
 // The whole argument is resolved, never its identifier substrings: a fully known concatenation becomes one path (an
 // empty segment such as '//' is rejected), a lone bound name stands for its value, anything else is read as written.
@@ -494,16 +539,23 @@ function collections(masked, loops) {
   });
 }
 // Operation IDs with executable request evidence in one test source.
-export function evidence(ops, text) {
-  const code = dropSkipped(stripComments(text)), masked = mask(code), ids = new Set();
+// lang is 'go' for Go files (raw backtick strings, no regex literals) and 'js' otherwise.
+export function evidence(ops, text, lang = 'js') {
+  const prior = rawBackticks;
+  rawBackticks = lang === 'go';
+  try { return scanEvidence(ops, text); } finally { rawBackticks = prior; }
+}
+function scanEvidence(ops, text) {
+  const code = dropSkipped(stripComments(text)), masked = mask(code), search = mask(code, true), ids = new Set();
   const loops = loopScopes(masked), cols = collections(masked, loops);
-  for (const m of masked.matchAll(CALL)) {
-    const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
+  // Calls are found in the request-search mask (interpolation code visible); scopes and bindings read masked.
+  for (const m of search.matchAll(CALL)) {
+    const end = m.index + m[0].length, before = search.slice(Math.max(0, m.index - 120), end);
     const recv = /\b(\w+)\s*\.\s*\w+\s*\($/.exec(before), bare = !/\.\s*\w+\s*\($/.test(before);
     if (NON_HTTP.test(before) || (recv && cols.some(([n, from, to]) => n === recv[1] && from < m.index && m.index < to))) continue;
     if (!bare && METHODS.includes(m[1].toLowerCase()) && !CLIENT.test(recv?.[1] ?? '')) continue;
     const bound = bindings(code, masked, m.index, loops);
-    const argsEnd = end + callArgs(masked, end).length;
+    const argsEnd = end + callArgs(search, end).length;
     const req = request(m[1], code.slice(end, argsEnd), bare, bound);
     if (!req) continue;
     for (const path of argRoutes(bound, req[1]).map(r => resolveRoute(ops, r))) {
@@ -516,6 +568,17 @@ export function evidence(ops, text) {
 // Built-in controls, checked on every run, so a regression in helper recognition fails the gate.
 const CONTROL_OPS = [{ method: 'GET', path: '/api/a/{id}', id: 'getA' }, { method: 'GET', path: '/api/a/export.csv', id: 'exportA' }, { method: 'POST', path: '/api/a', id: 'createA' }, { method: 'DELETE', path: '/api/b/{id}', id: 'deleteB' }, { method: 'GET', path: '/api/a', id: 'listA' }];
 const CONTROLS = [
+  ["func TestX(t *testing.T) { _ = `${`\n do(h, http.MethodGet, \"/api/a/export.csv\", \"\", nil)\n }", "exportA", "go"],
+  ["`${await fetch('/api/a/export.csv')}`;", "exportA"],
+  ["`${`${await fetch('/api/a/export.csv')}`}`;", "exportA"],
+  ["`${`${\"fetch('/api/a/export.csv')\"}`}`;", ""],
+  ["`${/* fetch('/api/a/export.csv') */ 'status'}`;", ""],
+  ["const url = '/api/a/1'; const empty = {}; for (const key in empty, url) { await fetch(url); break; }", "getA"],
+  ["const url = '/api/a/1'; const items = []; for (const key of (items, url)) { await fetch(url); break; }", "getA"],
+  ["for (const request = new Map(); true;) if (false) break; else { request.get('/api/a/1'); break; }", ""],
+  ["for (const request = new Map(); true;) if (false) break; else { request.get('/api/a/1'); break; } await request.get('/api/a/export.csv');", "exportA"],
+  ["let leaf = '/health'; const url = '/api' + leaf; leaf = '/a/export.csv'; await fetch(url);", ""],
+  ["let leaf = '/a/export.csv'; const url = '/api' + leaf; leaf = '/health'; await fetch(url);", "exportA"],
   ["const note = \"test.skip(\"; await fetch('/api/a/1');", "getA"],
   ["value . return / Number('/') / 2;\nconsole.log('retry get(/api/a/1)');", ""],
   ["const url = '/api/a/1';\nconst hit = url => value . typeof\nawait fetch(url);", "getA"],
@@ -645,7 +708,7 @@ const CONTROLS = [
   ['base := "/some/" + unknown\nhttp.NewRequest(http.MethodGet, base+"/api/a/export.csv", nil)', ''],
 
 ];
-export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
+export const controlFailures = () => CONTROLS.filter(([src, want, lang]) => [...evidence(CONTROL_OPS, src, lang)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
   const missing = rows.filter(r => r.hits.length === 0);
   return ['# API test matrix', '', 'Generated by `node scripts/test-matrix.mjs --write`; `make ci` fails when an operation has no executable request evidence (a request call with that verb and literal-first resolved route outside comments and skipped tests).', '',
@@ -663,7 +726,7 @@ export function main(argv) {
   if (broken.length) { console.error(`request evidence controls failed: ${broken.join(' | ')}`); return 1; }
   const ops = loadOps(root);
   const files = walk(root).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map(f => [relative(root, f), readFileSync(f, 'utf8')]);
-  const proven = files.map(([f, text]) => [f, evidence(ops, text)]);
+  const proven = files.map(([f, text]) => [f, evidence(ops, text, f.endsWith('.go') ? 'go' : 'js')]);
   const rows = ops.map(op => ({ ...op, hits: proven.filter(([, ids]) => ids.has(op.id)).map(([f]) => f) }));
   const md = renderMarkdown(rows), doc = join(root, 'docs/test-matrix.md');
   if (argv.includes('--write')) writeFileSync(doc, md);
