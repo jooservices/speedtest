@@ -129,6 +129,7 @@ func waitNodeLockWaiter(t *testing.T, pool *pgxpool.Pool) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	t.Log("ipwatch-phase failed=waiter-missing")
 	t.Fatal("ingest did not request the node lock after the lookup returned")
 }
 
@@ -143,6 +144,7 @@ func assertLookupPrecedesTransaction(t *testing.T, pool *pgxpool.Pool, provider 
 	held, waited, err := holdNodeLock(t.Context(), pool, nodeA)
 	if err != nil {
 		provider.unblock()
+		t.Log("ipwatch-phase failed=node-lock-unavailable")
 		t.Fatalf("node lock unavailable during provider lookup: lock wait = %s, err = %v", waited, err)
 	}
 	defer func() { _ = held.Rollback(context.Background()) }()
@@ -214,6 +216,9 @@ func assertNoIngestTransaction(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	var n int
 	err := pool.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state LIKE 'idle in transaction%'`).Scan(&n)
+	if err == nil && n != 0 {
+		t.Log("ipwatch-phase failed=open-transaction")
+	}
 	if err != nil || n != 0 {
 		t.Fatalf("open transactions = %d, err = %v", n, err)
 	}
