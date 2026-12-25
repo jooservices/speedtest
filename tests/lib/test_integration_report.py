@@ -833,6 +833,51 @@ class IntegrationReportTest(unittest.TestCase):
                          ["killed example.com/affected", "timeout example.com/noisy"])
         self.assert_private(out, err, "timed out", "signal: killed")
 
+    def test_package_kill_outranks_skipped_or_active_test_timeout(self):
+        package = "example.com/a"
+        name = "TestTimeoutMarker"
+        for terminal in ("skip", None):
+            with self.subTest(terminal=terminal):
+                events = [
+                    event("start", package),
+                    event("run", package, name),
+                    event("output", package, name, Output="panic: test timed out after 100ms\n"),
+                ]
+                if terminal:
+                    events.append(event(terminal, package, name))
+                events.extend([
+                    event("output", package, Output="signal: killed\n"),
+                    event("fail", package),
+                ])
+                code, out, err = self.run_report("".join(events), exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+                self.assertIn(f"tests: 0 passed, 0 failed, {int(terminal == 'skip')} skipped", summary)
+                self.assert_private(out, err, "signal: killed", "timed out")
+
+    def test_capped_test_reason_adds_omission_without_inventing_reason(self):
+        package = "example.com/a"
+        names = ["TestFirst", "TestSecond", "TestThird"]
+        events = [event("start", package)]
+        for name in names:
+            events.extend([
+                event("run", package, name),
+                event("output", package, name, Output="panic: test timed out after 100ms\n"),
+            ])
+        events.extend([
+            event("output", package, names[0], Output="panic: test timed out after 100ms\n"),
+            event("pass", package, names[0]),
+            event("pass", package, names[1]),
+            event("fail", package),
+        ])
+        code, out, err = self.run_report("".join(events), exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary), ["unknown example.com/a"])
+        self.assertIn("omitted: 1", summary)
+        self.assert_private(out, err, "timed out")
+
     def test_clean_stream_with_raw_markers_still_passes(self):
         events = "".join([
             event("start", "example.com/a"),

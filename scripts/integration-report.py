@@ -187,11 +187,12 @@ class Report:
         if action == "fail":
             self.fail(package, test)
         if test:
-            if action == "pass":
-                reasons = self.reasons.get(package, {})
-                reasons.pop(test, None)
-                if not reasons:
-                    self.reasons.pop(package, None)
+            if action in ("pass", "skip"):
+                reasons = self.reasons.get(package)
+                if reasons is not None:
+                    reasons.pop(test, None)
+                    if not reasons:
+                        del self.reasons[package]
             self.settle_phase(action, package, test)
             return
         self.open.discard(package)
@@ -207,7 +208,7 @@ class Report:
                      or path in self.race_packages)
         reasons = self.reasons.pop(package, {})
         if action == "fail" and not explained:
-            reason = next(iter(reasons.values()), "unknown")
+            reason = reasons.get("") or next(iter(reasons.values()), "unknown")
             self.infer(f"reported reason {reason} {path}")
         self.failed_tests.discard(package)
 
@@ -280,13 +281,18 @@ class Report:
         category = classify(text)
         if not category:
             return
-        if package not in self.reasons:
+        reasons = self.reasons.get(package)
+        if reasons is None:
             if len(self.reasons) >= MAX_DETAILS:
+                self.dropped += 1
                 return
-            self.reasons[package] = {}
-        reasons = self.reasons[package]
-        if not test or len(reasons.keys() - {""}) < MAX_TEST_REASONS_PER_PACKAGE:
-            reasons.setdefault(test, category)
+            reasons = self.reasons[package] = {}
+        if test in reasons:
+            return
+        if test and len(reasons.keys() - {""}) >= MAX_TEST_REASONS_PER_PACKAGE:
+            self.dropped += 1
+            return
+        reasons[test] = category
 
     def output(self, package, test, text):
         """Match exact Go lines only. test2json may attribute a race report to another test."""
