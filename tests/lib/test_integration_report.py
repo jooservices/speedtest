@@ -203,7 +203,7 @@ class IntegrationReportTest(unittest.TestCase):
                 self.assert_private(out, err, "not json", SENTINEL, "\x1b", "\x00")
                 self.assertIn("result: FAIL: malformed or truncated event stream (exit 1)", self.summary(out))
 
-    def test_interruption_is_forwarded_and_propagated(self):
+    def test_AC2_interruption_is_forwarded_and_propagated(self):
         ready = self.dir / "ready"
         events = event("start", "example.com/a") + event("run", "example.com/a", "TestSlow")
         child = subprocess.Popen(self.command(), env=self.env(events, FAKE_GO_READY=str(ready)),
@@ -311,7 +311,7 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertEqual(shown + omitted, count + 1)
         self.assertIn("tests: 0 passed, 5000 failed, 0 skipped", summary)
 
-    def test_sentinel_and_unsafe_identifiers_never_reach_the_summary(self):
+    def test_AC3_sentinel_and_unsafe_identifiers_never_reach_the_summary(self):
         name = "TestLeak/\x1b[31mtoken=$SECRET\n" + "y" * 400
         events = "".join([
             event("start", "example.com/a"),
@@ -329,7 +329,7 @@ class IntegrationReportTest(unittest.TestCase):
         line = next(line for line in summary.splitlines() if line.startswith("fail example.com/a TestLeak"))
         self.assertLessEqual(len(line), 200)
 
-    def test_invalid_streams_fail_even_when_child_succeeds(self):
+    def test_AC2_invalid_streams_fail_even_when_child_succeeds(self):
         cases = {
             "empty stream": "",
             "pass without package": PASSING + json.dumps({"Action": "pass", "Test": "TestOrphan"}) + "\n",
@@ -650,7 +650,7 @@ class IntegrationReportTest(unittest.TestCase):
         return "".join(self.package_only(f"example.com/p{index:03d}", outputs[index % 2])
                        for index in range(count))
 
-    def test_package_only_flood_keeps_named_test_and_structured_build(self):
+    def test_AC1_package_only_flood_keeps_named_test_and_structured_build(self):
         target = "example.com/b [example.com/b.test]"
         named = (event("start", "example.com/a") + event("run", "example.com/a", "TestBroken")
                  + event("fail", "example.com/a", "TestBroken") + event("fail", "example.com/a"))
@@ -685,7 +685,7 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, "http request", "x" * 199, "signal: killed")
 
-    def test_raw_race_and_build_survive_package_reason_flood(self):
+    def test_AC1_raw_race_and_build_survive_package_reason_flood(self):
         late = (self.package_only("example.com/race", "WARNING: DATA RACE\n")
                 + self.package_only("example.com/bf", "FAIL\texample.com/bf [build failed]\n"))
         code, out, err = self.run_report(self.flood(300) + late, exit_code=1)
