@@ -48,6 +48,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-220: use the selected time window for bandwidth totals on Dashboard and Statistics, preserve the separate UTC calendar figures, and ignore superseded usage replies.
 - JOOST-260: the sidebar keeps the full active node count inside its background when the translation wraps onto two lines.
 - JOOST-221: phone layouts give rule descriptions the full row width above the controls. The Alerts editor explains missed heartbeats and IP changes in English and Vietnamese, accepts new IP-change rules and safely edits both original and current defaults. Rejected switches show the saved state and an explanation.
+- JOOST-218: record safe delivery failure stages, retry timing, receipt transitions and abandonment in the center logs without exposing recipients, credentials or provider responses.
 - JOOST-259: agent credential tests now verify the intended file permissions even when a restrictive umask makes new files private.
 - JOOST-287: CI status lookups now retry transient failures a bounded number of times, and deployment is refused unless the full set of required checks is verified as complete and green.
 - JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits. IP history now reads the stored result and both adjacent samples in one query, saving two database reads per result with an address.

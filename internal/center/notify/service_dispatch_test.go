@@ -3,6 +3,8 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,5 +110,111 @@ func TestServiceReceiptStatesDoNotConfuseAcceptanceWithDelivery(t *testing.T) {
 		if outcome.status != tc.local {
 			t.Errorf("remote %s mapped to %s, want %s", tc.remote, outcome.status, tc.local)
 		}
+	}
+}
+
+type receiptTransport func(*http.Request) (*http.Response, error)
+
+func (f receiptTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestDeliveryServiceMalformedReceiptNeverConfirmsOrLeaks(t *testing.T) {
+	const id = "20000000-0000-4000-8000-000000000001"
+	for _, tc := range []struct {
+		name, body string
+		code       int
+	}{
+		{"invalid JSON", "marker", http.StatusOK},
+		{"truncated", strings.Repeat(" ", 4096) + `{"id":"` + id + `","status":"delivered"}`, http.StatusOK},
+		{"invalid identity", `{"id":"marker","status":"delivered"}`, http.StatusOK},
+		{"unknown status", `{"id":"` + id + `","status":"marker"}`, http.StatusOK},
+		{"redirect", "marker", http.StatusFound},
+		{"transport failure", "marker", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			transport := receiptTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodGet || req.URL.Host != "fixture.invalid" {
+					t.Fatal("receipt poll followed redirect or resubmitted")
+				}
+				if tc.code == 0 {
+					return nil, errors.New(tc.body)
+				}
+				return &http.Response{StatusCode: tc.code, Header: http.Header{"Location": {"https://other.invalid"}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			httpClient := &http.Client{Transport: transport}
+			s := Store{Service: &ServiceClient{URL: "https://fixture.invalid", Key: "marker", HTTP: httpClient}}
+			d := Delivery{Status: "submitted", Attempts: 2, serviceReceiptID: new(id)}
+			now := time.Now()
+			got, err := s.pollServiceReceipt(t.Context(), d, now)
+			checkReceiptRetry(t, got, err, calls, now)
+			if httpClient.Timeout != 0 || httpClient.CheckRedirect != nil {
+				t.Error("service client changed caller redirect or timeout settings")
+			}
+		})
+	}
+}
+
+func checkReceiptRetry(t *testing.T, got settleOutcome, err error, calls int, now time.Time) {
+	t.Helper()
+	if err != nil || calls != 1 || got.status != "submitted" || got.attempts != 3 || !got.next.Equal(now.Add(Backoff(3))) {
+		t.Fatalf("invalid receipt must retry polling once with backoff, err=%v calls=%d status=%s", err, calls, got.status)
+	}
+	if got.reason != "service_unavailable" || got.safeError == nil || strings.Contains(*got.safeError, "marker") || got.attemptErr != ErrSend {
+		t.Error("receipt failure surfaced unsafe provider data")
+	}
+}
+
+func TestDeliveryServiceRejectsInvalidInputsBeforeTransport(t *testing.T) {
+	const id = "20000000-0000-4000-8000-000000000001"
+	client := ServiceClient{URL: "https://fixture.invalid", HTTP: &http.Client{Transport: receiptTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("invalid service input reached transport")
+		return nil, ErrSend
+	})}}
+	check := func(got serviceReceipt, status int, err error) {
+		t.Helper()
+		if got != (serviceReceipt{}) || status != 0 || err != errServiceResponse {
+			t.Error("invalid input must produce only a safe error")
+		}
+	}
+	check(client.Submit(t.Context(), "marker", id, "text"))
+	check(client.Submit(t.Context(), id, "marker", "text"))
+	check(client.Receipt(t.Context(), "marker"))
+	client.URL = "https://%marker"
+	check(client.Receipt(t.Context(), id))
+}
+
+func TestDeliveryServiceLocalFailureDoesNotCountAsSend(t *testing.T) {
+	store, _ := publicationFixture()
+	now := store.now()
+	failure := errors.New("marker")
+	store.Service = &ServiceClient{URL: "https://fixture.invalid"}
+	d := Delivery{Channel: "telegram", Status: "pending", CreatedAt: now, Attempts: 1, serviceText: new("text"), serviceDestinationID: new("destination")}
+	for _, tc := range []struct {
+		name  string
+		tx    deliveryTx
+		event *string
+	}{
+		{"quiet hours unavailable", deliveryTx{queryErr: failure}, new("event")},
+		{"cannot persist send intent", deliveryTx{execErr: failure}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d.EventID = tc.event
+			if _, err := store.prepareServicePayload(t.Context(), tc.tx, d, now); err != failure {
+				t.Errorf("prepare err=%v", err)
+			}
+			if _, err := store.submitServicePayload(t.Context(), tc.tx, d, now); err != failure {
+				t.Errorf("submit err=%v", err)
+			}
+		})
+	}
+	d.EventID = nil
+	store.Settings = digestPreferencesFixture{err: failure}
+	got, err := store.prepareServicePayload(t.Context(), deliveryTx{}, d, now)
+	if err != nil || got.reason != "preparation_unavailable" || got.attempts != d.Attempts || !got.next.Equal(now.Add(time.Minute)) {
+		t.Error("failed preparation must retry locally without counting an attempt")
+	}
+	if _, err := store.submitServicePayload(t.Context(), deliveryTx{}, d, now); err != failure {
+		t.Errorf("settings error before submission=%v", err)
 	}
 }

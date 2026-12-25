@@ -25,17 +25,17 @@ const serviceSubmissionWindow = 23 * time.Hour
 func (s *Store) serviceOutcome(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time) (settleOutcome, error) {
 	if !s.Service.enabled() {
 		text := "shared notification service configuration unavailable"
-		return settleOutcome{status: d.Status, safeError: &text, last: d.LastAttempt, next: now.Add(time.Hour), attempts: d.Attempts}, nil
+		return settleOutcome{status: d.Status, reason: "service_unconfigured", safeError: &text, last: d.LastAttempt, next: now.Add(time.Hour), attempts: d.Attempts}, nil
 	}
 	if d.serviceText != nil || d.serviceReceiptID != nil {
 		binding := s.Service.bindingHash()
 		if d.serviceDestinationID == nil || len(d.serviceBindingHash) != len(binding) {
 			text := "shared notification service binding is missing"
-			return settleOutcome{status: "uncertain", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
+			return settleOutcome{status: "uncertain", reason: "binding_missing", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
 		}
 		if !bytes.Equal(d.serviceBindingHash, binding[:]) {
 			text := "shared notification service identity changed; restore original configuration"
-			return settleOutcome{status: d.Status, safeError: &text, last: d.LastAttempt, next: now.Add(time.Hour), attempts: d.Attempts}, nil
+			return settleOutcome{status: d.Status, reason: "identity_changed", safeError: &text, last: d.LastAttempt, next: now.Add(time.Hour), attempts: d.Attempts}, nil
 		}
 	}
 	if d.Status == "pending" && d.serviceText == nil {
@@ -57,14 +57,14 @@ func (s *Store) serviceQuietHold(ctx context.Context, tx pgx.Tx, d Delivery, now
 func (s *Store) prepareServicePayload(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time) (settleOutcome, error) {
 	if !now.Before(d.CreatedAt.Add(serviceSubmissionWindow)) {
 		text := "delivery expired before submission"
-		return settleOutcome{status: "failed", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
+		return settleOutcome{status: "failed", reason: "submission_expired", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
 	}
 	held, err := s.serviceQuietHold(ctx, tx, d, now)
 	if err != nil {
 		return settleOutcome{}, err
 	}
 	if held {
-		return settleOutcome{status: "pending", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}, nil
+		return quietHold(d, now), nil
 	}
 	view, _, _, err := s.configurationTx(ctx, tx, d.Channel)
 	if err != nil {
@@ -77,7 +77,7 @@ func (s *Store) prepareServicePayload(ctx context.Context, tx pgx.Tx, d Delivery
 	plain := servicePlainText(body)
 	if !validServiceText(plain) {
 		text := "notification text is outside shared service limits"
-		return settleOutcome{status: "failed", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
+		return settleOutcome{status: "failed", reason: "payload_invalid", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, nil
 	}
 	binding := s.Service.bindingHash()
 	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET service_text=$2,service_destination_id=$3,service_binding_hash=$4 WHERE id=$1`, d.ID, plain, s.Service.DestinationID, binding[:]); err != nil {
@@ -93,13 +93,13 @@ func (s *Store) pollServiceReceipt(ctx context.Context, d Delivery, now time.Tim
 	if err != nil {
 		if code == http.StatusNotFound {
 			text := "shared notification receipt is no longer available"
-			return settleOutcome{status: "uncertain", safeError: &text, last: &now, next: now, attempts: d.Attempts + 1}, nil
+			return settleOutcome{status: "uncertain", reason: "receipt_missing", safeError: &text, last: &now, next: now, attempts: d.Attempts + 1}, nil
 		}
 		return serviceRetry(d, now, err), nil
 	}
 	if receipt.ID != *d.serviceReceiptID {
 		text := "shared notification receipt identity mismatch"
-		return settleOutcome{status: "uncertain", safeError: &text, last: &now, next: now, attempts: d.Attempts + 1}, nil
+		return settleOutcome{status: "uncertain", reason: "receipt_mismatch", safeError: &text, last: &now, next: now, attempts: d.Attempts + 1}, nil
 	}
 	return serviceReceiptOutcome(d, now, receipt), nil
 }
@@ -121,11 +121,11 @@ func (s *Store) submitServicePayload(ctx context.Context, tx pgx.Tx, d Delivery,
 	if err != nil {
 		if code == http.StatusConflict {
 			text := "shared notification idempotency conflict"
-			return settleOutcome{status: "uncertain", safeError: &text, last: &now, next: now, attempts: d.Attempts + 1}, nil
+			return settleOutcome{status: "uncertain", reason: "idempotency_conflict", safeError: &text, last: &now, next: now, attempts: d.Attempts + 1}, nil
 		}
 		if serviceSubmissionRejected(code) {
 			text := fmt.Sprintf("shared notification service rejected submission (HTTP %d); restore producer access", code)
-			return settleOutcome{status: "pending", safeError: &text, last: &now, next: now.Add(time.Hour), attempts: d.Attempts + 1, attemptErr: ErrSend}, nil
+			return settleOutcome{status: "pending", reason: "submission_rejected", safeError: &text, last: &now, next: now.Add(time.Hour), attempts: d.Attempts + 1, attemptErr: ErrSend}, nil
 		}
 		return serviceRetry(d, now, err), nil
 	}
@@ -143,20 +143,20 @@ func (s *Store) checkServiceSubmission(ctx context.Context, tx pgx.Tx, d Deliver
 		return settleOutcome{}, false, err
 	}
 	if held {
-		return settleOutcome{status: "pending", last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}, true, nil
+		return quietHold(d, now), true, nil
 	}
 	if d.Status == "submitted" {
 		text := "submitted notification has no receipt identity"
-		return settleOutcome{status: "uncertain", safeError: &text, last: &now, next: now, attempts: d.Attempts}, true, nil
+		return settleOutcome{status: "uncertain", reason: "receipt_id_missing", safeError: &text, last: &now, next: now, attempts: d.Attempts}, true, nil
 	}
 	if d.serviceText == nil || d.serviceDestinationID == nil {
 		text := "shared notification payload missing"
-		return settleOutcome{status: "uncertain", safeError: &text, last: &now, next: now, attempts: d.Attempts}, true, nil
+		return settleOutcome{status: "uncertain", reason: "payload_missing", safeError: &text, last: &now, next: now, attempts: d.Attempts}, true, nil
 	}
 	if _, _, _, err := s.configurationTxForMode(ctx, tx, d.Channel, true); err != nil {
 		if errors.Is(err, ErrUnconfigured) {
 			text := "Telegram channel is disabled"
-			return settleOutcome{status: "pending", safeError: &text, last: d.LastAttempt, next: now.Add(time.Hour), attempts: d.Attempts}, true, nil
+			return settleOutcome{status: "pending", reason: "channel_disabled", safeError: &text, last: d.LastAttempt, next: now.Add(time.Hour), attempts: d.Attempts}, true, nil
 		}
 		return settleOutcome{}, false, err
 	}
@@ -169,15 +169,15 @@ func serviceSubmissionExpired(d Delivery, now time.Time) (settleOutcome, bool) {
 	}
 	if !d.serviceMayHavePosted {
 		text := "delivery expired before remote submission"
-		return settleOutcome{status: "failed", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, true
+		return settleOutcome{status: "failed", reason: "submission_expired", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, true
 	}
 	text := "remote submission outcome uncertain after retry window"
-	return settleOutcome{status: "uncertain", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, true
+	return settleOutcome{status: "uncertain", reason: "submission_unknown", safeError: &text, last: d.LastAttempt, next: now, attempts: d.Attempts}, true
 }
 
 func serviceLocalRetry(d Delivery, now time.Time) settleOutcome {
 	text := "notification preparation unavailable"
-	return settleOutcome{status: "pending", safeError: &text, last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}
+	return settleOutcome{status: "pending", reason: "preparation_unavailable", safeError: &text, last: d.LastAttempt, next: now.Add(time.Minute), attempts: d.Attempts}
 }
 
 func serviceSubmissionRejected(code int) bool {
@@ -219,7 +219,7 @@ func serviceRetry(d Delivery, now time.Time, _ error) settleOutcome {
 	if d.Status == "pending" && next.After(d.CreatedAt.Add(serviceSubmissionWindow)) {
 		next = d.CreatedAt.Add(serviceSubmissionWindow)
 	}
-	return settleOutcome{status: d.Status, safeError: &text, last: &now, next: next, attempts: attempts, attemptErr: ErrSend}
+	return settleOutcome{status: d.Status, reason: "service_unavailable", safeError: &text, last: &now, next: next, attempts: attempts, attemptErr: ErrSend}
 }
 
 func serviceReceiptOutcome(d Delivery, now time.Time, receipt serviceReceipt) settleOutcome {
@@ -230,12 +230,14 @@ func serviceReceiptOutcome(d Delivery, now time.Time, receipt serviceReceipt) se
 		o.next = now
 	case "failed":
 		o.status = "failed"
+		o.reason = "receipt_failed"
 		o.attemptErr = ErrSend
 		o.next = now
 		text := "shared notification delivery failed"
 		o.safeError = &text
 	case "uncertain":
 		o.status = "uncertain"
+		o.reason = "receipt_uncertain"
 		o.next = now
 		text := "shared notification delivery outcome uncertain"
 		o.safeError = &text
