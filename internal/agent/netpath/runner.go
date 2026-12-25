@@ -16,7 +16,22 @@ type RunResult struct {
 	Measurement engine.Result `json:"measurement"`
 	PublicIP    string        `json:"ip"`
 	Warnings    []string      `json:"warnings,omitempty"`
+
+	// RetryFrom is the bounded class of the failed first attempt when one
+	// automatic retry ran. Runner-local only; never serialized.
+	RetryFrom engine.ErrorClass `json:"-"`
 }
+
+// PathError is returned by Runner.Run only when network path resolution fails
+// before the engine starts. Its text matches the former "network path: " wrapper.
+type PathError struct {
+	Err error
+}
+
+func (e *PathError) Error() string { return "network path: " + e.Err.Error() }
+
+// Unwrap keeps errors.Is and errors.As working on the resolution cause.
+func (e *PathError) Unwrap() error { return e.Err }
 
 // Runner executes a measurement and observes its public IP from the command
 // center over the same local binding.
@@ -53,7 +68,7 @@ func NewRunner(measurement engine.Engine, centerURL, credential string, binding 
 func (r *Runner) Run(ctx context.Context, opts engine.Options) (RunResult, error) {
 	path, err := Resolve(r.binding)
 	if err != nil {
-		return RunResult{}, fmt.Errorf("network path: %w", err)
+		return RunResult{}, &PathError{Err: err}
 	}
 	opts.InterfaceName = path.Interface
 	opts.SourceIP = ""
