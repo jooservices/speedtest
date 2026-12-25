@@ -55,10 +55,21 @@ func TestEngineSchedulesCapabilitiesDualWriteAndConfig(t *testing.T) {
 	if _, _, err := s.ReplaceSchedule(ctx, id, input, tag); !errors.Is(err, ErrStale) {
 		t.Fatal("stale overwrite", err)
 	}
+	var nodeRevisionBeforeDelete int64
+	if err := pool.QueryRow(ctx, `SELECT config_revision FROM nodes WHERE id=$1`, id).Scan(&nodeRevisionBeforeDelete); err != nil {
+		t.Fatal(err)
+	}
 	ooklaOnly := ScheduleInput{Engines: []EngineSchedule{{Engine: "ookla", Interval: 45, Offset: 3, Enabled: true}}}
 	view, next, err = s.ReplaceSchedule(ctx, id, ooklaOnly, next)
 	if err != nil || len(view["engines"].([]map[string]any)) != 1 {
 		t.Fatal("drop second engine", view, err)
+	}
+	var nodeRevisionAfterDelete int64
+	if err := pool.QueryRow(ctx, `SELECT config_revision FROM nodes WHERE id=$1`, id).Scan(&nodeRevisionAfterDelete); err != nil {
+		t.Fatal(err)
+	}
+	if nodeRevisionAfterDelete != nodeRevisionBeforeDelete+1 {
+		t.Fatalf("removing the secondary with the primary unchanged must advance the confirmation revision: %d -> %d", nodeRevisionBeforeDelete, nodeRevisionAfterDelete)
 	}
 	var leftover int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM engine_schedules WHERE node_id=$1 AND engine='librespeed'`, id).Scan(&leftover); err != nil || leftover != 0 {

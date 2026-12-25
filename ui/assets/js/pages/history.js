@@ -140,6 +140,56 @@
       listHost.appendChild(pager);
     }
 
+    var slotLayer = null, slotController = null;
+    function utcValue(ms) { return new Date(ms).toISOString().slice(0, 16); }
+    function utcTime(value) { return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value || '') ? Date.parse(value + ':00Z') : Number.NaN; }
+    // Slot coverage is a separate export: one node, one engine and an explicit UTC window, independent of the result filters.
+    function openSlots() {
+      if (slotLayer) return;
+      var now = Math.floor(Date.now() / 60000) * 60000, submit, errorHost = h('div');
+      var s = { node: ST.node(q.nodes[0]) ? q.nodes[0] : nodes[0].id, engine: ST.selectedEngine === 'librespeed' ? 'librespeed' : 'ookla', from: utcValue(now - 7 * 86400000), to: utcValue(now) };
+      function fail(message) { U.clear(errorHost); errorHost.appendChild(h('div', { role: 'alert' }, message)); }
+      function timeField(label, key) {
+        return U.field(label, U.input(s[key], function (v) { s[key] = v; }, { type: 'datetime-local', step: 60, 'aria-label': label }));
+      }
+      function send(layer) {
+        if (slotController) return;
+        var from = utcTime(s.from), to = utcTime(s.to);
+        U.clear(errorHost);
+        if (isNaN(from) || isNaN(to)) return fail(tr('Enter both UTC times.'));
+        if (to <= from) return fail(tr('The end must be after the start.'));
+        if (to - from > 31 * 86400000) return fail(tr('The range can be at most 31 days.'));
+        if (to > Date.now()) return fail(tr('The end cannot be in the future.'));
+        var current = slotController = new AbortController();
+        submit.disabled = true;
+        var query = new URLSearchParams({ node: s.node, engine: s.engine, from: new Date(from).toISOString(), to: new Date(to).toISOString() });
+        var filename = 'speedtest-slot-coverage-' + s.engine + '-' + s.from.slice(0, 10) + '.csv';
+        ST.api.slotsCSV(query, { signal: current.signal }).then(function (blob) {
+          if (slotController !== current) return;
+          slotController = null;
+          U.download(filename, blob, 'text/csv');
+          layer.close();
+        }, function () {
+          if (slotController !== current) return;
+          slotController = null; submit.disabled = false;
+          fail(tr('Could not export slot coverage. Please retry.'));
+        });
+      }
+      slotLayer = U.modal({
+        title: tr('Export slot coverage'),
+        onClose: function () { if (slotController) slotController.abort(); slotController = null; slotLayer = null; },
+        body: h('div', { class: 'stack' },
+          h('p', { class: 'muted' }, tr('One node and one engine over an explicit UTC window of at most 31 days. The result filters on this page do not apply.')),
+          U.field(tr('Coverage node'), U.select(nodes.map(function (n) { return { value: n.id, label: n.name }; }), s.node, function (v) { s.node = v; })),
+          U.field(tr('Coverage engine'), U.select([{ value: 'ookla', label: 'Ookla' }, { value: 'librespeed', label: 'LibreSpeed' }], s.engine, function (v) { s.engine = v; })),
+          timeField(tr('From (UTC)'), 'from'), timeField(tr('To (UTC)'), 'to'), errorHost),
+        actions: function (layer) {
+          submit = U.btn(tr('Download CSV'), { icon: 'download', variant: 'primary', onClick: function () { send(layer); } });
+          return [U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }), submit];
+        }
+      });
+    }
+
     root.appendChild(ST.engineSelector());
     var headActions = [U.btn(tr('Export CSV'), { icon: 'download', onClick: function () {
       var name = 'speedtest-results-' + new Date().toISOString().slice(0, 10) + '.csv';
@@ -152,6 +202,7 @@
       });
     } })];
     var exportError = h('div');
+    if (!ST.demo && nodes.length) headActions.push(U.btn(tr('Export slot coverage'), { icon: 'download', onClick: function () { openSlots(); } }));
     if (ST.can.write()) headActions.push(U.btn(tr('Run tests'), { icon: 'play', variant: 'primary', onClick: function () { U.runTestDialog(nodes.filter(function (n) { return n.enabled; }).map(function (n) { return n.id; })); } }));
     root.appendChild(U.pageHead(tr('Results'), tr('Every speed test, newest first. Click a row for all the details.'), headActions));
 
@@ -185,6 +236,6 @@
     root.appendChild(filters);
     root.appendChild(h('div', { class: 'card' }, listHost));
     draw();
-    return function () { active = false; revision++; if (controller) controller.abort(); };
+    return function () { active = false; revision++; if (controller) controller.abort(); if (slotLayer) slotLayer.close(); };
   };
 })();

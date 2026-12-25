@@ -94,6 +94,22 @@ flushing and leave the pending queue intact. Correct the credential/configuratio
 or server error, then call `Flush` again. `WithBatchSize` and `WithBackoff` allow
 the composing lifecycle to supply its policy without changing wire semantics.
 
+## Slot evidence
+
+Slot evidence is opt-in. When the center sets `slotEvidence` to true in an agent config, the agent attaches `slot` with the config revision and UTC minute to each scheduled result. Its heartbeat then carries `slotEvidence` with the applied revision and any skipped minute ranges. Manual results never carry a slot.
+
+For operators, the revision in a heartbeat confirms that the agent applied that exact config. The center records the first confirmation of the open schedule segment of that revision at the heartbeat receive time. A skip states that the agent deliberately did not measure an inclusive range of scheduled minutes on one engine, for example during provider backoff or after a slot expired before it could run. The agent discards a due slot whose revision no longer matches the applied revision. It clears reported skips only after the heartbeat succeeds, so a failed heartbeat reports them again.
+
+The fields are optional and backward compatible. Agents that are not opted in and older agents send no evidence, and the center then changes nothing.
+
+Limitations:
+
+- A heartbeat carries at most 32 skips.
+- The center ignores skips that end in the future or name an engine or revision without an overlapping schedule segment for that node. Duplicate skips are stored once.
+- Skips are stored as reported, so readers must clip them by revision.
+- A skip the agent cannot record in its spool is logged and not reported.
+- The absence of evidence for a minute does not by itself show that a measurement was missed.
+
 ## Retention and operations
 
 `.env.example` documents `SPEEDTEST_SPOOL_DIR`, `SPEEDTEST_SPOOL_MAX_RESULTS`
