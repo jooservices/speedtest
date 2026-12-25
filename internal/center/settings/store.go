@@ -86,6 +86,24 @@ func (s *PostgresStore) signalGeoUpdater(changed bool) {
 	}
 }
 
+// exposeRunnableEngine adjusts the returned view's engine. An older release may have stored an engine this one
+// cannot run, in the display copy and/or the shared row. Expose a runnable engine so that an unrelated save still
+// validates: the configured default, else ookla. Only the returned view changes. Stored rows, the revision,
+// per-node engines and schedules are left alone, and the next accepted save writes this engine through the
+// validated Replace path. The public profile always exposes the default fleet engine.
+func (s *PostgresStore) exposeRunnableEngine(view *Settings) {
+	if !enginecap.Fleet(view.Engine) {
+		view.Engine = "ookla"
+		if enginecap.Fleet(s.defaults.Engine) {
+			view.Engine = s.defaults.Engine
+		}
+	}
+
+	if enginecap.PublicProfile {
+		view.Engine = enginecap.DefaultFleet
+	}
+}
+
 // Get returns the current public settings (secrets masked) and a strong ETag
 // derived from the revision column.
 func (s *PostgresStore) Get(ctx context.Context) (Settings, string, error) {
@@ -115,17 +133,7 @@ func (s *PostgresStore) Get(ctx context.Context) (Settings, string, error) {
 	if err := overlayShared(ctx, s.pool, &view); err != nil {
 		return Settings{}, "", err
 	}
-	// An older release may have stored an engine this one cannot run, in the display copy and/or the shared
-	// row. Expose a runnable engine so that an unrelated save still validates: the configured default, else
-	// ookla. Only the returned view changes. Stored rows, the revision, per-node engines and schedules are left
-	// alone, and the next accepted save writes this engine through the validated Replace path.
-	if !enginecap.Fleet(view.Engine) {
-		view.Engine = "ookla"
-		if enginecap.Fleet(s.defaults.Engine) {
-			view.Engine = s.defaults.Engine
-		}
-	}
-
+	s.exposeRunnableEngine(&view)
 	view.GeoKeyConfigured, err = secretPresent(ctx, s.pool, keyGeoSecret)
 	if err != nil {
 		return Settings{}, "", err

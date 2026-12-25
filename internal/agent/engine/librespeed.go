@@ -9,9 +9,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"time"
 )
+
+// ErrPublicLibreSpeedCatalog identifies startup errors from the operator's local catalog.
+var ErrPublicLibreSpeedCatalog = errors.New("invalid public LibreSpeed catalog")
 
 // LibreSpeedConfig configures a librespeed-cli executable.
 type LibreSpeedConfig struct {
@@ -49,7 +53,10 @@ func LibreSpeedConfigFromEnv() (LibreSpeedConfig, error) {
 
 // LibreSpeed runs librespeed-cli and normalizes its --json output.
 // It is immutable after construction and safe for concurrent Run calls.
-type LibreSpeed struct{ config LibreSpeedConfig }
+type LibreSpeed struct {
+	config LibreSpeedConfig
+	local  localLibreServers
+}
 
 var _ Engine = (*LibreSpeed)(nil)
 
@@ -70,49 +77,38 @@ func NewLibreSpeed(c LibreSpeedConfig) (*LibreSpeed, error) {
 	if c.Concurrent < 1 {
 		return nil, errors.New("LibreSpeed concurrent connections must be positive")
 	}
+	local, err := loadProfileServers(c)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPublicLibreSpeedCatalog, err)
+	}
 	if c.ServerJSON != "" {
 		u, err := url.ParseRequestURI(c.ServerJSON)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			return nil, errors.New("LibreSpeed server list must be an HTTP or HTTPS URL without credentials")
 		}
 	}
-	return &LibreSpeed{config: c}, nil
+	return &LibreSpeed{config: c, local: local}, nil
 }
 
-// NewConfigured selects an engine for one node and applies that node's
-// optional parallel_connections value to LibreSpeed. Zero uses .env defaults.
-func NewConfigured(name string, parallelConnections int) (Engine, error) {
-	if parallelConnections < 0 {
-		return nil, errors.New("parallel_connections must be positive")
+// runArgs builds the librespeed-cli argv for a run. It reports false when a
+// requested server is not in the local catalog.
+func (e *LibreSpeed) runArgs(opts Options) ([]string, bool) {
+	args := []string{"--json", "--concurrent", strconv.Itoa(e.config.Concurrent)}
+	if len(e.local.options) > 0 {
+		if opts.ServerID > 0 && !slices.ContainsFunc(e.local.options, func(server ServerOption) bool { return server.ID == opts.ServerID }) {
+			return nil, false
+		}
+		args = append(args, "--local-json", "-", "--no-icmp")
+	} else if e.config.ServerJSON != "" {
+		args = append(args, "--server-json", e.config.ServerJSON)
 	}
-	if name == "" {
-		name = "ookla"
+	if opts.ServerID > 0 {
+		args = append(args, "--server", strconv.FormatInt(opts.ServerID, 10))
 	}
-	switch name {
-	case "ookla":
-		c, err := ConfigFromEnv()
-		if err != nil {
-			return nil, err
-		}
-		return NewOokla(c)
-	case "librespeed":
-		c, err := LibreSpeedConfigFromEnv()
-		if err != nil {
-			return nil, err
-		}
-		if parallelConnections > 0 {
-			c.Concurrent = parallelConnections
-		}
-		return NewLibreSpeed(c)
-	case "speedtestcli":
-		c, err := SpeedtestCLIConfigFromEnv()
-		if err != nil {
-			return nil, err
-		}
-		return NewSpeedtestCLI(c)
-	default:
-		return nil, fmt.Errorf("unsupported speed test engine %q", name)
+	if opts.SourceIP != "" {
+		args = append(args, "--source", opts.SourceIP)
 	}
+	return args, true
 }
 
 func (e *LibreSpeed) Run(ctx context.Context, opts Options) (Result, error) {
@@ -127,17 +123,14 @@ func (e *LibreSpeed) Run(ctx context.Context, opts Options) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := []string{"--json", "--concurrent", strconv.Itoa(e.config.Concurrent)}
-	if e.config.ServerJSON != "" {
-		args = append(args, "--server-json", e.config.ServerJSON)
-	}
-	if opts.ServerID > 0 {
-		args = append(args, "--server", strconv.FormatInt(opts.ServerID, 10))
-	}
-	if opts.SourceIP != "" {
-		args = append(args, "--source", opts.SourceIP)
+	args, ok := e.runArgs(opts)
+	if !ok {
+		return failed(Result{}, ServerUnavailable, nil)
 	}
 	cmd := exec.CommandContext(ctx, e.config.Binary, args...)
+	if len(e.local.payload) > 0 {
+		cmd.Stdin = bytes.NewReader(e.local.payload)
+	}
 	cmd.WaitDelay = 100 * time.Millisecond
 	var stdout, stderr capture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -181,6 +174,9 @@ func (e *LibreSpeed) Run(ctx context.Context, opts Options) (Result, error) {
 func (e *LibreSpeed) ListServers(ctx context.Context, opts Options) ([]ServerOption, error) {
 	if !validServerListOptions(opts) || opts.InterfaceName != "" {
 		return nil, &RunError{Class: InvalidOptions}
+	}
+	if len(e.local.options) > 0 {
+		return slices.Clone(e.local.options), nil
 	}
 	args := []string{"--list"}
 	if e.config.ServerJSON != "" {

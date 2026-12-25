@@ -50,12 +50,73 @@ token is single use and short lived; this public bootstrap script accepts it as 
 command-line argument. The owner-authenticated SSH installer passes its fresh
 enrollment token to the agent through standard input instead.
 
+### Public distribution: manual install
+
+The public agent has no built-in server list. Put an operator-approved LibreSpeed
+server list (JSON) on the machine first and pass its absolute path to the installer:
+
+```bash
+curl -fsSL https://speedtest.example.com/install.sh | sudo sh -s -- \
+  --token TOKEN --name vm1 \
+  --librespeed-local-json /opt/speedtest/librespeed-servers.json
+```
+
+The path must be absolute, may contain only letters, digits and `. _ / + -`, and must not
+contain a `..` component. The installer checks this, and that the file exists on the machine,
+before it downloads anything or enrols the node, and refuses the install otherwise. A public
+build of the dashboard asks for this path in the add-node wizard, shows the command only
+for a valid path and keeps **I ran the command** disabled until then. Private builds and
+the demo show the original command.
+
+### Upgrade an existing public install
+
+On the node, as root, run the command from the Center this agent is enrolled with:
+
+```bash
+curl -fsSL https://speedtest.example.com/install.sh | sudo sh -s -- --upgrade
+```
+
+`--upgrade` exists only in the public installer and takes no other argument (no token, name or
+server list). It reads the Center address and the LibreSpeed server list path from
+`/etc/speedtest-agent/.env` as data; the file is never sourced. It changes nothing unless:
+
+- `credential`, `config.yaml`, `.env`, the installed agent and `librespeed-cli`, and the unit are
+  regular files, not symlinks, and the `speedtest-agent` user exists;
+- `SPEEDTEST_AGENT_CENTER` is exactly this Center's address, so a node of another Center is refused;
+- `SPEEDTEST_LIBRESPEED_BINARY` and `SPEEDTEST_LIBRESPEED_LOCAL_JSON` are each set once, and the
+  list is a regular file whose path follows the rules above;
+- the agent and unit downloaded from this Center match the pinned `SHA256SUMS`, and that new
+  agent accepts the installed server list when run as `speedtest-agent`.
+
+If the installed agent and unit are already identical it reports "nothing to do" and does not
+restart. Otherwise it takes a lock (the directory `/usr/local/bin/speedtest-agent.lock`, removed on
+exit; a second upgrade is refused while it exists, so delete it by hand only after a killed upgrade),
+stages the new files beside the installed ones, keeps the old ones as hard links, renames each file
+into place, reloads systemd, restarts `speedtest-agent` and requires it to still be active three
+seconds later. A failure while staging leaves the live files alone and does not restart the service.
+A failure after the first rename, or INT/TERM at that point, puts the previous agent and unit back
+with their exact content and mode and restarts the service; if that cannot be done it names the
+kept `*.old.<pid>` files. `credential`,
+`config.yaml`, `.env` and the installed `librespeed-cli` are never rewritten and LibreSpeed is not
+downloaded. The upgrade uses only the install command's own pinned downloads; there is no new
+binary, endpoint or update metadata.
+
+The fresh-install command still stops with "existing installation detected" when `credential`,
+`config.yaml` or `.env` exists. For a private build, or a repair that `--upgrade` refuses, use the
+agent update or repair procedure ([agent-update.md](agent-update.md)).
+
 ## Tests
 
 `make test-install` runs ShellCheck and `scripts/test-install.sh`, which installs into a
 temporary root from a fake download server and covers a normal install on both
 architectures, a tampered download, an unsupported architecture, bad input and the
-non-root refusal. The Go side is covered by `internal/center/install`.
+non-root refusal. It also covers the public `--upgrade`: a successful upgrade that keeps
+credentials and settings, a repeat that is a no-op, extra arguments, a foreign Center, symlinks,
+an incomplete install, an invalid server list, a failed staging step, a held lock and a rename that
+fails after the agent was replaced (both files come back with their mode and nothing is downloaded).
+A node named `branch --upgrade edge` is checked as a name. Real-mode restart and
+rollback need systemd and are not exercised there; try them on a test node. The Go side is
+covered by `internal/center/install`.
 
 ## Release notes and changelog
 

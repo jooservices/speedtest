@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/shared/agentid"
 )
 
@@ -605,5 +606,61 @@ func TestRepairEnrollmentPreservesValidCredential(t *testing.T) {
 				t.Fatal("credential leaked")
 			}
 		})
+	}
+}
+
+const catalogFixture = "[{\"id\":7,\"name\":\"Operator fixture\",\"server\":\"http://127.0.0.1:22561/test/\",\"dlURL\":\"down\",\"ulURL\":\"up\",\"pingURL\":\"ping\",\"getIpURL\":\"ip\"}]"
+
+func TestValidateLocalCatalogCommand(t *testing.T) {
+	t.Setenv("SPEEDTEST_LIBRESPEED_SERVER_JSON", "")
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.json")
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(good, []byte(catalogFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("{\"secret-marker\":"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertValidateCatalogUsageErrors(t, good)
+	if engine.DefaultName != "" {
+		if code, _ := runValidateCatalog("--file", good); code != 1 {
+			t.Fatalf("private build: code = %d, want 1", code)
+		}
+		return
+	}
+	assertValidateCatalogPublic(t, dir, good, bad)
+}
+
+func runValidateCatalog(args ...string) (int, string) {
+	var stdout, stderr bytes.Buffer
+	argv := append([]string{"validate-librespeed-local-json"}, args...)
+	code := run(context.Background(), argv, &stdout, &stderr)
+	return code, stdout.String() + stderr.String()
+}
+
+func assertValidateCatalogUsageErrors(t *testing.T, good string) {
+	t.Helper()
+	if code, _ := runValidateCatalog(); code != 2 {
+		t.Fatalf("missing --file: code = %d, want 2", code)
+	}
+	if code, _ := runValidateCatalog("--file", "relative.json"); code != 2 {
+		t.Fatalf("relative path: code = %d, want 2", code)
+	}
+	if code, _ := runValidateCatalog("--file", good, "extra"); code != 2 {
+		t.Fatalf("extra argument: code = %d, want 2", code)
+	}
+}
+
+func assertValidateCatalogPublic(t *testing.T, dir, good, bad string) {
+	t.Helper()
+	if code, out := runValidateCatalog("--file", good); code != 0 || strings.Contains(out, "Operator fixture") {
+		t.Fatalf("valid catalog: code = %d, output = %q", code, out)
+	}
+	if code, _ := runValidateCatalog("--file", filepath.Join(dir, "missing.json")); code != 1 {
+		t.Fatalf("missing file: code = %d, want 1", code)
+	}
+	if code, out := runValidateCatalog("--file", bad); code != 1 || strings.Contains(out, "secret-marker") {
+		t.Fatalf("malformed catalog: code = %d, output = %q", code, out)
 	}
 }

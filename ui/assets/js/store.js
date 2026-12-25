@@ -613,6 +613,7 @@
       var input = Object.assign({}, response.data, patch);
       delete input.geoKeyConfigured; delete input.enrollKeyConfigured;
       delete input.enrollToken;
+      delete input.publicProfile;
       if (!input.geoKey) delete input.geoKey;
       input.notify = Object.assign({}, response.data.notify);
       Object.keys(input.notify).forEach(function (key) {
@@ -1016,8 +1017,11 @@
     ST.probeMachine = function (host, port) {
       return API.request('/api/installer/probes', { method: 'POST', idempotencyKey: API.key(), body: { host: host, port: port } }).then(function (reply) { return reply.data; });
     };
-    ST.startInstallation = function (nodeId, kind, probe, ssh) {
-      return API.request('/api/nodes/' + encodeURIComponent(nodeId) + '/' + kind, { method: 'POST', idempotencyKey: API.key(), body: { probeId: probe.id, fingerprint: probe.fingerprint, ssh: ssh } }).then(function (reply) { return reply.data; });
+    // librespeedLocalJson is sent only by a public build's install; a private install and every uninstall omit the key.
+    ST.startInstallation = function (nodeId, kind, probe, ssh, librespeedLocalJson) {
+      var body = { probeId: probe.id, fingerprint: probe.fingerprint, ssh: ssh };
+      if (librespeedLocalJson !== undefined) body.librespeedLocalJson = librespeedLocalJson;
+      return API.request('/api/nodes/' + encodeURIComponent(nodeId) + '/' + kind, { method: 'POST', idempotencyKey: API.key(), body: body }).then(function (reply) { return reply.data; });
     };
     ST.updateAgent = function (id, version) {
       return mutation('/api/nodes/' + encodeURIComponent(id) + '/commands', 'POST', { type: 'update_agent', version: version }, { idempotencyKey: API.key() });

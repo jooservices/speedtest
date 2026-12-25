@@ -48,11 +48,19 @@ func sudoPreflight(client *ssh.Client, pass string) error {
 	return nil
 }
 
-func uploadConfig(client *ssh.Client, id string, centerURL string, nodeName string, pass string) error {
+// configPayload is the staged config. Public installs add the profile flag and the base64 path; the path is never read here.
+func configPayload(id, centerURL, nodeName string, catalog *string) []byte {
+	payload := "INSTALL_ID=" + id + "\nCENTER_URL_B64=" + encode(centerURL) + "\nNODE_NAME_B64=" + encode(nodeName) + "\n"
+	if catalog != nil {
+		payload += "PUBLIC_PROFILE=1\nLIBRESPEED_LOCAL_JSON_B64=" + encode(*catalog) + "\n"
+	}
+	return []byte(payload)
+}
+
+func uploadConfig(client *ssh.Client, id string, centerURL string, nodeName string, pass string, catalog *string) error {
 	configPath := configPath(id)
-	payload := []byte("INSTALL_ID=" + id + "\nCENTER_URL_B64=" + encode(centerURL) + "\nNODE_NAME_B64=" + encode(nodeName) + "\n")
 	command := "sudo -S -p '' /bin/sh -c 'umask 077; mkdir -m 0700 " + configDir(id) + "; cat > " + configPath + "'"
-	return sshRun(client, command, pass, payload)
+	return sshRun(client, command, pass, configPayload(id, centerURL, nodeName, catalog))
 }
 
 func runInstallScript(ctx context.Context, client *ssh.Client, id, pass, token string, onProgress progressFunc) (string, error) {
@@ -173,7 +181,7 @@ func parseProgress(line string) (string, float64, bool) {
 		return "", 0, false
 	}
 	switch parts[1] {
-	case "detect", "download", "verify", "user", "enroll", "start", "prepared", "unsupported", "stop", "files", "account", "removed":
+	case "detect", "catalog", "download", "librespeed", "verify", "user", "enroll", "start", "prepared", "unsupported", "stop", "files", "account", "removed":
 		return parts[1], pct, true
 	default:
 		return "", 0, false
@@ -192,6 +200,10 @@ func encode(value string) string {
 
 func stageFailureMessage(stage string) string {
 	switch stage {
+	case "librespeed":
+		return "The required LibreSpeed CLI could not be verified on the node. Check its download and execution prerequisites."
+	case "catalog":
+		return "The LibreSpeed server list on the node is missing or not valid. Check it and retry."
 	case "download":
 		return "The node could not download the agent release from the command center."
 	case "verify":

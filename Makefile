@@ -136,6 +136,59 @@ release:
 	@echo "release $(VERSION) written to $(DIST)/"
 
 
+## release-public: public profile (-tags speedtest_public) into a NEW caller-chosen PUBLIC_DIST. Never deletes or
+## overwrites anything: no rm, no mkdir -p on the root, noclobber redirects, no-clobber renames verified afterwards.
+## PUBLIC_DIST must not exist (not even as a dangling symlink) and its parent must be an existing directory; the root
+## is claimed with a single plain mkdir on the canonical path (realpath -e of the parent + basename), so a pre-existing
+## dir or symlink at the target makes the claim fail. Never touches $(DIST), never runs release-manifest.py.
+## Served payload root: $(PUBLIC_DIST)/payload/{speedtest-agent-linux-amd64,speedtest-agent-linux-arm64,
+## speedtest-agent.service,SHA256SUMS}. Not served: $(PUBLIC_DIST)/bin/{speedtest-center-linux-amd64,
+## speedtest-migrate-linux-amd64}. center's install.manifestPin = lowercase hex sha256 of payload/SHA256SUMS.
+## Fail-closed: $(PUBLIC_DIST)/INCOMPLETE exists until the very end; center is built as bin/*.partial and only renamed
+## to speedtest-center-linux-amd64 after everything else succeeded, then INCOMPLETE is renamed to COMPLETE. Any
+## failure leaves the output unapproved. Use the directory only if COMPLETE exists and INCOMPLETE is absent.
+## Pick a new PUBLIC_DIST after a failed build. Offline: GOPROXY=off, GOTOOLCHAIN=local.
+## Requires GNU coreutils (realpath -e/-m, mv -T). Example: make release-public PUBLIC_DIST=out/public-x.y.z VERSION=x.y.z
+export PUBLIC_DIST
+PUBLIC_GO = CGO_ENABLED=0 GOOS=linux GOPROXY=off GOTOOLCHAIN=local $(GO) build -trimpath -tags speedtest_public
+PUBLIC_PIN_VAR = github.com/jooservices/speedtest/internal/center/install.manifestPin
+release-public:
+	@set -euC; LC_ALL=C; export LC_ALL; \
+	fail() { echo "release-public: $$*" >&2; exit 1; }; \
+	p=$${PUBLIC_DIST-}; \
+	case $$p in '') fail "set PUBLIC_DIST=<new dir under an existing parent>";; -*) fail "PUBLIC_DIST must not start with -";; esac; \
+	base=$$(basename -- "$$p"); par=$$(dirname -- "$$p"); \
+	case $$base in ''|.|..|/) fail "PUBLIC_DIST must name a new directory, not '$$base'";; esac; \
+	if [ -e "$$p" ] || [ -L "$$p" ]; then fail "PUBLIC_DIST already exists (refusing to reuse or follow it): $$p"; fi; \
+	pr=$$(realpath -e -- "$$par") || fail "parent of PUBLIC_DIST does not exist: $$par"; \
+	[ -d "$$pr" ] || fail "parent of PUBLIC_DIST is not a directory: $$pr"; \
+	r=$${pr%/}/$$base; \
+	if [ -e "$$r" ] || [ -L "$$r" ]; then fail "PUBLIC_DIST already exists: $$r"; fi; \
+	d=$$(realpath -m -- '$(DIST)'); [ -n "$$d" ] || fail "DIST is empty"; \
+	case "$$r/" in "$$d/"*) fail "PUBLIC_DIST overlaps DIST";; esac; \
+	case "$$d/" in "$$r/"*) fail "PUBLIC_DIST overlaps DIST";; esac; \
+	case "$$(pwd -P)/" in "$$r/"*) fail "PUBLIC_DIST is cwd or an ancestor";; esac; \
+	mkdir -m 0755 -- "$$r" || fail "could not claim $$r (exists or parent not writable)"; \
+	if [ ! -d "$$r" ] || [ -L "$$r" ]; then fail "claimed path is not a plain directory: $$r"; fi; \
+	: > "$$r/INCOMPLETE"; \
+	mkdir -- "$$r/payload" "$$r/bin"; \
+	echo "release-public: claimed $$r"; \
+	GOARCH=amd64 $(PUBLIC_GO) -ldflags "$(LDFLAGS)" -o "$$r/payload/speedtest-agent-linux-amd64" ./cmd/agent; \
+	GOARCH=arm64 $(PUBLIC_GO) -ldflags "$(LDFLAGS)" -o "$$r/payload/speedtest-agent-linux-arm64" ./cmd/agent; \
+	cat -- deploy/speedtest-agent.service > "$$r/payload/speedtest-agent.service"; \
+	( cd -- "$$r/payload" && sha256sum -- speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service > SHA256SUMS ); \
+	pin=$$(sha256sum < "$$r/payload/SHA256SUMS"); pin=$${pin%% *}; \
+	case $$pin in ''|*[!0-9a-f]*) fail "manifest pin is not lowercase hex: '$$pin'";; esac; \
+	[ $${#pin} -eq 64 ] || fail "manifest pin is not 64 hex chars: '$$pin'"; \
+	GOARCH=amd64 $(PUBLIC_GO) -ldflags "$(LDFLAGS)" -o "$$r/bin/speedtest-migrate-linux-amd64" ./internal/center/db/cmd/migrate; \
+	GOARCH=amd64 $(PUBLIC_GO) -ldflags "$(LDFLAGS) -X $(PUBLIC_PIN_VAR)=$$pin" -o "$$r/bin/speedtest-center-linux-amd64.partial" ./cmd/center; \
+	mv -n -T -- "$$r/bin/speedtest-center-linux-amd64.partial" "$$r/bin/speedtest-center-linux-amd64"; \
+	if [ -e "$$r/bin/speedtest-center-linux-amd64.partial" ] || [ ! -f "$$r/bin/speedtest-center-linux-amd64" ]; then fail "center rename failed"; fi; \
+	mv -n -T -- "$$r/INCOMPLETE" "$$r/COMPLETE"; \
+	if [ -e "$$r/INCOMPLETE" ] || [ ! -f "$$r/COMPLETE" ]; then fail "completion marker rename failed"; fi; \
+	echo "public release $(VERSION) written to $$r/ (serve only $$r/payload/, pin $$pin)"
+.PHONY: release-public
+
 .PHONY: test-ui lint-ui
 
 ## test-ui checks the contract-backed UI data layer without a database.

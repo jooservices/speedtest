@@ -3,6 +3,7 @@
 package install
 
 import (
+	"bytes"
 	_ "embed"
 	"errors"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 //go:embed install.sh
@@ -46,7 +48,12 @@ func Handler(cfg Config) (http.Handler, error) {
 		return nil, errors.New("install: release directory does not exist")
 	}
 	script := strings.ReplaceAll(scriptTemplate, "__CENTER_URL__", base)
+	script = strings.ReplaceAll(script, "__INSTALL_PROFILE__", installProfile)
 	releaseDir := cfg.ReleaseDir
+	artifacts, err := loadPublicArtifacts(releaseDir)
+	if err != nil {
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /install.sh", func(w http.ResponseWriter, _ *http.Request) {
@@ -59,6 +66,17 @@ func Handler(cfg Config) (http.Handler, error) {
 		name := r.PathValue("name")
 		if !artifactName.MatchString(name) {
 			http.NotFound(w, r)
+			return
+		}
+		if artifacts != nil {
+			payload, ok := artifacts[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(payload))
 			return
 		}
 		file := filepath.Join(releaseDir, name)

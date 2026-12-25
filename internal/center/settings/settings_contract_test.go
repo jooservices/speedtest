@@ -111,14 +111,17 @@ func settingsReaders() map[string]settingsReader {
 	agentRead := []string{"FROM settings WHERE key IN ('quietStart','quietEnd',"}
 	// The fleet engine is snapshotted once, when a node is created, and only for
 	// an unpinned node (the typed server_id parameter is NULL). The guard checks the
-	// settings read that feeds pending_default_engine, not a parameter position.
+	// settings read that feeds pending_default_engine, not a parameter position. The
+	// pending marker compares against the build-profile default (the same parameter
+	// that initializes primary_engine), so the default never queues a redundant adoption.
 	// Engine-only saves never reach existing nodes.
 	nodeCreate := "internal/center/nodes/service.go"
 	engineSnapshot := []string{
-		"binding_source_ip,note,pending_default_engine)",
+		"binding_source_ip,note,primary_engine,pending_default_engine)",
 		"(SELECT value#>>'{}' FROM settings WHERE key='engine' AND $",
 		"::integer IS NULL",
-		"AND value#>>'{}'<>'ookla' AND value#>>'{}'=ANY(",
+		"AND value#>>'{}'<>$",
+		"::text AND value#>>'{}'=ANY(",
 	}
 	ruleRead := "var ruleKeys = []string{\"stagger\", \"maxConcurrent\""
 	return map[string]settingsReader{

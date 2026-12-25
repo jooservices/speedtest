@@ -8400,6 +8400,11 @@ components:
           type: boolean
         enrollKeyConfigured:
           type: boolean
+        publicProfile:
+          type: boolean
+          readOnly: true
+          description: True when this build provisions only the public distribution engines. It is a constant of
+            the build, never stored, and is rejected in PUT and PATCH bodies.
         notify:
           $ref: "#/components/schemas/NotificationSettings"
       required:
@@ -8424,6 +8429,7 @@ components:
         - centerUrl
         - geoKeyConfigured
         - enrollKeyConfigured
+        - publicProfile
         - notify
       description: Defaults follow store.js. Credentials are represented by configured flags, never a
         masked placeholder that could accidentally be saved.
@@ -9143,6 +9149,13 @@ components:
           type: string
         ssh:
           $ref: "#/components/schemas/SSHInput"
+        librespeedLocalJson:
+          type: string
+          maxLength: 1024
+          pattern: '^/[A-Za-z0-9._/+-]+$'
+          description: Absolute path to the LibreSpeed server list on the target node.
+            Required for a public-profile install. Path components may not be "..".
+            Omit for private-profile installs and uninstalls.
       required:
         - probeId
         - fingerprint

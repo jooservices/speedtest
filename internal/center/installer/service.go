@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -55,6 +56,7 @@ type Service struct {
 	workers    sync.WaitGroup
 	queueMu    sync.Mutex
 	closed     bool
+	public     bool // public build profile: installs carry a server list path
 }
 
 // NewService starts a bounded pool of installation workers and marks any
@@ -80,6 +82,7 @@ func NewService(parent context.Context, options ServiceOptions) (*Service, error
 	service := &Service{
 		store: store, enrollment: options.Enrollment, centerURL: centerURL,
 		logger: options.Logger, ctx: ctx, cancel: cancel, jobs: make(chan jobRequest, jobQueueCap),
+		public: enginecap.PublicProfile,
 	}
 	for range workerCount {
 		service.workers.Add(1)
@@ -148,6 +151,9 @@ func (s *Service) start(ctx context.Context, principal, key, nodeID string, inpu
 	var err error
 	input.SSH, err = input.SSH.normalize()
 	if err != nil || secretInputError(input) != nil {
+		return Installation{}, ErrInvalid
+	}
+	if input.catalogError(s.public, uninstall) != nil {
 		return Installation{}, ErrInvalid
 	}
 	id, err := newID()
@@ -253,7 +259,7 @@ func (s *Service) run(job jobRequest) {
 		defer revokeCancel()
 		_ = s.enrollment.RevokeInstallToken(revokeCtx, token)
 	}()
-	if err := uploadConfig(client, job.installation.ID, s.centerURL, nodeName, pass); err != nil {
+	if err := uploadConfig(client, job.installation.ID, s.centerURL, nodeName, pass, input.LibrespeedLocalJSON); err != nil {
 		s.rollback(client, job.installation.ID, pass, input.SSH, input.Fingerprint)
 		s.fail(job.installation.ID, messageForFailure(err, "download"))
 		return

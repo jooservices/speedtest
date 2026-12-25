@@ -24,6 +24,10 @@ rel="$work/release"
 mkdir -p "$rel"
 cat >"$rel/speedtest-agent-linux-amd64" <<'EOF'
 #!/bin/sh
+if [ "$1" = validate-librespeed-local-json ]; then
+	grep -q invalid "$3" && exit 1
+	exit 0
+fi
 printf '%s\n' "$*" >"$(dirname "$SPEEDTEST_AGENT_CREDENTIAL")/enroll-args"
 printf 'fake-credential' >"$SPEEDTEST_AGENT_CREDENTIAL"
 EOF
@@ -91,6 +95,15 @@ printf 'ok: AC2 install on amd64\n'
 grep -q '^engine: librespeed$' "$work/root/etc/speedtest-agent/config.yaml" || fail "wrong seed engine"
 grep -q '^SPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest$' "$work/root/etc/speedtest-agent/.env" || fail "ambiguous speedtest alias"
 grep -q 'enable LibreSpeed' "$work/out1.log" || fail "missing activation instructions"
+
+# A supported node name containing "--upgrade" is a name, not a mode switch.
+run_install SPEEDTEST_INSTALL_ROOT="$work/name-root" SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install.sh" --token tok --name "branch --upgrade edge" >"$work/name-upgrade.log" 2>&1 || {
+	cat "$work/name-upgrade.log" >&2
+	fail "a node name containing --upgrade was treated as an option"
+}
+args="$(cat "$work/name-root/etc/speedtest-agent/enroll-args")"
+[ "$args" = "enroll --center $url --token tok --name branch --upgrade edge" ] || fail "unexpected enrol arguments: $args"
+printf 'ok: node name containing --upgrade installs normally\n'
 
 # A fresh install must not overwrite an existing installation.
 cfg="$work/root/etc/speedtest-agent"
@@ -192,10 +205,136 @@ run_install sh "$work/install.sh" --name n >/dev/null 2>&1 && fail "missing toke
 run_install sh "$work/install.sh" --token t --name 'bad;name' >/dev/null 2>&1 && fail "unsafe node name accepted"
 printf 'ok: input validation\n'
 
+
+
 # 6. Not root and no test root: refuses.
 if [ "$(id -u)" -ne 0 ]; then
 	env -u SPEEDTEST_INSTALL_ROOT sh "$work/install.sh" --token t --name n >"$work/out6.log" 2>&1 && fail "non-root install accepted"
 	grep -q "run as root" "$work/out6.log" || fail "no root hint"
 	printf 'ok: refuses to run without root\n'
 fi
+
+# 7. Public upgrade (JOOST-246): install the public profile, publish a new release, upgrade in place.
+sed "s|__INSTALL_PROFILE__|public|" "$work/install.sh" >"$work/install-public.sh"
+resum() { (cd "$rel" && sha256sum speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service >SHA256SUMS); }
+cp "$rel/speedtest-agent-linux-arm64" "$rel/speedtest-agent-linux-amd64"
+printf '[Unit]\nDescription=fake\n' >"$rel/speedtest-agent.service"
+resum
+cp "$rel/speedtest-agent-linux-amd64" "$work/agent-v1"
+cp "$rel/speedtest-agent.service" "$work/unit-v1"
+rm -rf "$work/root"
+mkdir -p "$work/root/opt"
+printf '[]\n' >"$work/root/opt/servers.json"
+run_install SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install-public.sh" --token t --name n --librespeed-local-json /opt/servers.json >"$work/pub.log" 2>&1 || {
+	cat "$work/pub.log" >&2
+	fail "public install failed"
+}
+bin="$work/root/usr/local/bin/speedtest-agent"
+unit="$work/root/etc/systemd/system/speedtest-agent.service"
+cfg="$work/root/etc/speedtest-agent"
+(cd "$cfg" && sha256sum .env config.yaml credential enroll-args >"$work/before-up")
+(cd "$work/root/usr/local/bin" && sha256sum librespeed-cli >"$work/libre-before")
+cp "$cfg/.env" "$work/env-good"
+printf '\n# v2\n' >>"$rel/speedtest-agent-linux-amd64"
+printf '[Unit]\nDescription=fake v2\n' >"$rel/speedtest-agent.service"
+resum
+run_upgrade() { run_install SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install-public.sh" --upgrade "$@"; }
+unchanged() { # reason
+	if ! cmp -s "$work/agent-v1" "$bin" || ! cmp -s "$work/unit-v1" "$unit"; then
+		fail "$1: installed files changed"
+	fi
+}
+refuse_upgrade() { # reason, extra arguments
+	reason="$1"
+	shift
+	if run_upgrade "$@" >"$work/up.log" 2>&1; then
+		fail "upgrade accepted: $reason"
+	fi
+	grep -q "$reason" "$work/up.log" || { cat "$work/up.log" >&2; fail "no reason mentioning: $reason"; }
+	unchanged "$reason"
+}
+refuse_upgrade "takes no other argument" --token t --name n
+sed 's|^SPEEDTEST_AGENT_CENTER=.*|SPEEDTEST_AGENT_CENTER=http://127.0.0.1:1|' "$work/env-good" >"$cfg/.env"
+refuse_upgrade "different Center"
+grep -v '^SPEEDTEST_LIBRESPEED_LOCAL_JSON=' "$work/env-good" >"$cfg/.env"
+refuse_upgrade "incomplete installation"
+cp "$work/env-good" "$cfg/.env"
+mv "$cfg/credential" "$cfg/credential.real"
+ln -s credential.real "$cfg/credential"
+refuse_upgrade "must be a regular file"
+rm "$cfg/credential"
+mv "$cfg/credential.real" "$cfg/credential"
+printf 'invalid' >"$work/root/opt/servers.json"
+refuse_upgrade "server list was rejected"
+printf '[]\n' >"$work/root/opt/servers.json"
+mv "$work/root/opt/servers.json" "$work/root/opt/servers.real"
+ln -s servers.real "$work/root/opt/servers.json"
+refuse_upgrade "must not be a symlink"
+rm "$work/root/opt/servers.json"
+mv "$work/root/opt/servers.real" "$work/root/opt/servers.json"
+if run_install SPEEDTEST_INSTALL_ROOT="$work/empty" sh "$work/install-public.sh" --upgrade >"$work/up.log" 2>&1; then
+	fail "upgrade accepted without an installation"
+fi
+grep -q "no installation found" "$work/up.log" || fail "no missing installation reason"
+if run_install sh "$work/install.sh" --upgrade >"$work/up.log" 2>&1; then
+	fail "upgrade accepted by a non-public installer"
+fi
+grep -q "public agent installer" "$work/up.log" || fail "no public-only reason"
+if [ "$(id -u)" -ne 0 ]; then
+	chmod 0555 "$work/root/etc/systemd/system"
+	if run_upgrade >"$work/up.log" 2>&1; then
+		chmod 0755 "$work/root/etc/systemd/system"
+		fail "upgrade accepted although staging failed"
+	fi
+	chmod 0755 "$work/root/etc/systemd/system"
+	grep -q "upgrade failed" "$work/up.log" || fail "no staging failure reason"
+	unchanged "staging failure"
+	[ -z "$(find "$work/root" -name '*.new.*' -o -name '*.old.*')" ] || fail "staging failure left files behind"
+fi
+# Only one upgrade at a time: a held lock is refused and left alone.
+mkdir "$bin.lock"
+refuse_upgrade "another upgrade"
+[ -d "$bin.lock" ] || fail "a refused upgrade removed another upgrade's lock"
+rmdir "$bin.lock"
+# A rename that fails after the agent was already replaced restores both previous files with their modes.
+# The failing mv exists only on this run's PATH; the installer has no fault hook.
+chmod 0751 "$bin"
+chmod 0640 "$unit"
+modes="$(stat -c '%a' "$bin" "$unit")"
+mkdir "$work/fakebin"
+cat >"$work/fakebin/mv" <<'EOF'
+#!/bin/sh
+for a; do src=$dst; dst=$a; done
+case "$src" in *.new.*) [ "$dst" != "$FAULT_MV_TARGET" ] || exit 1 ;; esac
+exec "$REAL_MV" "$@"
+EOF
+chmod 0755 "$work/fakebin/mv"
+libre_requests="$(grep -c librespeed "$work/server.log" || true)"
+if run_install PATH="$work/fakebin:$PATH" REAL_MV="$(command -v mv)" FAULT_MV_TARGET="$unit" SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install-public.sh" --upgrade >"$work/up.log" 2>&1; then
+	fail "upgrade accepted although the unit rename failed"
+fi
+grep -q "upgrade failed" "$work/up.log" || { cat "$work/up.log" >&2; fail "no rename failure reason"; }
+grep -q "were restored" "$work/up.log" || { cat "$work/up.log" >&2; fail "no restore confirmation"; }
+unchanged "rename failure"
+[ "$(stat -c '%a' "$bin" "$unit")" = "$modes" ] || fail "rename failure changed file modes"
+(cd "$cfg" && sha256sum -c "$work/before-up" >/dev/null) || fail "rename failure changed the credential or settings"
+(cd "$work/root/usr/local/bin" && sha256sum -c "$work/libre-before" >/dev/null) || fail "rename failure changed LibreSpeed"
+[ "$(grep -c librespeed "$work/server.log" || true)" = "$libre_requests" ] || fail "upgrade downloaded LibreSpeed"
+[ -z "$(find "$work/root" -name '*.new.*' -o -name '*.old.*' -o -name '*.lock')" ] || fail "rename failure left files behind"
+printf 'ok: mid-rename failure restores both files and modes\n'
+run_upgrade >"$work/up.log" 2>&1 || {
+	cat "$work/up.log" >&2
+	fail "upgrade failed"
+}
+cmp "$rel/speedtest-agent-linux-amd64" "$bin" || fail "agent not upgraded"
+cmp "$rel/speedtest-agent.service" "$unit" || fail "unit not upgraded"
+(cd "$cfg" && sha256sum -c "$work/before-up" >/dev/null) || fail "upgrade changed the credential or settings"
+(cd "$work/root/usr/local/bin" && sha256sum -c "$work/libre-before" >/dev/null) || fail "upgrade changed LibreSpeed"
+grep -Fxq "Checksum verified for speedtest-agent-linux-amd64." "$work/up.log" || fail "no agent checksum confirmation"
+grep -Fxq "Checksum verified for speedtest-agent.service." "$work/up.log" || fail "no unit checksum confirmation"
+if grep -qi librespeed "$work/up.log"; then fail "upgrade touched LibreSpeed"; fi
+[ -z "$(find "$work/root" -name '*.new.*' -o -name '*.old.*')" ] || fail "upgrade left staging files behind"
+run_upgrade >"$work/up.log" 2>&1 || fail "repeated upgrade failed"
+grep -q "nothing to do" "$work/up.log" || fail "repeated upgrade was not a no-op"
+printf 'ok: public upgrade installs in place, preserves settings, refuses unsafe input and repeats as a no-op\n'
 printf 'PASS: install script\n'

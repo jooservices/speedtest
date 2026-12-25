@@ -14,7 +14,6 @@ import (
 
 	"github.com/jooservices/speedtest/internal/agent/engine"
 	"github.com/jooservices/speedtest/internal/agent/netpath"
-	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"gopkg.in/yaml.v3"
 )
 
@@ -65,7 +64,7 @@ type fileConfig struct {
 // error.
 func Load(path string) (Config, error) {
 	cfg := Config{
-		Engine:               "ookla",
+		Engine:               engine.DefaultName,
 		Name:                 "node",
 		ExpectedDownloadMbps: 0,
 		ExpectedUploadMbps:   0,
@@ -134,7 +133,10 @@ func applyFile(path string, cfg *Config) error {
 }
 
 func (c Config) validate() error {
-	if !enginecap.Local(c.Engine) {
+	if !engine.SupportsLocal(c.Engine) {
+		if engine.DefaultName == "" {
+			return fmt.Errorf("public agent requires the librespeed engine, got %q", c.Engine)
+		}
 		return fmt.Errorf("engine must be ookla, librespeed or speedtestcli, got %q", c.Engine)
 	}
 	if c.ServerID < 0 {

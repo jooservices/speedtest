@@ -44,6 +44,7 @@ try {
   assert.equal(install.fingerprint, 'SHA256:fixtureFingerprint0123456789');
   assert.equal(install.probeId, 'c0ffee00-0000-4000-8000-000000000001');
   assert.deepEqual({ ...install.ssh, secret: '(hidden)' }, { host: '192.0.2.7', port: 22, user: 'ubuntu', auth: 'password', secret: '(hidden)' });
+  assert.equal('librespeedLocalJson' in install, false, 'a private install keeps the original request shape');
   assert.ok(!(await page.content()).includes('correct horse battery'), 'the password never stays in the page');
   await dialog.getByRole('button', { name: 'Open node' }).click();
 
@@ -110,6 +111,67 @@ try {
   await removal.getByRole('button', { name: /^Remove Contract node/ }).click();
   await page.waitForFunction(() => location.hash === '#/nodes');
   assert.equal(deletes().length, 3);
+
+  // Manual install. A public build needs a server list that already exists on the machine; private builds keep the original command.
+  async function openManual(name, publicProfile) {
+    server.data.settings.publicProfile = publicProfile;
+    await page.reload();
+    await page.waitForFunction(expected => ST.remote.status === 'ready' && ST.settings().publicProfile === expected, publicProfile);
+    await page.getByRole('button', { name: 'Add a node' }).first().click();
+    const wizard = page.getByRole('dialog', { name: 'Add a node' });
+    await wizard.getByLabel('Node name').fill(name);
+    await wizard.getByLabel('Expected download').fill('100');
+    await wizard.getByLabel('Expected upload').fill('50');
+    await wizard.getByRole('button', { name: 'Continue' }).click();
+    await wizard.getByRole('button', { name: /I will run a command/ }).click();
+    return wizard;
+  }
+  const flag = /--librespeed-local-json/;
+  dialog = await openManual('Wizard Public', true);
+  const listPath = dialog.getByLabel('LibreSpeed server list path', { exact: true });
+  const ran = dialog.getByRole('button', { name: 'I ran the command' });
+  assert.equal(await dialog.getByText(flag).count(), 0, 'no command before a server list path is entered');
+  assert.equal(await ran.isDisabled(), true, 'no continue without a path');
+  for (const bad of ['list.json', '/opt/../etc/list.json', '/opt/my list.json', '/opt/list.json;id', '/']) {
+    await listPath.fill(bad);
+    assert.equal(await dialog.getByText(flag).count(), 0, `no command for ${bad}`);
+    assert.equal(await ran.isDisabled(), true, `no continue for ${bad}`);
+  }
+  await listPath.fill('/opt/speedtest/list-1.0+x.json');
+  await dialog.getByText('--librespeed-local-json /opt/speedtest/list-1.0+x.json').waitFor();
+  assert.equal(await ran.isDisabled(), false);
+  await page.keyboard.press('Escape');
+
+  dialog = await openManual('Wizard Private', false);
+  await dialog.getByText('--name "Wizard Private"').waitFor();
+  assert.equal(await dialog.getByText(flag).count(), 0, 'a private build keeps the original command');
+  assert.equal(await dialog.getByLabel('LibreSpeed server list path').count(), 0);
+  await dialog.getByRole('button', { name: 'I ran the command' }).click();
+  await dialog.getByText(/is online/).waitFor({ timeout: 10000 });
+
+  // SSH install on a public build: the path is checked before anything is sent and travels as a top-level field.
+  await page.keyboard.press('Escape');
+  server.control.installFails = false;
+  server.data.settings.publicProfile = true;
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready' && ST.settings().publicProfile === true);
+  dialog = await describeNode('Wizard Public SSH');
+  const sshPath = dialog.getByLabel('LibreSpeed server list path', { exact: true });
+  const probes = () => server.control.requests.filter(r => r.path === '/api/installer/probes').length;
+  const probesBefore = probes();
+  await dialog.getByRole('button', { name: 'Check the machine' }).click();
+  await dialog.getByText('Enter the absolute path of the LibreSpeed server list on the machine.').waitFor();
+  await sshPath.fill('/opt/../etc/list.json');
+  await dialog.getByRole('button', { name: 'Check the machine' }).click();
+  await dialog.getByText(/Use an absolute path with only letters/).waitFor();
+  assert.equal(probes(), probesBefore, 'no probe for an unusable path');
+  await sshPath.fill('/opt/speedtest/list-1.0+x.json');
+  await dialog.getByRole('button', { name: 'Check the machine' }).click();
+  await dialog.getByRole('button', { name: 'Trust it and install' }).click();
+  await dialog.getByText('Wizard Public SSH is online').or(dialog.getByText('Contract node is online')).waitFor({ timeout: 10000 });
+  assert.equal(server.control.lastInstall.librespeedLocalJson, '/opt/speedtest/list-1.0+x.json');
+  assert.deepEqual(Object.keys(server.control.lastInstall).sort(), ['fingerprint', 'librespeedLocalJson', 'probeId', 'ssh']);
+  await dialog.getByRole('button', { name: 'Open node' }).click();
   assert.deepEqual(problems, [], 'no console problems');
   console.log('PASS wizard: SSH install with confirmation, live progress, failure and validation; node removal with uninstall');
 } finally {

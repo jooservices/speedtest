@@ -37,6 +37,11 @@ var (
 	userPattern      = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_.-]{0,99}$")
 )
 
+// maxCatalogPath bounds the owner-supplied server list path; the wizard enforces the same limit.
+const maxCatalogPath = 1024
+
+var catalogPathPattern = regexp.MustCompile(`^/[A-Za-z0-9._/+-]+$`)
+
 // ProbeInput is the unauthenticated SSH handshake target.
 type ProbeInput struct {
 	Host string "json:\"host\""
@@ -59,6 +64,9 @@ type InstallInput struct {
 	ProbeID     string   "json:\"probeId\""
 	Fingerprint string   "json:\"fingerprint\""
 	SSH         SSHInput "json:\"ssh\""
+
+	// LibrespeedLocalJSON is required for public installs and rejected otherwise. nil is omitted, so private request hashes are unchanged.
+	LibrespeedLocalJSON *string "json:\"librespeedLocalJson,omitempty\""
 }
 
 // SSHProbe is safe to return to the owner for explicit fingerprint approval.
@@ -117,6 +125,33 @@ func (in SSHInput) normalize() (SSHInput, error) {
 	return in, nil
 }
 
+// validCatalogPath is a syntax-only check: the file is never read by the command center.
+func validCatalogPath(value string) bool {
+	if len(value) > maxCatalogPath || !catalogPathPattern.MatchString(value) {
+		return false
+	}
+	for _, part := range strings.Split(value, "/") {
+		if part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// catalogError requires a valid path for public installs and refuses one for private builds and every uninstall.
+func (in InstallInput) catalogError(public, uninstall bool) error {
+	if !public || uninstall {
+		if in.LibrespeedLocalJSON != nil {
+			return ErrInvalid
+		}
+		return nil
+	}
+	if in.LibrespeedLocalJSON == nil || !validCatalogPath(*in.LibrespeedLocalJSON) {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func validHost(host string) bool {
 	if len(host) == 0 || len(host) > 255 || strings.ContainsAny(host, " \t\r\n/@\\[]%") {
 		return false
@@ -158,6 +193,10 @@ func generatedMessage(stage string) string {
 		return "Starting the agent service."
 	case "heartbeat":
 		return "Waiting for the first heartbeat."
+	case "librespeed":
+		return "Checking the pinned LibreSpeed CLI on the node."
+	case "catalog":
+		return "Checking the LibreSpeed server list on the node."
 	case "cleanup":
 		return "Removing temporary installer files."
 	case "stop":

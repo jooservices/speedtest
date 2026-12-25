@@ -248,3 +248,8 @@ identify the server (the id may be a string); `client.ip` and `client.isp` are r
 engine's external IP and ISP. Jitter, packet loss and latency under load are not reported by
 this client and stay unavailable, never zero. Results are labelled by the engine in the raw JSON.
 
+## Public agent profile
+
+Build the agent with `go build -tags speedtest_public ./cmd/agent`. Set `engine: librespeed` in the agent configuration and set `SPEEDTEST_LIBRESPEED_LOCAL_JSON` to a readable local server catalog approved by the operator. The catalog supports the [LibreSpeed backend format](https://github.com/librespeed/speedtest-cli#use-a-custom-backend-server-list). Supply unique positive server IDs, a name, an HTTP or HTTPS base URL for each host, and relative paths for download, upload, ping and IP information.
+
+The agent validates the catalog at engine initialization and passes the validated catalog to the CLI on stdin. Discovery uses that catalog directly. A request for an unknown ID or a failed pinned server returns an error, with a single measurement attempt for a known pin. Keep the backend under the operator's control and apply an outbound policy when strict destination enforcement is required. The installer, center defaults and verified release artifacts are tracked in JOOST-246.

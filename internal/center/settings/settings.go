@@ -184,7 +184,7 @@ func Defaults(centerURL string) Settings {
 		Decimals:            1,
 		RetentionDays:       365,
 		GeoAutoUpdate:       true,
-		Engine:              "ookla",
+		Engine:              enginecap.DefaultFleet,
 		MaxConcurrent:       1,
 		Stagger:             true,
 		QuietStart:          "",
@@ -216,7 +216,11 @@ func Validate(input SettingsInput) error {
 	}
 
 	validateDisplay(input, add)
-	if !enginecap.Fleet(input.Engine) {
+	if enginecap.PublicProfile {
+		if input.Engine != enginecap.DefaultFleet {
+			add("engine", "must be librespeed")
+		}
+	} else if !enginecap.Fleet(input.Engine) {
 		add("engine", "must be one of "+strings.Join(enginecap.FleetNames(), " or "))
 	}
 	if input.MaxConcurrent < 1 || input.MaxConcurrent > 5 {
@@ -414,5 +418,4 @@ func validateDisplay(input SettingsInput, add func(string, string)) {
 	default:
 		add("retentionDays", "must be one of 0, 30, 90, 365, 1095")
 	}
-
 }
