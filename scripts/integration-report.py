@@ -39,9 +39,12 @@ PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-sig
 PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
                         + "|".join(map(re.escape, PHASES)) + r")\n")
 
-# Exact package-owned Go lines map to fixed category names. Event text is never reported.
+# Exact Go lines map to fixed category names. Event text is never reported.
 KILLED_LINE = "signal: killed\n"
-TIMEOUT_LINE = re.compile(r"panic: test timed out after [0-9a-z.]{1,32}\n")
+TIMEOUT_LINE = re.compile(
+    r"panic: test timed out after (?:[0-9]{1,19}(?:\.[0-9]{1,9})?(?:ms|µs|ns)"
+    r"|(?:[0-9]{1,19}h)?(?:[0-9]{1,19}m)?[0-9]{1,19}(?:\.[0-9]{1,9})?s)\n"
+)
 
 
 def sanitize(name):
@@ -104,6 +107,7 @@ class Report:
         self.decisive = {}
         self.failures = {}
         self.inferred = {}
+        self.reported = {}
         self.package_fails = {}
         self.races = set()
         self.race_packages = set()
@@ -132,6 +136,11 @@ class Report:
         """Record a package-only inferred label or reason once, in its own bounded, lower-priority bucket."""
         if line not in self.inferred:
             self.add(self.inferred, line)
+
+    def note_reported(self, line):
+        """Record a raw race/build signature once, in its own bounded bucket above inferred reasons."""
+        if line not in self.reported:
+            self.add(self.reported, line)
 
     def feed(self, raw):
         event = parse(raw) if raw.endswith(b"\n") else None
@@ -192,9 +201,9 @@ class Report:
             # Package-only signatures come from raw tool output, so they are labelled "reported".
             # Structured build evidence was already diagnosed as an authoritative "build-fail".
             if path in self.build_packages and "build-fail " + path not in self.decisive:
-                self.infer("reported build-fail " + path)
+                self.note_reported("reported build-fail " + path)
             if path in self.race_packages and path not in self.named_races:
-                self.infer("reported race " + path)
+                self.note_reported("reported race " + path)
         self.add(self.failures if test else self.package_fails,
                  "fail " + name + ("" if test else " (package)"))
 
@@ -206,6 +215,11 @@ class Report:
         """
         if RACE_TEST.fullmatch(text):
             self.note_race(label(package, test))
+            return
+        if TIMEOUT_LINE.fullmatch(text):
+            # Go attributes the timeout panic to the running test. Only the fixed timeout category
+            # is kept; test-owned output is never classified as killed.
+            self.note_reason(package, text)
             return
         match = PHASE_LINE.fullmatch(text)
         if match and package == PHASE_PACKAGE and test == PHASE_TEST and self.phase is None:
@@ -227,7 +241,7 @@ class Report:
         self.remember(self.races, name)
 
     def note_reason(self, package, text):
-        """Keep the first fixed category seen on a package's own output. Event text is never stored."""
+        """Keep the first fixed category reported for a package. Event text is never stored."""
         category = classify(text)
         if category and package not in self.reasons and len(self.reasons) < MAX_DETAILS:
             self.reasons[package] = category
@@ -255,8 +269,7 @@ def verdict(report, returncode, signum):
         return "FAIL: malformed or truncated event stream", 1
     if not sum(report.counts["packages"].values()):
         return "FAIL: no package results", 1
-    if (report.decisive or report.failures or report.inferred or report.package_fails
-            or report.dropped):
+    if (report.decisive or report.counts["packages"]["fail"] or report.counts["tests"]["fail"]):
         return "FAIL: failures reported despite exit 0", 1
     return "PASS", 0
 
@@ -283,8 +296,10 @@ def entries(bucket):
 
 def render(report, status, code):
     """Return the summary. It is at most SUMMARY_LIMIT bytes, with totals and the omitted count last."""
-    # Priority order is display order: decisive, named tests, inferred package reasons, package failures.
-    details = [item for bucket in (report.decisive, report.failures, report.inferred, report.package_fails)
+    # Priority order is display order: decisive, named tests, raw race/build signatures, inferred
+    # package reasons, package failures.
+    details = [item for bucket in (report.decisive, report.failures, report.reported, report.inferred,
+                                   report.package_fails)
                for item in entries(bucket)]
     omitted = report.dropped + sum(count for _, count in details)
     head = ["", HEADER]

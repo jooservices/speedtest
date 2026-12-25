@@ -664,6 +664,70 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, "http request", "x" * 199, "signal: killed")
 
+    def test_raw_race_and_build_survive_package_reason_flood(self):
+        late = (self.package_only("example.com/race", "WARNING: DATA RACE\n")
+                + self.package_only("example.com/bf", "FAIL\texample.com/bf [build failed]\n"))
+        code, out, err = self.run_report(self.flood(300) + late, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        summary = self.summary(out)
+        self.assertRegex(summary, re.compile(r"^reported race example\.com/race$", re.M))
+        self.assertRegex(summary, re.compile(r"^reported build-fail example\.com/bf$", re.M))
+        shown = len(re.findall(r"^(?:reported reason|reported race|reported build-fail|fail) ", summary, re.M))
+        omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+        self.assertGreater(omitted, 0)
+        self.assertEqual(shown + omitted, 2 * 302)
+        self.assertIn("packages: 0 passed, 302 failed, 0 skipped", summary)
+        self.assertIn("result: FAIL (exit 1)", summary)
+        self.assert_private(out, err, "DATA RACE", "[build failed]", "signal: killed")
+
+    def test_timeout_attributed_to_test_without_named_fail_is_reported(self):
+        test = "TestControlledDeadline"
+
+        def stream(*lines):
+            return (event("start", "example.com/a") + event("run", "example.com/a", test)
+                    + "".join(event("output", "example.com/a", test, Output=text) for text in lines)
+                    + event("fail", "example.com/a"))
+
+        cases = {
+            "exact timeout": (["panic: test timed out after 100ms\n", "goroutine 1 [running]:\n"], "timeout"),
+            "exact microsecond timeout": (["panic: test timed out after 500µs\n"], "timeout"),
+            "word in place of duration": (["panic: test timed out after text\n"], "unknown"),
+            "test-owned killed is not inferred": (["signal: killed\n"], "unknown"),
+            "unexact duration": (["panic: test timed out after " + SENTINEL + "\n"], "unknown"),
+            "suffix": (["panic: test timed out after 100ms " + SENTINEL + "\n"], "unknown"),
+        }
+        for name, (lines, expected) in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(stream(*lines), exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), [expected + " example.com/a"])
+                self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("tests: 0 passed, 0 failed, 0 skipped", summary)
+                self.assert_private(out, err, SENTINEL, "signal: killed", "timed out")
+
+    def test_clean_stream_with_raw_markers_still_passes(self):
+        events = "".join([
+            event("start", "example.com/a"),
+            event("run", "example.com/a", "TestOk"),
+            event("output", "example.com/a", "TestOk", Output="panic: test timed out after 100ms\n"),
+            event("output", "example.com/a", Output="WARNING: DATA RACE\n"),
+            event("output", "example.com/a", Output="FAIL\texample.com/a [build failed]\n"),
+            event("pass", "example.com/a", "TestOk"),
+            event("pass", "example.com/a"),
+        ])
+        code, out, err = self.run_report(events, exit_code=0)
+        self.assertEqual(code, 0)
+        summary = self.summary(out)
+        self.assertIn("result: PASS (exit 0)", summary)
+        self.assertNotIn("reported", summary)
+
+    def test_exit_zero_with_failed_counts_is_rejected(self):
+        code, out, _ = self.run_report(FAILING, exit_code=0)
+        self.assertEqual(code, 1)
+        self.assertIn("result: FAIL: failures reported despite exit 0 (exit 1)", self.summary(out))
+
     def phases(self, summary):
         return re.findall(r"^phase (.+)$", summary, re.M)
 
