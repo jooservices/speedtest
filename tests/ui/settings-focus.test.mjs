@@ -14,7 +14,7 @@ async function openBrowser() {
   return chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
 }
 
-// One bounded browser launch is shared by the file; each locale test owns its own server and context.
+// One bounded browser launch is shared by the file; each group test owns its own server and context.
 let browserPromise;
 const sharedBrowser = () => browserPromise ??= openBrowser();
 after(async () => {
@@ -107,182 +107,215 @@ async function holdReload(page, action, whileLoading) {
   }
 }
 
-for (const [language, labels] of Object.entries(locales)) {
-  test(`AC1 AC2 AC3 Settings redraw keeps keyboard focus and respects a newer focus target (${language})`, { timeout: 30_000 }, async sub => {
-    const browser = await sharedBrowser();
-    const server = await startServer();
-    sub.after(server.close);
-    server.data.settings.language = language;
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-    sub.after(() => context.close());
-    await context.route('**/*', route => new URL(route.request().url()).origin === server.origin
-      ? route.continue() : route.abort('blockedbyclient'));
-    const page = await context.newPage();
-    page.setDefaultTimeout(5000);
-    // The isolated fixture has no delivery list endpoint: answer only that GET with an empty history.
-    await page.route(url => url.pathname === '/api/notifications/deliveries', route => route.request().method() !== 'GET' ? route.fallback()
-      : route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, code: 200, message: 'OK', data: [],
-        meta: { pagination: { current_page: 1, per_page: 10, total: 0, last_page: 1 } }, errors: null }) }));
-    await page.goto(`${server.origin}/#/settings`);
-    await page.waitForFunction(code => window.ST?.remote.status === 'ready' && document.documentElement.lang === code, language);
-    const tab = name => page.locator('#view .tabs').getByRole('tab', { name, exact: true });
-    const theme = name => page.locator('#view .seg').getByRole('tab', { name, exact: true });
-    const speed = tab(labels.speed), general = tab(labels.general), location = tab(labels.location);
-    const dark = theme(labels.dark), light = theme(labels.light);
-    const units = page.getByRole('combobox', { name: labels.units, exact: true });
+// Each group gets its own sandbox context and isolated fixture server. Only the baseline language is seeded.
+async function openGroup(sub, language, labels) {
+  const browser = await sharedBrowser();
+  const server = await startServer();
+  sub.after(server.close);
+  server.data.settings.language = language;
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  sub.after(() => context.close());
+  await context.route('**/*', route => new URL(route.request().url()).origin === server.origin
+    ? route.continue() : route.abort('blockedbyclient'));
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  // The isolated fixture has no delivery list endpoint: answer only that GET with an empty history.
+  await page.route(url => url.pathname === '/api/notifications/deliveries', route => route.request().method() !== 'GET' ? route.fallback()
+    : route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, code: 200, message: 'OK', data: [],
+      meta: { pagination: { current_page: 1, per_page: 10, total: 0, last_page: 1 } }, errors: null }) }));
+  await page.goto(`${server.origin}/#/settings`);
+  await page.waitForFunction(code => window.ST?.remote.status === 'ready' && document.documentElement.lang === code, language);
+  const tab = name => page.locator('#view .tabs').getByRole('tab', { name, exact: true });
+  const theme = name => page.locator('#view .seg').getByRole('tab', { name, exact: true });
+  return {
+    page, server,
+    speed: tab(labels.speed), general: tab(labels.general), locationTab: tab(labels.location), last: tab(labels.last),
+    dark: theme(labels.dark), light: theme(labels.light),
+    units: page.getByRole('combobox', { name: labels.units, exact: true }),
+    decimals: page.getByRole('combobox', { name: labels.decimals, exact: true }),
+    view: page.locator('#view'),
+  };
+}
 
-    const originalTab = await speed.elementHandle();
-    await speed.focus();
-    await speed.press('Enter');
-    await page.getByText(labels.speedHeading, { exact: true }).waitFor();
-    assert.equal(await originalTab.evaluate(element => element.isConnected), false);
-    assert.equal(await selected(speed), 'true');
-    const tabRing = await focusRing(speed, '.tabs');
-    assert.equal(tabRing.ring, true, 'the restored tab shows a solid 2px :focus-visible outline');
-    assert.equal(tabRing.inside, true, 'the tab outline is not clipped by the scrolling tab strip');
-    assert.equal(tabRing.underline, 2, 'the selected tab keeps its 2px underline');
-    assert.ok(tabRing.extent <= -tabRing.underline - 1, 'the tab outline stays clear of the selected underline');
-    await assertNeighbors(page, speed, location, general);
+// Group A: tab strip focus restore on the wide strip, then the narrow-viewport strip.
+async function tabStripGroup(fx, labels) {
+  const { page, speed, general, locationTab, last, units } = fx;
+  const originalTab = await speed.elementHandle();
+  await speed.focus();
+  await speed.press('Enter');
+  await page.getByText(labels.speedHeading, { exact: true }).waitFor();
+  assert.equal(await originalTab.evaluate(element => element.isConnected), false);
+  assert.equal(await selected(speed), 'true');
+  const tabRing = await focusRing(speed, '.tabs');
+  assert.equal(tabRing.ring, true, 'the restored tab shows a solid 2px :focus-visible outline');
+  assert.equal(tabRing.inside, true, 'the tab outline is not clipped by the scrolling tab strip');
+  assert.equal(tabRing.underline, 2, 'the selected tab keeps its 2px underline');
+  assert.ok(tabRing.extent <= -tabRing.underline - 1, 'the tab outline stays clear of the selected underline');
+  await assertNeighbors(page, speed, locationTab, general);
 
-    await general.click();
-    await units.waitFor();
-    const originalTheme = await light.elementHandle();
-    await light.focus();
-    await light.press('Space');
-    await page.waitForFunction(element => !element.isConnected && window.ST.settings().theme === 'light', originalTheme);
-    assert.equal(server.data.settings.theme, 'light');
-    assert.equal(await selected(light), 'true');
-    const segRing = await focusRing(light, '.seg');
-    assert.equal(segRing.ring, true, 'the restored theme segment shows a solid 2px :focus-visible outline');
-    assert.equal(segRing.inside, true, 'the theme segment outline is not clipped by the scrolling segment control');
-    await assertNeighbors(page, light, units, dark);
+  await general.click();
+  await units.waitFor();
 
-    // The user moves from the activating Dark button to Light while the response is pending.
-    await dark.focus();
-    await holdThemeResponse(page, 'dark', () => dark.press('Space'), async () => {
-      await page.keyboard.press('Tab');
-      assert.equal(await focused(light), true);
-    }, async () => {
-      assert.equal(await selected(dark), 'true');
-      assert.equal(await focused(light), true, 'redraw preserves the newer theme-button focus');
-    });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const previousLast = await last.elementHandle();
+  await last.focus();
+  await last.press('Enter');
+  await page.waitForFunction(element => !element.isConnected, previousLast);
+  assert.equal(await focused(last), true);
+  assert.equal(await selected(last), 'true');
+  assert.equal(await last.evaluate(button => {
+    const frame = button.closest('.tabs'), item = button.getBoundingClientRect(), strip = frame.getBoundingClientRect();
+    return frame.scrollWidth > frame.clientWidth && item.left >= Math.max(0, strip.left) - 1 &&
+      item.right <= Math.min(innerWidth, strip.right) + 1;
+  }), true, 'the restored tab is visible inside the viewport and scroll strip');
+  await general.click();
+  await units.waitFor();
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
 
-    // A late theme write must preserve focus on the unrelated Speed units replacement.
-    await light.focus();
-    await holdThemeResponse(page, 'light', () => light.press('Space'), async () => {
-      await page.keyboard.press('Tab');
-      assert.equal(await focused(units), true);
-    }, async () => {
-      assert.equal(await selected(light), 'true');
-      assert.equal(await focused(units), true, 'late theme response preserves the newer Speed units focus');
-      await page.keyboard.press('Shift+Tab');
-      assert.equal(await focused(light), true);
-      await page.keyboard.press('Tab');
-      assert.equal(await focused(units), true);
-    });
+// Group B: theme segment restore and late theme writes versus newer focus targets.
+async function themeWriteGroup(fx) {
+  const { page, server, dark, light, units, decimals } = fx;
+  await units.waitFor();
+  const originalTheme = await light.elementHandle();
+  await light.focus();
+  await light.press('Space');
+  await page.waitForFunction(element => !element.isConnected && window.ST.settings().theme === 'light', originalTheme);
+  assert.equal(server.data.settings.theme, 'light');
+  assert.equal(await selected(light), 'true');
+  const segRing = await focusRing(light, '.seg');
+  assert.equal(segRing.ring, true, 'the restored theme segment shows a solid 2px :focus-visible outline');
+  assert.equal(segRing.inside, true, 'the theme segment outline is not clipped by the scrolling segment control');
+  await assertNeighbors(page, light, units, dark);
 
-    // Late Dark replies keep focus on the select reached by keyboard: 2 Tabs to Speed units, 3 Tabs to Decimal places.
-    const decimals = page.getByRole('combobox', { name: labels.decimals, exact: true });
-    for (const [field, tabs, previous] of [[units, 2, light], [decimals, 3, units]]) {
-      let replaced;
-      await dark.focus();
-      await holdThemeResponse(page, 'dark', () => dark.press('Space'), async () => {
-        for (let step = 0; step < tabs; step += 1) await page.keyboard.press('Tab');
-        assert.equal(await focused(field), true);
-        replaced = await field.elementHandle();
-      }, async () => {
-        await page.waitForFunction(element => !element.isConnected, replaced);
-        assert.equal(await selected(dark), 'true');
-        assert.equal(await focused(field), true, `late Dark response preserves select focus after ${tabs} Tabs`);
-        await page.keyboard.press('Shift+Tab');
-        assert.equal(await focused(previous), true);
-        await page.keyboard.press('Tab');
-        assert.equal(await focused(field), true);
-      });
-      await light.click();
-      await page.waitForFunction(() => window.ST.settings().theme === 'light');
-    }
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    const last = tab(labels.last);
-    const previousLast = await last.elementHandle();
-    await last.focus();
-    await last.press('Enter');
-    await page.waitForFunction(element => !element.isConnected, previousLast);
-    assert.equal(await focused(last), true);
-    assert.equal(await selected(last), 'true');
-    assert.equal(await last.evaluate(button => {
-      const frame = button.closest('.tabs'), item = button.getBoundingClientRect(), strip = frame.getBoundingClientRect();
-      return frame.scrollWidth > frame.clientWidth && item.left >= Math.max(0, strip.left) - 1 &&
-        item.right <= Math.min(innerWidth, strip.right) + 1;
-    }), true, 'the restored tab is visible inside the viewport and scroll strip');
-    await general.click();
-    await units.waitFor();
-    await page.setViewportSize({ width: 1440, height: 900 });
-
-    // Ordinary refresh leaves the existing main view focus alone when no marked control owns focus.
-    const view = page.locator('#view');
-    await view.focus();
-    await page.evaluate(() => window.ST.refresh());
-    assert.equal(await focused(view), true);
-
-    // Theme save reloads data: the interim loading placeholder must not lose the theme button focus.
-    assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
-    await dark.focus();
-    await holdReload(page, () => dark.press('Space'), async () => {
-      assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
-    });
-    await page.waitForFunction(() => window.ST.settings().theme === 'dark');
-    assert.equal(await selected(dark), 'true');
-    assert.equal(await focused(dark), true, 'theme focus survives the interim loading redraw');
+  // The user moves from the activating Dark button to Light while the response is pending.
+  await dark.focus();
+  await holdThemeResponse(page, 'dark', () => dark.press('Space'), async () => {
     await page.keyboard.press('Tab');
-    assert.equal(await focused(light), true, 'Tab order continues from the restored theme button');
-    await page.keyboard.press('Shift+Tab');
-    assert.equal(await focused(dark), true);
-
-    // Sidebar links are remounted on every render, so the newer target during loading is the persistent main#view.
-    const viewHandle = await view.elementHandle();
-    assert.equal(await view.evaluate(element => element.tagName === 'MAIN' && element.getAttribute('tabindex') === '-1'), true);
-    assert.equal(await selected(dark), 'true', 'precondition: Dark is the saved theme');
-    await light.focus();
-    await holdReload(page, () => light.press('Space'), async () => {
-      await view.focus();
-      assert.equal(await focused(view), true);
-    });
-    await page.waitForFunction(() => window.ST.settings().theme === 'light');
-    assert.equal(await selected(light), 'true');
-    assert.equal(new URL(page.url()).hash, '#/settings');
-    assert.equal(await viewHandle.evaluate(element => element.isConnected && element === document.activeElement), true,
-      'ready redraw keeps focus on the persistent main view');
-
-    // A sidebar link takes real focus during the held reload, then a .brand click drops focus to body; the carried key is stale.
-    assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
-    const nodesLink = page.getByRole('link', { name: labels.nodes, exact: true });
-    await dark.focus();
-    await holdReload(page, () => dark.press('Space'), async () => {
-      await nodesLink.focus();
-      assert.equal(await focused(nodesLink), true, 'the attached sidebar link takes real focus after the held request starts');
-      await page.locator('#sidebar .brand').click();
-      assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
-    });
-    await page.waitForFunction(() => window.ST.settings().theme === 'dark');
+    assert.equal(await focused(light), true);
+  }, async () => {
     assert.equal(await selected(dark), 'true');
-    assert.equal(await focused(dark), false, 'ready redraw does not return focus to the stale theme key');
-    assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
-    await holdReload(page, () => light.click(), async () => {
-      assert.equal(await page.evaluate(() => window.ST.remote.status), 'loading', 'Light save is held in the interim loading state');
-    });
-    await page.waitForFunction(() => window.ST.settings().theme === 'light');
-    assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
+    assert.equal(await focused(light), true, 'redraw preserves the newer theme-button focus');
+  });
 
+  // A late theme write must preserve focus on the unrelated Speed units replacement.
+  await light.focus();
+  await holdThemeResponse(page, 'light', () => light.press('Space'), async () => {
+    await page.keyboard.press('Tab');
+    assert.equal(await focused(units), true);
+  }, async () => {
+    assert.equal(await selected(light), 'true');
+    assert.equal(await focused(units), true, 'late theme response preserves the newer Speed units focus');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await focused(light), true);
+    await page.keyboard.press('Tab');
+    assert.equal(await focused(units), true);
+  });
+
+  // Late Dark replies keep focus on the select reached by keyboard: 2 Tabs to Speed units, 3 Tabs to Decimal places.
+  for (const [field, tabs, previous] of [[units, 2, light], [decimals, 3, units]]) {
+    let replaced;
     await dark.focus();
     await holdThemeResponse(page, 'dark', () => dark.press('Space'), async () => {
-      await page.getByRole('link', { name: labels.nodes, exact: true }).click();
-      await page.waitForFunction(() => location.hash === '#/nodes' && document.activeElement?.id === 'view');
-      assert.equal(await focused(view), true);
+      for (let stepIndex = 0; stepIndex < tabs; stepIndex += 1) await page.keyboard.press('Tab');
+      assert.equal(await focused(field), true);
+      replaced = await field.elementHandle();
     }, async () => {
-      assert.equal(new URL(page.url()).hash, '#/nodes');
-      assert.equal(await focused(view), true, 'late settings redraw preserves focus established by hash navigation');
+      await page.waitForFunction(element => !element.isConnected, replaced);
+      assert.equal(await selected(dark), 'true');
+      assert.equal(await focused(field), true, `late Dark response preserves select focus after ${tabs} Tabs`);
+      await page.keyboard.press('Shift+Tab');
+      assert.equal(await focused(previous), true);
+      await page.keyboard.press('Tab');
+      assert.equal(await focused(field), true);
     });
+    await light.click();
+    await page.waitForFunction(() => window.ST.settings().theme === 'light');
+  }
+}
+
+// Group C: reload loading-state focus, stale focus key, and hash navigation. Light is reached by a real click/PUT.
+async function reloadGroup(fx, labels) {
+  const { page, dark, light, view } = fx;
+  await light.click();
+  await page.waitForFunction(() => window.ST.settings().theme === 'light');
+
+  // Ordinary refresh leaves the existing main view focus alone when no marked control owns focus.
+  await view.focus();
+  await page.evaluate(() => window.ST.refresh());
+  assert.equal(await focused(view), true);
+
+  // Theme save reloads data: the interim loading placeholder must not lose the theme button focus.
+  assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
+  await dark.focus();
+  await holdReload(page, () => dark.press('Space'), async () => {
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
   });
+  await page.waitForFunction(() => window.ST.settings().theme === 'dark');
+  assert.equal(await selected(dark), 'true');
+  assert.equal(await focused(dark), true, 'theme focus survives the interim loading redraw');
+  await page.keyboard.press('Tab');
+  assert.equal(await focused(light), true, 'Tab order continues from the restored theme button');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await focused(dark), true);
+
+  // Sidebar links are remounted on every render, so the newer target during loading is the persistent main#view.
+  const viewHandle = await view.elementHandle();
+  assert.equal(await view.evaluate(element => element.tagName === 'MAIN' && element.getAttribute('tabindex') === '-1'), true);
+  assert.equal(await selected(dark), 'true', 'precondition: Dark is the saved theme');
+  await light.focus();
+  await holdReload(page, () => light.press('Space'), async () => {
+    await view.focus();
+    assert.equal(await focused(view), true);
+  });
+  await page.waitForFunction(() => window.ST.settings().theme === 'light');
+  assert.equal(await selected(light), 'true');
+  assert.equal(new URL(page.url()).hash, '#/settings');
+  assert.equal(await viewHandle.evaluate(element => element.isConnected && element === document.activeElement), true,
+    'ready redraw keeps focus on the persistent main view');
+
+  // A sidebar link takes real focus during the held reload, then a .brand click drops focus to body; the carried key is stale.
+  assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
+  const nodesLink = page.getByRole('link', { name: labels.nodes, exact: true });
+  await dark.focus();
+  await holdReload(page, () => dark.press('Space'), async () => {
+    await nodesLink.focus();
+    assert.equal(await focused(nodesLink), true, 'the attached sidebar link takes real focus after the held request starts');
+    await page.locator('#sidebar .brand').click();
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  });
+  await page.waitForFunction(() => window.ST.settings().theme === 'dark');
+  assert.equal(await selected(dark), 'true');
+  assert.equal(await focused(dark), false, 'ready redraw does not return focus to the stale theme key');
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  await holdReload(page, () => light.click(), async () => {
+    assert.equal(await page.evaluate(() => window.ST.remote.status), 'loading', 'Light save is held in the interim loading state');
+  });
+  await page.waitForFunction(() => window.ST.settings().theme === 'light');
+  assert.equal(await selected(light), 'true', 'precondition: Light is the saved theme');
+
+  await dark.focus();
+  await holdThemeResponse(page, 'dark', () => dark.press('Space'), async () => {
+    await page.getByRole('link', { name: labels.nodes, exact: true }).click();
+    await page.waitForFunction(() => location.hash === '#/nodes' && document.activeElement?.id === 'view');
+    assert.equal(await focused(view), true);
+  }, async () => {
+    assert.equal(new URL(page.url()).hash, '#/nodes');
+    assert.equal(await focused(view), true, 'late settings redraw preserves focus established by hash navigation');
+  });
+}
+
+const groups = [
+  ['AC1 tab strip focus restore', tabStripGroup],
+  ['AC1 AC2 theme writes keep keyboard focus and respect a newer focus target', themeWriteGroup],
+  ['AC1 AC2 AC3 reload and navigation keep or release focus correctly', reloadGroup],
+];
+
+for (const [language, labels] of Object.entries(locales)) {
+  for (const [title, run] of groups) {
+    test(`${title} (${language})`, { timeout: 30_000 }, async sub => {
+      const fixture = await openGroup(sub, language, labels);
+      await run(fixture, labels);
+    });
+  }
 }
