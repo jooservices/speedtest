@@ -93,6 +93,10 @@ func (s *Service) CreationReceipt(ctx context.Context, principal, keyHash string
 	if err != nil {
 		return "", err
 	}
+	return s.creationReceiptNode(ctx, value)
+}
+
+func (s *Service) creationReceiptNode(ctx context.Context, value []byte) (string, error) {
 	var receipt struct {
 		Node struct {
 			ID string `json:"id"`
