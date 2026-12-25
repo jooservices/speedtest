@@ -29,12 +29,52 @@
     if (!delivery || (delivery.status !== 'failed' && delivery.status !== 'uncertain')) return '—';
     return typeof delivery.error === 'string' && delivery.error.trim() ? delivery.error.trim().slice(0, 240) : tr('No safe failure detail available.');
   }
+  // The worker's operational threshold: a next check more than 600 seconds in the past is overdue.
+  // This is measured from nextAttemptAt, never from the row's age.
+  var OVERDUE_MS = 600 * 1000;
+
+  // A hold stores one of these exact fixed texts with holdReason null. It is a hold, not a failed transport
+  // attempt, even when earlier attempts exist. Configuration and preparation holds apply to pending rows only.
+  // Shared-service holds (service_unconfigured, identity_changed) keep the row pending or submitted, so a receipt
+  // may still be outstanding. Only exact known texts match, and the text itself is never shown.
+  var HOLD_TEXTS = {
+    'Telegram channel is disabled': 'channel_disabled',
+    'notification preparation unavailable': 'preparation_unavailable',
+    'shared notification service configuration unavailable': 'service_unconfigured',
+    'shared notification service identity changed; restore original configuration': 'identity_changed'
+  };
+  var SERVICE_HOLDS = { service_unconfigured: true, identity_changed: true };
+  function configurationHold(delivery) {
+    if ((delivery.status !== 'pending' && delivery.status !== 'submitted') || typeof delivery.error !== 'string') return '';
+    var text = delivery.error.trim();
+    var hold = Object.prototype.hasOwnProperty.call(HOLD_TEXTS, text) ? HOLD_TEXTS[text] : '';
+    if (delivery.status === 'submitted' && !Object.prototype.hasOwnProperty.call(SERVICE_HOLDS, hold)) return '';
+    return hold;
+  }
+  // A shared-service hold never claims sent or failed; it only names what the owner must restore.
+  function serviceHoldState(hold) {
+    if (hold === 'service_unconfigured') return tr('Held until the notification service is configured');
+    if (hold === 'identity_changed') return tr('Held until the original notification service configuration is restored');
+    return '';
+  }
   // Only an explicit holdReason marks a quiet hold; it is never inferred from time or error text.
-  // Only a non-blank error counts as a previous failure. The error text itself is never shown for pending rows.
-  function hadFailure(delivery) { return typeof delivery.error === 'string' && delivery.error.trim() !== ''; }
+  // Only a non-blank error that is not a known configuration hold counts as a previous failure.
+  // The error text itself is never shown for pending rows.
+  function hadFailure(delivery) { return typeof delivery.error === 'string' && delivery.error.trim() !== '' && !configurationHold(delivery); }
+  // Only the exact transient receipt-check text marks a submitted row; the text itself is never shown.
+  var RECEIPT_RETRY_TEXT = 'shared notification service unavailable';
+  function receiptCheckFailed(delivery) { return delivery.status === 'submitted' && hadFailure(delivery) && delivery.error.trim() === RECEIPT_RETRY_TEXT; }
   function pendingState(delivery) {
-    if (delivery.status === 'submitted') return tr('Awaiting delivery receipt');
+    var hold = configurationHold(delivery);
+    var serviceHold = serviceHoldState(hold);
+    if (delivery.status === 'submitted') {
+      if (serviceHold) return serviceHold + ' · ' + tr('A delivery receipt may still be outstanding');
+      return receiptCheckFailed(delivery) ? tr('Awaiting delivery receipt after a failed receipt check') : tr('Awaiting delivery receipt');
+    }
     if (delivery.holdReason === 'quiet_hours') return hadFailure(delivery) ? tr('Held for quiet hours after a failed attempt') : tr('Held for quiet hours');
+    if (hold === 'channel_disabled') return tr('Held until the channel is enabled');
+    if (hold === 'preparation_unavailable') return tr('Held until notification preparation is available');
+    if (serviceHold) return serviceHold;
     if (hadFailure(delivery)) return tr('Retrying after a failed attempt');
     return tr('Waiting to send');
   }
@@ -42,11 +82,22 @@
     var time = deliveryTime(value);
     return time === '—' ? '' : ' · ' + tr('Next check') + ' ' + time;
   }
-  function deliveryDetail(delivery) {
-    if (delivery.status === 'pending' || delivery.status === 'submitted') return pendingState(delivery) + nextCheck(delivery.nextAttemptAt);
+  // Supplementary hint only. The comparison time comes from the caller (this device's clock by default),
+  // and the label says so. Exactly 600 s, a future time, an invalid timestamp or an unknown now show nothing.
+  function overdueHint(value, now) {
+    var due = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+    if (!Number.isFinite(due) || typeof now !== 'number' || !Number.isFinite(now)) return '';
+    return now - due > OVERDUE_MS ? ' · ' + tr('Overdue: next check passed over 10 minutes ago (device clock)') : '';
+  }
+  function deliveryDetail(delivery, now) {
+    if (delivery.status === 'pending' || delivery.status === 'submitted') return pendingState(delivery) + nextCheck(delivery.nextAttemptAt) + overdueHint(delivery.nextAttemptAt, now);
     return failureDetail(delivery);
   }
-  function rowView(delivery) {
+  // options.now (epoch milliseconds) injects the comparison time for deterministic rendering and tests.
+  // A non-object second argument, such as an array index from map(), is ignored.
+  function rowView(delivery, options) {
+    var injected = options !== null && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'now');
+    var now = injected ? options.now : Date.now();
     delivery = delivery || {};
     var known = Object.prototype.hasOwnProperty.call(STATUSES, delivery.status);
     var status = known ? STATUSES[delivery.status] : { kind: 'warn' };
@@ -56,7 +107,7 @@
       statusLabel: known ? tr(status.label) : tr('Unknown'),
       statusKind: status.kind,
       attempts: attemptCount(delivery.attempts),
-      detail: deliveryDetail(delivery)
+      detail: deliveryDetail(delivery, now)
     };
   }
 
