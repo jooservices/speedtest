@@ -339,6 +339,8 @@ minutes after the last `invalid_target` line. The alert row carries only `outcom
 the log line is deliberate, the raw value is never logged. `curl_family=url` on a normal-looking target means curl itself rejected the URL
 (exit 3).
 
+When upgrading the probe, deploy the updated probe before reconciling its alerts in OpenObserve. Confirm a fresh `component=probe` record in `speedtest_logs` and check that `outcome`, `stage` and `curl_family` exist in the stream schema. The OpenObserve stream schema API is `GET /api/{org}/streams/speedtest_logs/schema?type=logs`. Keep the current alert definitions until those fields exist. The outage queries can then also evaluate older records that have a null outcome.
+
 ### readyz-failing
 A target returned two non-200 readiness responses within five minutes since its last HTTP 200. Compare the public and internal
 responses before attributing the failure to the Center. An internal 503 can indicate database connectivity. Inspect the response
