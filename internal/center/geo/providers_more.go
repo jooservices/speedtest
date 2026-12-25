@@ -63,7 +63,7 @@ func extraProviders(cfg ProviderConfig, providers []Fallback) ([]Fallback, error
 		providers = append(providers, p)
 	}
 	if cfg.FreeIPAPIEnabled {
-		p, err := newJSONProvider("freeipapi", cfg.FreeIPAPIURL, cfg.FreeIPAPIRequestsPerMinute, "", cfg, parseFreeIPAPI, freeIPAPIEndpoint)
+		p, err := newJSONProvider("freeipapi", cfg.FreeIPAPIURL, freeIPAPIMinuteLimit(cfg.FreeIPAPIRequestsPerMinute), "", cfg, parseFreeIPAPI, freeIPAPIEndpoint)
 		if err != nil {
 			return nil, err
 		}
