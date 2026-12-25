@@ -203,7 +203,7 @@ class IntegrationReportTest(unittest.TestCase):
                 self.assert_private(out, err, "not json", SENTINEL, "\x1b", "\x00")
                 self.assertIn("result: FAIL: malformed or truncated event stream (exit 1)", self.summary(out))
 
-    def test_interruption_is_forwarded_and_propagated(self):
+    def test_AC2_interruption_is_forwarded_and_propagated(self):
         ready = self.dir / "ready"
         events = event("start", "example.com/a") + event("run", "example.com/a", "TestSlow")
         child = subprocess.Popen(self.command(), env=self.env(events, FAKE_GO_READY=str(ready)),
@@ -252,6 +252,7 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertEqual(code, 1)
         summary = self.summary(out)
         self.assertRegex(summary, re.compile(r"^build-fail example\.com/b$", re.M))
+        self.assertNotIn("reported build-fail", summary)
         self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "syntax error", "[build failed]", "example.com/b.test")
@@ -310,7 +311,7 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertEqual(shown + omitted, count + 1)
         self.assertIn("tests: 0 passed, 5000 failed, 0 skipped", summary)
 
-    def test_sentinel_and_unsafe_identifiers_never_reach_the_summary(self):
+    def test_AC3_sentinel_and_unsafe_identifiers_never_reach_the_summary(self):
         name = "TestLeak/\x1b[31mtoken=$SECRET\n" + "y" * 400
         events = "".join([
             event("start", "example.com/a"),
@@ -328,7 +329,7 @@ class IntegrationReportTest(unittest.TestCase):
         line = next(line for line in summary.splitlines() if line.startswith("fail example.com/a TestLeak"))
         self.assertLessEqual(len(line), 200)
 
-    def test_invalid_streams_fail_even_when_child_succeeds(self):
+    def test_AC2_invalid_streams_fail_even_when_child_succeeds(self):
         cases = {
             "empty stream": "",
             "pass without package": PASSING + json.dumps({"Action": "pass", "Test": "TestOrphan"}) + "\n",
@@ -419,7 +420,7 @@ class IntegrationReportTest(unittest.TestCase):
         code, out, err = self.run_report(events, exit_code=1)
         self.assertEqual(code, 1)
         summary = self.summary(out)
-        self.assertEqual(summary.count("race example.com/a (package)"), 1)
+        self.assertEqual(summary.count("reported race example.com/a"), 1)
         self.assertNotIn("race example.com/a TestB", summary)
         self.assertNotIn("race example.com/a TestC", summary)
         self.assertNotIn("race example.com/e", summary)
@@ -449,7 +450,7 @@ class IntegrationReportTest(unittest.TestCase):
         code, out, err = self.run_report(events, exit_code=1)
         self.assertEqual(code, 1)
         summary = self.summary(out)
-        self.assertRegex(summary, re.compile(r"^build-fail example\.com/s$", re.M))
+        self.assertRegex(summary, re.compile(r"^reported build-fail example\.com/s$", re.M))
         self.assertEqual(summary.count("build-fail example.com/s"), 1)
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "[setup failed]")
@@ -483,6 +484,270 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn("tests: 1 passed, 4 failed, 0 skipped", summary)
         self.assertIn("result: FAIL (exit 1)", summary)
         self.assert_private(out, err, SENTINEL, "case_", "/deep")
+
+    def reasons(self, summary):
+        return re.findall(r"^reported reason (.+)$", summary, re.M)
+
+    def test_raw_package_only_race_and_build_are_labelled_reported_once(self):
+        cases = {
+            "race": (["WARNING: DATA RACE\n", "Write by goroutine 7: " + SENTINEL + "\n"],
+                     "reported race example.com/a", "race example.com/a"),
+            "build failed": (["# example.com/a\n", "FAIL\texample.com/a [build failed]\n"],
+                             "reported build-fail example.com/a", "build-fail example.com/a"),
+            "setup failed": (["FAIL\texample.com/a [setup failed]\n"],
+                             "reported build-fail example.com/a", "build-fail example.com/a"),
+        }
+        for name, (outputs, expected, signature) in cases.items():
+            with self.subTest(name):
+                events = self.package_only("example.com/a", *outputs, "signal: killed\n")
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertRegex(summary, re.compile("^" + re.escape(expected) + "$", re.M))
+                self.assertEqual(summary.count(signature), 1)
+                self.assertEqual(self.reasons(summary), [])
+                self.assertLess(summary.index("\n" + expected + "\n"),
+                                summary.index("\nfail example.com/a (package)\n"))
+                self.assertNotIn("(package)\nreported", summary)
+                self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "DATA RACE", "[build failed]", "[setup failed]")
+
+    def test_structured_build_fail_keeps_authoritative_label_without_duplicate(self):
+        target = "example.com/b [example.com/b.test]"
+        cases = {
+            "event only": (event("build-fail", ImportPath=target), {}),
+            "failed build only": ("", {"FailedBuild": target}),
+            "event and failed build": (event("build-fail", ImportPath=target), {"FailedBuild": target}),
+        }
+        for name, (structured, fields) in cases.items():
+            with self.subTest(name):
+                events = structured + self.package_only("example.com/b", "FAIL\texample.com/b [build failed]\n",
+                                                        **fields)
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertRegex(summary, re.compile(r"^build-fail example\.com/b$", re.M))
+                self.assertEqual(summary.count("build-fail example.com/b"), 1)
+                self.assertNotIn("reported", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, "[build failed]", "example.com/b.test")
+
+    def test_named_race_keeps_existing_label_and_raw_package_race_is_not_added(self):
+        events = "".join([
+            event("start", "example.com/a"),
+            event("run", "example.com/a", "TestRace"),
+            event("output", "example.com/a", "TestRace", Output="WARNING: DATA RACE\n"),
+            event("output", "example.com/a", Output="WARNING: DATA RACE\n"),
+            event("output", "example.com/a", "TestRace", Output="    testing.go:1490: race detected during execution of test\n"),
+            event("fail", "example.com/a", "TestRace"),
+            event("fail", "example.com/a"),
+        ])
+        code, out, err = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertRegex(summary, re.compile(r"^race example\.com/a TestRace$", re.M))
+        self.assertNotIn("reported", summary)
+        self.assertIn("tests: 0 passed, 1 failed, 0 skipped", summary)
+        self.assert_private(out, err, "DATA RACE", "testing.go:1490")
+
+    def package_only(self, package, *outputs, **fields):
+        """One package that starts, prints package-owned lines and fails with no named test failure."""
+        lines = [event("output", package, Output=text) for text in outputs]
+        return event("start", package) + "".join(lines) + event("fail", package, **fields)
+
+    def test_package_only_failure_reports_one_fixed_reason(self):
+        # "killed control" is the synthetic fake-Go exit 1 stream: start, "signal: killed\n", package fail.
+        cases = {
+            "killed control": (["signal: killed\n"], "killed"),
+            "timeout": (["panic: test timed out after 10m0s\n"], "timeout"),
+            "no category": (["FAIL\n"], "unknown"),
+            "killed with sentinel suffix": (["signal: killed " + SENTINEL + "\n"], "unknown"),
+            "timeout with sentinel": (["panic: test timed out after " + SENTINEL + "\n"], "unknown"),
+            "first category wins": (["signal: killed\n", "panic: test timed out after 1s\n"], "killed"),
+        }
+        for name, (outputs, expected) in cases.items():
+            with self.subTest(name):
+                events = self.package_only("example.com/a", *outputs)
+                code, out, err = self.run_report(events, exit_code=1, FAKE_GO_STDERR=SENTINEL + "\n")
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), [expected + " example.com/a"])
+                self.assertLess(summary.index("\nreported reason "), summary.index("\nfail example.com/a (package)\n"))
+                self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "signal: killed", "timed out")
+
+    def test_reason_is_hidden_when_a_failure_is_already_named_or_decisive(self):
+        killed = "signal: killed\n"
+        named = (event("start", "example.com/a") + event("run", "example.com/a", "TestBroken")
+                 + event("fail", "example.com/a", "TestBroken")
+                 + event("output", "example.com/a", Output=killed) + event("fail", "example.com/a"))
+        cases = {
+            "named test": (named, "fail example.com/a TestBroken"),
+            "build failure": (self.package_only("example.com/a", "FAIL\texample.com/a [build failed]\n", killed,
+                                                FailedBuild="example.com/a"), "build-fail example.com/a"),
+            "race report": (self.package_only("example.com/a", "WARNING: DATA RACE\n", killed),
+                            "reported race example.com/a"),
+        }
+        for name, (events, expected) in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(events, exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), [])
+                self.assertIn(expected, summary)
+                self.assert_private(out, err, "signal: killed")
+
+    def test_reason_state_does_not_leak_across_packages_or_scopes(self):
+        events = "".join([
+            event("start", "example.com/a"),
+            event("output", "example.com/a", Output="signal: killed\n"),
+            event("pass", "example.com/a"),
+            self.package_only("example.com/b"),
+            self.package_only("example.com/a"),
+            event("start", "example.com/c"),
+            event("run", "example.com/c", "TestX"),
+            event("output", "example.com/c", "TestX", Output="signal: killed\n"),
+            event("pass", "example.com/c", "TestX"),
+            event("fail", "example.com/c"),
+        ])
+        code, out, err = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary),
+                         ["unknown example.com/b", "unknown example.com/a", "unknown example.com/c"])
+        self.assertIn("packages: 1 passed, 3 failed, 0 skipped", summary)
+        self.assertIn("tests: 1 passed, 0 failed, 0 skipped", summary)
+        self.assert_private(out, err, "signal: killed")
+
+    def test_reason_keeps_child_status_and_summary_bound(self):
+        killed = self.package_only("example.com/a", "signal: killed\n")
+        for exit_code, status, expected in ((1, "FAIL", 1), (3, "FAIL", 3),
+                                            (0, "FAIL: failures reported despite exit 0", 1)):
+            with self.subTest(exit_code=exit_code):
+                code, out, _ = self.run_report(killed, exit_code=exit_code)
+                self.assertEqual(code, expected)
+                summary = self.summary(out)
+                self.assertIn(f"result: {status} (exit {expected})", summary)
+                self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        count = 5000
+        events = "".join(self.package_only(f"example.com/p{index:05d}", "signal: killed\n")
+                         for index in range(count))
+        code, out, _ = self.run_report(events, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        summary = self.summary(out)
+        shown = len(re.findall(r"^(?:reported reason|fail) ", summary, re.M))
+        omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+        self.assertGreater(omitted, 0)
+        self.assertEqual(shown + omitted, 2 * count)
+        self.assertIn(f"packages: 0 passed, {count} failed, 0 skipped", summary)
+
+    def flood(self, count):
+        """Failed packages whose only evidence is a low-value package-only reason."""
+        outputs = ["signal: killed " + SENTINEL + "\n", "signal: killed\n"]
+        return "".join(self.package_only(f"example.com/p{index:03d}", outputs[index % 2])
+                       for index in range(count))
+
+    def test_AC1_package_only_flood_keeps_named_test_and_structured_build(self):
+        target = "example.com/b [example.com/b.test]"
+        named = (event("start", "example.com/a") + event("run", "example.com/a", "TestBroken")
+                 + event("fail", "example.com/a", "TestBroken") + event("fail", "example.com/a"))
+        structured = event("build-fail", ImportPath=target) + self.package_only("example.com/b", FailedBuild=target)
+        cases = {
+            250: (named, "fail example.com/a TestBroken", "tests: 0 passed, 1 failed, 0 skipped"),
+            300: (structured, "build-fail example.com/b", "tests: 0 passed, 0 failed, 0 skipped"),
+        }
+        for flood, (evidence, expected, tests) in cases.items():
+            with self.subTest(flood=flood):
+                code, out, err = self.run_report(self.flood(flood) + evidence, exit_code=1)
+                self.assertEqual(code, 1)
+                self.assertLessEqual(len(out.encode("utf-8")), 8192)
+                summary = self.summary(out)
+                self.assertRegex(summary, re.compile("^" + re.escape(expected) + "$", re.M))
+                shown = len(re.findall(r"^(?:reported reason|build-fail|fail) ", summary, re.M))
+                omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+                self.assertGreater(omitted, 0)
+                self.assertEqual(shown + omitted, 2 * flood + 2)
+                self.assertIn(f"packages: 0 passed, {flood + 1} failed, 0 skipped", summary)
+                self.assertIn(tests, summary)
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "signal: killed")
+
+    def test_package_only_reason_survives_generic_log_noise(self):
+        http = 'level=INFO msg="http request" method=GET path=/api/v1/results status=200 duration_ms=3\n'
+        outputs = [http, "x" * 199 + "\n"] * 200 + ["signal: killed\n"] + [http] * 50
+        code, out, err = self.run_report(self.package_only("example.com/a", *outputs), exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        self.assertIn("result: FAIL (exit 1)", summary)
+        self.assert_private(out, err, "http request", "x" * 199, "signal: killed")
+
+    def test_AC1_raw_race_and_build_survive_package_reason_flood(self):
+        late = (self.package_only("example.com/race", "WARNING: DATA RACE\n")
+                + self.package_only("example.com/bf", "FAIL\texample.com/bf [build failed]\n"))
+        code, out, err = self.run_report(self.flood(300) + late, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        summary = self.summary(out)
+        self.assertRegex(summary, re.compile(r"^reported race example\.com/race$", re.M))
+        self.assertRegex(summary, re.compile(r"^reported build-fail example\.com/bf$", re.M))
+        shown = len(re.findall(r"^(?:reported reason|reported race|reported build-fail|fail) ", summary, re.M))
+        omitted = int(re.search(r"^omitted: (\d+)$", summary, re.M).group(1))
+        self.assertGreater(omitted, 0)
+        self.assertEqual(shown + omitted, 2 * 302)
+        self.assertIn("packages: 0 passed, 302 failed, 0 skipped", summary)
+        self.assertIn("result: FAIL (exit 1)", summary)
+        self.assert_private(out, err, "DATA RACE", "[build failed]", "signal: killed")
+
+    def test_timeout_attributed_to_test_without_named_fail_is_reported(self):
+        test = "TestControlledDeadline"
+
+        def stream(*lines):
+            return (event("start", "example.com/a") + event("run", "example.com/a", test)
+                    + "".join(event("output", "example.com/a", test, Output=text) for text in lines)
+                    + event("fail", "example.com/a"))
+
+        cases = {
+            "exact timeout": (["panic: test timed out after 100ms\n", "goroutine 1 [running]:\n"], "timeout"),
+            "exact microsecond timeout": (["panic: test timed out after 500µs\n"], "timeout"),
+            "word in place of duration": (["panic: test timed out after text\n"], "unknown"),
+            "test-owned killed is not inferred": (["signal: killed\n"], "unknown"),
+            "unexact duration": (["panic: test timed out after " + SENTINEL + "\n"], "unknown"),
+            "suffix": (["panic: test timed out after 100ms " + SENTINEL + "\n"], "unknown"),
+        }
+        for name, (lines, expected) in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(stream(*lines), exit_code=1)
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.reasons(summary), [expected + " example.com/a"])
+                self.assertIn("packages: 0 passed, 1 failed, 0 skipped", summary)
+                self.assertIn("tests: 0 passed, 0 failed, 0 skipped", summary)
+                self.assert_private(out, err, SENTINEL, "signal: killed", "timed out")
+
+    def test_clean_stream_with_raw_markers_still_passes(self):
+        events = "".join([
+            event("start", "example.com/a"),
+            event("run", "example.com/a", "TestOk"),
+            event("output", "example.com/a", "TestOk", Output="panic: test timed out after 100ms\n"),
+            event("output", "example.com/a", Output="WARNING: DATA RACE\n"),
+            event("output", "example.com/a", Output="FAIL\texample.com/a [build failed]\n"),
+            event("pass", "example.com/a", "TestOk"),
+            event("pass", "example.com/a"),
+        ])
+        code, out, err = self.run_report(events, exit_code=0)
+        self.assertEqual(code, 0)
+        summary = self.summary(out)
+        self.assertIn("result: PASS (exit 0)", summary)
+        self.assertNotIn("reported", summary)
+
+    def test_exit_zero_with_failed_counts_is_rejected(self):
+        code, out, _ = self.run_report(FAILING, exit_code=0)
+        self.assertEqual(code, 1)
+        self.assertIn("result: FAIL: failures reported despite exit 0 (exit 1)", self.summary(out))
 
     def phases(self, summary):
         return re.findall(r"^phase (.+)$", summary, re.M)
