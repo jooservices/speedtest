@@ -35,6 +35,21 @@ jobs:
       - name: Make sure ShellCheck is installed
         run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
 
+      # tests/lib/test_api_matrix.py shells out to Node and imports the yaml package, so this job needs
+      # the same Node setup and npm ci as api-matrix.
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Fail fast with a clear error rather than a setUpClass failure that reports 0 tests.
+      - name: Check Node yaml resolves
+        run: node --input-type=module -e "await import('yaml')"
+
       # Only the tooling suite runs here; the observability suite runs in the observability job.
       - name: Python tooling tests
         run: python3 -m unittest discover -s tests/lib
