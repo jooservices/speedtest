@@ -253,21 +253,44 @@ func (summary *NodeSummary) setSuccessRate() {
 }
 
 func summarySQL() string {
-	selects := []string{"n.id::text", "n.name", "p.period", "count(r.id)::int", "count(r.id) FILTER (WHERE r.status <> 'failed')::int",
-		"count(r.id) FILTER (WHERE r.status = 'failed')::int", "count(r.id) FILTER (WHERE r.status = 'failed' AND r.failure_class = 'rate_limited')::int",
-		"count(DISTINCT r.ip)::int"}
+	// Aggregate existing results per node and period first, then LEFT JOIN the
+	// selected-node x period scaffold so empty periods still yield zero counts.
+	countAliases := []string{"total_n", "ok_n", "failed_n", "rate_limited_n", "ip_n"}
+	inner := []string{"n.id AS node_id", "p.period AS period",
+		"count(r.id)::int AS total_n",
+		"count(r.id) FILTER (WHERE r.status <> 'failed')::int AS ok_n",
+		"count(r.id) FILTER (WHERE r.status = 'failed')::int AS failed_n",
+		"count(r.id) FILTER (WHERE r.status = 'failed' AND r.failure_class = 'rate_limited')::int AS rate_limited_n",
+		"count(DISTINCT r.ip)::int AS ip_n"}
+	selects := []string{"n.id::text", "n.name", "p.period"}
+	for _, alias := range countAliases {
+		selects = append(selects, "COALESCE(a."+alias+", 0)")
+	}
+	suffixes := []string{"n", "avg", "min", "max", "sd", "pct"}
 	for _, col := range []string{"down_mbps", "up_mbps", "ping_ms", "jitter_ms", "loss_percent"} {
-		selects = append(selects, metricAggregate("r."+col)...)
+		for i, expr := range metricAggregate("r." + col) {
+			alias := col + "_" + suffixes[i]
+			inner = append(inner, expr+" AS "+alias)
+			if i == 0 {
+				selects = append(selects, "COALESCE(a."+alias+", 0)")
+			} else {
+				selects = append(selects, "a."+alias)
+			}
+		}
 	}
 	selects = append(selects, "n.expected_down_mbps", "n.expected_up_mbps")
-	return `WITH selected_nodes AS (` + selectedNodes + `), periods(period, start_at, end_at) AS (
+	return `WITH selected_nodes AS MATERIALIZED (` + selectedNodes + `), periods(period, start_at, end_at) AS (
  SELECT 'current', $2::timestamptz, $3::timestamptz
  UNION ALL SELECT 'previous', $4::timestamptz, $5::timestamptz
+), agg AS (
+ SELECT ` + joinSQL(inner) + `
+ FROM selected_nodes n CROSS JOIN periods p
+ JOIN results r ON r.node_id = n.id AND r.ts >= p.start_at AND r.ts < p.end_at
+ GROUP BY n.id, p.period
 )
 SELECT ` + joinSQL(selects) + `
 FROM selected_nodes n CROSS JOIN periods p
-LEFT JOIN results r ON r.node_id = n.id AND r.ts >= p.start_at AND r.ts < p.end_at
-GROUP BY n.id, n.name, n.expected_down_mbps, n.expected_up_mbps, p.period
+LEFT JOIN agg a ON a.node_id = n.id AND a.period = p.period
 ORDER BY n.name, n.id, p.period`
 }
 
