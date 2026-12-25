@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,15 +46,24 @@ func freeIPAPIBudgetPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	return pool, ctx
 }
 
-func freeIPAPIRecorder(t *testing.T) (*httptest.Server, *atomic.Int32) {
+func freeIPAPIRecorder(t *testing.T) (*httptest.Server, *atomic.Int32, func() []time.Time) {
 	t.Helper()
 	var requests atomic.Int32
+	var mu sync.Mutex
+	var arrivals []time.Time
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		arrivals = append(arrivals, time.Now())
+		mu.Unlock()
 		requests.Add(1)
 		_, _ = fmt.Fprint(w, `{"ipAddress":"198.51.100.7","countryCode":"US","cityName":"Fixture"}`)
 	}))
 	t.Cleanup(server.Close)
-	return server, &requests
+	return server, &requests, func() []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]time.Time(nil), arrivals...)
+	}
 }
 
 func freeIPAPIBudgetTestInstance(t *testing.T, pool *pgxpool.Pool, now func() time.Time, endpoint string, rate, day int) (Fallback, *budget.Broker) {
@@ -175,38 +185,74 @@ func nextFreeIPAPIAdmission(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 func TestFreeIPAPISharedDatabaseClockIgnoresProcessSkewIntegration(t *testing.T) {
 	pool, ctx := freeIPAPIBudgetPool(t)
 	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
-	server, requests := freeIPAPIRecorder(t)
+	server, requests, arrivalTimes := freeIPAPIRecorder(t)
 	a, broker := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(-freeIPAPIClockSkew), server.URL, 60, 0)
 	b, _ := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(freeIPAPIClockSkew), server.URL, 60, 0)
-	const spacing = 1010 * time.Millisecond
+	const (
+		spacing  = 1010 * time.Millisecond
+		window   = 10 * time.Second
+		attempts = 12
+	)
 
 	before := freeIPAPIDatabaseNow(t, ctx, pool)
-	expectFreeIPAPILookup(t, ctx, a, true)
-	firstDeadline := nextFreeIPAPIAdmission(t, ctx, pool)
-	firstAdmission := firstDeadline.Add(-spacing)
+	start := time.Now()
+	burstCtx, cancel := context.WithTimeout(ctx, window)
+	defer cancel()
+	expectFreeIPAPILookup(t, burstCtx, a, true)
+	deadline := nextFreeIPAPIAdmission(t, ctx, pool)
+	firstAdmission := deadline.Add(-spacing)
 	if firstAdmission.Before(before) || firstAdmission.After(freeIPAPIDatabaseNow(t, ctx, pool)) {
 		t.Fatalf("first admission %s is outside its database-observed request interval", firstAdmission)
 	}
 
-	// An immediate application call can still reach PostgreSQL after the shared interval
-	// under I/O pressure. Assert the spacing of admissions using the durable timestamps.
-	_, err := b.Lookup(ctx, "198.51.100.7")
-	if errors.Is(err, ErrBudgetExhausted) {
-		expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
-		if got := nextFreeIPAPIAdmission(t, ctx, pool); !got.Equal(firstDeadline) {
+	admitted, lastProvider := 1, 0
+	for i := 1; i < attempts; i++ {
+		provider := a
+		if i%2 == 1 {
+			provider = b
+		}
+		_, err := provider.Lookup(burstCtx, "198.51.100.7")
+		if err != nil && !errors.Is(err, ErrBudgetExhausted) {
+			t.Fatalf("burst attempt %d after %v: %v", i+1, time.Since(start), err)
+		}
+		next := nextFreeIPAPIAdmission(t, ctx, pool)
+		if err == nil {
+			if got := next.Sub(deadline); got < spacing {
+				t.Fatalf("admission spacing=%v, want at least %v", got, spacing)
+			}
+			deadline = next
+			admitted++
+			lastProvider = i % 2
+		} else if !next.Equal(deadline) {
 			t.Fatal("a refusal changed the durable pacing deadline")
 		}
-		freeIPAPISleepUntil(t, ctx, pool, firstDeadline.Add(150*time.Millisecond))
-		expectFreeIPAPILookup(t, ctx, b, true)
-	} else if err != nil {
-		t.Fatalf("unexpected response from skewed instance: %v", err)
 	}
-	nextAdmission := nextFreeIPAPIAdmission(t, ctx, pool).Add(-spacing)
-	if nextAdmission.Before(firstDeadline) {
-		t.Fatalf("peer admitted at %s, want at or after %s", nextAdmission, firstDeadline)
+	elapsed := time.Since(start)
+	arrivals := arrivalTimes()
+	if elapsed > window {
+		t.Fatalf("burst took %v, want at most %v", elapsed, window)
 	}
-	expectFreeIPAPICount(t, ctx, broker, requests, 2, 2)
-	t.Logf("two loopback admissions separated by %v on the database clock", nextAdmission.Sub(firstAdmission))
+	if len(arrivals) < 1 || len(arrivals) > 10 || len(arrivals) != admitted {
+		t.Fatalf("HTTP arrivals=%d, admissions=%d, want equal counts from 1 through 10", len(arrivals), admitted)
+	}
+	expectFreeIPAPICount(t, ctx, broker, requests, admitted, int32(admitted))
+	first, last := arrivals[0], arrivals[len(arrivals)-1]
+	t.Logf("%d attempts, %d admissions in %v; first arrival=%s, last arrival=%s, span=%v",
+		attempts, admitted, elapsed, first.Format(time.RFC3339Nano), last.Format(time.RFC3339Nano), last.Sub(first))
+
+	peer := b
+	if lastProvider == 1 {
+		peer = a
+	}
+	freeIPAPISleepUntil(t, ctx, pool, deadline.Add(150*time.Millisecond))
+	expectFreeIPAPILookup(t, ctx, peer, true)
+	nextDeadline := nextFreeIPAPIAdmission(t, ctx, pool)
+	gap := nextDeadline.Sub(deadline)
+	if gap < spacing {
+		t.Fatalf("peer admission spacing=%v, want at least %v", gap, spacing)
+	}
+	expectFreeIPAPICount(t, ctx, broker, requests, admitted+1, int32(admitted+1))
+	t.Logf("peer admission separated by %v on the database clock", gap)
 }
 
 func TestFreeIPAPIRealTTL429RefusesAcrossInstancesThenResumesIntegration(t *testing.T) {
@@ -250,19 +296,42 @@ func TestFreeIPAPIRealTTL429RefusesAcrossInstancesThenResumesIntegration(t *test
 func TestFreeIPAPIBudgetKeepsLowerRateAndDailyLimitIntegration(t *testing.T) {
 	pool, ctx := freeIPAPIBudgetPool(t)
 	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
-	server, requests := freeIPAPIRecorder(t)
-	provider, broker := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(freeIPAPIClockSkew), server.URL, 30, 2)
+	server, requests, _ := freeIPAPIRecorder(t)
+	a, broker := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(freeIPAPIClockSkew), server.URL, 30, 2)
+	b, _ := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(-freeIPAPIClockSkew), server.URL, 30, 2)
 	ctx = withProviderPurpose(ctx, budget.Interactive)
+	const spacing = 2010 * time.Millisecond
 
-	expectFreeIPAPILookup(t, ctx, provider, true)
-	expectFreeIPAPILookup(t, ctx, provider, false) // paced by the 2010ms interval
+	before := freeIPAPIDatabaseNow(t, ctx, pool)
+	expectFreeIPAPILookup(t, ctx, a, true)
+	deadline := nextFreeIPAPIAdmission(t, ctx, pool)
+	first := deadline.Add(-spacing)
+	if first.Before(before) || first.After(freeIPAPIDatabaseNow(t, ctx, pool)) {
+		t.Fatalf("first admission %s is outside its database-observed request interval", first)
+	}
+
+	freeIPAPISleepUntil(t, ctx, pool, first.Add(1110*time.Millisecond))
+	expectFreeIPAPILookup(t, ctx, b, false)
+	if now := freeIPAPIDatabaseNow(t, ctx, pool); !now.Before(deadline) {
+		t.Fatalf("early refusal observed too late: %s, deadline %s", now, deadline)
+	}
+	if got := nextFreeIPAPIAdmission(t, ctx, pool); !got.Equal(deadline) {
+		t.Fatal("a pacing refusal changed the durable deadline")
+	}
 	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
 
-	time.Sleep(2100 * time.Millisecond)
-	expectFreeIPAPILookup(t, ctx, provider, true)
+	freeIPAPISleepUntil(t, ctx, pool, deadline.Add(150*time.Millisecond))
+	expectFreeIPAPILookup(t, ctx, b, true)
+	nextDeadline := nextFreeIPAPIAdmission(t, ctx, pool)
+	if nextDeadline.Sub(deadline) < spacing {
+		t.Fatalf("admission spacing=%v, want at least %v", nextDeadline.Sub(deadline), spacing)
+	}
 	expectFreeIPAPICount(t, ctx, broker, requests, 2, 2)
 
-	time.Sleep(2100 * time.Millisecond)
-	expectFreeIPAPILookup(t, ctx, provider, false) // pacing has elapsed, so the daily limit refuses
+	freeIPAPISleepUntil(t, ctx, pool, nextDeadline.Add(150*time.Millisecond))
+	expectFreeIPAPILookup(t, ctx, a, false) // pacing has elapsed, so the daily limit refuses
+	if got := nextFreeIPAPIAdmission(t, ctx, pool); !got.Equal(nextDeadline) {
+		t.Fatal("a daily-limit refusal changed the durable deadline")
+	}
 	expectFreeIPAPICount(t, ctx, broker, requests, 2, 2)
 }

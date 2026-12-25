@@ -72,19 +72,32 @@ func TestDatabaseClockWindowRejectsElevenInNinePointOneSecondsIntegration(t *tes
 	}
 	admit(brokers[1], start.Add(9100*time.Millisecond), false)
 	store := scriptedPostgresStore(pool, clock)
-	for _, check := range []struct {
-		at   time.Time
-		want int
-	}{{start, 5}, {start.Add(5 * time.Second), 5}} {
-		if used, err := store.Used(ctx, provider, utcDay(check.at)); err != nil || used != check.want {
-			t.Fatalf("day %s count=(%d,%v), want (%d,nil)", check.at.Format("2006-01-02"), used, err, check.want)
+	expectCounts := func(firstDay, secondDay int) {
+		t.Helper()
+		for _, check := range []struct {
+			at   time.Time
+			want int
+		}{{start, firstDay}, {start.Add(5 * time.Second), secondDay}} {
+			if used, err := store.Used(ctx, provider, utcDay(check.at)); err != nil || used != check.want {
+				t.Fatalf("day %s count=(%d,%v), want (%d,nil)", check.at.Format("2006-01-02"), used, err, check.want)
+			}
 		}
 	}
+	expectCounts(5, 5)
 	var rows int
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM geo_provider_usage WHERE provider = $1", window).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("durable window across midnight: rows=%d, error=%v", rows, err)
 	}
 	admit(brokers[0], start.Add(10100*time.Millisecond), true)
+	for i := 1; i < 50; i++ {
+		admit(brokers[i%2], start.Add(10100*time.Millisecond+time.Duration(i)*1010*time.Millisecond), true)
+	}
+	expectCounts(5, 55)
+	admit(brokers[0], start.Add(59999*time.Millisecond), false)
+	expectCounts(5, 55)
+	admit(brokers[0], start.Add(60600*time.Millisecond), true)
+	expectCounts(5, 56)
+	t.Log("60 admissions through t=59.59s; t=59.999s refused with 60 persisted; next admitted at t=60.6s")
 }
 
 func TestDatabaseClockCooldownRejectsEarlyAcrossMidnightIntegration(t *testing.T) {
