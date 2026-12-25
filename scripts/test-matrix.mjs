@@ -112,10 +112,12 @@ function closesControlHead(text) {
   }
   return false;
 }
+// A keyword right after '.' or '#' (whitespace allowed between) is a member name, not a keyword: `value . return / 2` divides.
+const MEMBER_KEYWORD = /[.#]\s*(?:await|new|typeof|void|delete|in|instanceof|return|yield|case)\s*$/;
 function operandPosition(before) {
-  const tail = before.trimEnd();
-  if (POSTFIX.test(tail.slice(-200))) return false;
-  return OPERAND_NEXT.test(tail.slice(-200)) || (tail.endsWith(')') && closesControlHead(tail));
+  const tail = before.trimEnd().slice(-200);
+  if (POSTFIX.test(tail) || MEMBER_KEYWORD.test(tail)) return false;
+  return OPERAND_NEXT.test(tail) || (tail.endsWith(')') && closesControlHead(before.trimEnd()));
 }
 // Index after a regex literal opening at i in operand position (judged from the text scanned so far, strings blanked), else -1.
 function regexEnd(text, i, before) {
@@ -148,10 +150,12 @@ function callArgs(text, start, open = '(', close = ')') {
   return text.slice(start, depth ? i : i - 1);
 }
 function dropSkipped(code) {
-  let out = code;
-  for (let m = SKIPPED.exec(out); m; m = SKIPPED.exec(out)) {
+  let out = code, masked = mask(code);
+  for (let m = SKIPPED.exec(masked); m; m = SKIPPED.exec(masked)) {
     const start = m.index + m[0].length, open = m[0].at(-1);
-    out = out.slice(0, m.index) + out.slice(start + callArgs(out, start, open, open === '{' ? '}' : ')').length + 1);
+    const end = start + callArgs(masked, start, open, open === '{' ? '}' : ')').length + 1;
+    out = out.slice(0, m.index) + out.slice(end);
+    masked = masked.slice(0, m.index) + masked.slice(end);
   }
   return out;
 }
@@ -169,13 +173,13 @@ function mask(code) {
   return out;
 }
 function splitArgs(args, separator = ',') {
-  const out = [];
+  const masked = mask(args), out = [];
   let depth = 0, from = 0, i = 0;
-  while (i < args.length) {
-    if (QUOTES.includes(args[i])) { i = skipString(args, i); continue; }
-    if ('([{'.includes(args[i])) depth++;
-    else if (')]}'.includes(args[i])) depth--;
-    else if (args[i] === separator && !depth) { out.push(args.slice(from, i).trim()); from = i + 1; }
+  while (i < masked.length) {
+    if (QUOTES.includes(masked[i])) { i = skipString(masked, i); continue; }
+    if ('([{'.includes(masked[i])) depth++;
+    else if (')]}'.includes(masked[i])) depth--;
+    else if (masked[i] === separator && !depth) { out.push(args.slice(from, i).trim()); from = i + 1; }
     i++;
   }
   return [...out, args.slice(from).trim()];
@@ -255,7 +259,8 @@ const CONTINUED = /(?:[-+*\/%&|^!~=<>?:.]|(?<![\w$.])(?:await|new|typeof|void|de
 function asiEnds(text, i, j) {
   const body = text.slice(i, j);
   CONTINUES.lastIndex = j + 1;
-  return body.trim() !== '' && !CONTINUED.test(body) && !CONTINUES.test(text);
+  const continued = !MEMBER_KEYWORD.test(body) && CONTINUED.test(body);
+  return body.trim() !== '' && !continued && !CONTINUES.test(text);
 }
 // A '/' in operand position (body start, after an operator, opening bracket or prefix keyword) opens a regex literal,
 // which never spans lines; its commas and brackets are skipped. A misread division only keeps the body open longer.
@@ -286,14 +291,22 @@ function openBody(text, i, arrow) {
 // see openBody) drop a binding.
 const REBIND = /(?<![\w.])(\w+)\s*(?:(?::=|=(?![=>]))(?!\s*["'`])|(?:\*\*|<<|>>>?|&\^|\?\?|&&|\|\||[-+*\/%&|^])=)|(?<![\w.])(\w+(?:\s*,\s*\w+)+)\s*:?=(?![=>])|\bfunc\s*(?:\([^)]*\)\s*)?(?:\w+\s*)?\(([^)]*)\)|\bfunction\b\s*(?:\*\s*)?(?:\w+\s*)?\(([^)]*)\)|\(([^()]*)\)\s*=>|\b(\w+)\s*=>/g;
 // Stack of brace frames over the masked text; each frame saves the prior binding ([value] or null) of names it changes.
-function bindings(code, masked, at) {
+function bindings(code, masked, at, loops) {
   let from = 0;
   for (const m of masked.slice(0, at).matchAll(SCOPE)) from = m.index;
   const text = masked.slice(from, at), out = new Map(), stack = [];
   const touch = n => { const f = stack.at(-1); if (f && !f.saved.has(n)) f.saved.set(n, out.has(n) ? [out.get(n)] : null); };
-  const events = [...bindingMatches(text), ...text.matchAll(REBIND), ...text.matchAll(/[{}]/g)].sort((a, b) => a.index - b.index);
+  const events = [...bindingMatches(text), ...text.matchAll(REBIND), ...text.matchAll(/[{}]/g)];
+  for (const loop of loops) {
+    if (from <= loop.start && loop.start < at && at < loop.end) {
+      events.push({ index: loop.start - from, loopNames: loop.names });
+    }
+  }
+  events.sort((a, b) => a.index - b.index || Number(Boolean(b.loopNames)) - Number(Boolean(a.loopNames)));
   for (const m of events) {
-    if (m[0] === '{') {
+    if (m.loopNames) {
+      for (const name of m.loopNames) { touch(name); out.delete(name); }
+    } else if (m[0] === '{') {
       const head = text.slice(Math.max(...[';', '{', '}', '\n'].map(c => text.lastIndexOf(c, m.index - 1))) + 1, m.index);
       stack.push({ fn: /=>\s*$|\bfunc(?:tion)?\b/.test(head), saved: new Map(), decl: new Set() });
     } else if (m[0] === '}') {
@@ -307,6 +320,7 @@ function bindings(code, masked, at) {
       }
     } else if (m.indices) {
       const n = m[1] || m[2];
+      if (outsideLoopBinding(loops, from + m.index, at, n)) continue;
       touch(n);
       if (m[1] || /^\w+\s*:=/.test(m[0])) stack.at(-1)?.decl.add(n);
       out.set(n, code.slice(from + m.indices[3][0], from + m.indices[3][1]));
@@ -314,16 +328,74 @@ function bindings(code, masked, at) {
       // Parameters (groups 3-6) shadow only while their function body is open at the call site.
       const p = m.slice(3).findIndex(g => g !== undefined);
       if (p >= 0 && !openBody(text, m.index + m[0].length, p >= 2)) continue;
-      for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) { touch(n); out.delete(n); }
+      for (const n of m.slice(1).find(g => g !== undefined)?.match(/\w+/g) ?? []) {
+        if (outsideLoopBinding(loops, from + m.index, at, n)) continue;
+        touch(n); out.delete(n);
+      }
     }
   }
-  for (const n of lateLexical(masked, at)) out.delete(n);
+  for (const n of lateLexical(masked, at, loops)) out.delete(n);
   return out;
 }
 // A const/let declared after the call at the own level of an enclosing block shadows (TDZ) outer bindings of that
 // name across the whole block, closures included; hoisted var, function and class declarations are not modelled.
 const LEXICAL = /(?<![\w$.])(?:const|let)\s+(\w+)/y;
-function lateLexical(masked, at) {
+function declNames(masked, from, stop = masked.length) {
+  const names = [], word = /[A-Za-z_$][\w$]*/y;
+  let depth = 0, start = true;
+  for (let i = from; i < stop; i++) {
+    const c = masked[i];
+    if (start && /[A-Za-z_$]/.test(c)) {
+      word.lastIndex = i;
+      const name = word.exec(masked)[0];
+      names.push(name);
+      i += name.length - 1;
+      start = false;
+    }
+    else if ('([{'.includes(c)) { depth++; start = false; }
+    else if (')]}'.includes(c)) { if (--depth < 0) break; }
+    else if (depth) continue;
+    else if (c === ';') break;
+    else if (c === ',') start = true;
+    else if (c === '\n' && !start && !/[=,+\-*\/?:&|.]\s*$/.test(masked.slice(from, i)) && !/^\s*[,.?:&|=+*\/]/.test(masked.slice(i))) break;
+  }
+  return names;
+}
+// Lexical declarations in a for head belong to the loop, including a single statement body.
+const FOR_HEAD = /\bfor\s*(?:await\s*)?\(/g;
+function loopScopes(masked) {
+  const scopes = [];
+  for (const m of masked.matchAll(FOR_HEAD)) {
+    if (/[.#]$/.test(masked.slice(0, m.index).trimEnd())) continue;
+    const start = m.index + m[0].length;
+    const close = start + callArgs(masked, start).length;
+    const lexical = /^\s*(?:const|let)\s+/.exec(masked.slice(start, close));
+    if (!lexical) continue;
+    const names = declNames(masked, start + lexical[0].length, close);
+    let body = close + 1;
+    while (/\s/.test(masked[body] ?? '')) body++;
+    const end = masked[body] === '{'
+      ? body + callArgs(masked, body + 1, '{', '}').length + 2
+      : loopStatementEnd(masked, body);
+    scopes.push({ start, close, end, names });
+  }
+  return scopes;
+}
+function loopStatementEnd(masked, start) {
+  for (let i = start, depth = 0; i < masked.length; i++) {
+    const c = masked[i];
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c) && --depth < 0) return i;
+    else if (!depth && (c === ';' || (c === '\n' && asiEnds(masked, start, i)))) return i + 1;
+  }
+  return masked.length;
+}
+const loopAtHead = (loops, at) => loops.findLast(loop => loop.start <= at && at < loop.close);
+function outsideLoopBinding(loops, position, at, name) {
+  const loop = loops.findLast(scope => scope.start <= position && position < scope.end && scope.names.includes(name));
+  return loop && at >= loop.end;
+}
+function lateLexical(masked, at, loops) {
   const names = new Set();
   for (let open = blockStart(masked, at), prev = at; masked[open] === '{' && open < prev; prev = open, open = blockStart(masked, open)) {
     const end = open + 1 + callArgs(masked, open + 1, '{', '}').length;
@@ -333,7 +405,8 @@ function lateLexical(masked, at) {
       else if (!depth && i > at) {
         LEXICAL.lastIndex = i;
         const d = LEXICAL.exec(masked);
-        if (d) names.add(d[1]);
+        // For-head declarations shadow only within their loop.
+        if (d && !loopAtHead(loops, i)) for (const n of declNames(masked, i + d[0].length - d[1].length)) names.add(n);
       }
     }
   }
@@ -410,9 +483,11 @@ function blockStart(masked, at) {
 // Collection names with their visible span [name, from, to]: a const/let declaration over the whole of its enclosing
 // block, so a collection in one test never hides a same-named request receiver in another; a bare assignment or var
 // (which may outlive its block) covers the whole file.
-function collections(masked) {
+function collections(masked, loops) {
   return [...masked.matchAll(COLLECTION)].map(c => {
     if (!c[1]) return [c[2], 0, masked.length];
+    const f = loopAtHead(loops, c.index);
+    if (f) return [c[2], f.start, f.end];
     let depth = 0, i = c.index;
     for (; i < masked.length && depth >= 0; i++) depth += masked[i] === '{' ? 1 : masked[i] === '}' ? -1 : 0;
     return [c[2], blockStart(masked, c.index), i];
@@ -421,14 +496,15 @@ function collections(masked) {
 // Operation IDs with executable request evidence in one test source.
 export function evidence(ops, text) {
   const code = dropSkipped(stripComments(text)), masked = mask(code), ids = new Set();
-  const cols = collections(masked);
+  const loops = loopScopes(masked), cols = collections(masked, loops);
   for (const m of masked.matchAll(CALL)) {
     const end = m.index + m[0].length, before = masked.slice(Math.max(0, m.index - 120), end);
     const recv = /\b(\w+)\s*\.\s*\w+\s*\($/.exec(before), bare = !/\.\s*\w+\s*\($/.test(before);
     if (NON_HTTP.test(before) || (recv && cols.some(([n, from, to]) => n === recv[1] && from < m.index && m.index < to))) continue;
     if (!bare && METHODS.includes(m[1].toLowerCase()) && !CLIENT.test(recv?.[1] ?? '')) continue;
-    const bound = bindings(code, masked, m.index);
-    const req = request(m[1], callArgs(code, end), bare, bound);
+    const bound = bindings(code, masked, m.index, loops);
+    const argsEnd = end + callArgs(masked, end).length;
+    const req = request(m[1], code.slice(end, argsEnd), bare, bound);
     if (!req) continue;
     for (const path of argRoutes(bound, req[1]).map(r => resolveRoute(ops, r))) {
       const op = ops.find(o => o.path === path && o.method === req[0]);
@@ -440,6 +516,20 @@ export function evidence(ops, text) {
 // Built-in controls, checked on every run, so a regression in helper recognition fails the gate.
 const CONTROL_OPS = [{ method: 'GET', path: '/api/a/{id}', id: 'getA' }, { method: 'GET', path: '/api/a/export.csv', id: 'exportA' }, { method: 'POST', path: '/api/a', id: 'createA' }, { method: 'DELETE', path: '/api/b/{id}', id: 'deleteB' }, { method: 'GET', path: '/api/a', id: 'listA' }];
 const CONTROLS = [
+  ["const note = \"test.skip(\"; await fetch('/api/a/1');", "getA"],
+  ["value . return / Number('/') / 2;\nconsole.log('retry get(/api/a/1)');", ""],
+  ["const url = '/api/a/1';\nconst hit = url => value . typeof\nawait fetch(url);", "getA"],
+  ["const url = '/api/a/1';\ntest('x', async () => {\n  {\n    await fetch(url);\n    let x = 1, url = '/api/health';\n  }\n});", ""],
+  ["test('x', async () => {\n  const url = '/api/a/1';\n  await fetch(url);\n  for (let url of ['/api/health']) {}\n});", "getA"],
+  ["test('x', async ({request}) => { await request.get('/api/a/1'); for (const request = new Map(); false;) {} });", "getA"],
+  ["await fetch('/api/a/1', { body: s.replace(/\\)/g, '') });", "getA"],
+  ["await fetch('/api/a', { body: s.replace(/'/g, ''), method: 'POST' });", "createA"],
+  ["test('x',async()=>{const url='/api/a/1';for(let url='/api/health';false;){} await fetch(url);});", "getA"],
+  ["test('x',async()=>{const url='/api/a/1';for(let url of ['/api/health']){url='/api/health';} await fetch(url);});", "getA"],
+  ["test('x',async()=>{for(let url='/api/a/1';true;){await fetch(url); break;}});", "getA"],
+  ["test('x',async()=>{const url='/api/a/1';for(let url of ['/api/health']){await fetch(url);}});", ""],
+  ["test('x',{skip:'later'},async()=>{await fetch('/api/a/1');});", ""],
+  ["test.skip('x',async()=>{await fetch('/api/a/1');});", ""],
   ['c.do(http.MethodGet, "/api/a/export.csv", "")', 'exportA'],
   ['do(h, http.MethodGet, "/api/a/"+id, "", nil)', 'getA'],
   ['f.owner("POST", "/api/a", body, tag)', 'createA'],
