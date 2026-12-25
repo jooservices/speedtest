@@ -250,6 +250,16 @@ class ApiMatrixTest(unittest.TestCase):
              "const url = '/api/a/1';\nconst run = async () => {\n  await fetch(url);\n  const other = '/api/health';\n};\nawait run();\n"),
             ('later const in nested block keeps binding', 'tests/lk.mjs', True,
              "const url = '/api/a/1';\nconst run = async () => {\n  await fetch(url);\n  { const url = '/api/health'; }\n};\nawait run();\n"),
+            ('postfix increment then division', 'tests/pi.mjs', True,
+             "let n=1; n++ / fetch('/api/a/1') / 2;\n"),
+            ('postfix decrement then division', 'tests/pd.mjs', True,
+             "let n=1; n-- / fetch('/api/a/1') / 2;\n"),
+            ('statement regex after if head', 'tests/sr.mjs', True,
+             "if (true) /'/.test('');\nawait fetch('/api/a/1');\n"),
+            ('statement regex after if head, route only in console.log', 'tests/sq.mjs', False,
+             "if (true) /'/.test('');\nconsole.log('retry get(/api/a/1)');\n"),
+            ('earlier quoted regex then console.log stays uncredited', 'tests/qr.mjs', False,
+             "const re = /'/;\nconst m = 'x';\nconsole.log('retry get(/api/a/1)');\n"),
         ]
         for name, rel, credited, src in cases:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:

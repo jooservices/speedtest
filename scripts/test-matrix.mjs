@@ -77,19 +77,46 @@ function commentEnd(text, i) {
   if (two === '/*') { const end = text.indexOf('*/', i + 2); return end < 0 ? text.length : end + 2; }
   return -1;
 }
-// Index after a regex literal opening at i in operand position (judged from the text scanned so far), else -1.
+// After a postfix ++/-- (a run of exactly two) a '/' divides; after the ')' closing an if/while/for head it opens a regex.
+const POSTFIX = /(?<!\+)\+\+$|(?<!-)--$/;
+const CONTROL_HEAD = /(?<![\w$.])(?:if|while|for(?:\s+await)?)\s*$/;
+// Scans back at most 1000 chars from the ')' ending text to its '(' and tests the keyword before it; callers pass text whose strings and regex bodies are already blanked.
+function closesControlHead(text) {
+  for (let k = text.length - 1, depth = 0; k >= 0 && text.length - k <= 1000; k--) {
+    if (text[k] === ')') depth++;
+    else if (text[k] === '(' && --depth === 0) {
+      const start = Math.max(0, k - 200);
+      const head = CONTROL_HEAD.exec(text.slice(start, k));
+      if (!head) return false;
+      let previous = start + head.index - 1;
+      while (previous >= 0 && /\s/.test(text[previous])) previous--;
+      return text[previous] !== '.' && text[previous] !== '#';
+    }
+  }
+  return false;
+}
+function operandPosition(before) {
+  const tail = before.trimEnd();
+  if (POSTFIX.test(tail.slice(-200))) return false;
+  return OPERAND_NEXT.test(tail.slice(-200)) || (tail.endsWith(')') && closesControlHead(tail));
+}
+// Index after a regex literal opening at i in operand position (judged from the text scanned so far, strings blanked), else -1.
 function regexEnd(text, i, before) {
-  if (text[i] !== '/' || !OPERAND_NEXT.test(before.trimEnd().slice(-200))) return -1;
+  if (text[i] !== '/' || !operandPosition(before)) return -1;
   REGEX_LITERAL.lastIndex = i;
   return REGEX_LITERAL.test(text) ? REGEX_LITERAL.lastIndex : -1;
 }
 export function stripComments(text) {
-  let out = '', i = 0;
+  // blank mirrors out with string contents and regex bodies blanked (as mask does), so paren scans never see them.
+  let out = '', blank = '', i = 0;
   while (i < text.length) {
-    const end = QUOTES.includes(text[i]) ? -1 : commentEnd(text, i);
-    const re = end < 0 && !QUOTES.includes(text[i]) ? regexEnd(text, i, out) : -1;
-    const next = QUOTES.includes(text[i]) ? skipString(text, i) : end >= 0 ? end : re >= 0 ? re : i + 1;
-    out += end >= 0 ? ' ' : text.slice(i, next);
+    const quoted = QUOTES.includes(text[i]);
+    const end = quoted ? -1 : commentEnd(text, i);
+    const re = end < 0 && !quoted ? regexEnd(text, i, blank) : -1;
+    const next = quoted ? skipString(text, i) : end >= 0 ? end : re >= 0 ? re : i + 1;
+    const chunk = text.slice(i, next);
+    out += end >= 0 ? ' ' : chunk;
+    blank += end >= 0 ? ' ' : quoted ? chunk[0] + ' '.repeat(Math.max(0, chunk.length - 2)) + (chunk.length > 1 ? chunk.at(-1) : '') : re >= 0 ? '/' + ' '.repeat(chunk.length - 1) : chunk;
     i = next;
   }
   return out;
@@ -457,6 +484,15 @@ const CONTROLS = [
   ["const re = /'/;\nawait fetch('/api/a/1');", 'getA'],
   ["const re = /'/, mock = /fetch\\('\\/api\\/a\\/1'\\)/;\nconsole.log('x');", ''],
   ["const value = 10" + ' '.repeat(256) + "/ fetch('/api/a/1') / 2;", 'getA'],
+  ["let n=1; n++ / fetch('/api/a/1') / 2;", 'getA'],
+  ["let n=1; n-- / fetch('/api/a/1') / 2;", 'getA'],
+  ["if (true) /'/.test('');\nawait fetch('/api/a/1');", 'getA'],
+  ["if (true) /'/.test('');\nconsole.log('retry get(/api/a/1)');", ''],
+  ["const v = (n) / fetch('/api/a/1') / 2;", 'getA'],
+  ["for (const k of ks) /'/.test(k);\nawait fetch('/api/a/1');", 'getA'],
+  ["if (s.includes(')')) /'/.test(s);\nawait fetch('/api/a/1');", 'getA'],
+  ["x.if(a) / fetch('/api/a/1') / 2;", 'getA'],
+  ["x . if(a) / fetch('/api/a/1') / 2;", 'getA'],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
