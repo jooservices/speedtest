@@ -305,17 +305,18 @@ async function reloadGroup(fx, labels) {
   });
 }
 
-const groups = [
-  ['AC1 tab strip focus restore', tabStripGroup],
-  ['AC1 AC2 theme writes keep keyboard focus and respect a newer focus target', themeWriteGroup],
-  ['AC1 AC2 AC3 reload and navigation keep or release focus correctly', reloadGroup],
-];
-
-for (const [language, labels] of Object.entries(locales)) {
-  for (const [title, run] of groups) {
-    test(`${title} (${language})`, { timeout: 30_000 }, async sub => {
-      const fixture = await openGroup(sub, language, labels);
-      await run(fixture, labels);
-    });
-  }
+function focusCase(language, run) {
+  return async sub => {
+    const labels = locales[language];
+    const fixture = await openGroup(sub, language, labels);
+    await run(fixture, labels);
+  };
 }
+
+const deadline = { timeout: 30_000 };
+test('AC1 tab strip focus restore (en)', deadline, focusCase('en', tabStripGroup));
+test('AC1 AC2 theme writes keep keyboard focus and respect a newer focus target (en)', deadline, focusCase('en', themeWriteGroup));
+test('AC1 AC2 AC3 reload and navigation keep or release focus correctly (en)', deadline, focusCase('en', reloadGroup));
+test('AC1 tab strip focus restore (vi)', deadline, focusCase('vi', tabStripGroup));
+test('AC1 AC2 theme writes keep keyboard focus and respect a newer focus target (vi)', deadline, focusCase('vi', themeWriteGroup));
+test('AC1 AC2 AC3 reload and navigation keep or release focus correctly (vi)', deadline, focusCase('vi', reloadGroup));
