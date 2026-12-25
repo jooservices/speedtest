@@ -816,6 +816,23 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertEqual(self.reasons(self.summary(out)), ["timeout example.com/a"])
         self.assert_private(out, err, "timed out")
 
+    def test_many_test_owned_timeouts_cannot_hide_another_package_reason(self):
+        noisy = "example.com/noisy"
+        affected = "example.com/affected"
+        events = [event("start", noisy), event("start", affected)]
+        for i in range(302):
+            events.append(event("output", noisy, f"TestTimeout{i}", Output="panic: test timed out after 100ms\n"))
+        events.extend([
+            event("output", affected, Output="signal: killed\n"),
+            event("fail", affected),
+            event("fail", noisy),
+        ])
+        code, out, err = self.run_report("".join(events), exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(sorted(self.reasons(self.summary(out))),
+                         ["killed example.com/affected", "timeout example.com/noisy"])
+        self.assert_private(out, err, "timed out", "signal: killed")
+
     def test_clean_stream_with_raw_markers_still_passes(self):
         events = "".join([
             event("start", "example.com/a"),

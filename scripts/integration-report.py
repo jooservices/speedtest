@@ -17,6 +17,7 @@ import sys
 SUMMARY_LIMIT = 8192
 MAX_LINE = 1 << 20
 MAX_DETAILS = 300
+MAX_TEST_REASONS_PER_PACKAGE = 2
 MAX_NAME = 160
 HEADER = "=== integration report ==="
 FOOTER = "=== end integration report ==="
@@ -187,7 +188,10 @@ class Report:
             self.fail(package, test)
         if test:
             if action == "pass":
-                self.reasons.pop((package, test), None)
+                reasons = self.reasons.get(package, {})
+                reasons.pop(test, None)
+                if not reasons:
+                    self.reasons.pop(package, None)
             self.settle_phase(action, package, test)
             return
         self.open.discard(package)
@@ -201,13 +205,11 @@ class Report:
         path = package_path(package)
         explained = (package in self.failed_tests or failed_build or path in self.build_packages
                      or path in self.race_packages)
-        owners = [owner for owner in self.reasons if owner[0] == package]
+        reasons = self.reasons.pop(package, {})
         if action == "fail" and not explained:
-            reason = self.reasons[owners[0]] if owners else "unknown"
+            reason = next(iter(reasons.values()), "unknown")
             self.infer(f"reported reason {reason} {path}")
         self.failed_tests.discard(package)
-        for owner in owners:
-            del self.reasons[owner]
 
     def fail(self, package, test):
         """Count one failure. Race and build markers only become decisive once their scope fails."""
@@ -274,11 +276,17 @@ class Report:
         self.remember(self.races, name)
 
     def note_reason(self, package, text, test=""):
-        """Keep the first fixed category per scope. Event text is never stored."""
+        """Keep the first fixed category per scope and reserve each package's own slot."""
         category = classify(text)
-        owner = (package, test)
-        if category and owner not in self.reasons and len(self.reasons) < MAX_DETAILS:
-            self.reasons[owner] = category
+        if not category:
+            return
+        if package not in self.reasons:
+            if len(self.reasons) >= MAX_DETAILS:
+                return
+            self.reasons[package] = {}
+        reasons = self.reasons[package]
+        if not test or len(reasons.keys() - {""}) < MAX_TEST_REASONS_PER_PACKAGE:
+            reasons.setdefault(test, category)
 
     def output(self, package, test, text):
         """Match exact Go lines only. test2json may attribute a race report to another test."""
