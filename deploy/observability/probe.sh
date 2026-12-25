@@ -117,7 +117,7 @@ parse_target() {
   fi
   [ -n "$HOSTRAW" ] || return 0
   case "$HOSTRAW" in *[!A-Za-z0-9._-]*) return 0;; esac
-  h=$(printf '%s' "$HOSTRAW" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9.-')
+  h=$(printf '%s' "$HOSTRAW" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz' | tr -cd 'a-z0-9.-')
   host=""
   oldifs=$IFS; IFS=.; set -f
   for l in $h; do
