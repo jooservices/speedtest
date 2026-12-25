@@ -173,6 +173,7 @@ Each finding has one row below with a decision:
 | `plural /api/usage/advice` | exception | Estimate computed from the previous 30 days of results. |
 | `list-page GET /api/usage/budgets` | exception | One budget per scope; the list is not paged in v1. |
 | `status GET /api/usage/budgets 503` | exception | The budget store is temporarily unavailable; no standard code covers that. |
+| `status POST /api/nodes/{id}/install-token 503` | exception | Secure issuance is not configured (the server crypto key is unset); no standard code covers that. |
 | `list-page GET /api/stats/events` | exception | Returns the newest 500 marks, a bounded list. |
 | `plural /api/dashboard` | exception | Single snapshot of the fleet, not a collection. |
 | `list-page GET /api/series` | exception | Bounded series of at most `maxPoints` per node. |

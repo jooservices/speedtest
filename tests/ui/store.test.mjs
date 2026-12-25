@@ -1159,3 +1159,101 @@ test('AC3 demo deletion accepts the rule as shown or its ID', () => {
   ST.deleteRule(second.id);
   assert.ok(!ST.rules().some(r => r.id === first.id || r.id === second.id));
 });
+
+test('JOOST-250: a queued webhook test returns its delivery ID and following it stops polling once aborted', async () => {
+  const center = templateTestCenter(['pending', 'sent']);
+  const { ST, context } = runtime('http://localhost', { fetch: center.fetch });
+  const timers = [];
+  let timerScheduled;
+  const scheduled = new Promise(resolve => { timerScheduled = resolve; });
+  context.setTimeout = (fn, ms) => { timers.push({ fn, ms }); timerScheduled(); return timers.length; };
+  context.clearTimeout = () => {};
+
+  const requestId = globalThis.crypto.randomUUID();
+  const returnedId = await ST.queueTestNotification('webhook', requestId);
+  assert.equal(returnedId, 'delivery-1');
+  const posts = center.requests.filter(r => r.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].idempotencyKey, requestId);
+  assert.equal(posts[0].csrf, 'fake-csrf');
+
+  const controller = new AbortController();
+  const outcome = ST.followNotificationTest(returnedId, controller.signal).then(
+    () => { throw new Error('followNotificationTest resolved after abort'); },
+    error => error,
+  );
+  await scheduled;
+  const deliveryPath = '/api/notifications/deliveries/delivery-1';
+  assert.equal(center.requests.filter(r => r.method === 'GET' && r.path === deliveryPath).length, 1);
+
+  controller.abort();
+  timers[0].fn();
+  const error = await outcome;
+  assert.equal(error.name, 'AbortError');
+  assert.equal(controller.signal.aborted, true);
+
+  assert.equal(center.requests.filter(r => r.method === 'POST').length, 1);
+  assert.equal(center.requests.filter(r => r.method === 'GET' && r.path === deliveryPath).length, 1);
+});
+
+test('JOOST-250 the setup wizard reviews the effective schedule before enabling measurements', async () => {
+  const { ST } = runtime('http://localhost');
+  const config = { interval: 45, offset: 10, enabled: false };
+  ST.api.request = async path => {
+    assert.equal(path, '/api/schedules/node%2Ffixture');
+    return {
+      data: {
+        engine: 'librespeed',
+        config,
+        engines: [
+          { engine: 'librespeed', config },
+          { engine: 'ookla', config: { interval: 60, offset: 0, enabled: true } },
+        ],
+      },
+    };
+  };
+  const review = await ST.reviewNodeSchedule('node/fixture');
+  assert.deepEqual(review.config, config);
+  assert.deepEqual(JSON.parse(review.reviewed), {
+    primary: 'librespeed',
+    engines: [
+      ['librespeed', 45, 10, false],
+      ['ookla', 60, 0, true],
+    ],
+  });
+});
+
+test('JOOST-250 first-result observation retries a missing result and surfaces other errors', async () => {
+  const { ST, context } = runtime('http://localhost');
+  const missing = Object.assign(new Error('not indexed yet'), { status: 404 });
+  const unavailable = Object.assign(new Error('analysis unavailable'), { status: 503 });
+  const replies = [missing, { id: 'result/one', ts: '2026-12-24T03:00:00Z', status: 'ok' }, unavailable];
+  const requests = [];
+  const waits = [];
+  let refreshes = 0;
+  ST.load = async () => { refreshes++; };
+  context.setTimeout = (fn, ms) => {
+    waits.push(ms);
+    queueMicrotask(fn);
+    return 1;
+  };
+  ST.api.request = async path => {
+    requests.push(path);
+    if (path === '/api/nodes/node%2Ffixture/commands/command%2Fone') {
+      return { data: { status: 'succeeded', resultId: 'result/one' } };
+    }
+    assert.equal(path, '/api/results/result%2Fone');
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return { data: reply };
+  };
+  const result = await ST.followTest('node/fixture', 'command/one');
+  assert.equal(result.id, 'result/one');
+  assert.equal(result.ts, Date.parse('2026-12-24T03:00:00Z'));
+  assert.deepEqual(waits, [1500]);
+  assert.equal(refreshes, 1);
+  await assert.rejects(ST.followTest('node/fixture', 'command/one'), error => error === unavailable);
+  assert.deepEqual(waits, [1500], 'a non-404 response does not schedule another poll');
+  assert.equal(requests.filter(path => path === '/api/results/result%2Fone').length, 3);
+  assert.equal(replies.length, 0);
+});

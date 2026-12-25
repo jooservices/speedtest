@@ -288,24 +288,93 @@ func (s *Service) IssueInstallToken(ctx context.Context, nodeID string) (string,
 	if err != nil {
 		return "", "", err
 	}
-	token, err := s.secret("enr_")
+	token, err := s.issueInstallTokenTx(ctx, tx, nodeID)
 	if err != nil {
 		return "", "", err
-	}
-	credentialID, err := s.uuid()
-	if err != nil {
-		return "", "", err
-	}
-	if _, err := tx.Exec(ctx, "UPDATE node_credentials SET revoked_at=now() WHERE node_id=$1 AND kind='enrollment' AND consumed_at IS NULL AND revoked_at IS NULL", nodeID); err != nil {
-		return "", "", err
-	}
-	if _, err := tx.Exec(ctx, "INSERT INTO node_credentials(id,node_id,kind,token_hash,expires_at) VALUES($1,$2,'enrollment',$3,now()+$4*interval '1 second')", credentialID, nodeID, hashSecret(token), enrollmentLifetime.Seconds()); err != nil {
-		return "", "", translateDBError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", "", err
 	}
 	return token, nodeName, nil
+}
+
+// issueInstallTokenTx revokes any live enrollment token and inserts a new one.
+// The caller must already hold the node row lock.
+func (s *Service) issueInstallTokenTx(ctx context.Context, tx pgx.Tx, nodeID string) (string, error) {
+	token, err := s.secret("enr_")
+	if err != nil {
+		return "", err
+	}
+	credentialID, err := s.uuid()
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE node_credentials SET revoked_at=now() WHERE node_id=$1 AND kind='enrollment' AND consumed_at IS NULL AND revoked_at IS NULL", nodeID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, "INSERT INTO node_credentials(id,node_id,kind,token_hash,expires_at) VALUES($1,$2,'enrollment',$3,now()+$4*interval '1 second')", credentialID, nodeID, hashSecret(token), enrollmentLifetime.Seconds()); err != nil {
+		return "", translateDBError(err)
+	}
+	return token, nil
+}
+
+func requireNeverEnrolledIdle(ctx context.Context, tx pgx.Tx, nodeID string) error {
+	var enrolled, activeJob bool
+	if err := tx.QueryRow(ctx, `
+			SELECT
+			  EXISTS(SELECT 1 FROM node_credentials WHERE node_id=$1 AND (kind='bearer' OR (kind='enrollment' AND consumed_at IS NOT NULL))),
+			  EXISTS(SELECT 1 FROM installer_jobs WHERE node_id=$1 AND status IN ('pending','running'))`,
+		nodeID).Scan(&enrolled, &activeJob); err != nil {
+		return err
+	}
+	if enrolled || activeJob {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Service) reissuePendingInstallTokenTx(ctx context.Context, tx pgx.Tx, nodeID string) (any, error) {
+	node, err := lockNode(ctx, tx, nodeID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if node.Enabled {
+		return nil, ErrConflict
+	}
+	if err := requireNeverEnrolledIdle(ctx, tx, nodeID); err != nil {
+		return nil, err
+	}
+	token, err := s.issueInstallTokenTx(ctx, tx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"token": token, "name": node.Name}, nil
+}
+
+// ReissuePendingInstallToken lets an owner recover a manual installation for a
+// node that was never enrolled. It refuses enabled nodes, any node with
+// enrollment history, and nodes with an active installer job.
+func (s *Service) ReissuePendingInstallToken(ctx context.Context, nodeID, principal, idempotencyKey string) (string, string, error) {
+	if !validUUID(nodeID) {
+		return "", "", ErrNotFound
+	}
+	raw, _, err := s.idempotent(ctx, principal, "reissue-install-token:"+nodeID, idempotencyKey, map[string]string{"nodeId": nodeID}, func(tx pgx.Tx) (any, error) {
+		return s.reissuePendingInstallTokenTx(ctx, tx, nodeID)
+	})
+	if err != nil {
+		return "", "", err
+	}
+	var out struct {
+		Token string `json:"token"`
+		Name  string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", "", err
+	}
+	return out.Token, out.Name, nil
 }
 
 // RevokeInstallToken makes an unused installer-issued token unusable. A

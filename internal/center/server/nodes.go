@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/jooservices/speedtest/internal/center/agentapi"
@@ -21,6 +22,7 @@ type NodeCredentialService interface {
 	CreateNode(context.Context, nodes.Input, string, string) (json.RawMessage, bool, error)
 	Enroll(context.Context, string, string, string, string) (map[string]any, error)
 	RotateCredential(context.Context, string, string, string) (json.RawMessage, bool, error)
+	ReissuePendingInstallToken(context.Context, string, string, string) (string, string, error)
 	RevokeCredential(context.Context, string) error
 	AuthenticateAgent(context.Context, string) (string, error)
 	ValidateEnrollmentKey(context.Context, string) (string, error)
@@ -142,6 +144,8 @@ func newAPIHandler(service NodeCredentialService, perMinute int, ownerAuth *serv
 			handleEnroll(service, limiter, w, r)
 		case r.URL.Path == "/api/settings/enrolment-key":
 			handleRotateEnrollmentKey(service, w, r)
+		case isInstallTokenPath(r.URL.Path):
+			handleReissueInstallToken(service, limiter, w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/nodes/"):
 			handleNodeCredential(service, limiter, w, r)
 		default:
@@ -166,6 +170,9 @@ func allowedNodeMethods(path string) []string {
 	case "/api/nodes", "/api/agent/tokens", "/api/agent/enroll", "/api/settings/enrolment-key":
 		return []string{http.MethodPost}
 	}
+	if isInstallTokenPath(path) {
+		return []string{http.MethodPost}
+	}
 	if strings.HasPrefix(path, "/api/agent/") {
 		return []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete}
 	}
@@ -185,6 +192,9 @@ func isOwnerMutation(r *http.Request) bool {
 	if r.URL.Path == "/api/nodes" || r.URL.Path == "/api/settings/enrolment-key" {
 		return r.Method == http.MethodPost
 	}
+	if isInstallTokenPath(r.URL.Path) {
+		return r.Method == http.MethodPost
+	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	return len(parts) == 4 && parts[0] == "api" && parts[1] == "nodes" && parts[3] == "credential" &&
 		(r.Method == http.MethodPost || r.Method == http.MethodDelete)
@@ -195,6 +205,9 @@ func isCredentialAPIPath(path string) bool {
 		return true
 	}
 	if strings.HasPrefix(path, "/api/agent/") {
+		return true
+	}
+	if isInstallTokenPath(path) {
 		return true
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -316,6 +329,56 @@ func handleRotateEnrollmentKey(service NodeCredentialService, w http.ResponseWri
 		return
 	}
 	writeEnvelope(w, http.StatusCreated, "Enrollment key rotated", data)
+}
+
+// installTokenNodeID extracts {id} from /api/nodes/{id}/install-token.
+func installTokenNodeID(path string) (string, bool) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 4 || parts[0] != "api" || parts[1] != "nodes" || parts[2] == "" || parts[3] != "install-token" {
+		return "", false
+	}
+	return parts[2], true
+}
+
+func isInstallTokenPath(path string) bool {
+	_, ok := installTokenNodeID(path)
+	return ok
+}
+
+func handleReissueInstallToken(service NodeCredentialService, limiter *nodeRateLimiter, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	nodeID, ok := installTokenNodeID(r.URL.Path)
+	if !ok {
+		writeNotFoundProblem(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, r, http.MethodPost)
+		return
+	}
+	principal, err := ownerPrincipal(r)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	if !allowRate(limiter, "owner:"+principal, w, r) {
+		return
+	}
+	key, ok := idempotencyKey(w, r)
+	if !ok {
+		return
+	}
+	token, name, err := service.ReissuePendingInstallToken(r.Context(), nodeID, principal, key)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/api/v1/nodes/"+url.PathEscape(nodeID))
+	writeEnvelope(w, http.StatusCreated, "Node enrollment token issued", map[string]string{
+		"nodeId": nodeID,
+		"token":  token,
+		"name":   name,
+	})
 }
 
 func handleNodeCredential(service NodeCredentialService, limiter *nodeRateLimiter, w http.ResponseWriter, r *http.Request) {

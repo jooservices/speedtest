@@ -73,7 +73,8 @@ check_verified_install() {
 
 # 1. Success on amd64.
 rm -rf "$work/root"
-run_install SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install.sh" --token tok123 --name "vm 1" >"$work/out1.log" 2>&1 || {
+display_name="Máy \"Lab\" - O'Brien"
+run_install SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install.sh" --token tok123 --name "$display_name" >"$work/out1.log" 2>&1 || {
 	cat "$work/out1.log" >&2
 	fail "install failed"
 }
@@ -81,10 +82,13 @@ run_install SPEEDTEST_INSTALL_UNAME_M=x86_64 sh "$work/install.sh" --token tok12
 [ -x "$work/root/usr/local/bin/speedtest-agent" ] || fail "binary not installed or not executable"
 [ -f "$work/root/etc/systemd/system/speedtest-agent.service" ] || fail "service unit not installed"
 args="$(cat "$work/root/etc/speedtest-agent/enroll-args")"
-[ "$args" = "enroll --center $url --token tok123 --name vm 1" ] || fail "unexpected enrol arguments: $args"
+[ "$args" = "enroll --center $url --token tok123 --name $display_name" ] || fail "unexpected enrol arguments: $args"
 [ -f "$work/root/etc/speedtest-agent/credential" ] || fail "credential not written"
 grep -q "^SPEEDTEST_AGENT_CENTER=" "$work/root/etc/speedtest-agent/.env" || fail "center address not written for the service"
-grep -q "^name: " "$work/root/etc/speedtest-agent/config.yaml" || fail "node name not written"
+cat >"$work/expected-name.yaml" <<'EOF'
+name: "Máy \"Lab\" - O'Brien"
+EOF
+head -n 1 "$work/root/etc/speedtest-agent/config.yaml" | cmp - "$work/expected-name.yaml" || fail "node name did not survive YAML encoding"
 check_verified_install amd64 "$work/out1.log"
 printf 'ok: AC2 install on amd64\n'
 
@@ -189,7 +193,9 @@ printf 'ok: unsupported architecture refused\n'
 
 # 5. Missing token and invalid name.
 run_install sh "$work/install.sh" --name n >/dev/null 2>&1 && fail "missing token accepted"
-run_install sh "$work/install.sh" --token t --name 'bad;name' >/dev/null 2>&1 && fail "unsafe node name accepted"
+multiline_name="$(printf 'first\nsecond')"
+run_install sh "$work/install.sh" --token t --name "$multiline_name" >"$work/multiline.log" 2>&1 && fail "multiline node name accepted"
+grep -Fq "the node name must be on one line" "$work/multiline.log" || fail "missing multiline validation hint"
 printf 'ok: input validation\n'
 
 # 6. Not root and no test root: refuses.

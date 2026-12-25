@@ -949,8 +949,12 @@ paths:
       tags:
         - Nodes
       summary: Queue manual run
-      description: Queues run_now. Poll Location (/api/nodes/{id}/commands/{commandId}). 409 when paused
-        or already running. Never overlaps tests on this node.
+      description: >-
+        Queues a manual test and returns its command in Location. With a UUID
+        Idempotency-Key, the UUID is the command ID. Replaying the UUID on the same
+        node returns that command. Keys of other forms retain generated command
+        IDs. New commands return 409 when the node is paused or another test is
+        pending or running.
       security:
         - SessionCookie: []
         - OwnerBearer: []
@@ -1243,6 +1247,100 @@ paths:
           description: Resource identifier.
           schema:
             $ref: "#/components/schemas/ID"
+  /api/nodes/{id}/install-token:
+    post:
+      x-rest-exception:
+        - "status POST /api/nodes/{id}/install-token 503: Secure issuance is not configured (the server crypto key is unset); no standard code covers that."
+      operationId: issueInstallToken
+      deprecated: true
+      x-canonical-path: "/api/v1/nodes/{id}/install-token"
+      x-access-token-scope: full
+      tags:
+        - Nodes
+      summary: Issue node install token
+      description: Issues a one-time install token for a node that has not yet enrolled; returns the
+        token once. The first successful issuance for an Idempotency-Key revokes any previously
+        issued install token for the node before returning the new one. A replay by the same owner
+        with the same key within 24h returns the original response, including the original token,
+        and performs no additional mutation. Fresh issuance is rejected with 409 when the node is
+        enabled, has enrolled, or has an active SSH install job. Requests authenticated with SessionCookie
+        must pass the owner session CSRF check; a failed check returns 403. Responses are not
+        cacheable.
+      security:
+        - SessionCookie: []
+        - OwnerBearer: []
+      responses:
+        "201":
+          description: Created
+          headers:
+            Cache-Control:
+              description: Always `no-store`; the response contains a one-time secret.
+              schema:
+                type: string
+                const: no-store
+            Location:
+              description: Canonical URL of the existing node, `/api/v1/nodes/{id}`. Set only after the token is issued successfully.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Success"
+                  - type: object
+                    properties:
+                      code:
+                        const: 201
+                      data:
+                        type: object
+                        additionalProperties: false
+                        required:
+                          - nodeId
+                          - token
+                          - name
+                        properties:
+                          nodeId:
+                            type: string
+                            format: uuid
+                            description: Identifier of the node the token was issued for.
+                          token:
+                            type: string
+                            description: One-time install token. Returned only in this response and
+                              in same-key idempotent replays; store and deliver it securely.
+                          name:
+                            type: string
+                            description: Node name.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+        "503":
+          description: Service unavailable. Secure issuance is not configured.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Resource identifier.
+          schema:
+            $ref: "#/components/schemas/ID"
+        - $ref: "#/components/parameters/CSRF"
+        - $ref: "#/components/parameters/Idempotency"
   /api/nodes/{id}/credential:
     post:
       operationId: rotateCredential
@@ -3841,7 +3939,10 @@ paths:
       summary: Queue test notification
       description: channel is email, telegram, slack or webhook; reject unconfigured destinations with
         422. Poll /api/notifications/deliveries/{id} at a modest rate (for example once per second).
-        Requires same-origin Origin and the session CSRF token.
+        Requires same-origin Origin and the session CSRF token. When one UUID Idempotency-Key
+        is supplied, it becomes the delivery ID. Repeating it for the same channel returns the
+        original delivery, including after that channel is disabled. Reusing it for a different
+        delivery returns 409. Omitted headers and non-UUID keys retain generated IDs.
       security:
         - SessionCookie: []
         - OwnerBearer: []
@@ -3879,7 +3980,12 @@ paths:
           schema:
             $ref: "#/components/schemas/Channel"
         - $ref: "#/components/parameters/CSRF"
-        - $ref: "#/components/parameters/Idempotency"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: UUID that allows the same test delivery to be recovered after losing its response.
+          schema:
+            type: string
   /api/notifications/deliveries:
     get:
       operationId: listDeliveries
@@ -5556,10 +5662,16 @@ components:
       description: >-
         Replace schedules with one or two distinct engines reported by the node.
         A single engine becomes primary. Supplying both retains the current primary.
+        Activate a paused node atomically with the reviewed schedule by supplying
+        activate and exactly one enabled engine reported by the node.
         History and server pins are preserved.
       type: object
       additionalProperties: false
       properties:
+        activate:
+          type: boolean
+          description: Enable a paused node and save its reviewed schedule in one operation.
+          default: false
         engines:
           type: array
           minItems: 1

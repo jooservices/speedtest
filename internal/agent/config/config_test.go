@@ -53,7 +53,7 @@ func TestLoadEmptyFile(t *testing.T) {
 
 func TestLoadFromFile(t *testing.T) {
 	path := writeFile(t, t.TempDir(), "config.yaml", ""+
-		"name: viettel-fast-50\n"+
+		"name: \"Máy \\\"Lab\\\" - O'Brien\"\n"+
 		"engine: librespeed\n"+
 		"parallel_connections: 8\n"+
 		"expected_download_mbps: 300\n"+
@@ -68,7 +68,7 @@ func TestLoadFromFile(t *testing.T) {
 
 	want := Config{
 		Engine:               "librespeed",
-		Name:                 "viettel-fast-50",
+		Name:                 "Máy \"Lab\" - O'Brien",
 		ExpectedDownloadMbps: 300,
 		ExpectedUploadMbps:   150,
 		Interval:             45 * time.Minute,

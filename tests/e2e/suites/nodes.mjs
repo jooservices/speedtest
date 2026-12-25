@@ -575,15 +575,55 @@ export function nodesSuite(T, ctx) {
       await T.fill('Expected upload', '50', dialog);
       await T.press('Continue', dialog);
       await T.press(/I will run a command/, dialog);
-      const command = await dialog.locator('pre, code, .code').first().innerText();
-      const token = /--token\s+(\S+)/.exec(command)?.[1];
-      assert.ok(token && token.length > 20, 'the wizard shows a real one-time enrolment key: ' + command.slice(0, 80));
+      const commandBlock = dialog.locator('pre').filter({ hasText: 'curl -fsSL' });
+      const command = await commandBlock.innerText();
+      const token = /--token\s+'([A-Za-z0-9_-]+)'/.exec(command)?.[1];
+      assert.ok(token && token.length > 20, 'the wizard shows a real one-time enrolment key');
       assert.match(command, /install\.sh/);
+      assert.equal(T.db("select enabled::text from nodes where name='E2E-1'"), 'false');
       await T.press('I ran the command', dialog);
       const agent = await startAgent(stack, { name: 'E2E-1', token, backoffInitial: '90s', backoffMax: '90s' });
       await T.see('E2E-1 is online', dialog, 90000);
-      await submitScheduledResult(stack, { name: 'E2E-1' });
-      await dialog.getByText(/First result: .* down, .* up, .* ping\./).waitFor({ timeout: 90000 });
+      const enginePicker = dialog.getByLabel('Test engine');
+      await enginePicker.waitFor({ timeout: 90000 });
+      const pausedConfig = await fetchAgentConfig(stack, 'E2E-1');
+      assert.equal(pausedConfig.schedule.enabled, false, 'the enrolled agent is paused until consent');
+      assert.equal(T.db("select count(*) from results r join nodes n on n.id=r.node_id where n.name='E2E-1'"), '0');
+      const measurementConsent = dialog.getByRole('checkbox', { name: 'Allow speed tests from this node' });
+      await enginePicker.selectOption('ookla');
+      await measurementConsent.focus();
+      await page.keyboard.press('Space');
+      assert.equal(await measurementConsent.isChecked(), true);
+      const wizardNode = T.db("select id::text from nodes where name='E2E-1'");
+      assert.match(wizardNode, /^[0-9a-f-]{36}$/);
+      const queued = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const settled = Promise.withResolvers();
+      const runPath = '**/api/nodes/' + wizardNode + '/run';
+      await page.route(runPath, async route => {
+        try {
+          const response = await route.fetch();
+          queued.resolve(response.status());
+          await release.promise;
+          await route.fulfill({ response });
+        } catch (error) {
+          queued.reject(error);
+        } finally { settled.resolve(); }
+      }, { times: 1 });
+      try {
+        await T.press('Enable tests and run the first test', dialog);
+        assert.equal(await queued.promise, 202, 'the center commits the command before the browser sees the response');
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+      } finally { release.resolve(); }
+      await settled.promise;
+      await page.reload();
+      await T.press('Add a node');
+      const resumed = T.dialog('Add a node');
+      await T.press('Resume existing setup', resumed);
+      await resumed.getByText(/First result: .* down, .* up, .* ping\./).waitFor({ timeout: 90000 });
+      const firstRuns = T.db("select count(*) from agent_commands c join nodes n on n.id=c.node_id where n.name='E2E-1' and c.type='run_now'");
+      assert.equal(firstRuns, '1', 'closing before the response and resuming creates no duplicate command');
       const schedules = T.db("select s.interval_minutes||':'||s.offset_minutes||':'||e.interval_minutes||':'||e.offset_minutes from schedules s join nodes n on n.id=s.node_id join engine_schedules e on e.node_id=n.id and e.engine='ookla' where n.name='E2E-1'");
       assert.equal(schedules, '60:0:60:0', 'both center schedule tables start at 60 minutes and offset 0');
       const agentConfig = await fetchAgentConfig(stack, 'E2E-1');

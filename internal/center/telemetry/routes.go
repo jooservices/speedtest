@@ -72,6 +72,7 @@ var apiRoutes = map[string]bool{
 	"/api/nodes/{id}/commands":                        true,
 	"/api/nodes/{id}/commands/{id}":                   true,
 	"/api/nodes/{id}/credential":                      true,
+	"/api/nodes/{id}/install-token":                   true,
 	"/api/agent/results":                              true,
 	"/api/agent/config":                               true,
 	"/api/agent/heartbeat":                            true,

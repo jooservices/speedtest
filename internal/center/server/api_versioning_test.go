@@ -303,6 +303,7 @@ var tagRoutes = map[string]string{
 var operationRoutes = map[string]string{
 	"POST /api/nodes":                      "agent",
 	"POST /api/nodes/{id}/credential":      "agent",
+	"POST /api/nodes/{id}/install-token":   "agent",
 	"DELETE /api/nodes/{id}/credential":    "agent",
 	"GET /api/nodes/{id}/servers":          "servers",
 	"POST /api/nodes/{id}/servers":         "servers",

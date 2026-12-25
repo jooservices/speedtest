@@ -649,7 +649,7 @@
       var ispId = n && n.ispPlanId != null && n.isp && n.isp.id, plans = ispId ? ispPlans[ispId] : null;
       return (plans || []).filter(function (p) { return p.id === n.ispPlanId && (p.ispId == null || p.ispId === ispId); })[0] || null;
     };
-    ST.addNode = function (node) { return mutation('/api/nodes', 'POST', node, { idempotencyKey: API.key() }); };
+    ST.addNode = function (node, key) { return mutation('/api/nodes', 'POST', node, { idempotencyKey: key || API.key() }); };
     ST.removeNode = function (id) {
       var path = '/api/nodes/' + encodeURIComponent(id);
       return API.request(path).then(function (response) {
@@ -807,6 +807,12 @@
     ST.engineScheduleSnapshot = function (node) {
       return scheduleKey(node.primaryEngine, schedules.nodes.filter(function (x) { return x.nodeId === node.id; }));
     };
+    ST.reviewNodeSchedule = function (id) {
+      return API.request('/api/schedules/' + encodeURIComponent(id)).then(function (response) {
+        var data = response.data;
+        return { config: data.config, reviewed: scheduleKey(data.engine, data.engines || [data]) };
+      });
+    };
     // reviewed: the snapshot the editor started from. The save is rejected when the persisted schedules differ from it.
     ST.saveEngineSchedules = function (id, engines, reviewed) {
       return ST.saveSchedule(id, { engines: engines }, reviewed).then(function (saved) {
@@ -875,15 +881,19 @@
     // Node fields mirror the primary engine's schedule. An engine save sets them from the refreshed rows, so later
     // edits never start from the interval that was cached before the save.
     function savedNodeFields(id, input, saved) {
-      var fields = {}, primary = (saved || {}).engine || 'ookla';
+      /** @type {{ interval?: *, offset?: *, enabled?: boolean }} */
+      var fields = {};
+      var primary = (saved || {}).engine || 'ookla';
       if (input.engines) {
         var row = schedules.nodes.filter(function (x) { return x.nodeId === id && (x.engine || 'ookla') === primary; })[0];
-        return row && row.config ? scheduleFields(row.config) : fields;
+        if (row && row.config) fields = scheduleFields(row.config);
+        if (input.activate) fields.enabled = true;
+        return fields;
       }
       ['interval', 'offset'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(input, key)) fields[key] = input[key]; });
       return fields;
     }
-    // Only timing fields reach the cached node; node.enabled is its pause state and no schedule save may change it.
+    // Schedule state is separate from the node pause state. Only an explicit activation changes both.
     function scheduleFields(config) {
       return { interval: config.interval, offset: config.offset || 0 };
     }
@@ -893,6 +903,7 @@
       if (Array.isArray(saved.engines)) schedules.nodes = schedules.nodes.filter(function (x) { return x.nodeId !== id; }).concat(saved.engines);
       var node = state.nodes.filter(function (item) { return item.id === id; })[0];
       if (node && saved.config) Object.assign(node, scheduleFields(saved.config));
+      if (node && input.activate) node.enabled = true;
     }
     ST.saveSchedule = function (id, input, reviewed) {
       var path = '/api/schedules/' + encodeURIComponent(id);
@@ -933,37 +944,37 @@
       return API.request('/api/settings/enrolment-key', { method: 'POST' }).then(function (response) { state.settings.enrollKeyConfigured = true; return response.data; });
     };
     // A test message is a delivery the center sends; wait until it is sent or has failed.
-    ST.testNotification = function (channel) {
-      return API.request('/api/notifications/test/' + encodeURIComponent(channel), { method: 'POST', idempotencyKey: API.key() }).then(function (queued) {
-        var started = Date.now(), path = '/api/notifications/deliveries/' + encodeURIComponent(queued.data.id);
-        return new Promise(function (resolve, reject) {
-          (function poll() {
-            API.request(path).then(function (reply) {
-              var d = reply.data;
-              if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') { resolve(d); return; }
-              if (Date.now() - started > 30000) { resolve(d.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') } : d.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') } : { status: 'failed', error: tr('no answer from the center in time') }); return; }
-              setTimeout(poll, 1000);
-            }, reject);
-          })();
-        });
-      });
+    ST.followNotificationTest = async function (id, signal) {
+      var started = Date.now(), path = '/api/notifications/deliveries/' + encodeURIComponent(id);
+      for (;;) {
+        signal?.throwIfAborted();
+        var d = (await API.request(path, { signal: signal })).data;
+        signal?.throwIfAborted();
+        if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') return d;
+        if (Date.now() - started > 30000) {
+          return d.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') }
+            : d.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') }
+            : { status: 'uncertain', error: tr('no answer from the center in time') };
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+      }
+    };
+    ST.queueTestNotification = async function (channel, id, signal) {
+      signal?.throwIfAborted();
+      var queued = await API.request('/api/notifications/test/' + encodeURIComponent(channel), { method: 'POST', idempotencyKey: id || API.key(), signal: signal });
+      signal?.throwIfAborted();
+      return queued.data.id;
+    };
+    ST.testNotification = async function (channel, signal) {
+      return ST.followNotificationTest(await ST.queueTestNotification(channel, undefined, signal), signal);
     };
     ST.notificationEvents = function () { return API.request('/api/notifications/events').then(function (r) { return r.data; }); };
-    ST.sendEventTemplateTest = function (key, channel) {
+    ST.sendEventTemplateTest = async function (key, channel, signal) {
       var path = '/api/notifications/events/' + encodeURIComponent(key) + '/tests/' + encodeURIComponent(channel);
-      return API.request(path, { method: 'POST', idempotencyKey: API.key() }).then(function (queued) {
-        var started = Date.now(), deliveryPath = '/api/notifications/deliveries/' + encodeURIComponent(queued.data.id);
-        return new Promise(function (resolve, reject) {
-          (function poll() {
-            API.request(deliveryPath).then(function (reply) {
-              var delivery = reply.data;
-              if (delivery.status === 'sent' || delivery.status === 'failed' || delivery.status === 'uncertain') { resolve(delivery); return; }
-              if (Date.now() - started > 30000) { resolve(delivery.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') } : delivery.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') } : { status: 'failed', error: tr('no answer from the center in time') }); return; }
-              setTimeout(poll, 1000);
-            }, reject);
-          })();
-        });
-      });
+      signal?.throwIfAborted();
+      var queued = await API.request(path, { method: 'POST', idempotencyKey: API.key(), signal: signal });
+      signal?.throwIfAborted();
+      return ST.followNotificationTest(queued.data.id, signal);
     };
     ST.updateNotificationEvent = function (key, patch) {
       return API.request('/api/notifications/events/' + encodeURIComponent(key), { method: 'PATCH', body: patch }).then(function (r) { return r.data; });
@@ -1022,30 +1033,47 @@
     ST.updateAgent = function (id, version) {
       return mutation('/api/nodes/' + encodeURIComponent(id) + '/commands', 'POST', { type: 'update_agent', version: version }, { idempotencyKey: API.key() });
     };
-    // A manual test is a command the node picks up; poll its progress, then read the result it produced.
-    ST.runTest = function (id, onProgress) {
-      var base = '/api/nodes/' + encodeURIComponent(id);
-      return API.request(base + '/run', { method: 'POST', idempotencyKey: API.key() }).then(function (queued) {
-        var command = queued.data, started = Date.now();
-        return new Promise(function (resolve, reject) {
-          (function poll() {
-            API.request(base + '/commands/' + encodeURIComponent(command.id)).then(function (reply) {
-              var c = reply.data;
-              if (onProgress) onProgress({ phase: c.phase || (c.status === 'pending' ? tr('Waiting for the node to pick this up') : tr('Running the test')), pct: c.pct || 0, value: null, unit: 'speed', index: 0 });
-              if (c.status === 'succeeded' || c.status === 'failed') {
-                ST.load();
-                if (c.status === 'succeeded' && c.resultId) {
-                  // The result travels from the node after the command is acknowledged, so reload once more when it is in.
-                  API.request('/api/results/' + encodeURIComponent(c.resultId)).then(function (r) { ST.load(); resolve(result(r.data)); }, reject);
-                } else resolve({ status: 'failed', error: c.error || tr('The test did not finish.') });
-                return;
-              }
-              if (Date.now() - started > 5 * 60 * 1000) { resolve({ status: 'failed', error: tr('The node did not answer in time. Check that it is online.') }); return; }
-              setTimeout(poll, 1500);
-            }, reject);
-          })();
-        });
+    ST.queueTest = function (id, commandID) {
+      return API.request('/api/nodes/' + encodeURIComponent(id) + '/run', {
+        method: 'POST', idempotencyKey: commandID
+      }).then(function (reply) { return reply.data; });
+    };
+    // The command can be followed after the initiating dialog has closed.
+    ST.followTest = function (id, commandID, onProgress, signal) {
+      var base = '/api/nodes/' + encodeURIComponent(id), started = Date.now();
+      return new Promise(function (resolve, reject) {
+        function wait(message) {
+          if (Date.now() - started > 5 * 60 * 1000) {
+            if (message) { reject(new Error(message)); return; }
+            resolve({ status: 'failed', error: tr('The node did not answer in time. Check that it is online.') });
+            return;
+          }
+          setTimeout(poll, 1500);
+        }
+        function poll() {
+          if (signal && signal.aborted) { reject(new Error('Test progress observation ended')); return; }
+          API.request(base + '/commands/' + encodeURIComponent(commandID), { signal: signal }).then(function (reply) {
+            var command = reply.data;
+            if (onProgress) onProgress({ phase: command.phase || (command.status === 'pending' ? tr('Waiting for the node to pick this up') : tr('Running the test')), pct: command.pct || 0, value: null, unit: 'speed', index: 0 });
+            if (command.status === 'failed') {
+              ST.load();
+              resolve({ status: 'failed', error: command.error || tr('The test did not finish.') });
+            } else if (command.status === 'succeeded') {
+              if (!command.resultId) { wait(tr('The result has not arrived yet. Check the node page.')); return; }
+              API.request('/api/results/' + encodeURIComponent(command.resultId), { signal: signal }).then(function (response) {
+                ST.load(); resolve(result(response.data));
+              }, function (failure) {
+                if (failure.status === 404) wait(tr('The result has not arrived yet. Check the node page.'));
+                else reject(failure);
+              });
+            } else wait();
+          }, reject);
+        }
+        poll();
       });
+    };
+    ST.runTest = function (id, onProgress) {
+      return ST.queueTest(id, API.key()).then(function (command) { return ST.followTest(id, command.id, onProgress); });
     };
   }
 
