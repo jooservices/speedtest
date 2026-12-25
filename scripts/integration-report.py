@@ -39,6 +39,13 @@ PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-sig
 PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
                         + "|".join(map(re.escape, PHASES)) + r")\n")
 
+# Second scope: only this exact package and root test emit an ipwatch marker.
+IPWATCH_PACKAGE = "github.com/jooservices/speedtest/internal/center/ipwatch"
+IPWATCH_TEST = "TestAC1NeverSeenAddressLockIsNotHeldDuringLookupIntegration"
+IPWATCH_PHASES = ("open-transaction", "node-lock-unavailable", "waiter-missing")
+IPWATCH_LINE = re.compile(r" {4}outside_tx_integration_test\.go:[0-9]{1,6}: ipwatch-phase failed=("
+                        + "|".join(map(re.escape, IPWATCH_PHASES)) + r")\n")
+
 
 def sanitize(name):
     clean = UNSAFE.sub("?", name)
@@ -98,6 +105,8 @@ class Report:
         self.malformed = 0
         self.open = set()
         self.phase = None
+        self.ipwatch_running = False
+        self.ipwatch_phase = None
 
     def add(self, bucket, line):
         """Count one event for line. Repeats share an entry. Overflow is counted as dropped."""
@@ -132,6 +141,10 @@ class Report:
             self.open.add(package)
         if action == "build-fail":
             self.diagnose("build-fail " + package_path(event.get("ImportPath", "")))
+        elif action == "run":
+            if package == IPWATCH_PACKAGE and test == IPWATCH_TEST:
+                self.ipwatch_running = True
+                self.ipwatch_phase = None
         elif action == "output":
             self.output(package, test, event.get("Output", ""))
 
@@ -143,6 +156,9 @@ class Report:
             self.settle_phase(action, package, test)
             return
         self.open.discard(package)
+        if package == IPWATCH_PACKAGE:
+            self.ipwatch_running = False
+            self.ipwatch_phase = None
         if failed_build:
             self.diagnose("build-fail " + package_path(failed_build))
 
@@ -161,10 +177,11 @@ class Report:
         self.add(self.failures, "fail " + name + ("" if test else " (package)"))
 
     def test_output(self, package, test, text):
-        """Note a race line, or the whole-line phase marker of the one instrumented root test.
+        """Note a race line, or the whole-line phase marker of an instrumented root test.
 
         Subtests, other tests and other packages never match. The stored label is taken from
-        PHASES, so no event text reaches the summary.
+        PHASES / IPWATCH_PHASES, so no event text reaches the summary. The ipwatch marker also
+        needs a run event for its scope since the last result.
         """
         if RACE_TEST.fullmatch(text):
             self.note_race(label(package, test))
@@ -172,9 +189,20 @@ class Report:
         match = PHASE_LINE.fullmatch(text)
         if match and package == PHASE_PACKAGE and test == PHASE_TEST and self.phase is None:
             self.phase = PHASES[PHASES.index(match.group(1))]
+            return
+        match = IPWATCH_LINE.fullmatch(text)
+        if (match and package == IPWATCH_PACKAGE and test == IPWATCH_TEST
+                and self.ipwatch_running and self.ipwatch_phase is None):
+            self.ipwatch_phase = IPWATCH_PHASES[IPWATCH_PHASES.index(match.group(1))]
 
     def settle_phase(self, action, package, test):
         """Pair a marker with its own root test result, then forget it. A pass never shows a phase."""
+        if package == IPWATCH_PACKAGE and test == IPWATCH_TEST:
+            if action == "fail" and self.ipwatch_phase:
+                self.diagnose(f"phase {self.ipwatch_phase} {IPWATCH_PACKAGE} {IPWATCH_TEST}")
+            self.ipwatch_phase = None
+            self.ipwatch_running = False
+            return
         if package != PHASE_PACKAGE or test != PHASE_TEST:
             return
         if action == "fail" and self.phase:
