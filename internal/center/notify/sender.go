@@ -141,7 +141,11 @@ func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password 
 	}
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-			state, _ := client.TLSConnectionState()
+			state, started := client.TLSConnectionState()
+			// Once the relay accepts the upgrade, an EOF during the unfinished handshake is a TLS failure.
+			if started && !state.HandshakeComplete && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				return false, errTLS
+			}
 			return state.HandshakeComplete, sessionStage(err, errTLS)
 		}
 		tlsNegotiated = true

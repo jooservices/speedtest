@@ -51,7 +51,7 @@ func probeRelayTLS(t *testing.T, replies map[string]string, cert *tls.Certificat
 func probeExchange(conn net.Conn, replies map[string]string, cert *tls.Certificate, onQuit func()) string {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.WriteString(conn, probeReply("greeting", "220 fixture\r\n", replies)); err != nil {
+	if !writeProbeAnswer(conn, "greeting", probeReply("greeting", "220 fixture\r\n", replies)) {
 		return ""
 	}
 	var commands []string
@@ -144,6 +144,10 @@ func TestAC1MailPreflightClassification(t *testing.T) {
 		{name: "envelope accepted without DATA", want: "envelope_accepted", commands: envelope},
 		{name: "authenticated envelope", user: "probe-user", password: "probe-secret", want: "envelope_accepted", commands: "EHLO AUTH MAIL RCPT RSET QUIT"},
 		{name: "HELO fallback", replies: map[string]string{"EHLO": "502 no EHLO\r\n"}, want: "envelope_accepted", commands: "EHLO HELO MAIL RCPT RSET QUIT"},
+		{name: "disconnected during greeting", replies: map[string]string{"greeting": probeHangUp}, want: "connection_failed"},
+		{name: "disconnected during EHLO", replies: map[string]string{"EHLO": probeHangUp}, want: "connection_failed", commands: "EHLO"},
+		{name: "disconnected during STARTTLS", replies: map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": probeHangUp}, want: "connection_failed", commands: "EHLO STARTTLS"},
+		{name: "disconnected during AUTH", user: "probe-user", password: "probe-secret", replies: map[string]string{"AUTH": probeHangUp}, want: "connection_failed", commands: "EHLO AUTH"},
 		{name: "greeting rejected", replies: map[string]string{"greeting": "554 no service\r\n"}, want: "smtp_greeting"},
 		{name: "EHLO and HELO rejected", replies: map[string]string{"EHLO": "502 no EHLO\r\n", "HELO": "554 no HELO\r\n"}, want: "smtp_greeting", commands: "EHLO HELO"},
 		{name: "STARTTLS rejected", replies: map[string]string{"EHLO": "250-fixture\r\n250 STARTTLS\r\n", "STARTTLS": "454 TLS unavailable\r\n"}, want: "tls_failed", commands: "EHLO STARTTLS"},
@@ -164,6 +168,21 @@ func TestAC1MailPreflightClassification(t *testing.T) {
 				t.Fatalf("commands = %q, want %q", commands, tc.commands)
 			}
 		})
+	}
+}
+
+func TestSMTPStageErrorText(t *testing.T) {
+	for stage, text := range map[smtpStage]string{
+		errConnection: "connection_failed",
+		errGreeting:   "smtp_greeting",
+		errTLS:        "tls_failed",
+		errAuth:       "authentication_failed",
+		errSender:     "sender_rejected",
+		errRecipient:  "recipient_rejected",
+	} {
+		if stage.Error() != text {
+			t.Fatalf("%q.Error() = %q, want %q", string(stage), stage.Error(), text)
+		}
 	}
 }
 

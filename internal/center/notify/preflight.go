@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/smtp"
 	"net/textproto"
@@ -77,8 +78,12 @@ func (s *Transport) preflightConn(ctx context.Context, conn net.Conn, host, to, 
 	return PreflightResult{Result: "envelope_accepted", OK: true, STARTTLS: negotiated}
 }
 
-// sessionStage classifies socket timeouts before the operation-specific SMTP failure.
+// sessionStage separates a dropped or timed-out connection from an SMTP or TLS stage failure.
 func sessionStage(err error, stage smtpStage) smtpStage {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return errConnection
+	}
 	var timeout net.Error
 	if errors.As(err, &timeout) && timeout.Timeout() {
 		return errConnection
