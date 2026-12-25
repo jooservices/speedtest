@@ -77,11 +77,18 @@ function commentEnd(text, i) {
   if (two === '/*') { const end = text.indexOf('*/', i + 2); return end < 0 ? text.length : end + 2; }
   return -1;
 }
+// Index after a regex literal opening at i in operand position (judged from the text scanned so far), else -1.
+function regexEnd(text, i, before) {
+  if (text[i] !== '/' || !OPERAND_NEXT.test(before.trimEnd().slice(-200))) return -1;
+  REGEX_LITERAL.lastIndex = i;
+  return REGEX_LITERAL.test(text) ? REGEX_LITERAL.lastIndex : -1;
+}
 export function stripComments(text) {
   let out = '', i = 0;
   while (i < text.length) {
     const end = QUOTES.includes(text[i]) ? -1 : commentEnd(text, i);
-    const next = QUOTES.includes(text[i]) ? skipString(text, i) : end >= 0 ? end : i + 1;
+    const re = end < 0 && !QUOTES.includes(text[i]) ? regexEnd(text, i, out) : -1;
+    const next = QUOTES.includes(text[i]) ? skipString(text, i) : end >= 0 ? end : re >= 0 ? re : i + 1;
     out += end >= 0 ? ' ' : text.slice(i, next);
     i = next;
   }
@@ -108,6 +115,8 @@ function dropSkipped(code) {
 function mask(code) {
   let out = '', i = 0;
   while (i < code.length) {
+    const re = regexEnd(code, i, out);
+    if (re >= 0) { out += '/' + ' '.repeat(re - i - 1); i = re; continue; }
     if (!QUOTES.includes(code[i])) { out += code[i++]; continue; }
     const j = Math.min(skipString(code, i), code.length);
     out += code[i] + ' '.repeat(Math.max(0, j - i - 2)) + (j - i > 1 ? code[j - 1] : '');
@@ -211,9 +220,7 @@ const OPERAND_NEXT = /(?:^|[-+*%&|^!~=<>?:,;(\[{]|(?<![\w$.])(?:await|new|typeof
 // Index after the string or regex literal opening at j inside the expression body started at i, else -1.
 function literalEnd(text, i, j) {
   if (QUOTES.includes(text[j])) return skipString(text, j);
-  if (text[j] !== '/' || !OPERAND_NEXT.test(text.slice(i, j))) return -1;
-  REGEX_LITERAL.lastIndex = j;
-  return REGEX_LITERAL.test(text) ? REGEX_LITERAL.lastIndex : -1;
+  return text[j] === '/' ? regexEnd(text, j, text.slice(i, j)) : -1;
 }
 function openBody(text, i, arrow) {
   BLOCK_BODY.lastIndex = i;
@@ -446,6 +453,10 @@ const CONTROLS = [
   ["const url = '/api/a/1';\nconst hit = url => /health|,/.test(url) && fetch(url);\nawait hit('/api/health');", ''],
   ["const url = '/api/a/1';\nconst run = async () => {\n  const go = () => fetch(url);\n  const url = '/api/health';\n  await go();\n};", ''],
   ["const url = '/api/a/1';\nconst run = async () => {\n  await fetch(url);\n  const other = '/api/health';\n};", 'getA'],
+  ["const re = /'/;\nconst m = 'x';\nconsole.log('retry get(/api/a/1)');", ''],
+  ["const re = /'/;\nawait fetch('/api/a/1');", 'getA'],
+  ["const re = /'/, mock = /fetch\\('\\/api\\/a\\/1'\\)/;\nconsole.log('x');", ''],
+  ["const value = 10" + ' '.repeat(256) + "/ fetch('/api/a/1') / 2;", 'getA'],
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {

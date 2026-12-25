@@ -35,9 +35,9 @@ Operations: 109. Without a test: 0.
 | getCommand | GET | `/api/nodes/{id}/commands/{commandId}` | `internal/center/server/ownernodes_test.go` |
 | rotateCredential | POST | `/api/nodes/{id}/credential` | `internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go` |
 | revokeCredential | DELETE | `/api/nodes/{id}/credential` | `internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go` |
-| ingestResults | POST | `/api/agent/results` | `cmd/center/main_integration_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+6 more |
-| getAgentConfig | GET | `/api/agent/config` | `internal/agent/testutil/center_test.go`<br>`internal/center/ownerapi/release_integration_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>`internal/center/server/failure_integration_test.go`<br>+2 more |
-| heartbeat | POST | `/api/agent/heartbeat` | `internal/agent/testutil/center_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>`internal/center/server/failure_integration_test.go`<br>`internal/center/server/fleet_integration_test.go`<br>+1 more |
+| ingestResults | POST | `/api/agent/results` | `cmd/center/main_integration_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/agentapi/http_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>+7 more |
+| getAgentConfig | GET | `/api/agent/config` | `internal/agent/testutil/center_test.go`<br>`internal/center/ownerapi/release_integration_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>`internal/center/server/failure_integration_test.go`<br>+3 more |
+| heartbeat | POST | `/api/agent/heartbeat` | `internal/agent/testutil/center_test.go`<br>`internal/center/server/agentapi_integration_test.go`<br>`internal/center/server/failure_integration_test.go`<br>`internal/center/server/fleet_integration_test.go`<br>+2 more |
 | pollCommands | GET | `/api/agent/commands` | `internal/agent/testutil/center_test.go`<br>`internal/center/server/agentapi_integration_test.go` |
 | ackCommand | POST | `/api/agent/commands/{id}/ack` | `internal/agent/testutil/center_test.go`<br>`internal/center/server/agentapi_integration_test.go` |
 | getAgentIP | GET | `/api/agent/ip` | `internal/center/server/agentapi_integration_test.go` |
