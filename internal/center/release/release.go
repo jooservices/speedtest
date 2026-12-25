@@ -43,6 +43,8 @@ type Catalog struct {
 	failedSince    time.Time
 	cached         *manifest
 	now            func() time.Time
+	warned         missingIncident
+	warnedAt       time.Time
 }
 
 func validVersion(v string) bool {
@@ -66,6 +68,14 @@ type artifactError struct {
 	version string
 }
 
+type missingArtifactError string
+
+func (name missingArtifactError) Error() string {
+	return string(name)
+}
+
+type missingIncident struct{ version, name string }
+
 func load(dir string) (*manifest, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "release.json"))
 	if err != nil {
@@ -86,6 +96,7 @@ func load(dir string) (*manifest, error) {
 // binaries stay in the release record and are not required on disk.
 func validateFiles(dir string, files map[string]string) error {
 	served := false
+	missing := ""
 	for name, hash := range files {
 		if !filePattern.MatchString(name) || !hashPattern.MatchString(hash) {
 			return errors.New("invalid release artifact")
@@ -93,12 +104,15 @@ func validateFiles(dir string, files map[string]string) error {
 		if !servedPattern.MatchString(name) {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(dir, name))
-		if err != nil || !info.Mode().IsRegular() {
-			// The operator has to know which file to publish, so the warning this error becomes names it.
-			return fmt.Errorf("missing release artifact %s", name)
-		}
 		served = true
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if (err != nil || !info.Mode().IsRegular()) && (missing == "" || name < missing) {
+			missing = name
+		}
+	}
+	if missing != "" {
+		// The operator has to know which file to publish, so the warning this error becomes names it.
+		return fmt.Errorf("missing release artifact %w", missingArtifactError(missing))
 	}
 	if !served {
 		return errors.New("missing release artifact: the manifest lists none that the center serves")
@@ -106,8 +120,8 @@ func validateFiles(dir string, files map[string]string) error {
 	return nil
 }
 
-// refresh runs under mu for the entire read and replacement. Only successful
-// reads replace the manifest, but failed reads also start a quiet period.
+// refresh runs under mu for the entire read and replacement. Only a successful
+// read replaces the manifest. Failed reads still start the one-minute refresh interval.
 func (c *Catalog) refresh(now time.Time) {
 	if !c.checked.IsZero() && now.Sub(c.checked) < time.Minute {
 		return
@@ -117,6 +131,7 @@ func (c *Catalog) refresh(now time.Time) {
 	if err == nil {
 		c.cached = next
 		c.failedSince = time.Time{}
+		c.warned = missingIncident{}
 		return
 	}
 	if c.failedSince.IsZero() {
@@ -130,6 +145,15 @@ func (c *Catalog) refresh(now time.Time) {
 	if errors.As(err, &artifact) {
 		logger = logger.With("manifest_version", artifact.version)
 	}
+	var missing missingArtifactError
+	var incident missingIncident
+	if artifact != nil && errors.As(artifact.error, &missing) {
+		incident = missingIncident{version: artifact.version, name: string(missing)}
+	}
+	if incident != (missingIncident{}) && incident == c.warned && now.Sub(c.warnedAt) < 5*time.Minute {
+		return
+	}
+	c.warned, c.warnedAt = incident, now
 	logger.Warn("agent release manifest unavailable", "error", err,
 		"unreadable_seconds", int64(now.Sub(c.failedSince)/time.Second))
 }

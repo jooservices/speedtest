@@ -186,17 +186,65 @@ func TestAC1MissingServedArtifactWarnsOnceNamingTheFile(t *testing.T) {
 	if first != 1 || !strings.Contains(logs.String(), "speedtest-agent-linux-amd64") || !strings.Contains(logs.String(), "manifest_version=2.0.0") {
 		t.Fatalf("want one warning naming the missing file, got %d in %s", first, logs.String())
 	}
-	now = now.Add(30 * time.Second)
-	if c.Advertisement("speedtest-agent/1.0.0") != nil {
-		t.Fatal("still nothing to advertise")
+	start := now
+	for minute := 1; minute <= 4; minute++ {
+		now = start.Add(time.Duration(minute) * time.Minute)
+		if c.Advertisement("speedtest-agent/1.0.0") != nil {
+			t.Fatal("still nothing to advertise")
+		}
+		if strings.Count(logs.String(), "agent release manifest unavailable") != 1 {
+			t.Fatalf("an unchanged incident must not warn again before five minutes: %s", logs.String())
+		}
 	}
-	if strings.Count(logs.String(), "agent release manifest unavailable") != 1 {
-		t.Fatalf("the quiet period must suppress the second warning: %s", logs.String())
+	now = start.Add(5 * time.Minute)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if strings.Count(logs.String(), "agent release manifest unavailable") != 2 || !strings.Contains(logs.String(), "unreadable_seconds=300") {
+		t.Fatalf("want a reminder with the actual age at five minutes: %s", logs.String())
+	}
+}
+
+func TestMissingArtifactWarningResetsOnChangeAndRecovery(t *testing.T) {
+	dir, _ := fixture(t)
+	amd64 := filepath.Join(dir, "speedtest-agent-linux-amd64")
+	arm64 := filepath.Join(dir, "speedtest-agent-linux-arm64")
+	if err := os.Remove(amd64); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
+	if err := os.Remove(arm64); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if !strings.Contains(logs.String(), "speedtest-agent-linux-amd64") {
+		t.Fatalf("want the first missing artifact by name: %s", logs.String())
+	}
+	if err := os.WriteFile(amd64, []byte("binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	now = now.Add(time.Minute)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if !strings.Contains(logs.String(), "speedtest-agent-linux-arm64") || !strings.Contains(logs.String(), "unreadable_seconds=60") {
+		t.Fatalf("a changed missing artifact must warn promptly: %s", logs.String())
+	}
+	if err := os.WriteFile(arm64, []byte("binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	now = now.Add(time.Minute)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if c.cached == nil || !c.failedSince.IsZero() || logs.Len() != 0 {
+		t.Fatalf("a valid release must clear the failure: %s", logs.String())
+	}
+	if err := os.Remove(arm64); err != nil {
+		t.Fatal(err)
 	}
 	now = now.Add(time.Minute)
 	_ = c.Advertisement("speedtest-agent/1.0.0")
-	if strings.Count(logs.String(), "agent release manifest unavailable") != 2 {
-		t.Fatalf("the next quiet period must warn again: %s", logs.String())
+	if !strings.Contains(logs.String(), "speedtest-agent-linux-arm64") || !strings.Contains(logs.String(), "unreadable_seconds=0") {
+		t.Fatalf("a recurrence must warn immediately with age zero: %s", logs.String())
 	}
 }
 
