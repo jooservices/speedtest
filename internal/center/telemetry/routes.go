@@ -63,6 +63,7 @@ var apiRoutes = map[string]bool{
 	"/api/viewers/{id}":                               true,
 	"/mcp":                                            true,
 	"/api/nodes":                                      true,
+	"/api/nodes/creation-receipt":                     true,
 	"/api/agent/tokens":                               true,
 	"/api/agent/enroll":                               true,
 	"/api/nodes/{id}":                                 true,
