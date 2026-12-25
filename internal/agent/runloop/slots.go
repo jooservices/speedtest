@@ -53,13 +53,13 @@ func (l *Loop) admitSlot(name string, ev slotevidence.Slot) (measurementConfig, 
 	return cfg, engineName, start, err
 }
 
-func (l *Loop) spoolSlotResult(engineName, id string, res report.Result, slot *slotevidence.Slot) error {
+func (l *Loop) spoolSlotResult(engineName, id string, res report.Result, slot *slotevidence.Slot) (bool, error) {
 	res.Slot = slot
 	recorded, err := l.spoolMeasurementResult(engineName, id, res)
 	if err == nil && !recorded && slot != nil {
 		l.saveSkip(engineName, slot.Revision, slot.Minute, slot.Minute)
 	}
-	return err
+	return recorded, err
 }
 
 func (l *Loop) saveSkip(engineName, revision string, from, through int64) {
