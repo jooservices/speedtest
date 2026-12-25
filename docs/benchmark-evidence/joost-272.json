@@ -1,0 +1,211 @@
+{
+  "settings": {
+    "users": 10,
+    "seconds": 30,
+    "nodes": 50,
+    "results": 70050
+  },
+  "comparison": {
+    "observedLauncherExit": 0,
+    "base": "61f8ec7887f3d940fe3b34c7f11b4d5b0df8e874",
+    "head": "28423c2f45f74de95406de8fe4791fded89292c3",
+    "endUtc": "2026-12-25T06:13:26Z",
+    "trials": [
+      {
+        "pair": 1,
+        "arm": "baseline",
+        "processExit": 1,
+        "results": 70050,
+        "users": 10,
+        "requests": 1337,
+        "p50": 4.2,
+        "p95": 362.1,
+        "max": 940.1,
+        "centerCpuPercent": 18.5,
+        "errors": {},
+        "perPathP95": {
+          "/api/dashboard": 735.2,
+          "/api/nodes?page=1&size=100": 13.6,
+          "/api/results?page=1&size=100": 161,
+          "/api/stats/summary": 399.8,
+          "/api/alerts/events?page=1&size=50": 7,
+          "/api/schedules": 5.8,
+          "/api/settings": 7.6
+        },
+        "startedUtc": "2026-12-25T06:08:53Z",
+        "endedUtc": "2026-12-25T06:09:40Z"
+      },
+      {
+        "pair": 1,
+        "arm": "candidate",
+        "processExit": 0,
+        "results": 70050,
+        "users": 10,
+        "requests": 1750,
+        "p50": 4.8,
+        "p95": 126.2,
+        "max": 742.8,
+        "centerCpuPercent": 14.7,
+        "errors": {},
+        "perPathP95": {
+          "/api/dashboard": 608.9,
+          "/api/nodes?page=1&size=100": 8.2,
+          "/api/results?page=1&size=100": 139.4,
+          "/api/stats/summary": 13,
+          "/api/alerts/events?page=1&size=50": 14.7,
+          "/api/schedules": 11.6,
+          "/api/settings": 12.3
+        },
+        "startedUtc": "2026-12-25T06:09:44Z",
+        "endedUtc": "2026-12-25T06:10:31Z"
+      },
+      {
+        "pair": 2,
+        "arm": "candidate",
+        "processExit": 0,
+        "results": 70050,
+        "users": 10,
+        "requests": 1610,
+        "p50": 5.1,
+        "p95": 154.3,
+        "max": 795.8,
+        "centerCpuPercent": 15,
+        "errors": {},
+        "perPathP95": {
+          "/api/dashboard": 747.6,
+          "/api/nodes?page=1&size=100": 13.4,
+          "/api/results?page=1&size=100": 152.9,
+          "/api/stats/summary": 16,
+          "/api/alerts/events?page=1&size=50": 13.7,
+          "/api/schedules": 11.1,
+          "/api/settings": 12.3
+        },
+        "startedUtc": "2026-12-25T06:10:34Z",
+        "endedUtc": "2026-12-25T06:11:12Z"
+      },
+      {
+        "pair": 2,
+        "arm": "baseline",
+        "processExit": 1,
+        "results": 70050,
+        "users": 10,
+        "requests": 1260,
+        "p50": 5,
+        "p95": 418.4,
+        "max": 964.8,
+        "centerCpuPercent": 17.8,
+        "errors": {},
+        "perPathP95": {
+          "/api/dashboard": 844.8,
+          "/api/nodes?page=1&size=100": 15.3,
+          "/api/results?page=1&size=100": 163.6,
+          "/api/stats/summary": 395.2,
+          "/api/alerts/events?page=1&size=50": 6.5,
+          "/api/schedules": 5.8,
+          "/api/settings": 9.6
+        },
+        "startedUtc": "2026-12-25T06:11:17Z",
+        "endedUtc": "2026-12-25T06:12:00Z"
+      },
+      {
+        "pair": 3,
+        "arm": "baseline",
+        "processExit": 1,
+        "results": 70050,
+        "users": 10,
+        "requests": 1260,
+        "p50": 4.5,
+        "p95": 502,
+        "max": 948.3,
+        "centerCpuPercent": 15.9,
+        "errors": {},
+        "perPathP95": {
+          "/api/dashboard": 873,
+          "/api/nodes?page=1&size=100": 18.4,
+          "/api/results?page=1&size=100": 160.6,
+          "/api/stats/summary": 408.5,
+          "/api/alerts/events?page=1&size=50": 6.7,
+          "/api/schedules": 6.1,
+          "/api/settings": 8.1
+        },
+        "startedUtc": "2026-12-25T06:12:04Z",
+        "endedUtc": "2026-12-25T06:12:44Z"
+      },
+      {
+        "pair": 3,
+        "arm": "candidate",
+        "processExit": 0,
+        "results": 70050,
+        "users": 10,
+        "requests": 1610,
+        "p50": 5,
+        "p95": 147.8,
+        "max": 1050.2,
+        "centerCpuPercent": 14.7,
+        "errors": {},
+        "perPathP95": {
+          "/api/dashboard": 979.4,
+          "/api/nodes?page=1&size=100": 14.3,
+          "/api/results?page=1&size=100": 148.3,
+          "/api/stats/summary": 16.5,
+          "/api/alerts/events?page=1&size=50": 13.8,
+          "/api/schedules": 11.9,
+          "/api/settings": 10.9
+        },
+        "startedUtc": "2026-12-25T06:12:48Z",
+        "endedUtc": "2026-12-25T06:13:26Z"
+      }
+    ],
+    "benchmarkSHA256": {
+      "baseline": "b0f93108427c6a79b067bbc2f86c0957e2e78c4159c89696f6f77281822cd356",
+      "candidate": "b0f93108427c6a79b067bbc2f86c0957e2e78c4159c89696f6f77281822cd356"
+    }
+  },
+  "baselineQueryProfile": {
+    "base": "61f8ec7887f3d940fe3b34c7f11b4d5b0df8e874",
+    "instrumentation": "instrumented SQL spans; separate from the six comparisons",
+    "queries": {
+      "other_read": {
+        "queries": 4637,
+        "medianMs": 0.351,
+        "p95Ms": 17.426,
+        "totalMs": 23721.36
+      },
+      "statistics_summary": {
+        "queries": 196,
+        "medianMs": 270.3205,
+        "p95Ms": 381.664,
+        "totalMs": 55526.53
+      },
+      "dashboard_fleet": {
+        "queries": 12,
+        "medianMs": 34.831,
+        "p95Ms": 74.701,
+        "totalMs": 458.12
+      }
+    },
+    "http": [
+      {
+        "perPathP95": {
+          "/api/dashboard": 865.2,
+          "/api/nodes?page=1&size=100": 17.2,
+          "/api/results?page=1&size=100": 157.9,
+          "/api/stats/summary": 387.9,
+          "/api/alerts/events?page=1&size=50": 9,
+          "/api/schedules": 6.9,
+          "/api/settings": 8.9
+        }
+      },
+      {
+        "users": 10,
+        "requests": 1330,
+        "p50": 5,
+        "p95": 402.7,
+        "max": 883.4,
+        "centerCpuPercent": 17.5,
+        "errors": {}
+      }
+    ],
+    "kind": "sql-attribution"
+  }
+}
