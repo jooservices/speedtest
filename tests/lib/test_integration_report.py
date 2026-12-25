@@ -728,6 +728,94 @@ class IntegrationReportTest(unittest.TestCase):
                 self.assertIn("tests: 0 passed, 0 failed, 0 skipped", summary)
                 self.assert_private(out, err, SENTINEL, "signal: killed", "timed out")
 
+    def test_passed_test_clears_its_own_timeout_so_package_kill_is_reported(self):
+        test = "TestTimesOutThenPasses"
+        stream = "".join([
+            event("start", "example.com/a"),
+            event("run", "example.com/a", test),
+            event("output", "example.com/a", test, Output="panic: test timed out after 100ms\n"),
+            event("pass", "example.com/a", test),
+            event("output", "example.com/a", Output="signal: killed\n"),
+            event("fail", "example.com/a"),
+        ])
+        code, out, err = self.run_report(stream, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        self.assert_private(out, err, "signal: killed", "timed out")
+
+    def test_unrelated_and_genuine_timeouts_survive_another_tests_pass(self):
+        stream = "".join([
+            event("start", "example.com/a"),
+            event("start", "example.com/b"),
+            event("start", "example.com/c"),
+            event("run", "example.com/a", "TestSlow"),
+            event("run", "example.com/a", "TestFine"),
+            event("run", "example.com/b", "TestOther"),
+            event("run", "example.com/c", "TestParent"),
+            event("run", "example.com/c", "TestParent/child"),
+            event("output", "example.com/a", "TestSlow", Output="panic: test timed out after 100ms\n"),
+            event("output", "example.com/b", "TestOther", Output="panic: test timed out after 1s\n"),
+            event("output", "example.com/c", "TestParent", Output="panic: test timed out after 2s\n"),
+            event("pass", "example.com/a", "TestFine"),
+            event("pass", "example.com/c", "TestParent/child"),
+            event("fail", "example.com/a"),
+            event("fail", "example.com/b"),
+            event("fail", "example.com/c"),
+        ])
+        code, out, err = self.run_report(stream, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(sorted(self.reasons(summary)),
+                         ["timeout example.com/a", "timeout example.com/b", "timeout example.com/c"])
+        self.assert_private(out, err, "timed out")
+
+    def test_package_owned_reason_survives_a_test_pass(self):
+        stream = "".join([
+            event("start", "example.com/a"),
+            event("output", "example.com/a", Output="signal: killed\n"),
+            event("run", "example.com/a", "TestFine"),
+            event("pass", "example.com/a", "TestFine"),
+            event("fail", "example.com/a"),
+        ])
+        code, out, err = self.run_report(stream, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        self.assert_private(out, err, "signal: killed")
+
+    def test_passed_test_leaves_package_reason_recorded_before_its_pass(self):
+        test = "TestTimesOutThenPasses"
+        stream = "".join([
+            event("start", "example.com/a"),
+            event("run", "example.com/a", test),
+            event("output", "example.com/a", test, Output="panic: test timed out after 100ms\n"),
+            event("output", "example.com/a", Output="signal: killed\n"),
+            event("pass", "example.com/a", test),
+            event("fail", "example.com/a"),
+        ])
+        code, out, err = self.run_report(stream, exit_code=1)
+        self.assertEqual(code, 1)
+        summary = self.summary(out)
+        self.assertEqual(self.reasons(summary), ["killed example.com/a"])
+        self.assert_private(out, err, "signal: killed", "timed out")
+
+    def test_other_timeout_survives_owner_pass_when_both_reasons_are_observed_first(self):
+        package = "example.com/a"
+        stream = "".join([
+            event("start", package),
+            event("run", package, "TestEarlier"),
+            event("run", package, "TestLater"),
+            event("output", package, "TestEarlier", Output="panic: test timed out after 100ms\n"),
+            event("output", package, "TestLater", Output="panic: test timed out after 1s\n"),
+            event("pass", package, "TestEarlier"),
+            event("fail", package),
+        ])
+        code, out, err = self.run_report(stream, exit_code=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.reasons(self.summary(out)), ["timeout example.com/a"])
+        self.assert_private(out, err, "timed out")
+
     def test_clean_stream_with_raw_markers_still_passes(self):
         events = "".join([
             event("start", "example.com/a"),

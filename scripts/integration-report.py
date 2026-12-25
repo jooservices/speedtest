@@ -186,6 +186,8 @@ class Report:
         if action == "fail":
             self.fail(package, test)
         if test:
+            if action == "pass":
+                self.reasons.pop((package, test), None)
             self.settle_phase(action, package, test)
             return
         self.open.discard(package)
@@ -199,10 +201,13 @@ class Report:
         path = package_path(package)
         explained = (package in self.failed_tests or failed_build or path in self.build_packages
                      or path in self.race_packages)
+        owners = [owner for owner in self.reasons if owner[0] == package]
         if action == "fail" and not explained:
-            self.infer(f"reported reason {self.reasons.get(package, 'unknown')} {path}")
+            reason = self.reasons[owners[0]] if owners else "unknown"
+            self.infer(f"reported reason {reason} {path}")
         self.failed_tests.discard(package)
-        self.reasons.pop(package, None)
+        for owner in owners:
+            del self.reasons[owner]
 
     def fail(self, package, test):
         """Count one failure. Race and build markers only become decisive once their scope fails."""
@@ -236,7 +241,7 @@ class Report:
         if TIMEOUT_LINE.fullmatch(text):
             # Go attributes the timeout panic to the running test. Only the fixed timeout category
             # is kept; test-owned output is never classified as killed.
-            self.note_reason(package, text)
+            self.note_reason(package, text, test)
             return
         match = PHASE_LINE.fullmatch(text)
         if match and package == PHASE_PACKAGE and test == PHASE_TEST and self.phase is None:
@@ -268,11 +273,12 @@ class Report:
     def note_race(self, name):
         self.remember(self.races, name)
 
-    def note_reason(self, package, text):
-        """Keep the first fixed category reported for a package. Event text is never stored."""
+    def note_reason(self, package, text, test=""):
+        """Keep the first fixed category per scope. Event text is never stored."""
         category = classify(text)
-        if category and package not in self.reasons and len(self.reasons) < MAX_DETAILS:
-            self.reasons[package] = category
+        owner = (package, test)
+        if category and owner not in self.reasons and len(self.reasons) < MAX_DETAILS:
+            self.reasons[owner] = category
 
     def output(self, package, test, text):
         """Match exact Go lines only. test2json may attribute a race report to another test."""
