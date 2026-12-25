@@ -43,7 +43,7 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 	case "telegram":
 		base := strings.TrimRight(s.TelegramURL, "/")
 		if base == "" {
-			return ErrSend
+			return sendFailure("http_configuration")
 		}
 		endpoint = base + "/bot" + url.PathEscape(secret) + "/sendMessage"
 		payload = map[string]string{"chat_id": to, "text": message, "parse_mode": "HTML"}
@@ -58,15 +58,19 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 			payload = map[string]string{"text": message}
 		}
 	default:
-		return ErrSend
+		return sendFailure("http_configuration")
 	}
+	return s.sendHTTP(ctx, channel, endpoint, payload)
+}
+
+func (s *Transport) sendHTTP(ctx context.Context, channel, endpoint string, payload any) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return ErrSend
+		return sendFailure("http_payload")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return ErrSend
+		return sendFailure("http_endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{Timeout: 10 * time.Second}
@@ -76,79 +80,112 @@ func (s *Transport) Send(ctx context.Context, channel, to, secret, message strin
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return ErrSend
+		return sendFailure("http_connection")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ErrSend
+		return sendFailure("http_rejected")
 	}
 	if channel == "telegram" {
 		var result struct {
 			OK bool `json:"ok"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil || !result.OK {
-			return ErrSend
+			return sendFailure("telegram_response")
 		}
 	}
 	return nil
 }
 
+// smtpHost validates the envelope addresses and returns the relay host used for TLS and AUTH.
+// It reports the specific delivery failure reason.
+func (s *Transport) smtpHost(to string) (string, error) {
+	from, err := mail.ParseAddress(s.SMTPFrom)
+	if err != nil || from.Address != s.SMTPFrom {
+		return "", sendFailure("smtp_sender")
+	}
+	dest, err := mail.ParseAddress(to)
+	if err != nil || dest.Address != to || strings.ContainsAny(to+s.SMTPFrom, "\r\n") {
+		return "", sendFailure("smtp_recipient")
+	}
+	host, _, err := net.SplitHostPort(s.SMTPAddr)
+	if err != nil {
+		return "", sendFailure("smtp_endpoint")
+	}
+	return host, nil
+}
+
+// smtpTarget is the boolean form used by Preflight.
+func (s *Transport) smtpTarget(to string) (string, bool) {
+	host, err := s.smtpHost(to)
+	return host, err == nil
+}
+
 func (s *Transport) email(ctx context.Context, to, password, message string) error {
-	host, ok := s.smtpTarget(to)
-	if !ok {
-		return ErrSend
+	host, err := s.smtpHost(to)
+	if err != nil {
+		return err
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", s.SMTPAddr)
 	if err != nil {
-		return ErrSend
+		return sendFailure("smtp_connect")
 	}
 	defer func() { _ = conn.Close() }()
 	return s.sendSMTP(ctx, conn, host, to, password, message)
 }
 
 func (s *Transport) sendSMTP(ctx context.Context, conn net.Conn, host, to, password, message string) error {
-	if _, err := s.withSMTP(ctx, conn, host, password, func(client *smtp.Client) error {
+	_, stage, err := s.withSMTP(ctx, conn, host, password, func(client *smtp.Client) error {
 		return sendSMTPMessage(client, s.SMTPFrom, to, message)
-	}); err != nil {
-		return ErrSend
+	})
+	switch stage {
+	case errConnection:
+		return sendFailure("smtp_connect")
+	case errGreeting:
+		return sendFailure("smtp_greeting")
+	case errTLS:
+		return sendFailure("smtp_tls")
+	case errAuth:
+		return sendFailure("smtp_auth")
+	default:
+		return err
 	}
-	return nil
 }
 
 // withSMTP is the bounded handshake shared by delivery and Preflight: one deadline of at most 10 seconds (earlier when
 // ctx says so), the connection closed on cancellation, an explicit Hello("localhost") (the same EHLO/HELO greeting
 // net/smtp sends by default), STARTTLS whenever offered (system roots, TLS 1.2+) and PLAIN auth only with a password.
-// tlsNegotiated reports whether the TLS handshake completed, including when encrypted EHLO, AUTH or run fails afterwards. Failures are
-// smtpStage values or run's error; delivery collapses all of them to ErrSend.
-func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password string, run func(*smtp.Client) error) (tlsNegotiated bool, err error) {
+// tlsNegotiated reports whether the TLS handshake completed, including when encrypted EHLO, AUTH or run fails afterwards.
+// The separate stage identifies where a handshake failed. Preflight classifies transport errors independently.
+func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password string, run func(*smtp.Client) error) (tlsNegotiated bool, stage smtpStage, err error) {
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	if conn.SetDeadline(deadline) != nil {
-		return false, errConnection
+		return false, errConnection, errConnection
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
-		return false, sessionStage(err, errGreeting)
+		return false, errGreeting, sessionStage(err, errGreeting)
 	}
 	defer func() { _ = client.Close() }()
 	// Hello must come first; it runs EHLO and falls back to HELO, exactly as the implicit greeting would.
 	if err := client.Hello("localhost"); err != nil {
-		return false, sessionStage(err, errGreeting)
+		return false, errGreeting, sessionStage(err, errGreeting)
 	}
 	tlsNegotiated, err = negotiateSTARTTLS(client, host)
 	if err != nil {
-		return tlsNegotiated, err
+		return tlsNegotiated, errTLS, err
 	}
 	if password != "" {
 		if err := client.Auth(smtp.PlainAuth("", s.SMTPUser, password, host)); err != nil {
-			return tlsNegotiated, sessionStage(err, errAuth)
+			return tlsNegotiated, errAuth, sessionStage(err, errAuth)
 		}
 	}
-	return tlsNegotiated, run(client)
+	return tlsNegotiated, "", run(client)
 }
 
 // negotiateSTARTTLS upgrades the session when the relay offers STARTTLS (system roots, TLS 1.2+). It must run after Hello.
@@ -168,38 +205,20 @@ func negotiateSTARTTLS(client *smtp.Client, host string) (bool, error) {
 	return true, nil
 }
 
-// smtpTarget validates the envelope addresses and returns the relay host used for TLS and AUTH.
-func (s *Transport) smtpTarget(to string) (string, bool) {
-	from, err := mail.ParseAddress(s.SMTPFrom)
-	if err != nil || from.Address != s.SMTPFrom {
-		return "", false
-	}
-	dest, err := mail.ParseAddress(to)
-	if err != nil || dest.Address != to || strings.ContainsAny(to+s.SMTPFrom, "\r\n") {
-		return "", false
-	}
-	host, _, err := net.SplitHostPort(s.SMTPAddr)
-	if err != nil {
-		return "", false
-	}
-	return host, true
-}
-
 func sendSMTPMessage(client *smtp.Client, from, dest, message string) error {
-	if client.Mail(from) != nil || client.Rcpt(dest) != nil {
-		return ErrSend
+	if client.Mail(from) != nil {
+		return sendFailure("smtp_mail")
+	}
+	if client.Rcpt(dest) != nil {
+		return sendFailure("smtp_rcpt")
 	}
 	writer, err := client.Data()
 	if err != nil {
-		return ErrSend
+		return sendFailure("smtp_data")
 	}
 	_, err = fmt.Fprintf(writer, "From: %s\r\nTo: %s\r\nSubject: Speedtest notification\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", from, dest, strings.ReplaceAll(strings.ReplaceAll(message, "\r\n", "\n"), "\n", "\r\n"))
-	if err != nil {
-		_ = writer.Close()
-		return ErrSend
-	}
-	if writer.Close() != nil {
-		return ErrSend
+	if closeErr := writer.Close(); err != nil || closeErr != nil {
+		return sendFailure("smtp_body")
 	}
 	// DATA already received a 250 response. Retrying after a QUIT error
 	// would resubmit a message the relay accepted.

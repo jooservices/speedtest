@@ -217,11 +217,22 @@ func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx conte
 	}
 	trendQuery := q
 	trendQuery.From, trendQuery.To = end.Truncate(24*time.Hour).Add(-299*24*time.Hour), end
-	var trend []Series
-	measure("daily trend (300 buckets)", func() error { var err error; trend, err = store.Trend(ctx, trendQuery); return err })
-	if len(trend) != nodeCount || len(trend[0].Points) > 300 {
-		t.Fatalf("trend returned %d series / %d points", len(trend), len(trend[0].Points))
-	}
+	t.Run("AC1 AC2 daily trend seeded latency", func(t *testing.T) {
+		var trend []Series
+		checkStatisticsLatency(t, "daily trend (300 buckets)", totalSamples, func() error {
+			var err error
+			trend, err = store.Trend(ctx, trendQuery)
+			return err
+		}, nil)
+		if len(trend) != nodeCount {
+			t.Fatalf("trend returned %d series; want %d", len(trend), nodeCount)
+		}
+		for _, series := range trend {
+			if len(series.Points) > 300 {
+				t.Fatalf("trend returned %d points; want at most 300", len(series.Points))
+			}
+		}
+	})
 	var hours []HourSeries
 	measure("hour-of-day", func() error { var err error; hours, err = store.HourOfDay(ctx, q); return err })
 	if len(hours) != nodeCount || len(hours[0].Hours) != 24 {
@@ -276,9 +287,6 @@ func TestStatisticsStoreReportsDatabaseFailures(t *testing.T) {
 		{name: "trend query", method: "trend", queryFail: 1},
 		{name: "trend scan", method: "trend", scanFail: 1},
 		{name: "trend rows", method: "trend", rowsErr: 1},
-		{name: "trend summary query", method: "trend", queryFail: 2},
-		{name: "trend summary scan", method: "trend", scanFail: 2},
-		{name: "trend summary rows", method: "trend", rowsErr: 2},
 		{name: "hour-of-day query", method: "hour-of-day", queryFail: 1},
 		{name: "hour-of-day scan", method: "hour-of-day", scanFail: 1},
 		{name: "hour-of-day rows", method: "hour-of-day", rowsErr: 1},
@@ -298,6 +306,17 @@ func TestStatisticsStoreReportsDatabaseFailures(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("trend uses one database query", func(t *testing.T) {
+		counter := &failingStatsDB{DB: pool}
+		store.DB = counter
+		if _, err := store.Trend(ctx, query); err != nil {
+			t.Fatalf("healthy trend failed: %v", err)
+		}
+		if counter.calls != 1 {
+			t.Fatalf("trend used %d database queries, want 1", counter.calls)
+		}
+	})
 }
 
 type failingStatsDB struct {

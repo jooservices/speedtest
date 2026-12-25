@@ -693,7 +693,8 @@ func TestQuietHoursHoldAlertDeliveries(t *testing.T) {
 		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`)
 	night := time.Date(2026, 11, 3, 18, 0, 0, 0, time.UTC) // 01:00 in Ho Chi Minh City
 	now := night
-	worker := &Store{DB: p, Settings: prefs, Sender: &Transport{}, Now: func() time.Time { return now }}
+	var logs bytes.Buffer
+	worker := &Store{DB: p, Settings: prefs, Sender: &Transport{}, Logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), Now: func() time.Time { return now }}
 	for range 2 {
 		if _, err := worker.Consume(ctx); err != nil {
 			t.Fatal(err)
@@ -728,6 +729,7 @@ func TestQuietHoursHoldAlertDeliveries(t *testing.T) {
 	if status("a0000000-0000-4000-8000-000000000001") != "pending" {
 		t.Fatal("the warning waits for the quiet hours to end")
 	}
+	checkDeliveryLog(t, &logs, map[string]any{"level": "DEBUG", "msg": "notification delivery held", "status": "pending", "error": "quiet_hours", "attempt": float64(0)})
 	// Still night a minute later: still held, nothing sent. After the window it goes out.
 	now = night.Add(time.Minute)
 	_, _ = worker.Dispatch(ctx)

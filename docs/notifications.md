@@ -225,7 +225,8 @@ An unknown remote outcome stays `uncertain` for manual investigation.
   encoding return 422; a malformed filter is rejected before the list is read.
   Pages are capped at 1,000,000.
 - `GET /api/notifications/deliveries/{id}` reads safe delivery metadata. The
-  message body, credentials and internal `next_attempt_at` are not exposed.
+  message body and credentials are not exposed; the retry schedule appears
+  only as `nextAttemptAt` (see Reading delivery diagnostics).
 
 Poll the returned `Location` modestly, such as once per second. The routes use
 the owner rate limiter. Worker storage failures log a fixed, secret-free message;
@@ -240,6 +241,136 @@ minute. Test messages ignore quiet hours. “Critical alerts are still delivered
 is on by default. Both quiet-hour endpoints must be set or both left empty; a
 delivery expires after 24 hours, so the quiet window should be shorter.
 
+### Reading delivery diagnostics
+
+Use the center logs and owner delivery history together. Each failed attempt
+produces one warning. `notification delivery abandoned` records a terminal
+failure, including expiry without another send. `notification delivery uncertain`
+requires checking the receiver before any manual intervention. A service
+submission produces one informational entry. Waiting for a receipt does not
+repeat that entry. Quiet hours produce debug entries. A shared-service configuration or preparation
+hold warns once until its stored reason text changes or work resumes. A
+quiet-hours hold in between replaces that text, so the hold warns again once
+quiet hours end. On the direct path, a disabled channel, a missing destination
+or a missing credential is not a hold. It is recorded as a failed attempt and
+warns on every retry.
+
+Use `channel`, `created_at`, `attempt`, and `last_attempt` to compare records.
+An attempt count includes service requests and receipt polls. A hold or expiry
+does not increment it. A direct-path configuration failure
+(`channel_configuration`) does increment it. It is recorded as a failed attempt
+with backoff and escalation, even though no provider was contacted. If `recorded=false`, persistence failed and the worker
+cannot confirm a new status or retry time. A `record_failed` warning means
+the worker could not persist a provider result. Verify the receiver before
+intervening, since the provider may already have accepted the message.
+A failed transport keeps its own phase code even if the write also fails.
+When present, `status` is the committed outcome. For a pending or submitted
+row, `next_attempt_at` is the next eligible check in UTC. The oldest pending
+age gauge includes scheduled waits.
+A large age alone does not prove that a retry was missed.
+
+Owner delivery history exposes the same schedule as `nextAttemptAt`. This is a
+UTC timestamp for a `pending` or `submitted` delivery, and `null` for every
+other status. `holdReason` is `quiet_hours` only when the worker recorded that a
+`pending` delivery is being held by quiet hours. In all other cases it is
+`null`. That includes configuration holds, non-pending statuses and rows
+recorded before the field existed, where the reason is unknown. Never infer a
+quiet-hours hold from the clock, the configured window or the `error` code.
+While a delivery is held, `nextAttemptAt` is the worker's next check, not the
+end of quiet hours.
+
+Owner history adds an overdue hint to a `pending` or `submitted` row when its
+`nextAttemptAt` is more than 600 seconds in the past. That is the operational
+threshold for a missed check, and it is separate from the row's age. The
+comparison uses the viewing device's clock, and the hint says so. A skewed
+clock can add or hide the hint, so confirm with the center logs. A timestamp
+exactly 600 seconds old, a future timestamp, or a missing or invalid one never
+shows the hint.
+
+A quiet-hours hold records the delivery as `pending`, keeps the attempt count
+and the earlier `last_attempt`, and sets the next check one minute later. It
+does not change escalation or sending, and it does not postpone expiry: for the
+shared Telegram service, the 23-hour submission window is checked before quiet
+hours.
+
+For the shared Telegram service, the quiet-hours check runs only in two places,
+each after the expiry check:
+
+- while preparing a `pending` row that has no stored service text, before the
+  channel configuration is read and the text is rendered
+- before submitting a row that has stored text but no receipt, before the
+  channel-enabled check
+
+It does not run when the delivery has no event, when the shared service is not
+configured, when the binding is missing or its identity changed, when the row
+has expired, or when a receipt is being polled. If checking quiet hours itself
+fails, the worker receives that error instead of an outcome, so that check
+produces no hold of either kind.
+
+While held, `error` is `notification attempt failed` when an earlier attempt
+failed (for the shared Telegram service, only after a recorded service
+failure) and `null` otherwise. The specific reason, such as an HTTP
+rejection, is in that attempt's warning log; the first attempt after quiet
+hours records its own result.
+
+A shared Telegram configuration or preparation hold keeps `holdReason` set to
+`null`. Its `error` holds one of four fixed texts instead:
+
+- `Telegram channel is disabled` while the channel is disabled
+- `notification preparation unavailable` while preparation is unavailable
+- `shared notification service configuration unavailable` while the shared
+  notification service is not configured
+- `shared notification service identity changed; restore original configuration`
+  while the shared notification service configuration differs from the
+  original one
+
+These holds keep the attempt count and the earlier `last_attempt`. They are not
+failed transport attempts, even after earlier attempts.
+
+The first two holds stay `pending`. The last two keep the row's current
+status, so they can appear on `pending` or `submitted` rows.
+
+Each configuration or preparation hold sets its own next check: one hour for
+the channel-disabled hold and both shared-service holds, one minute for
+preparation unavailable. The channel-disabled and preparation holds are
+reached only after the expiry and quiet-hours checks. The two shared-service
+holds are checked before expiry and quiet hours, so while either applies the
+row is neither expired nor quiet-held.
+
+Owner history never shows the text. It shows the first two as holds only on
+`pending` rows. It shows the third as `Held until the notification service is
+configured` and the fourth as `Held until the original notification service
+configuration is restored`. On a `submitted` row, it adds that a delivery
+receipt may still be outstanding. Any other non-blank `error` on a `pending`
+row is shown as a retry after a failed attempt.
+
+For `Telegram channel is disabled` and `notification preparation unavailable`,
+a quiet-hours hold replaces the text while it lasts, so history then shows
+only the quiet-hours hold. When quiet hours end, the next check records the
+configuration or preparation hold again if it still applies and the row has
+not expired. The two
+shared-service holds are checked before quiet hours, so a quiet-hours hold
+never replaces their text. Their stored text stays the same for as long as the
+hold lasts.
+
+Current servers always include both keys. Clients must accept older payloads
+that omit them and treat a missing key as unknown.
+
+The owner-visible `error` field is fixed, safe text, such as
+`notification attempt failed` or a shared-service sentence. It is not a phase
+code and never identifies the SMTP or HTTP phase. Earlier versions of this page
+called it a diagnostic code, which did not match the implementation. The phase
+code is the reason on the worker's structured log entry for that attempt.
+Owners without log access need an operator to read that entry. Use the log
+reason code as follows. For `channel_configuration`,
+check channel enablement, destination and credential availability. For SMTP,
+check sender and recipient syntax, the endpoint and listener (`smtp_connect`),
+then greeting, TLS and authentication. For `smtp_mail`, `smtp_rcpt`,
+`smtp_data` or `smtp_body`, compare the relay's sanitized transaction timeline
+before assuming non-delivery. For `submission_rejected` or `identity_changed`,
+check producer permissions and the original binding.
+Never paste addresses, keys, message bodies or provider responses into a ticket.
+
 ## Migrations and compatibility
 
 Notification schema changes are additive. The running 1.0.0 center can continue
@@ -247,6 +378,9 @@ writing results and alerts: new columns have defaults and new tables are not
 required by that binary. Existing migration numbers from develop through 20 are
 preserved; notification migrations begin at 21. The event-default migration
 adds only missing global alert rules and leaves existing owner rules intact.
+Migration 42 adds a nullable `hold_reason` column whose only allowed value is
+`quiet_hours`. Existing rows are not backfilled and keep `NULL`, meaning
+unknown.
 
 ## Verification
 

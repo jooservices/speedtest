@@ -25,7 +25,8 @@ SET status = $2,
     service_receipt_id = COALESCE($7::uuid, service_receipt_id),
     service_text = CASE WHEN $2 IN ('submitted', 'sent', 'failed', 'uncertain') THEN NULL ELSE service_text END,
     service_failure_streak = $8,
-    submitted_at = CASE WHEN $2 = 'submitted' THEN COALESCE(submitted_at, $9) ELSE submitted_at END
+    submitted_at = CASE WHEN $2 = 'submitted' THEN COALESCE(submitted_at, $9) ELSE submitted_at END,
+    hold_reason = $11
 WHERE id = $1
   AND status = $10`
 
@@ -46,7 +47,7 @@ func persistSettlement(ctx context.Context, tx pgx.Tx, d Delivery, o settleOutco
 	if d.Status != "pending" && d.Status != "submitted" {
 		return ErrStaleSettlement
 	}
-	tag, err := tx.Exec(ctx, settleUpdateSQL, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak, now, d.Status)
+	tag, err := tx.Exec(ctx, settleUpdateSQL, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak, now, d.Status, o.holdReason())
 	if err != nil {
 		return err
 	}

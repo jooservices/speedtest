@@ -442,7 +442,7 @@ type selectiveAckCase struct {
 // assertSelectiveAckPreview checks the owner-only preview needs no Idempotency-Key and only reads the scope.
 func assertSelectiveAckPreview(t *testing.T, store *fakeOwnerAlerts) {
 	t.Helper()
-	preview := do(alertsHandlerFor(store), http.MethodPost, alertAckPreviewPath, `{"preview":true,"ongoing":true,"severity":"crit"}`, ownerWriteWith(nil))
+	preview := do(alertsHandlerFor(store), http.MethodPost, "/api/alerts/acknowledgements/preview", `{"preview":true,"ongoing":true,"severity":"crit"}`, ownerWriteWith(nil))
 	if preview.Code != http.StatusOK || !strings.Contains(preview.Body.String(), `"ids":["`+nodeID+`"]`) ||
 		store.filter != (alerts.EventFilter{State: "all", Severity: "crit", Ongoing: "true", Unacked: "true"}) {
 		t.Fatalf("preview = %d %s filter=%+v", preview.Code, preview.Body.String(), store.filter)
@@ -455,7 +455,7 @@ func assertSelectiveAckPreview(t *testing.T, store *fakeOwnerAlerts) {
 // assertSelectiveAckConfirm checks the keyed selection propagates the principal, key, filter and confirmed IDs.
 func assertSelectiveAckConfirm(t *testing.T, store *fakeOwnerAlerts, confirm string) {
 	t.Helper()
-	rec := do(alertsHandlerFor(store), http.MethodPost, alertAckSelectionPath, confirm, ownerWriteWith(map[string]string{"Idempotency-Key": alertAckReplayKey}))
+	rec := do(alertsHandlerFor(store), http.MethodPost, "/api/alerts/acknowledgements/selection", confirm, ownerWriteWith(map[string]string{"Idempotency-Key": alertAckReplayKey}))
 	if !selectiveAckJobAccepted(rec.Code, rec.Header().Get("Location"), rec.Body.String()) || !selectiveAckScopedToNode(store) {
 		t.Fatalf("confirm = %d %s filter=%+v ids=%v", rec.Code, rec.Body.String(), store.filter, store.ids)
 	}
