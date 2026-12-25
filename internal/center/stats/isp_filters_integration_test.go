@@ -118,7 +118,7 @@ func assertFilteredDistribution(t *testing.T, store *Store, ctx context.Context,
 	}
 }
 
-func TestSummaryKeepsEmptyPeriodsAndNodesIntegration(t *testing.T) {
+func TestAC3SummaryKeepsEmptyPeriodsAndNodesIntegration(t *testing.T) {
 	pool, ctx, store := openStatsIntegrationStore(t)
 	from := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	seedStatsISPs(t, ctx, pool, from)
@@ -182,6 +182,7 @@ func TestSummaryKeepsEmptyPeriodsAndNodesIntegration(t *testing.T) {
 	t.Run("half-open overlapping periods", func(t *testing.T) {
 		q := base
 		q.From = from.Add(time.Hour)
+		// The second ISP fixture is exactly at To and belongs to neither period.
 		q.To = q.From.Add(time.Minute)
 		q.PreviousTo = q.To
 		row := summaries(t, q)[statsISPNode]
