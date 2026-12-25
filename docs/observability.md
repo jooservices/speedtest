@@ -268,8 +268,8 @@ Sixteen rules, each linked to a runbook entry in [operations.md](operations.md#r
 
 | Alert | Fires when | Runbook |
 |---|---|---|
-| speedtest-center-down | the probe gets no answer from `/readyz` twice in 3 min | center-down |
-| speedtest-readyz-failing | `/readyz` answers but not 200 twice in 5 min | readyz-failing |
+| speedtest-probe-unreachable | same target gives two unanswered probes in 3 min since its latest HTTP reply | probe-unreachable |
+| speedtest-readyz-failing | same target answers `/readyz` with two non-200 responses in 5 min since its latest HTTP 200 | readyz-failing |
 | speedtest-5xx-rate | more than 0.05 server errors per second for 5 min | server-errors |
 | speedtest-error-burst | 20 or more ERROR log lines in 5 min | server-errors |
 | speedtest-latency-p95 | p95 request latency above 1 s for 10 min | slow-requests |

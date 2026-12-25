@@ -7,6 +7,7 @@ import pathlib
 import re
 import sys
 import runpy
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -397,6 +398,52 @@ class AlertTests(unittest.TestCase):
             self.assertIn(a["name"], doc)
 
 
+class ReadinessRuleTests(unittest.TestCase):
+    public = "https://speedtest.example.test"
+    internal = "http://127.0.0.1:18090"
+
+    def rows(self, name, samples, at=180):
+        rule = next(a for a in provision.ALERTS if a["name"] == name)
+        body = provision.alert_body(rule, ["fake-receiver"])
+        self.assertEqual(body["query_condition"]["search_event_type"], "alerts")
+        self.assertEqual(body["trigger_condition"]["threshold"], 1)
+        self.assertEqual(body["trigger_condition"]["operator"], ">=")
+        self.assertEqual(body["trigger_condition"]["period"], 3 if name.endswith("unreachable") else 5)
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER)")
+            cutoff = at - body["trigger_condition"]["period"] * 60
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, 'probe', ?, ?)",
+                             ((ts, target, status) for ts, target, status in samples if cutoff <= ts <= at))
+            return dict(conn.execute(body["query_condition"]["sql"]))
+
+    def test_no_reply_is_specific_to_the_target_and_stops_at_http_recovery(self):
+        name = "speedtest-probe-unreachable"
+        no_reply = [(60, self.public, 0), (120, self.public, 0)]
+        healthy_internal = [(60, self.internal, 200), (120, self.internal, 200)]
+        self.assertEqual(self.rows(name, healthy_internal), {})
+        self.assertEqual(self.rows(name, no_reply[:1] + healthy_internal), {})
+        self.assertEqual(self.rows(name, no_reply + healthy_internal), {self.public: 2})
+        self.assertEqual(self.rows(name, no_reply + healthy_internal + [(150, self.public, 503)]), {})
+        self.assertEqual(self.rows(name, no_reply + healthy_internal + [(150, self.public, 200)]), {})
+        self.assertEqual(self.rows(name, no_reply + [(90, self.public, 200)]), {})
+        self.assertEqual(self.rows(name, no_reply, at=251), {})
+
+    def test_replayed_rows_invalid_target_and_other_targets_do_not_inflate_a_breach(self):
+        name = "speedtest-probe-unreachable"
+        failure = (60, self.public, 0)
+        self.assertEqual(self.rows(name, [failure, failure, (120, self.internal, 0)]), {})
+        self.assertEqual(self.rows(name, [(60, "invalid", 0), (120, "invalid", 0)]), {})
+        with_two_attempts = [failure, failure, (120, self.public, 0), (120, self.internal, 0)]
+        self.assertEqual(self.rows(name, with_two_attempts), {self.public: 2})
+
+    def test_http_failures_stay_separate_and_end_on_200(self):
+        name = "speedtest-readyz-failing"
+        self.assertEqual(self.rows(name, [(60, self.public, 503), (120, self.internal, 503)]), {})
+        two_errors = [(60, self.public, 503), (120, self.public, 503)]
+        self.assertEqual(self.rows(name, two_errors + [(150, self.public, 0)]), {self.public: 2})
+        self.assertEqual(self.rows(name, two_errors + [(150, self.public, 200)]), {})
+
+
 class DryRunTests(unittest.TestCase):
     def test_dry_run_needs_no_credentials_and_writes_nothing(self):
         import io, contextlib, sys
@@ -408,7 +455,7 @@ class DryRunTests(unittest.TestCase):
         finally:
             sys.argv = argv
         self.assertIn("dry run", out.getvalue())
-        self.assertIn("alert: speedtest-center-down", out.getvalue())
+        self.assertIn("alert: speedtest-probe-unreachable", out.getvalue())
 
 
 _GENERATED = object()
@@ -918,7 +965,7 @@ class InstallationTests(unittest.TestCase):
         code, out = self.cli()
         self.assertEqual(code, 0)
         self.assertIn("dry run", out)
-        self.assertIn("alert: speedtest-center-down", out)
+        self.assertIn("alert: speedtest-probe-unreachable", out)
         self.assertEqual(self.fake.requests, [])
 
     def test_apply_dashboard_only_skips_alerts(self):
@@ -1116,6 +1163,33 @@ class InstallationTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 created = [w for w in self.writes() if w == ("POST", "/api/v2/default/alerts")]
                 self.assertEqual(len(created), len(provision.ALERTS))
+
+    def test_apply_renames_legacy_probe_rule_in_place_and_then_is_quiet(self):
+        self._installed()
+        previous = self.fake.alerts[0]
+        self.assertEqual(previous["name"], "speedtest-probe-unreachable")
+        previous["name"] = "speedtest-center-down"
+        alert_id = previous["alert_id"]
+        self.fake.requests.clear()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("alert speedtest-probe-unreachable updated", out)
+        self.assertEqual(self.writes(), [("PUT", f"/api/v2/default/alerts/{alert_id}")])
+        self.assertEqual(self.fake.alerts[0]["alert_id"], alert_id)
+        self.assertEqual(self.fake.alerts[0]["name"], "speedtest-probe-unreachable")
+        self.assert_reapply_is_quiet()
+
+    def test_apply_and_verify_report_conflicting_legacy_probe_without_writes(self):
+        self._installed()
+        self.fake.alerts.append({**self.fake.alerts[0], "name": "speedtest-center-down", "alert_id": "legacy-probe"})
+        stored = self.state()
+        for flag in ("--apply", "--verify"):
+            self.fake.requests.clear()
+            code, out = self.cli(flag)
+            self.assertEqual(code, 1)
+            self.assertIn("legacy", out)
+            self.assertEqual(self.writes(), [])
+            self.assertEqual(self.state(), stored)
 
     def test_apply_keeps_duplicate_managed_alerts(self):
         self._installed()

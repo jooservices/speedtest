@@ -310,16 +310,19 @@ change. Sign-ins and sign-outs are not recorded (they carry no change).
 Each alert in [observability.md](observability.md#alerts) links here. Commands assume the systemd install; for the Docker staging stack
 use `sg docker -c "docker logs speedtest-staging"` and `deploy/docker/stg.sh status`.
 
-### center-down
-The probe cannot reach `/readyz`. 1) `systemctl --user status speedtest-center` and `journalctl --user -u speedtest-center -n 100`. 2) Is
-the process listening (`ss -ltnp | grep 8080`) and does `curl -sS http://127.0.0.1:8080/healthz` answer? 3) A crash loop with
-`invalid configuration` means a bad `.env` edit; a database error means the wrong `SPEEDTEST_DB_*` values. 4) Restart with
-`systemctl --user restart speedtest-center`. Agents keep their results and deliver them after the center is back (nothing is lost).
+<a id="center-down"></a>
+
+### probe-unreachable
+A probe received no HTTP reply from the same target twice in three minutes, since its last reply. In the readiness logs,
+check the target, outcome and stage of each probe. Verify internal readiness at `http://127.0.0.1:8080/readyz`. If it answers
+200, check the public path through DNS, TCP and TLS. If internal readiness also fails, inspect
+`systemctl --user status speedtest-center` and `journalctl --user -u speedtest-center -n 100` before restarting.
+Any new HTTP reply ends the reachability condition. A non-200 reply is evaluated separately.
 
 ### readyz-failing
-The center runs but the database check fails. 1) `curl -sS http://127.0.0.1:8080/readyz` (the reason is in the body). 2) `psql` to the
-database with the center's settings: is PostgreSQL up, is the password still valid, is the disk full (see disk-space)? 3) Check
-`speedtest_db_pool_*` on the dashboard. The pool reconnects by itself when the database returns.
+A target returned two non-200 readiness responses within five minutes since its last HTTP 200. Compare the public and internal
+responses before attributing the failure to the Center. An internal 503 can indicate database connectivity. Inspect the response
+body, PostgreSQL availability and the `speedtest_db_pool_*` metrics.
 
 ### server-errors
 5xx answers or ERROR lines. 1) Sentry shows the grouped issue with its release; open it first. 2) In OpenObserve logs:

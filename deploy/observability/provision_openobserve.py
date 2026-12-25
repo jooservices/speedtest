@@ -157,14 +157,27 @@ def promql_alert(name: str, metric: str, query: str, operator: str, threshold: f
             "period": minutes, "description": description, "silence": silence}
 
 
-def sql_alert(name: str, sql: str, threshold: int, minutes: int, description: str, silence: int = 30) -> dict:
+def sql_alert(name: str, sql: str, threshold: int, minutes: int, description: str, silence: int = 30, event_type: str = "ui") -> dict:
     return {"name": name, "stream": LOG_STREAM, "stream_type": "logs", "kind": "sql", "sql": sql, "operator": ">=", "threshold": threshold,
-            "period": minutes, "description": description, "silence": silence}
+            "period": minutes, "description": description, "silence": silence, "event_type": event_type}
+
+
+def _probe_sql(failure: str, recovery: str) -> str:
+    """One row per valid target with two or more distinct failures after its latest recovery in the engine's time window."""
+    return (f"SELECT target, COUNT(DISTINCT _timestamp) AS n FROM (SELECT target, readyz, _timestamp, "
+            f"MAX(CASE WHEN {recovery} THEN _timestamp END) OVER (PARTITION BY target) AS recovered "
+            f"FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND target IS NOT NULL AND target NOT IN ('', 'invalid')) AS p "
+            f"WHERE {failure} AND (recovered IS NULL OR _timestamp > recovered) "
+            f"GROUP BY target HAVING COUNT(DISTINCT _timestamp) >= 2")
+
+
+# New alert name -> the stored name it replaces; that alert is renamed in place under the same id.
+LEGACY_NAMES = {"speedtest-probe-unreachable": "speedtest-center-down"}
 
 
 ALERTS = [
-    sql_alert("speedtest-center-down", f"SELECT count(*) AS n FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND readyz = 0", 2, 3, "The uptime probe gets no answer from the center twice in 3 minutes: the center is down or unreachable. Runbook: docs/operations.md#center-down", 10),
-    sql_alert("speedtest-readyz-failing", f"SELECT count(*) AS n FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND readyz > 0 AND readyz <> 200", 2, 5, "The center answers but /readyz is not 200 (usually the database): twice in 5 minutes. Runbook: docs/operations.md#readyz-failing"),
+    sql_alert("speedtest-probe-unreachable", _probe_sql("readyz = 0", "readyz > 0"), 1, 3, "Two probe attempts received no HTTP response from the same target within 3 minutes. Check the probe path and internal readiness. Runbook: docs/operations.md#probe-unreachable", 10, "alerts"),
+    sql_alert("speedtest-readyz-failing", _probe_sql("readyz > 0 AND readyz <> 200", "readyz = 200"), 1, 5, "A target returned two non-200 readiness responses within 5 minutes since its last HTTP 200. Runbook: docs/operations.md#readyz-failing", event_type="alerts"),
     promql_alert("speedtest-5xx-rate", "http_requests_total", "sum(rate(http_requests_total{status_class=\"5xx\"}[5m]))", ">", 0.05, 5, "The center answers server errors. Runbook: docs/operations.md#server-errors"),
     promql_alert("speedtest-latency-p95", "http_request_duration_seconds_bucket", "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))", ">", 1.0, 10, "p95 request latency above one second. Runbook: docs/operations.md#slow-requests"),
     promql_alert("speedtest-no-results", "speedtest_last_result_age_seconds", "speedtest_last_result_age_seconds", ">", 7200, 5, "No result arrived for two hours (twice the default interval). Runbook: docs/operations.md#no-results"),
@@ -183,7 +196,7 @@ ALERTS = [
 
 
 def alert_body(a: dict, destinations: list[str]) -> dict:
-    cond = {"type": a["kind"], "conditions": None, "search_event_type": "ui", "multi_time_range": []}
+    cond = {"type": a["kind"], "conditions": None, "search_event_type": a.get("event_type", "ui"), "multi_time_range": []}
     if a["kind"] == "sql":
         cond["sql"] = a["sql"]
     else:
@@ -400,9 +413,9 @@ def reconcile_alert(c: "Client", a: dict, row: dict | None, destinations: list[s
         return "skipped: the alert list gave no id to update"
     have = _read(c, f"/api/v2/{c.org}/alerts/{alert_id}")
     stored = _stored_alert(body, have) if isinstance(have, dict) and "error" not in have else None
-    if not isinstance(stored, dict) or stored.get("name") != a["name"]:
+    if not isinstance(stored, dict) or stored.get("name") != row.get("name", a["name"]):
         return "kept: the alert could not be read or did not carry its name, so it was not changed"
-    if _matches(body, stored):
+    if stored.get("name") == a["name"] and _matches(body, stored):
         return "unchanged"
     c.call("PUT", f"/api/v2/{c.org}/alerts/{alert_id}", body)
     return "updated"
@@ -443,14 +456,17 @@ def reconcile_alerts(c: "Client", destinations: list[str]) -> bool:
         return False
     pending, ok = [], True
     for a in ALERTS:
-        if a["name"] in twice:
+        legacy = LEGACY_NAMES.get(a["name"], "")
+        if a["name"] in twice or legacy in twice:
             result = "kept: the alert list holds this name more than once, so nothing was changed or deleted"
+        elif legacy in current and a["name"] in current:
+            result = "kept: both the legacy and the new alert name exist, so nothing was changed or deleted"
         elif a["stream"] not in streams[a["stream_type"]]:
             # OpenObserve only accepts an alert on a stream that exists; it appears with the first data point.
             pending.append(a["name"])
             continue
         else:
-            result = reconcile_alert(c, a, current.get(a["name"]), destinations)
+            result = reconcile_alert(c, a, current.get(a["name"]) or current.get(legacy), destinations)
         print("alert", a["name"], result)
         ok &= not result.startswith(("kept:", "skipped:"))
     if pending:
@@ -477,6 +493,10 @@ def verify_installation(c: "Client") -> int:
     problems = 0
     for alert in ALERTS:
         problems += _report_rule(alert["name"], found.get(alert["name"]), known)
+    for legacy in LEGACY_NAMES.values():
+        if legacy in found:
+            print(f"alert {legacy}: legacy name still present")
+            problems += 1
     if problems:
         return 1
     print(f"alerts match ({len(ALERTS)})")
