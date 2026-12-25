@@ -287,9 +287,6 @@ func TestStatisticsStoreReportsDatabaseFailures(t *testing.T) {
 		{name: "trend query", method: "trend", queryFail: 1},
 		{name: "trend scan", method: "trend", scanFail: 1},
 		{name: "trend rows", method: "trend", rowsErr: 1},
-		{name: "trend summary query", method: "trend", queryFail: 2},
-		{name: "trend summary scan", method: "trend", scanFail: 2},
-		{name: "trend summary rows", method: "trend", rowsErr: 2},
 		{name: "hour-of-day query", method: "hour-of-day", queryFail: 1},
 		{name: "hour-of-day scan", method: "hour-of-day", scanFail: 1},
 		{name: "hour-of-day rows", method: "hour-of-day", rowsErr: 1},
@@ -309,6 +306,17 @@ func TestStatisticsStoreReportsDatabaseFailures(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("trend uses one database query", func(t *testing.T) {
+		counter := &failingStatsDB{DB: pool}
+		store.DB = counter
+		if _, err := store.Trend(ctx, query); err != nil {
+			t.Fatalf("healthy trend failed: %v", err)
+		}
+		if counter.calls != 1 {
+			t.Fatalf("trend used %d database queries, want 1", counter.calls)
+		}
+	})
 }
 
 type failingStatsDB struct {
