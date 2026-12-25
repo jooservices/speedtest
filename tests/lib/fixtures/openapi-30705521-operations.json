@@ -1,0 +1,496 @@
+{
+  "paths": {
+    "/api/auth/me": {
+      "get": {
+        "operationId": "getSession"
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "operationId": "login"
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "operationId": "logout"
+      }
+    },
+    "/api/auth/password": {
+      "post": {
+        "operationId": "changePassword"
+      }
+    },
+    "/api/auth/2fa": {
+      "get": {
+        "operationId": "getTwoFactorStatus"
+      }
+    },
+    "/api/auth/2fa/setup": {
+      "post": {
+        "operationId": "startTwoFactorSetup"
+      }
+    },
+    "/api/auth/2fa/enable": {
+      "post": {
+        "operationId": "enableTwoFactor"
+      }
+    },
+    "/api/auth/2fa/disable": {
+      "post": {
+        "operationId": "disableTwoFactor"
+      }
+    },
+    "/api/access-tokens": {
+      "get": {
+        "operationId": "listAccessTokens"
+      },
+      "post": {
+        "operationId": "createAccessToken"
+      }
+    },
+    "/api/access-tokens/{id}": {
+      "delete": {
+        "operationId": "revokeAccessToken"
+      }
+    },
+    "/api/viewers": {
+      "get": {
+        "operationId": "listViewers"
+      },
+      "post": {
+        "operationId": "createViewer"
+      }
+    },
+    "/api/viewers/{id}": {
+      "delete": {
+        "operationId": "removeViewer"
+      }
+    },
+    "/api/nodes": {
+      "get": {
+        "operationId": "listNodes"
+      },
+      "post": {
+        "operationId": "createNode"
+      }
+    },
+    "/api/agent/tokens": {
+      "post": {
+        "operationId": "createEnrollmentToken"
+      }
+    },
+    "/api/agent/enroll": {
+      "post": {
+        "operationId": "enroll"
+      }
+    },
+    "/api/nodes/{id}": {
+      "get": {
+        "operationId": "getNode"
+      },
+      "patch": {
+        "operationId": "updateNode"
+      },
+      "delete": {
+        "operationId": "deleteNode"
+      }
+    },
+    "/api/nodes/{id}/run": {
+      "post": {
+        "operationId": "runNode"
+      }
+    },
+    "/api/nodes/{id}/servers": {
+      "get": {
+        "operationId": "getNodeServerCatalog"
+      },
+      "post": {
+        "operationId": "refreshNodeServerCatalog"
+      }
+    },
+    "/api/nodes/{id}/server-selection": {
+      "put": {
+        "operationId": "setNodeServerSelection"
+      }
+    },
+    "/api/nodes/{id}/commands": {
+      "post": {
+        "operationId": "createCommand"
+      }
+    },
+    "/api/nodes/{id}/commands/{commandId}": {
+      "get": {
+        "operationId": "getCommand"
+      }
+    },
+    "/api/nodes/{id}/credential": {
+      "post": {
+        "operationId": "rotateCredential"
+      },
+      "delete": {
+        "operationId": "revokeCredential"
+      }
+    },
+    "/api/agent/results": {
+      "post": {
+        "operationId": "ingestResults"
+      }
+    },
+    "/api/agent/config": {
+      "get": {
+        "operationId": "getAgentConfig"
+      }
+    },
+    "/api/agent/heartbeat": {
+      "post": {
+        "operationId": "heartbeat"
+      }
+    },
+    "/api/agent/commands": {
+      "get": {
+        "operationId": "pollCommands"
+      }
+    },
+    "/api/agent/commands/{id}/ack": {
+      "post": {
+        "operationId": "ackCommand"
+      }
+    },
+    "/api/agent/ip": {
+      "get": {
+        "operationId": "getAgentIP"
+      }
+    },
+    "/api/results": {
+      "get": {
+        "operationId": "listResults"
+      }
+    },
+    "/api/results/{id}": {
+      "get": {
+        "operationId": "getResult"
+      }
+    },
+    "/api/results/export.csv": {
+      "get": {
+        "operationId": "exportFilteredCSV"
+      }
+    },
+    "/api/export/results.csv": {
+      "get": {
+        "operationId": "exportAllCSV"
+      }
+    },
+    "/api/export/results.json": {
+      "get": {
+        "operationId": "exportAllJSON"
+      }
+    },
+    "/api/reports/monthly": {
+      "get": {
+        "operationId": "getMonthlyReport"
+      }
+    },
+    "/api/isps": {
+      "get": {
+        "operationId": "listISPs"
+      }
+    },
+    "/api/isps/compare": {
+      "get": {
+        "operationId": "compareISPs"
+      }
+    },
+    "/api/isps/{id}": {
+      "get": {
+        "operationId": "getISP"
+      }
+    },
+    "/api/isps/{id}/trend": {
+      "get": {
+        "operationId": "getISPTrend"
+      }
+    },
+    "/api/isps/{id}/plans": {
+      "get": {
+        "operationId": "listISPPlans"
+      },
+      "post": {
+        "operationId": "createISPPlan"
+      }
+    },
+    "/api/isps/{id}/plans/{planId}": {
+      "put": {
+        "operationId": "updateISPPlan"
+      },
+      "delete": {
+        "operationId": "deleteISPPlan"
+      }
+    },
+    "/api/stats/summary": {
+      "get": {
+        "operationId": "getSummary"
+      }
+    },
+    "/api/stats/trend": {
+      "get": {
+        "operationId": "getTrend"
+      }
+    },
+    "/api/stats/hour-of-day": {
+      "get": {
+        "operationId": "getHourOfDay"
+      }
+    },
+    "/api/stats/heatmap": {
+      "get": {
+        "operationId": "getHeatmap"
+      }
+    },
+    "/api/stats/distribution": {
+      "get": {
+        "operationId": "getDistribution"
+      }
+    },
+    "/api/usage": {
+      "get": {
+        "operationId": "getUsage"
+      }
+    },
+    "/api/usage/advice": {
+      "get": {
+        "operationId": "getUsageAdvice"
+      }
+    },
+    "/api/usage/budgets": {
+      "get": {
+        "operationId": "getUsageBudgets"
+      }
+    },
+    "/api/usage/budgets/{scope}": {
+      "put": {
+        "operationId": "replaceUsageBudget"
+      },
+      "delete": {
+        "operationId": "deleteUsageBudget"
+      }
+    },
+    "/api/stats/events": {
+      "get": {
+        "operationId": "getStatisticsEvents"
+      }
+    },
+    "/api/dashboard": {
+      "get": {
+        "operationId": "getDashboard"
+      }
+    },
+    "/api/series": {
+      "get": {
+        "operationId": "getSeries"
+      }
+    },
+    "/api/schedules": {
+      "get": {
+        "operationId": "getSchedules"
+      }
+    },
+    "/api/schedules/{node}": {
+      "get": {
+        "operationId": "getSchedule"
+      },
+      "put": {
+        "operationId": "replaceSchedule"
+      }
+    },
+    "/api/schedules/rules": {
+      "put": {
+        "operationId": "replaceScheduleRules"
+      }
+    },
+    "/api/schedules/stagger": {
+      "post": {
+        "operationId": "staggerSchedules"
+      }
+    },
+    "/api/alerts/rules": {
+      "get": {
+        "operationId": "listRules"
+      },
+      "post": {
+        "operationId": "createRule"
+      }
+    },
+    "/api/alerts/rules/{id}": {
+      "get": {
+        "operationId": "getRule"
+      },
+      "put": {
+        "operationId": "replaceRule"
+      },
+      "delete": {
+        "operationId": "deleteRule"
+      }
+    },
+    "/api/audit": {
+      "get": {
+        "operationId": "listAudit"
+      }
+    },
+    "/api/alerts/events": {
+      "get": {
+        "operationId": "listEvents"
+      }
+    },
+    "/api/alerts/events/{id}": {
+      "get": {
+        "operationId": "getEvent"
+      }
+    },
+    "/api/alerts/events/{id}/ack": {
+      "put": {
+        "operationId": "ackEvent"
+      }
+    },
+    "/api/alerts/acknowledgements": {
+      "post": {
+        "operationId": "ackAllEvents"
+      }
+    },
+    "/api/notifications/test/{channel}": {
+      "post": {
+        "operationId": "testNotification"
+      }
+    },
+    "/api/notifications/deliveries": {
+      "get": {
+        "operationId": "listDeliveries"
+      }
+    },
+    "/api/notifications/deliveries/{id}": {
+      "get": {
+        "operationId": "getDelivery"
+      }
+    },
+    "/api/notifications/events": {
+      "get": {
+        "operationId": "listNotificationEvents"
+      }
+    },
+    "/api/notifications/events/{key}": {
+      "get": {
+        "operationId": "getNotificationEvent"
+      },
+      "patch": {
+        "operationId": "updateNotificationEvent"
+      }
+    },
+    "/api/notifications/events/{key}/tests/{channel}": {
+      "post": {
+        "operationId": "testNotificationEventTemplate"
+      }
+    },
+    "/api/notifications/events/{key}/nodes/{id}": {
+      "get": {
+        "operationId": "getNotificationNodeEventSetting"
+      },
+      "put": {
+        "operationId": "updateNotificationNodeEventSetting"
+      }
+    },
+    "/api/notifications/templates/{key}/{channel}": {
+      "get": {
+        "operationId": "getNotificationTemplate"
+      },
+      "put": {
+        "operationId": "putNotificationTemplate"
+      }
+    },
+    "/api/notifications/templates/{key}/{channel}/previews": {
+      "post": {
+        "operationId": "previewNotificationTemplate"
+      }
+    },
+    "/api/notifications/templates/{key}/{channel}/resets": {
+      "post": {
+        "operationId": "resetNotificationTemplate"
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "operationId": "getSettings"
+      },
+      "put": {
+        "operationId": "replaceSettings"
+      },
+      "patch": {
+        "operationId": "patchSettings"
+      }
+    },
+    "/api/settings/enrolment-key": {
+      "post": {
+        "operationId": "rotateEnrollmentKey"
+      }
+    },
+    "/api/ip/history": {
+      "get": {
+        "operationId": "listIPChanges"
+      }
+    },
+    "/api/ip/addresses": {
+      "get": {
+        "operationId": "listIPAddresses"
+      }
+    },
+    "/api/ip/lookup": {
+      "get": {
+        "operationId": "lookupIP"
+      }
+    },
+    "/api/ip/providers": {
+      "get": {
+        "operationId": "listGeoProviders"
+      }
+    },
+    "/api/ip/map": {
+      "get": {
+        "operationId": "getMap"
+      }
+    },
+    "/api/jobs/{id}": {
+      "get": {
+        "operationId": "getJob"
+      }
+    },
+    "/api/installer/probes": {
+      "post": {
+        "operationId": "probeSSH"
+      }
+    },
+    "/api/nodes/{id}/installations": {
+      "post": {
+        "operationId": "installAgent"
+      }
+    },
+    "/api/installations/{id}": {
+      "get": {
+        "operationId": "getInstallation"
+      }
+    },
+    "/api/installations/{id}/events": {
+      "get": {
+        "operationId": "streamInstallEvents"
+      }
+    },
+    "/api/nodes/{id}/uninstallations": {
+      "post": {
+        "operationId": "uninstallAgent"
+      }
+    },
+    "/install.sh": {
+      "get": {
+        "operationId": "getInstallScript"
+      }
+    }
+  }
+}

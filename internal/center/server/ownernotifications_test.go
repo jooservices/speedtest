@@ -251,22 +251,17 @@ func assertNotificationEventThresholds(t *testing.T, h http.Handler, f *notifica
 }
 
 func assertNotificationNodeSettings(t *testing.T, h http.Handler, f *notificationStub) {
-	nodeSetting := "/api/notifications/events/test.success/nodes/" + nodeID
 	f.nodeOn = true
-	assertNotificationNodeSettingRead(t, h, f, nodeSetting)
-	assertNotificationNodeSettingWrite(t, h, f, nodeSetting)
+	assertNotificationNodeSettingReadWrite(t, h, f)
 	assertNotificationInvalidNodePaths(t, h)
 }
 
-func assertNotificationNodeSettingRead(t *testing.T, h http.Handler, f *notificationStub, path string) {
+func assertNotificationNodeSettingReadWrite(t *testing.T, h http.Handler, f *notificationStub) {
 	t.Helper()
+	path := "/api/notifications/events/test.success/nodes/" + nodeID
 	if rec := do(h, "GET", path, "", ownerRead); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"enabled":true`) || f.nodeEvent != "test.success" || f.nodeID != nodeID {
 		t.Fatal("get node event setting", rec.Code, rec.Body.String())
 	}
-}
-
-func assertNotificationNodeSettingWrite(t *testing.T, h http.Handler, f *notificationStub, path string) {
-	t.Helper()
 	if rec := do(h, "PUT", path, `{"enabled":false}`, ownerRead); rec.Code != 403 {
 		t.Fatal("node setting CSRF required", rec.Code)
 	}
