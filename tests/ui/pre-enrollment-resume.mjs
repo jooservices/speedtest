@@ -98,6 +98,8 @@ try {
   enrolled = true;
   await dialog.getByText(newToken).waitFor({ state: 'detached' });
   await issue.waitFor({ state: 'detached' });
+  await dialog.getByText('Speed tests are already enabled. Open the node to see its results.').waitFor();
+  assert.equal(await page.evaluate(() => ST.session.nodeSetup()), null, 'completed setup clears its saved state');
   assert.equal(keys.length, 3);
   // A committed create whose response was lost must resume without another mutation.
   await page.evaluate(() => ST.session.saveNodeSetup(null));
@@ -241,7 +243,7 @@ try {
   assert.equal(acceptedCreates, 1, 'recovery never repeats a create');
 
   assert.deepEqual(pageErrors, []);
-  console.log('PASS pre-enrollment resume: explicit issuance, safe command, same-key retry and removal after enrollment');
+  console.log('PASS pre-enrollment resume: committed receipt, unknown receipt, name conflict, missing node and completed setup');
 } finally {
   releaseHeld?.();
   try {
