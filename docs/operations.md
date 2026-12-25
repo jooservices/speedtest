@@ -47,8 +47,12 @@ absent if the center has no database.
 |---|---|
 | `speedtest_nodes_offline` | > 0 for 10 min (no heartbeat for 5 min) |
 | `speedtest_last_result_age_seconds` | > 2 × the longest node interval (-1 means no results yet) |
-| `speedtest_notification_deliveries_failed` | increases |
-| `speedtest_notification_oldest_pending_age_seconds` | > 600 (notifier stuck) |
+| `speedtest_notification_deliveries_failed` | informational (deleting old rows lowers it; alert on the failure counter) |
+| `speedtest_notification_oldest_pending_age_seconds` | informational (includes held messages and scheduled retries) |
+| `speedtest_notification_deliveries_overdue` | > 0 (notifier stuck) |
+| `speedtest_notification_oldest_submitted_age_seconds` | > 600 (no delivery receipt) |
+| `speedtest_notification_delivery_failures_total` | increases in 15 min |
+| `speedtest_notification_delivery_uncertain_total` | increases in 15 min |
 | `speedtest_notification_outbox_pending` | > 0 for 10 min |
 | `speedtest_alerts_open` | informational |
 | `speedtest_bandwidth_budget_ratio` | >= 0.8: application emits one budget warning per scope/month; at 1.0 it applies the configured schedule policy |
@@ -342,6 +346,45 @@ Messages are failing or waiting. 1) Settings > Notifications > Send a test for t
 2) `curl -sS .../metrics | grep notification` for backlog, failures and the age of the oldest message. 3) Wrong chat id, revoked token
 or an unreachable SMTP/webhook host are the usual causes; fix the setting and the held messages are retried by themselves
 (they expire after 24 h). Notification quiet hours also hold alert messages on purpose.
+Use the installed `speedtest-center mail-preflight` executable with the service environment and an explicit recipient on stdin.
+[Mail-preflight commands for systemd and Docker](mail-preflight.md#usage). The probe confirms envelope acceptance. Verify delivery with an authorized mailbox receipt.
+
+The stuck alert counts only overdue messages: pending more than 10 minutes past their next attempt. Held messages and
+scheduled retries are pending but not overdue. The failing alert follows the failure counter, so deleting old failed rows
+neither raises nor hides it.
+
+### notifications-receipt-delayed
+A message was submitted to the provider more than 10 minutes ago and no delivery receipt has arrived.
+This alert concerns channels in submitted mode, where the provider accepts a message first and reports delivery later.
+Channels in direct mode get their outcome when the send call returns and never enter the submitted state.
+
+1. Check the provider's status and the channel's delivery log.
+2. Treat the delivery as unknown until a receipt arrives.
+3. Remember that a provider receipt only shows that the provider reports the message as delivered. Only the recipient can confirm that the message arrived.
+4. Do not resend the message. The worker does not resend it either.
+5. Wait for the receipt, or ask the provider or the recipient to confirm the outcome.
+6. Right after an upgrade the age of older submitted messages is a lower bound. See notification-metrics-upgrade for details.
+
+### notifications-uncertain
+The center could not tell whether the shared Telegram service accepted a message, so the delivery is unknown.
+In this revision only deliveries sent through the shared Telegram service can become uncertain.
+Direct routes never enter this state and do not get shared receipts.
+
+1. Check the Telegram chat history to see whether the message was posted.
+2. Ask the recipient to confirm arrival when the provider record is not conclusive.
+3. Do not resubmit blindly because a resend can duplicate the message.
+4. Rely on the worker to leave the delivery alone. It never resends a delivery in a terminal state, even after a duplicate or out-of-order status.
+5. Do not send a new test message until the channel owner authorizes it.
+
+### notification-metrics-upgrade
+1) Apply migration 00047 before starting the new center. It adds `notification_deliveries.submitted_at` and the table
+`notification_delivery_transitions`, with `failed` and `uncertain` seeded at 0. 2) While an older worker still runs after the
+migration, it does not update the counters or `submitted_at`: transitions in that interval are not counted and new submissions
+are missing from the receipt age. Keep that interval short and check `speedtest_notification_deliveries_failed` for it.
+3) The counters start at 0 on upgrade and restart from 0 after a downgrade that removes the migration; `increase()` treats
+this as a reset. 4) Rows already submitted at migration time get the migration time as `submitted_at`, so their age is a
+lower bound and receipt-delayed can fire 10 minutes after the upgrade. 5) Recovery: fix the channel, then confirm each failed
+or uncertain message at the provider before any manual resend; never resubmit in bulk.
 
 ### database-pool
 The pool is almost fully used. 1) `SPEEDTEST_DB_MAX_CONNS` (default 10): raise it if PostgreSQL has room (`SHOW max_connections`).

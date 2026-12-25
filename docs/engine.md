@@ -185,6 +185,27 @@ engine: librespeed
 parallel_connections: 4
 ```
 
+## Ookla measurement diagnostic
+
+After each Ookla result is durably spooled, the agent logs one Info message
+`measurement diagnostic`. Its `id` is the result ID and joins the log line to
+the matching center result. A missing matching center result does not prove the
+upload is pending. LibreSpeed results and results not spooled get no message.
+
+- `stage` and `exitFamily` are fixed tokens, `complete` and `ok` on success.
+  An error the engine cannot prove logs `unknown` for both. Path and public IP
+  failures log `network_path`/`path_unavailable` and `public_ip`/`public_ip_unavailable`.
+- `cliVersion` is an explicit top-level version string from the report, or `unknown`.
+- `retryCount` counts the automatic fallback measurement after a pinned server
+  fails with server unavailable, no route or timeout. Server list lookups never
+  count. `firstFailureClass` appears only when `retryCount` is above zero.
+- A provider rate limit reported by a spooled run logs `execution`/`rate_limited`.
+  During provider backoff a scheduled run is skipped and a manual run is deferred
+  without a diagnostic. A repeat rate-limited failure in the window is not spooled.
+
+The message never carries error text, output, arguments, raw report fields,
+addresses, server data or speeds.
+
 ## Offline verification
 
 ```sh

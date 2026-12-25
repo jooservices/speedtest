@@ -249,7 +249,14 @@ func (l *Loop) listServers(ctx context.Context, name string) ([]engine.ServerOpt
 	return lister.ListServers(ctx, options)
 }
 
-func runWithServerFallbackForEngine(ctx context.Context, runner *netpath.Runner, serverID int64, timeout time.Duration, resolveServerID bool) (netpath.RunResult, error) {
+// serverFallbackRunner is the measurement path used by the pinned-server
+// fallback. *netpath.Runner satisfies it; tests inject path resolution failures.
+type serverFallbackRunner interface {
+	Run(context.Context, engine.Options) (netpath.RunResult, error)
+	ListServers(context.Context) ([]engine.ServerOption, error)
+}
+
+func runWithServerFallbackForEngine(ctx context.Context, runner serverFallbackRunner, serverID int64, timeout time.Duration, resolveServerID bool) (netpath.RunResult, error) {
 	out, err := runner.Run(ctx, engine.Options{ServerID: serverID})
 	if !engine.AllowServerFallback || !retryAutomaticServer(ctx, err, serverID) {
 		return out, err
@@ -260,7 +267,15 @@ func runWithServerFallbackForEngine(ctx context.Context, runner *netpath.Runner,
 	}
 	fallbackCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	firstClass := firstAttemptClass(err)
 	out, err = runner.Run(fallbackCtx, engine.Options{})
+	// A fallback that failed network path resolution never started a second
+	// engine measurement, so it carries no retry annotation and no
+	// automatic-selection warning.
+	if isNetworkPathError(err) {
+		return out, err
+	}
+	out.RetryFrom = firstClass
 	identifyFallbackServer(&out, servers)
 	out.Warnings = append(out.Warnings, "Pinned server was unreachable; the engine selected a server automatically.")
 	return out, err
@@ -371,22 +386,18 @@ func (l *Loop) measureEngineLocked(ctx context.Context, id string, cfg measureme
 		return err
 	}
 	out, runErr := runWithServerFallbackForEngine(ctx, runner, cfg.server, engine.DefaultTimeout, engineName == "librespeed")
-	if runErr != nil && out.Measurement.Error == "" {
-		out.Measurement.Error = "speedtest: network path unavailable"
-	}
-	if out.PublicIP == "" && out.Measurement.ExternalIP == "" && out.Measurement.Error == "" {
-		out.Measurement.Error = "speedtest: public_ip_unavailable"
-		runErr = errors.New(out.Measurement.Error)
-	}
+	diag, runErr := finishMeasurementRun(&out, runErr)
 	res, err := report.FromEngine(out.Measurement, report.Options{IP: out.PublicIP, Threads: cfg.threads, Manual: id != ""})
 	if err != nil {
 		l.fail(errors.New("measurement could not be represented by reporting contract"))
 		return err
 	}
 	applyMeasurementMetadata(&res, out, cfg)
-	if err := l.spoolSlotResult(engineName, id, res, slot); err != nil {
+	spooled, err := l.spoolSlotResult(engineName, id, res, slot)
+	if err != nil {
 		return err
 	}
+	l.logMeasurementDiagnostic(spooled, engineName, res.ID, out.RetryFrom, diag)
 	return runErr
 }
 

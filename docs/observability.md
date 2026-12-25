@@ -75,8 +75,12 @@ scrape time and retain their existing missing-value conventions.
 | `speedtest_results_total` | Stored results (gauge, despite the historical name). | Unexpected data loss/growth. |
 | `speedtest_notification_outbox_pending` | Alert events awaiting delivery creation. | Stuck outbox. |
 | `speedtest_notification_deliveries_pending` | Pending notifications. | Delivery backlog. |
-| `speedtest_notification_deliveries_failed` | Deliveries that exhausted retries. | Failed notification transport. |
+| `speedtest_notification_deliveries_failed` | Stored deliveries with status failed, from exhausted retries or terminal rejections. | Failed notification transport. |
 | `speedtest_notification_oldest_pending_age_seconds` | Oldest pending delivery age, 0 if none. | Delivery latency. |
+| `speedtest_notification_deliveries_overdue` | Pending deliveries whose next attempt is more than the delivery grace (default 10 min) in the past; held messages and future retries do not count. | Notifier stuck. |
+| `speedtest_notification_oldest_submitted_age_seconds` | Seconds since the earliest first submission among submitted deliveries, 0 if none; a lower bound for rows submitted before migration 00047. | Delayed delivery receipts. |
+| `speedtest_notification_delivery_failures_total` | Counter of transitions into failed; deleting failed rows does not lower it. | Failed notification transport. |
+| `speedtest_notification_delivery_uncertain_total` | Counter of transitions into uncertain. | Outcome unknown at the provider. |
 | `speedtest_alerts_open` | Currently active rule/node alert states. | Unresolved fleet alerts. |
 
 ### Runtime and process collectors
@@ -232,7 +236,7 @@ For a local replay with no other traffic and no counter resets, the change in
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
 | Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `status`, `down` |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 14 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 16 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
@@ -245,7 +249,13 @@ python3 deploy/observability/provision_openobserve.py --env-file deploy/observab
 OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
 every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
 it still has to skip, creates the rules that were waiting, and updates a rule whose definition changed instead of adding a second copy.
-A second run does not create a duplicate rule, destination or template.
+A second run with the same configuration makes no changes. The dashboard, destinations, templates and rules keep their IDs, and a rule
+whose definition changed is updated in place under the same ID. A dashboard that differs from the definition is replaced: the script
+creates the new one first and then deletes the old dashboards with the same title in its folder, so the dashboard gets a new ID. Other
+dashboards are not touched. When a list or an existing object cannot be read completely, the script changes nothing for that part and
+exits non-zero. A missing stream is different: its rules are listed as waiting and do not make the run fail. When OpenObserve holds more
+than one rule with the same name, the script leaves every copy as it is and exits non-zero. Delete the extra copy in OpenObserve and run
+again. Run `--verify` after `--apply`. It checks the configuration only and does not show that an alert reached anyone.
 
 `--verify` compares the installation with the `ALERTS` list in `provision_openobserve.py` (it does not keep a second list). It prints
 every rule that is missing, disabled, pointed at a destination that does not exist, or still on `speedtest-unrouted`. The command exits
@@ -254,7 +264,7 @@ only reads.
 
 ### Alerts
 
-Fourteen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
+Sixteen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
 
 | Alert | Fires when | Runbook |
 |---|---|---|
@@ -265,8 +275,10 @@ Fourteen rules, each linked to a runbook entry in [operations.md](operations.md#
 | speedtest-latency-p95 | p95 request latency above 1 s for 10 min | slow-requests |
 | speedtest-no-results | newest result older than 2 h | no-results |
 | speedtest-nodes-offline | any node without a heartbeat for 10 min | nodes-offline |
-| speedtest-notifications-failing | notification deliveries failed in 15 min | notifications-stuck |
-| speedtest-notifications-stuck | a notification waiting more than 10 min | notifications-stuck |
+| speedtest-notifications-failing | a delivery moved to failed in 15 min (failure counter) | notifications-stuck |
+| speedtest-notifications-stuck | a pending notification more than 10 min past its retry time (held and scheduled retries excluded) | notifications-stuck |
+| speedtest-notifications-receipt-delayed | a submitted notification without a receipt for more than 10 min | notifications-receipt-delayed |
+| speedtest-notifications-uncertain | a delivery outcome became uncertain in 15 min | notifications-uncertain |
 | speedtest-db-pool-exhausted | pool 90% used for 5 min | database-pool |
 | speedtest-job-stale | a loop that runs continuously (alerts, notifications) has not succeeded for 15 min | background-jobs |
 | speedtest-daily-job-stale | a loop that runs once a day (retention, geolocation backfill) has not succeeded for 26 h | background-jobs |

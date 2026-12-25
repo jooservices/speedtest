@@ -9,11 +9,14 @@ All notable changes to Speedtest are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- JOOST-241: add a mail preflight command that checks SMTP reachability, TLS, authentication and envelope acceptance.
 - JOOST-219: track scheduled measurements, export slot evidence as CSV and send one overdue alert plus one recovery per incident when enabled.
 - JOOST-249: Interval and enable changes now open a review before saving. The review shows daily tests, the measured 30-day traffic estimate and difference, and the shared budget check. Unknown evidence is labelled; see [docs/operations.md](docs/operations.md).
 - JOOST-244: correlate failed HTTP requests with Sentry by release, stage and safe request ID while keeping metric labels bounded.
 - JOOST-233: check combined release notes against the reviewed changes and ticket list before publishing.
+- JOOST-222: add notification metrics for overdue deliveries, oldest submitted age and durable failed and uncertain transition counters, backed by migration 00043, with matching offline alert rules.
 - JOOST-252: monthly reports attribute each sample to the ISP plan and node targets in effect at the time it was taken, with per-period plan quality and coverage and new `evidence.csv` and `periods.csv` exports. History starts at upgrade; earlier samples show as unknown.
+- JOOST-243: log one safe measurement diagnostic per durably spooled Ookla result that joins the center result by ID and reports stage, exit family, CLI version and pinned fallback retries.
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
@@ -73,7 +76,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-265: the shutdown test waits for the measurement engine to start before sending SIGTERM or SIGINT. Both cases check that the interrupted result survives even with a one-byte spool limit in the parent environment.
 - JOOST-202: each engine server-list failure test states the timeout next to the class it asserts. A case that checks how a diagnostic is classified waits long enough for a loaded machine to start the child process; a case that checks a timeout keeps a short budget, so it still fails when the engine stops enforcing that timeout.
 - JOOST-201: a login lockout stays in force when the limiter is full, and a refused attempt no longer takes a key.
-- JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. A second run does not create a duplicate rule, destination or template, and a changed rule is updated.
+- JOOST-190: OpenObserve provisioning can be checked after it runs. `provision_openobserve.py --verify` compares the installation with the rules the script defines and exits non-zero when a rule is missing, disabled, pointed at a destination that does not exist, or still on the placeholder `speedtest-unrouted`. Repeating `--apply` with the same configuration makes no changes and keeps existing IDs, and a changed rule is updated in place.
 - JOOST-189: the release catalogue requires only the agent binaries and unit it serves, so a manifest that also records the unshipped center and migrator binaries loads, and a manifest with no served artifact is rejected.
 - JOOST-176: a mutation baseline failure writes its log beside the repository rather than inside the stage's temporary checkout, so the evidence the message points at still exists after the stage is cleaned up.
 - JOOST-198: a public address the center has not seen is resolved before the ingest transaction opens, so a slow or failed geolocation provider no longer holds the node row lock; the address is still recorded and resolved on a later attempt.
