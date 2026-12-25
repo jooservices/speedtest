@@ -76,6 +76,16 @@ deploy/restore.sh /var/backups/speedtest/speedtest-<stamp>.dump speedtest
 `backup.sh` writes a custom-format dump atomically and verifies it can be listed;
 the password goes through `PGPASSWORD`, never argv. `restore.sh` is destructive
 and refuses to run unless the database name is repeated as the second argument.
+Use PostgreSQL client tools `psql`, `pg_dump`, and `pg_restore` compatible with the
+target server and the archive. Restore lists the archive and identifies extensions
+owned by an administrator before applying objects in a single transaction. A
+preinstalled extension such as `vector` retains its owner and version. A missing
+extension required by archived objects can still stop the restore and roll it back.
+
+On PostgreSQL 18.7, the restore using the ordinary database owner recovered both
+fixture results with the original UUIDs and preserved the admin-owned `vector`
+extension and an unrelated target table. An invalid archive failed validation.
+An actual dependency failure rolled back with both application rows intact.
 Rehearsed on 2026-11-03 with 150,000 results and 10 nodes: backup 1 s (4.1 MB),
 restore 3 s, row counts equal before and after. Run a restore into a scratch
 database after any schema migration. Secrets are stored encrypted with `APP_KEY`:
