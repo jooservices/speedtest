@@ -28,8 +28,11 @@
 #             not_verifiable = https trust validation failed (curl exit 51, 60, 83, 90 or 91): verification stays strict, no certificate is read, cert_days = -1;
 #             unavailable = a TLS response was obtained (HTTP status received or curl exit 0) but no usable expiry was reported, cert_days = -1;
 #             not_applicable = http, invalid target, or no completed TLS session (cert_days = -1).
-#   outcome   ready (200) | unready (503) | http_other | dns_failure | dns_timeout | connect_refused | connect_failed |
+#   outcome   ready (200) | unready (503) | http_other | dns_failure | dns_timeout | connect_failed |
 #             connect_timeout | post_connect_timeout | tls_failure | response_timeout | transfer_timeout | invalid_target | unknown
+#             connect_failed = curl exit 7 (any connect error, a refused connection included): curl's stable fields (exit code,
+#             timings, num_connects) do not tell a refusal from an unreachable network or a reset, and the error text is not
+#             portable (it is never used), so no finer outcome is claimed.
 #             post_connect_timeout = curl timed out after the transport was established (curl num_connects >= 1) while neither a TLS
 #             nor a first-byte phase is evidenced; connect_timeout is only reported when no connection is known to exist.
 #             transfer_timeout = an HTTP status was received (readyz keeps it) and the -m limit expired afterwards.
@@ -158,7 +161,7 @@ phase_stage() {
   fi
 }
 
-# classify: uses rc and the c_* fields from curl's write-out; sets code, DNS..TOTAL, PHASES, OUTCOME, STAGE, FAMILY.
+# classify: uses rc and the c_* fields from curl's write-out (c_msg is read only to keep the fields aligned, never classified or logged); sets code, DNS..TOTAL, PHASES, OUTCOME, STAGE, FAMILY.
 classify() {
   case "$rc" in
     0) FAMILY=none;;
@@ -196,9 +199,7 @@ classify() {
   phase_stage
   case "$FAMILY" in
     dns) OUTCOME=dns_failure; STAGE=dns;;
-    connect)
-      STAGE=connect
-      case "$c_msg" in *[Rr]efused*) OUTCOME=connect_refused;; *) OUTCOME=connect_failed;; esac;;
+    connect) OUTCOME=connect_failed; STAGE=connect;;
     tls) OUTCOME=tls_failure; STAGE=tls;;
     timeout)
       STAGE=$PSTAGE

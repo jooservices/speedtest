@@ -166,9 +166,18 @@ def _probe_sql(failure: str, recovery: str) -> str:
     """One row per valid target with two or more distinct failures after its latest recovery in the engine's time window."""
     return (f"SELECT target, COUNT(DISTINCT _timestamp) AS n FROM (SELECT target, readyz, _timestamp, "
             f"MAX(CASE WHEN {recovery} THEN _timestamp END) OVER (PARTITION BY target) AS recovered "
-            f"FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND target IS NOT NULL AND target NOT IN ('', 'invalid')) AS p "
+            f"FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND target IS NOT NULL AND target NOT IN ('', 'invalid') "
+            f"AND COALESCE(outcome, '') <> 'invalid_target') AS p "
             f"WHERE {failure} AND (recovered IS NULL OR _timestamp > recovered) "
             f"GROUP BY target HAVING COUNT(DISTINCT _timestamp) >= 2")
+
+
+# Scheduled configuration alert for a probe that cannot form its request (outcome invalid_target: unusable PROBE_URL, or curl exit 3).
+# OpenObserve v1.1.2 compares the trigger threshold with the number of rows the query returns, so the query is deliberately
+# NOT an aggregate: each qualifying probe line is one row and one row is enough (the fault is deterministic, not an outage).
+# Only bounded enum fields are selected: never target, never a URL. Fixed name; it is the only rule that reads this outcome.
+INVALID_TARGET_SQL = (f"SELECT outcome, stage, curl_family FROM \"{LOG_STREAM}\" "
+                      f"WHERE component = 'probe' AND outcome = 'invalid_target'")
 
 
 # New alert name -> the stored name it replaces; that alert is renamed in place under the same id.
@@ -178,6 +187,7 @@ LEGACY_NAMES = {"speedtest-probe-unreachable": "speedtest-center-down"}
 ALERTS = [
     sql_alert("speedtest-probe-unreachable", _probe_sql("readyz = 0", "readyz > 0"), 1, 3, "Two probe attempts received no HTTP response from the same target within 3 minutes. Check the probe path and internal readiness. Runbook: docs/operations.md#probe-unreachable", 10, "alerts"),
     sql_alert("speedtest-readyz-failing", _probe_sql("readyz > 0 AND readyz <> 200", "readyz = 200"), 1, 5, "A target returned two non-200 readiness responses within 5 minutes since its last HTTP 200. Runbook: docs/operations.md#readyz-failing", event_type="alerts"),
+    sql_alert("speedtest-probe-target-invalid", INVALID_TARGET_SQL, 1, 5, "The uptime probe cannot build its request from PROBE_URL, so it checks nothing. Fix the probe configuration. Runbook: docs/operations.md#probe-target-invalid", 60, "alerts"),
     promql_alert("speedtest-5xx-rate", "http_requests_total", "sum(rate(http_requests_total{status_class=\"5xx\"}[5m]))", ">", 0.05, 5, "The center answers server errors. Runbook: docs/operations.md#server-errors"),
     promql_alert("speedtest-latency-p95", "http_request_duration_seconds_bucket", "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))", ">", 1.0, 10, "p95 request latency above one second. Runbook: docs/operations.md#slow-requests"),
     promql_alert("speedtest-no-results", "speedtest_last_result_age_seconds", "speedtest_last_result_age_seconds", ">", 7200, 5, "No result arrived for two hours (twice the default interval). Runbook: docs/operations.md#no-results"),

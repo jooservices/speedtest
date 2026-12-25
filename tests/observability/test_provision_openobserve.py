@@ -226,8 +226,8 @@ def rule_holds(rule: dict, value: float) -> bool:
 
 
 class NotificationRuleTests(unittest.TestCase):
-    def test_the_four_notification_rules_exist_and_the_total_is_sixteen(self):
-        self.assertEqual(len(provision.ALERTS), 16)
+    def test_the_four_notification_rules_exist_and_the_total_is_seventeen(self):
+        self.assertEqual(len(provision.ALERTS), 17)  # sixteen before the probe-target-invalid configuration rule
         for name in NOTIFICATION_RULES:
             self.assertEqual(alert_named(name)["stream_type"], "metrics", name)
 
@@ -410,10 +410,11 @@ class ReadinessRuleTests(unittest.TestCase):
         self.assertEqual(body["trigger_condition"]["operator"], ">=")
         self.assertEqual(body["trigger_condition"]["period"], 3 if name.endswith("unreachable") else 5)
         with contextlib.closing(sqlite3.connect(":memory:")) as conn:
-            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER)")
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT)")
             cutoff = at - body["trigger_condition"]["period"] * 60
-            conn.executemany("INSERT INTO speedtest_logs VALUES (?, 'probe', ?, ?)",
-                             ((ts, target, status) for ts, target, status in samples if cutoff <= ts <= at))
+            # A sample is (timestamp, target, readyz) or (timestamp, target, readyz, outcome); no outcome = a line from before the field existed.
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, 'probe', ?, ?, ?)",
+                             ((s[0], s[1], s[2], s[3] if len(s) > 3 else None) for s in samples if cutoff <= s[0] <= at))
             return dict(conn.execute(body["query_condition"]["sql"]))
 
     def test_no_reply_is_specific_to_the_target_and_stops_at_http_recovery(self):
@@ -442,6 +443,111 @@ class ReadinessRuleTests(unittest.TestCase):
         two_errors = [(60, self.public, 503), (120, self.public, 503)]
         self.assertEqual(self.rows(name, two_errors + [(150, self.public, 0)]), {self.public: 2})
         self.assertEqual(self.rows(name, two_errors + [(150, self.public, 200)]), {})
+
+    def test_a_curl_url_error_on_a_valid_target_stays_out_of_the_outage_alerts(self):
+        """curl exit 3 logs readyz 0 and a real target label with outcome invalid_target: a configuration fault, not an outage."""
+        bad = [(60, self.public, 0, "invalid_target"), (120, self.public, 0, "invalid_target")]
+        self.assertEqual(self.rows("speedtest-probe-unreachable", bad), {})
+        self.assertEqual(self.rows("speedtest-readyz-failing", bad), {})
+        # Rows written before the outcome field existed (NULL) still count, and real outages still count beside the fault.
+        self.assertEqual(self.rows("speedtest-probe-unreachable", [(60, self.public, 0), (120, self.public, 0)]), {self.public: 2})
+        self.assertEqual(self.rows("speedtest-probe-unreachable", bad + [(60, self.public, 0, "connect_failed"), (120, self.public, 0, "connect_failed")]), {self.public: 2})
+
+
+class InvalidTargetRuleTests(unittest.TestCase):
+    """The separate scheduled configuration alert for outcome invalid_target (JOOST-245 finding 2)."""
+    name = "speedtest-probe-target-invalid"
+    public = "https://speedtest.example.test"
+
+    def rule(self):
+        return next(a for a in provision.ALERTS if a["name"] == self.name)
+
+    def body(self):
+        return provision.alert_body(self.rule(), ["fake-receiver"])
+
+    def fired(self, samples, at=300):
+        """Evaluate like OpenObserve v1.1.2 does: run the SQL over the period and compare the number of ROWS returned with
+        the threshold (the observed behaviour; the value of a column is not read). samples: (ts, target, readyz, outcome, stage, family)."""
+        body = self.body()
+        trigger = body["trigger_condition"]
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, stage TEXT, curl_family TEXT)")
+            cutoff = at - trigger["period"] * 60
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, 'probe', ?, ?, ?, ?, ?)", (s for s in samples if cutoff <= s[0] <= at))
+            conn.execute("INSERT INTO speedtest_logs VALUES (?, 'center', 'x', 0, 'invalid_target', 'unknown', 'none')", (at,))  # not a probe line
+            rows = conn.execute(body["query_condition"]["sql"]).fetchall()
+        self.assertEqual(trigger["operator"], ">=")
+        return rows, len(rows) >= trigger["threshold"]
+
+    HEALTHY = [(60, "http://127.0.0.1:18090", 200, "ready", "response", "none"), (120, "http://127.0.0.1:18090", 503, "unready", "response", "none")]
+    DNS = [(60, "https://speedtest.example.test", 0, "dns_failure", "dns", "dns"), (120, "https://speedtest.example.test", 0, "dns_timeout", "dns", "timeout")]
+    CONNECT = [(60, "http://127.0.0.1:1", 0, "connect_failed", "connect", "connect"), (120, "http://127.0.0.1:1", 0, "connect_timeout", "connect", "timeout")]
+    LEGACY = [(60, "http://127.0.0.1:18090", 0, None, None, None)]  # a line from before the outcome field existed
+    INVALID = [(240, "invalid", 0, "invalid_target", "unknown", "none")]
+
+    def test_definition_is_new_fixed_and_scheduled_on_the_alerts_event_type(self):
+        body = self.body()
+        self.assertEqual(sum(a["name"] == self.name for a in provision.ALERTS), 1)
+        self.assertFalse(body["is_real_time"])
+        self.assertEqual(body["query_condition"]["type"], "sql")
+        self.assertEqual(body["query_condition"]["search_event_type"], "alerts")
+        self.assertEqual((body["trigger_condition"]["operator"], body["trigger_condition"]["threshold"], body["trigger_condition"]["period"],
+                          body["trigger_condition"]["frequency"], body["trigger_condition"]["frequency_type"]), (">=", 1, 5, 1, "minutes"))
+        self.assertEqual((body["stream_name"], body["stream_type"], body["enabled"]), ("speedtest_logs", "logs", True))
+        self.assertIn("docs/operations.md#probe-target-invalid", body["description"])
+        self.assertNotIn("http", body["description"].replace("https://", "").lower().split("runbook")[0])
+
+    def test_query_is_non_aggregate_and_selects_only_bounded_fields(self):
+        sql = self.rule()["sql"]
+        self.assertEqual(sql, provision.INVALID_TARGET_SQL)
+        upper = sql.upper()
+        for aggregate in ("COUNT", "SUM(", "MAX(", "MIN(", "AVG(", "GROUP BY", "HAVING", "OVER", "DISTINCT", "*"):
+            self.assertNotIn(aggregate, upper, f"v1.1.2 compares the row count with the threshold, so the query must not aggregate ({aggregate})")
+        selected = sql[len("SELECT "):sql.index(" FROM ")]
+        self.assertEqual([c.strip() for c in selected.split(",")], ["outcome", "stage", "curl_family"])
+        for raw in ("target", "url", "path", "message", "msg"):
+            self.assertNotIn(raw, [c.strip().lower() for c in selected.split(",")])
+
+    def test_healthy_dns_and_connect_rows_do_not_fire(self):
+        for label, samples in (("healthy", self.HEALTHY), ("dns", self.DNS), ("connect", self.CONNECT), ("pre-outcome", self.LEGACY),
+                               ("all of them", self.HEALTHY + self.DNS + self.CONNECT + self.LEGACY)):
+            with self.subTest(label):
+                self.assertEqual(self.fired(samples), ([], False))
+        self.assertEqual(self.fired([]), ([], False))
+
+    def test_positive_control_an_invalid_probe_fires_with_bounded_fields_only(self):
+        rows, fires = self.fired(self.INVALID)
+        self.assertTrue(fires)
+        self.assertEqual(rows, [("invalid_target", "unknown", "none")])
+        # The same fault from curl exit 3 on a well-formed target (family url) fires too, beside healthy and failing rows.
+        curl_three = [(250, self.public, 0, "invalid_target", "unknown", "url")]
+        rows, fires = self.fired(self.HEALTHY + self.DNS + self.CONNECT + curl_three)
+        self.assertTrue(fires)
+        self.assertEqual(rows, [("invalid_target", "unknown", "url")])
+        self.assertNotIn(self.public, repr(rows))
+
+    def test_the_condition_follows_the_period(self):
+        self.assertEqual(self.fired(self.INVALID, at=240 + 5 * 60 + 1)[1], False)  # cleared once the probe stops reporting it
+        self.assertEqual(self.fired(self.INVALID, at=240 + 5 * 60)[1], True)
+
+    def test_the_outage_alerts_do_not_read_the_outcome_beyond_excluding_it(self):
+        for name in ("speedtest-probe-unreachable", "speedtest-readyz-failing"):
+            sql = next(a for a in provision.ALERTS if a["name"] == name)["sql"]
+            self.assertIn("target NOT IN ('', 'invalid')", sql)
+            self.assertIn("COALESCE(outcome, '') <> 'invalid_target'", sql)
+
+    def test_existing_alert_ids_names_thresholds_and_the_rename_are_preserved(self):
+        by_name = {a["name"]: a for a in provision.ALERTS}
+        pinned = {"speedtest-probe-unreachable": (1, 3, 10, "alerts"), "speedtest-readyz-failing": (1, 5, 30, "alerts")}
+        for name, (threshold, period, silence, event) in pinned.items():
+            body = provision.alert_body(by_name[name], ["d"])
+            self.assertEqual((body["trigger_condition"]["threshold"], body["trigger_condition"]["period"], body["trigger_condition"]["silence"],
+                              body["query_condition"]["search_event_type"]), (threshold, period, silence, event))
+        self.assertEqual(provision.LEGACY_NAMES, {"speedtest-probe-unreachable": "speedtest-center-down"})
+        for old in ("speedtest-5xx-rate", "speedtest-error-burst", "speedtest-disk-low", "speedtest-certificate-expiring", "speedtest-no-results"):
+            self.assertIn(old, by_name)
+        self.assertNotIn(self.name, provision.LEGACY_NAMES)
+        self.assertNotIn(self.name, provision.LEGACY_NAMES.values())
 
 
 class DryRunTests(unittest.TestCase):

@@ -10,6 +10,7 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -187,9 +188,8 @@ class RealLocalTests(ProbeCase):
         s.close()
         rec = self.probe(f"http://127.0.0.1:{port}", timeout=3).record
         self.assertEqual(rec["readyz"], 0)
-        # connect_refused needs curl's errormsg to say "refused"; connect_failed is the portable fallback.
-        self.assertIn(rec["outcome"], ("connect_refused", "connect_failed"))
-        self.assertEqual((rec["stage"], rec["curl_family"]), ("connect", "connect"))
+        # curl exit 7 carries no portable OS errno, so a refused connection is exactly connect_failed (no finer outcome exists).
+        self.assertEqual((rec["outcome"], rec["stage"], rec["curl_family"]), ("connect_failed", "connect", "connect"))
         self.assert_phases(rec, total_ms=rec["total_ms"])
         self.assertEqual(rec["readyz_ms"], rec["total_ms"])
 
@@ -308,6 +308,88 @@ class RealStallTests(ProbeCase):
         self.assertEqual(rec["readyz"], 200)  # status retained
         self.assertEqual((rec["outcome"], rec["stage"]), ("transfer_timeout", "response"))
         self.assertIsNotNone(rec["first_byte_ms"])
+
+
+class QuietTLSServer(ThreadingHTTPServer):
+    """Real loopback HTTPS server on the standard library's ssl module. The handshake runs in the request thread."""
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # a client that rejects the certificate aborts the handshake; that is the expected path
+
+
+def make_certificate(directory, name, san, days=30):
+    """Self-signed certificate that doubles as its own trust anchor. Uses the openssl CLI the probe's host already has;
+    a missing CLI fails the test class loudly instead of skipping the TLS control."""
+    key, cert = Path(directory, f"{name}.key"), Path(directory, f"{name}.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-keyout", str(key), "-out", str(cert), "-days", str(days), "-subj", f"/CN={name}",
+                    "-addext", f"subjectAltName={san}"], check=True, capture_output=True, timeout=30)
+    return key, cert
+
+
+@unittest.skipUnless(shutil.which("curl") and date_d_works(), "curl and date -d are required")
+class RealTLSTests(ProbeCase):
+    """Real curl against a real local TLS server: the success path (finding 4) and strict verification failures.
+    Trust is given to curl only through CURL_CA_BUNDLE (a trust anchor); verification is never disabled."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        cls.good_key, cls.good = make_certificate(cls.dir.name, "probe-good", "IP:127.0.0.1", days=30)
+        cls.other_key, cls.other = make_certificate(cls.dir.name, "probe-other", "IP:127.0.0.1", days=30)
+        cls.wrongname_key, cls.wrongname = make_certificate(cls.dir.name, "probe-wrongname", "DNS:other.example.test", days=30)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def serve(self, key, cert):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key))
+        server = QuietTLSServer(("127.0.0.1", 0), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        server.requests, server.status = [], 200
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, f"https://127.0.0.1:{server.server_address[1]}"
+
+    def run_probe(self, url, trust):
+        r = self.probe(url, timeout=3, limit=15, env={"CURL_CA_BUNDLE": str(trust)})
+        self.assertEqual(r.record["target"], url)
+        self.assertEqual(r.proc.stderr, "")
+        for leak in ("BEGIN CERTIFICATE", "CN=probe", "CN = probe", "BODY-SECRET"):
+            self.assertNotIn(leak, r.proc.stdout)
+        return r.record
+
+    def test_trusted_certificate_is_ready_and_expiry_is_observed_from_real_curl(self):
+        server, url = self.serve(self.good_key, self.good)
+        rec = self.run_probe(url, self.good)
+        self.assertEqual((rec["readyz"], rec["outcome"], rec["stage"], rec["curl_family"]), (200, "ready", "response", "none"))
+        self.assertEqual(rec["cert_status"], "observed")
+        self.assertIn(rec["cert_days"], (29, 30))  # a 30-day leaf, read from the same single request
+        self.assertIsNone(rec["dns_ms"])  # IPv4 literal
+        for key in ("connect_ms", "tls_ms", "first_byte_ms", "total_ms"):
+            self.assertIsInstance(rec[key], int, key)
+        self.assertLessEqual(rec["connect_ms"], rec["tls_ms"])
+        self.assertLessEqual(rec["tls_ms"], rec["first_byte_ms"])
+        self.assertEqual([path for path, _ in server.requests], ["/readyz"])  # exactly one request reached the server
+
+    def test_untrusted_certificate_fails_strict_verification_before_any_request(self):
+        server, url = self.serve(self.good_key, self.good)
+        rec = self.run_probe(url, self.other)  # trust anchor that did not sign the server certificate
+        self.assertEqual((rec["readyz"], rec["outcome"], rec["stage"], rec["curl_family"]), (0, "tls_failure", "tls", "tls"))
+        self.assertEqual((rec["cert_days"], rec["cert_status"]), (-1, "not_verifiable"))
+        self.assertIsNone(rec["tls_ms"])
+        self.assertEqual(server.requests, [])  # verification stayed strict: no HTTP request was sent
+
+    def test_certificate_for_another_name_fails_strict_verification(self):
+        server, url = self.serve(self.wrongname_key, self.wrongname)
+        rec = self.run_probe(url, self.wrongname)  # trusted, but its SAN does not cover 127.0.0.1
+        self.assertEqual((rec["readyz"], rec["outcome"], rec["stage"], rec["curl_family"]), (0, "tls_failure", "tls", "tls"))
+        self.assertEqual((rec["cert_days"], rec["cert_status"]), (-1, "not_verifiable"))
+        self.assertEqual(server.requests, [])
 
 
 class Server6(ThreadingHTTPServer):
@@ -442,11 +524,21 @@ class DoubleTests(ProbeCase):
         rec = self.probe("http://probe.example.test", curl=("000|0.001000|0.002000|0.000000|0.000000|0.003000|", 52)).record
         self.assertEqual((rec["outcome"], rec["stage"], rec["curl_family"]), ("unknown", "first_byte", "transfer"))
 
-    def test_connect_refused_needs_errormsg_evidence(self):
-        out = "000|0.001000|0.000000|0.000000|0.000000|0.002000|Failed to connect: Connection refused"
-        self.assertEqual(self.probe("http://probe.example.test", curl=(out, 7)).record["outcome"], "connect_refused")
-        out = "000|0.001000|0.000000|0.000000|0.000000|0.002000|Couldn't connect to server"
-        self.assertEqual(self.probe("http://probe.example.test", curl=(out, 7)).record["outcome"], "connect_failed")
+    def test_curl_exit_7_is_always_connect_failed_whatever_the_message(self):
+        # Neither the error text (not portable) nor its absence may change the outcome; no connect_refused distinction exists.
+        base = "000|0.001000|0.000000|0.000000|0.000000|0.002000|"
+        messages = ("Failed to connect to 127.0.0.1 port 1 after 0 ms: Couldn't connect to server",
+                    "Failed to connect: Connection refused", "Connection refused", "refused", "Network is unreachable", "")
+        for url in ("http://probe.example.test", "https://probe.example.test"):
+            for msg in messages:
+                with self.subTest(url=url, msg=msg):
+                    r = self.probe(url, curl=(base + msg, 7))
+                    rec = r.record
+                    self.assertEqual(r.calls, 1)  # classification adds no request
+                    self.assertEqual((rec["readyz"], rec["outcome"], rec["stage"], rec["curl_family"]), (0, "connect_failed", "connect", "connect"))
+                    self.assertEqual((rec["cert_days"], rec["cert_status"]), (-1, "not_applicable"))
+                    self.assertNotIn("refused", r.proc.stdout.lower())
+        self.assertNotIn("connect_refused", SCRIPT.read_text())
 
     def test_curl_url_error_is_invalid_target(self):
         for url in ("http://probe.example.test", "https://probe.example.test"):
