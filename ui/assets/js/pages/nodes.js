@@ -153,7 +153,7 @@
     }
     function discardPendingSetup() {
       if (pending) ST.session.clearPendingNodeSetup(pending);
-      pending = null;
+      pending = ST.session.pendingNodeSetup();
       render();
     }
     function resumeSetup(event) {
@@ -173,7 +173,7 @@
           error(tr('The command center returned an invalid response. Please retry.'));
           return;
         }
-        if (!ST.session.clearPendingNodeSetup(attempt)) return;
+        if (!ST.session.clearPendingNodeSetup(attempt)) { render(); return; }
         pending = null;
         var saved = ST.session.nodeSetup();
         if (saved && saved.nodeId === id) adoptSetup(saved, false);
@@ -640,8 +640,15 @@
       }
       return null;
     }
+    function holdForPending() {
+      if (!ST.session.pendingNodeSetup()) return false;
+      render();
+      error(tr('The previous setup has no confirmed node. Retry or discard it to start again.'));
+      return true;
+    }
     // In real mode the node is created on the center as soon as it is described: that is what issues its one-time enrolment key.
     async function createNode(button) {
+      if (holdForPending()) return;
       button.disabled = true; error(null);
       var payload = { name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up, enabled: false }, sig = JSON.stringify(payload);
       // Same description, same key: a retry after a lost reply replays the one created node instead of making another. Memory only, never persisted.
@@ -649,6 +656,7 @@
       var key = d.createKey, ownerID = ST.session.user()?.id;
       var fingerprint = await ST.api.creationFingerprint(key).catch(function () { return null; });
       if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+      if (holdForPending()) return;
       var attempt = fingerprint ? { fingerprint: fingerprint, startedAt: startedAt } : null;
       if (attempt) {
         pending = attempt;
@@ -667,13 +675,14 @@
         var status = failure.status;
         if (attempt && status >= 400 && status < 500 && status !== 408 && status !== 429 && ST.session.clearPendingNodeSetup(attempt)) pending = null;
         if (body.isConnected) {
-          button.disabled = false;
+          if (ST.session.pendingNodeSetup()) render(); else button.disabled = false;
           error(status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
         }
       });
     }
     var back, next;
     function render() {
+      if (real) pending = ST.session.pendingNodeSetup();
       U.clear(body); setSteps(); error(null);
       body.appendChild(steps);
       var titles = [tr('Describe the node'), tr('Connect to the machine'), tr('Setting things up'), tr('Done')];
@@ -711,12 +720,13 @@
             : U.btn(tr('Check the machine'), { variant: 'primary', onClick: function (event) { var e = validate(); if (e) { error(e); return; } checkMachine(event.currentTarget); } })];
       }
       if (step === 3) return [U.btn(tr('Add another'), { onClick: function () { layer.close(); setTimeout(openWizard, 50); } }), U.btn(tr('Open node'), { variant: 'primary', onClick: function () { layer.close(); location.hash = '#/nodes/' + created.id; } })];
-      return [step > 0 ? U.btn(tr('Back'), { onClick: function () { step--; render(); } }) : U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }),
-        U.btn(step === 1 ? (d.method === 'ssh' ? tr('Install') : tr('I ran the command')) : tr('Continue'), { variant: 'primary', onClick: function (event) {
-          var e = validate(); if (e) { error(e); return; }
-          if (real && step === 0 && !enrolled) { createNode(event.currentTarget); return; }
-          step++; render();
-        } })];
+      var primary = U.btn(step === 1 ? (d.method === 'ssh' ? tr('Install') : tr('I ran the command')) : tr('Continue'), { variant: 'primary', onClick: function (event) {
+        var e = validate(); if (e) { error(e); return; }
+        if (real && step === 0 && !enrolled) { createNode(event.currentTarget); return; }
+        step++; render();
+      } });
+      primary.disabled = Boolean(real && step === 0 && !enrolled && pending);
+      return [step > 0 ? U.btn(tr('Back'), { onClick: function () { step--; render(); } }) : U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }), primary];
     }
     layer = U.modal({ title: tr('Add a node'), body: body, sticky: true, onClose: function () { timers.forEach(function (t) { if (typeof t === 'function') t(); else clearTimeout(t); }); }, actions: function () { return footer(); } });
     render();

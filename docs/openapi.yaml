@@ -703,6 +703,7 @@ paths:
   /api/nodes/creation-receipt:
     get:
       operationId: getNodeCreationReceipt
+      x-rest-exception: "plural /api/nodes/creation-receipt: One receipt selected by the owner-scoped request header."
       deprecated: true
       x-canonical-path: "/api/v1/nodes/creation-receipt"
       tags:

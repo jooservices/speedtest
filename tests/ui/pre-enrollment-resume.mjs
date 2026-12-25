@@ -162,6 +162,9 @@ try {
   const dropped = page.waitForEvent('requestfailed', request => request.url() === createURL && request.method() === 'POST');
   await create.getByRole('button', { name: 'Continue' }).click();
   const lostRequest = await dropped;
+  await create.getByRole('button', { name: 'Resume existing setup' }).waitFor();
+  assert.ok(await create.getByRole('button', { name: 'Continue' }).isDisabled(),
+    'a lost create response offers recovery in the same dialog');
   assert.equal(acceptedCreates, 1);
   const pending = await page.evaluate(() => JSON.parse(sessionStorage.getItem('speedtest.node-create.' + ST.session.user().id)));
   assert.deepEqual(Object.keys(pending).sort(), ['fingerprint', 'startedAt']);
@@ -208,8 +211,22 @@ try {
   assert.equal(receiptReads, 2);
   assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()?.fingerprint), '0'.repeat(64),
     'an unresolved receipt can be retried if the original server request is still in flight');
+  await create.getByLabel('Node name').fill('New name after an unresolved attempt');
+  await create.getByLabel('Expected download').fill('100');
+  await create.getByLabel('Expected upload').fill('50');
+  const continueButton = create.getByRole('button', { name: 'Continue' });
+  if (await continueButton.isEnabled()) {
+    const accidentalCreate = page.waitForEvent('requestfailed',
+      request => request.url() === createURL && request.method() === 'POST');
+    await continueButton.click();
+    await accidentalCreate;
+  }
+  assert.equal(acceptedCreates, 1, 'an unresolved receipt must block a second create before discard');
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()?.fingerprint), '0'.repeat(64),
+    'a blocked create preserves the original recovery proof');
   await create.getByRole('button', { name: 'Discard previous setup' }).click();
   assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
+  assert.ok(await create.getByRole('button', { name: 'Continue' }).isEnabled());
 
   await create.getByLabel('Node name').fill(conflictName);
   await create.getByLabel('Expected download').fill('100');

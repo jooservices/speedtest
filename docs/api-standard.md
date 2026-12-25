@@ -144,6 +144,7 @@ Each finding has one row below with a decision:
 | `location POST /api/auth/2fa/setup 201` | exception | Creates a pending secret for the caller; no other resource is addressable. |
 | `status POST /api/auth/2fa/setup 503` | fix | The 503 response points at the ServerError component (a 500); part 2 gives it the right code. |
 | `location POST /api/agent/enroll 201` | fix | The enrolled node is addressable as `/api/v1/nodes/{id}`; name it in `Location`. |
+| `plural /api/nodes/creation-receipt` | exception | One receipt selected by the owner-scoped request header. |
 | `list-page GET /api/nodes/{id}/servers` | fix | The discovered server list grows with discovery; add `page` and `size`. |
 | `location POST /api/nodes/{id}/credential 201` | fix | The credential is addressable as `/api/v1/nodes/{id}/credential`; name it in `Location`. |
 | `status POST /api/agent/results 207` | exception | Batch ingest returns per-item outcomes; 207 is not in the standard's table. |
