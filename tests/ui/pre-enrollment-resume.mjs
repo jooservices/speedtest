@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
 import { trackCoverage } from '../lib/v8cov.mjs';
-import { startServer } from '../ui-fixtures/server.mjs';
+import { envelope, startServer } from '../ui-fixtures/server.mjs';
 
 const server = await startServer();
 let browser;
@@ -98,6 +98,80 @@ try {
   await dialog.getByText(newToken).waitFor({ state: 'detached' });
   await issue.waitFor({ state: 'detached' });
   assert.equal(keys.length, 3);
+  // A committed create whose response was lost must resume without another mutation.
+  await page.evaluate(() => ST.session.saveNodeSetup(null));
+  const createURL = server.origin + '/api/nodes';
+  const recoveredID = 'node-recovered-create';
+  const recoveredName = 'Test lost create';
+  let acceptedNode;
+  let acceptedCreates = 0;
+  await page.route(url => url.origin === server.origin && url.pathname === '/api/nodes', async route => {
+    if (route.request().method() === 'POST') {
+      const response = await route.fetch();
+      assert.equal(response.status(), 201);
+      const { node } = (await response.json()).data;
+      acceptedNode = { ...node, id: recoveredID, enabled: false, engines: [], lastSeen: null, latest: null, latestGood: null };
+      acceptedCreates++;
+      return route.abort();
+    }
+    if (!acceptedNode) return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.data.push(acceptedNode);
+    return route.fulfill({ response, json });
+  });
+  await page.route(createURL + '/' + recoveredID, route =>
+    route.fulfill({ json: envelope(acceptedNode) }));
+  const openWizard = async () => {
+    await page.getByRole('button', { name: 'Add a node' }).first().click();
+    return page.getByRole('dialog', { name: 'Add a node' });
+  };
+
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  let create = await openWizard();
+  await create.getByLabel('Node name').fill(recoveredName);
+  await create.getByLabel('Expected download').fill('100');
+  await create.getByLabel('Expected upload').fill('50');
+  const dropped = page.waitForEvent('requestfailed', request => request.url() === createURL && request.method() === 'POST');
+  await create.getByRole('button', { name: 'Continue' }).click();
+  const lostRequest = await dropped;
+  assert.equal(acceptedCreates, 1);
+  const pending = await page.evaluate(() => JSON.parse(sessionStorage.getItem('speedtest.node-create.' + ST.session.user().id)));
+  assert.deepEqual(Object.keys(pending).sort(), ['name', 'startedAt']);
+  assert.equal(pending.name, recoveredName);
+  const createKey = lostRequest.headers()['idempotency-key'];
+  assert.ok(createKey);
+  const browserStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
+  assert.ok(!browserStorage.includes(createKey));
+  assert.ok(!browserStorage.includes('fixture-issuance-only'));
+
+  const requestsAfterCreate = server.control.requests.length;
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
+  const observedExisting = page.waitForResponse(response => response.url() === createURL + '/' + recoveredID);
+  await create.getByRole('button', { name: 'Resume existing setup' }).click();
+  assert.equal((await observedExisting).status(), 200);
+  await create.getByRole('button', { name: 'Get a new install command' }).waitFor();
+  assert.equal(await page.evaluate(() => ST.session.nodeSetup()?.nodeId), recoveredID);
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
+  assert.equal(acceptedCreates, 1);
+  assert.ok(server.control.requests.slice(requestsAfterCreate).every(request => request.method === 'GET'),
+    'resume sends no second create, install, notification, or test request');
+
+  await page.evaluate(() => {
+    ST.session.saveNodeSetup(null);
+    ST.session.savePendingNodeSetup({ name: 'Node that did not commit', startedAt: Date.now() });
+  });
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
+  await create.getByLabel('Node name').waitFor();
+  assert.equal(await create.getByRole('button', { name: 'Resume existing setup' }).count(), 0,
+    'an unmatched pending name leaves the new node form available');
+  assert.equal(acceptedCreates, 1);
+
   assert.deepEqual(pageErrors, []);
   console.log('PASS pre-enrollment resume: explicit issuance, safe command, same-key retry and removal after enrollment');
 } finally {

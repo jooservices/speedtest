@@ -130,7 +130,10 @@
     var errBox = h('div');
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
-    var startedAt = Date.now(), resumedCommand = '', recovering = real && ST.session.nodeSetup(), resumedWait = false;
+    var startedAt = Date.now(), resumedCommand = '', resumedWait = false;
+    var pending = real && ST.session.pendingNodeSetup();
+    var accepted = pending && ST.nodes().find(function (node) { return node.name === pending.name; });
+    var recovering = real && (accepted ? { nodeId: accepted.id, commandId: '', startedAt: pending.startedAt } : ST.session.nodeSetup());
     function rememberSetup(commandID, notification) {
       if (!real) return;
       if (notification === undefined) {
@@ -146,6 +149,7 @@
       startedAt = recovering.startedAt;
       resumedCommand = recovering.commandId;
       resumedWait = !recovering.commandId && !recovering.notification;
+      if (accepted && ST.session.clearPendingNodeSetup(pending)) rememberSetup('');
       step = 3; render();
     }
 
@@ -591,13 +595,18 @@
       var payload = { name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up, enabled: false }, sig = JSON.stringify(payload);
       // Same description, same key: a retry after a lost reply replays the one created node instead of making another. Memory only, never persisted.
       if (d.createSig !== sig) { d.createSig = sig; d.createKey = ST.api && typeof ST.api.key === 'function' ? ST.api.key() : null; }
+      // The unique name lets a reload find a committed node without retaining its token or replay key.
+      var attempt = { name: payload.name, startedAt: startedAt };
+      ST.session.savePendingNodeSetup(attempt);
       ST.addNode(payload, d.createKey || undefined).then(function (data) {
         enrolled = data; created = data.node; token = data.token;
-        rememberSetup('');
+        if (ST.session.clearPendingNodeSetup(attempt)) rememberSetup('');
         step++; render();
       }, function (failure) {
         button.disabled = false;
-        error(failure.status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
+        var status = failure.status;
+        if (status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429) ST.session.clearPendingNodeSetup(attempt);
+        error(status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
       });
     }
     var back, next;

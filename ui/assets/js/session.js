@@ -15,6 +15,21 @@
   var SETUP_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   var SETUP_CHANNELS = ['email', 'telegram', 'slack', 'webhook'];
   function setupKey() { return account ? 'speedtest.node-setup.' + account.id : ''; }
+  function pendingSetupKey() { return account ? 'speedtest.node-create.' + account.id : ''; }
+  function readSetup(key) {
+    if (!key) return null;
+    try {
+      var value = JSON.parse(sessionStorage.getItem(key));
+      return value && Number.isFinite(value.startedAt) && Date.now() - value.startedAt <= 24 * 60 * 60 * 1000 ? value : null;
+    } catch (_) { return null; }
+  }
+  function writeSetup(key, value) {
+    if (!key) return;
+    try {
+      if (value) sessionStorage.setItem(key, JSON.stringify(value));
+      else sessionStorage.removeItem(key);
+    } catch (_) {}
+  }
   function setupNotification(n) {
     return n && typeof n === 'object' && typeof n.channel === 'string' &&
       SETUP_CHANNELS.indexOf(n.channel) !== -1 && typeof n.id === 'string' && SETUP_UUID.test(n.id)
@@ -27,30 +42,36 @@
     return record;
   }
   function getSetup() {
-    var key = setupKey();
-    if (!key) return null;
-    try {
-      var value = JSON.parse(sessionStorage.getItem(key));
-      if (!value || typeof value.nodeId !== 'string' || !value.nodeId || !Number.isFinite(value.startedAt) ||
-          Date.now() - value.startedAt > 24 * 60 * 60 * 1000) return null;
-      if (value.commandId && !SETUP_UUID.test(value.commandId)) return null;
-      return setupRecord(value);
-    } catch (_) { return null; }
+    var value = readSetup(setupKey());
+    if (!value || typeof value.nodeId !== 'string' || !value.nodeId ||
+        value.commandId && !SETUP_UUID.test(value.commandId)) return null;
+    return setupRecord(value);
   }
-  function saveSetup(value) {
-    var key = setupKey();
-    if (!key) return;
-    try {
-      if (value) sessionStorage.setItem(key, JSON.stringify(setupRecord(value)));
-      else sessionStorage.removeItem(key);
-    } catch (_) {}
+  function saveSetup(value) { writeSetup(setupKey(), value ? setupRecord(value) : null); }
+
+  function pendingSetup() {
+    var value = readSetup(pendingSetupKey());
+    if (!value || typeof value.name !== 'string' || !value.name) return null;
+    return { name: value.name, startedAt: value.startedAt };
+  }
+  function savePendingSetup(value) {
+    writeSetup(pendingSetupKey(), value ? { name: value.name, startedAt: value.startedAt } : null);
+  }
+  function clearPendingSetup(attempt) {
+    var pending = pendingSetup();
+    if (!pending || pending.name !== attempt.name || pending.startedAt !== attempt.startedAt) return false;
+    savePendingSetup(null);
+    return true;
   }
 
   ST.session = {
     nodeSetup: getSetup,
     saveNodeSetup: saveSetup,
+    pendingNodeSetup: pendingSetup,
+    savePendingNodeSetup: savePendingSetup,
+    clearPendingNodeSetup: clearPendingSetup,
     apply: function (user) { account = { id: user.id, email: user.email, role: roleOf(user) }; },
-    clear: function () { saveSetup(null); account = null; },
+    clear: function () { saveSetup(null); savePendingSetup(null); account = null; },
     user: function () { return account; },
     label: function () { return roleOf(account) === 'owner' ? tr('Role: Owner') : tr('Role: Viewer'); }
   };
