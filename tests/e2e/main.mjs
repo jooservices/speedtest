@@ -3,7 +3,7 @@
 import { chromium } from 'playwright';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { startStack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, stopAll, query, root } from './lib.mjs';
 import { coreSteps } from './steps/core.mjs';
@@ -35,8 +35,13 @@ try { shuffleSeed = resolveShuffleSeed(process.env); }
 catch (error) { console.error(`E2E shuffle configuration rejected: ${error.message}`); process.exit(2); }
 let browser;
 let interrupted = false;
+const evidenceRoot = process.env.E2E_EVIDENCE_ROOT || join(root, '.tmp', 'e2e', 'evidence');
+if (!isAbsolute(evidenceRoot)) {
+  console.error('E2E evidence root must be an absolute path');
+  process.exit(2);
+}
 const evidence = await createEvidence({
-  root: join(root, '.tmp', 'e2e', 'evidence'),
+  root: evidenceRoot,
   sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   partial: Boolean(only),
 });
