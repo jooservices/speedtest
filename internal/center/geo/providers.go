@@ -644,21 +644,40 @@ func (c *providerCore) lookup(ctx context.Context, request func(context.Context)
 		return Location{}, err
 	}
 	location, failed, err := request(requestCtx)
-	switch {
-	case errors.Is(err, ErrBudgetExhausted):
-		outcome = "budget_exhausted"
-	case errors.Is(err, ErrNotFound):
-		outcome = "not_found"
-	case err != nil:
-		outcome = "error"
+	outcome = lookupOutcome(err)
+	if ctxErr := c.settleBreaker(ctx, requestCtx, probe, failed, err); ctxErr != nil {
+		return Location{}, ctxErr
 	}
-	timedOut := requestCtx.Err() != nil && ctx.Err() == nil
-	if ctx.Err() != nil {
-		c.breaker.Abandon(probe)
-		return Location{}, ctx.Err()
-	}
-	c.breaker.Complete(probe, failed || timedOut)
 	return location, err
+}
+
+func lookupOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "success"
+	case errors.Is(err, ErrBudgetExhausted):
+		return "budget_exhausted"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	default:
+		return "error"
+	}
+}
+
+// settleBreaker records the request result. Caller cancellation wins and
+// abandons the probe. A local quota refusal never reached the provider, so it
+// abandons the probe and leaves the failure count untouched.
+func (c *providerCore) settleBreaker(ctx, requestCtx context.Context, probe, failed bool, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		c.breaker.Abandon(probe)
+		return ctxErr
+	}
+	if errors.Is(err, ErrBudgetExhausted) {
+		c.breaker.Abandon(probe)
+		return nil
+	}
+	c.breaker.Complete(probe, failed || requestCtx.Err() != nil)
+	return nil
 }
 
 type rateLimiter struct {

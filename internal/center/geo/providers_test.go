@@ -907,3 +907,172 @@ func TestProviderBodyLimitAndRedirectIsolation(t *testing.T) {
 		}
 	})
 }
+
+var errLookupHarnessDown = errors.New("provider down")
+
+type lookupHarness struct {
+	core     *providerCore
+	outcomes []string
+}
+
+func newLookupHarness(threshold int) *lookupHarness {
+	h := &lookupHarness{}
+	h.core = &providerCore{
+		name:    "freeipapi",
+		timeout: time.Second,
+		limiter: newRateLimiter(0),
+		breaker: newCircuitBreaker(threshold, time.Hour),
+		observe: func(_, outcome string) { h.outcomes = append(h.outcomes, outcome) },
+	}
+	return h
+}
+
+func (h *lookupHarness) lookup(ctx context.Context, failed bool, err error) (Location, error) {
+	return h.core.lookup(ctx, func(context.Context) (Location, bool, error) {
+		return Location{}, failed, err
+	})
+}
+
+func (h *lookupHarness) state() (int, bool, time.Time) {
+	b := h.core.breaker
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.failures, b.probe, b.openUntil
+}
+
+// setHalfOpen puts the breaker in an explicit half-open state: the open window
+// ended in the past and no probe is in flight.
+func (h *lookupHarness) setHalfOpen(failures int) {
+	b := h.core.breaker
+	b.mu.Lock()
+	b.failures = failures
+	b.openUntil = time.Now().Add(-time.Minute)
+	b.probe = false
+	b.mu.Unlock()
+}
+
+func (h *lookupHarness) requireHalfOpenIntact(t *testing.T, failures int) {
+	t.Helper()
+	got, probe, openUntil := h.state()
+	if got != failures || probe || openUntil.IsZero() || !openUntil.Before(time.Now()) {
+		t.Fatalf("half-open state changed: failures=%d probe=%v openUntil=%v", got, probe, openUntil)
+	}
+	if allowed, isProbe := h.core.breaker.Allow(); !allowed || !isProbe {
+		t.Fatalf("probe slot was not released: allowed=%v probe=%v", allowed, isProbe)
+	}
+}
+
+func TestProviderLookupQuotaRefusalsKeepBreakerClosed(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failed=%v", failed), func(t *testing.T) {
+			h := newLookupHarness(2)
+			for i := 0; i < 5; i++ {
+				if _, err := h.lookup(context.Background(), failed, ErrBudgetExhausted); !errors.Is(err, ErrBudgetExhausted) {
+					t.Fatalf("refusal %d = %v", i, err)
+				}
+			}
+			if got, _, openUntil := h.state(); got != 0 || !openUntil.IsZero() {
+				t.Fatalf("refusals changed breaker: failures=%d openUntil=%v", got, openUntil)
+			}
+			got, err := h.core.lookup(context.Background(), func(context.Context) (Location, bool, error) {
+				return Location{Country: "US"}, false, nil
+			})
+			if err != nil || got.Country != "US" {
+				t.Fatalf("lookup with quota available = %+v, %v", got, err)
+			}
+			want := strings.Repeat("budget_exhausted,", 5) + "success"
+			if joined := strings.Join(h.outcomes, ","); joined != want {
+				t.Fatalf("outcomes = %q, want %q", joined, want)
+			}
+		})
+	}
+}
+
+func TestProviderLookupQuotaRefusalPreservesFailureCount(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failed=%v", failed), func(t *testing.T) {
+			h := newLookupHarness(2)
+			if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+				t.Fatalf("first failure = %v", err)
+			}
+			if _, err := h.lookup(context.Background(), failed, ErrBudgetExhausted); !errors.Is(err, ErrBudgetExhausted) {
+				t.Fatalf("refusal = %v", err)
+			}
+			if got, _, _ := h.state(); got != 1 {
+				t.Fatalf("failure count after refusal = %d, want 1", got)
+			}
+			if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+				t.Fatalf("second genuine failure = %v", err)
+			}
+			if _, _, openUntil := h.state(); openUntil.IsZero() {
+				t.Fatal("breaker did not open at the genuine failure threshold")
+			}
+		})
+	}
+}
+
+func TestProviderLookupQuotaRefusalAbandonsHalfOpenProbe(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	if _, err := h.lookup(context.Background(), true, ErrBudgetExhausted); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("refused probe = %v", err)
+	}
+	if h.outcomes[len(h.outcomes)-1] != "budget_exhausted" {
+		t.Fatalf("outcomes = %v", h.outcomes)
+	}
+	h.requireHalfOpenIntact(t, 2)
+}
+
+func TestProviderLookupQuotaRefusalYieldsToCancellation(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := h.core.lookup(ctx, func(context.Context) (Location, bool, error) {
+		cancel()
+		return Location{}, true, ErrBudgetExhausted
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation did not take precedence: %v", err)
+	}
+	h.requireHalfOpenIntact(t, 2)
+}
+
+func TestProviderLookupQuotaGenuineFailuresOpenBreaker(t *testing.T) {
+	h := newLookupHarness(2)
+	for i := 0; i < 2; i++ {
+		if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+			t.Fatalf("failure %d = %v", i, err)
+		}
+	}
+	calls := 0
+	_, err := h.core.lookup(context.Background(), func(context.Context) (Location, bool, error) {
+		calls++
+		return Location{}, false, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "circuit breaker is open") || calls != 0 {
+		t.Fatalf("open breaker = %v, calls=%d", err, calls)
+	}
+}
+
+func TestProviderLookupQuotaGenuineProbeFailureReopensBreaker(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+		t.Fatalf("probe failure = %v", err)
+	}
+	if _, probe, openUntil := h.state(); probe || !openUntil.After(time.Now()) {
+		t.Fatalf("breaker not reopened: probe=%v openUntil=%v", probe, openUntil)
+	}
+}
+
+func TestProviderLookupQuotaTimeoutCountsAsFailure(t *testing.T) {
+	h := newLookupHarness(1)
+	h.core.timeout = -time.Second // request context is already expired; no waiting
+	if _, err := h.lookup(context.Background(), false, nil); err != nil {
+		t.Fatalf("lookup = %v", err)
+	}
+	if _, _, openUntil := h.state(); openUntil.IsZero() {
+		t.Fatal("provider timeout was not counted as a failure")
+	}
+}
