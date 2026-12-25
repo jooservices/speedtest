@@ -217,11 +217,22 @@ func measureStatisticsQueries(t *testing.T, store, eventsStore *Store, ctx conte
 	}
 	trendQuery := q
 	trendQuery.From, trendQuery.To = end.Truncate(24*time.Hour).Add(-299*24*time.Hour), end
-	var trend []Series
-	measure("daily trend (300 buckets)", func() error { var err error; trend, err = store.Trend(ctx, trendQuery); return err })
-	if len(trend) != nodeCount || len(trend[0].Points) > 300 {
-		t.Fatalf("trend returned %d series / %d points", len(trend), len(trend[0].Points))
-	}
+	t.Run("AC1 AC2 daily trend seeded latency", func(t *testing.T) {
+		var trend []Series
+		checkStatisticsLatency(t, "daily trend (300 buckets)", totalSamples, func() error {
+			var err error
+			trend, err = store.Trend(ctx, trendQuery)
+			return err
+		}, nil)
+		if len(trend) != nodeCount {
+			t.Fatalf("trend returned %d series; want %d", len(trend), nodeCount)
+		}
+		for _, series := range trend {
+			if len(series.Points) > 300 {
+				t.Fatalf("trend returned %d points; want at most 300", len(series.Points))
+			}
+		}
+	})
 	var hours []HourSeries
 	measure("hour-of-day", func() error { var err error; hours, err = store.HourOfDay(ctx, q); return err })
 	if len(hours) != nodeCount || len(hours[0].Hours) != 24 {
