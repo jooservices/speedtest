@@ -13,6 +13,8 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / 'scripts' / 'test-matrix.mjs'
 SPEC = REPO / 'docs' / 'openapi.yaml'
 PINNED_OPS = 106  # historical spec-106 floor; live count is derived from the YAML
+# Extracted from 30705521:docs/openapi.yaml, retaining only method, path and operationId.
+PIN_SPEC = REPO / 'tests' / 'lib' / 'fixtures' / 'openapi-30705521-operations.json'
 SKIP_DIRS = {'node_modules', '.git', '.tmp', 'vendor'}
 LOAD = 'const m = await import(process.argv[1]); console.log(JSON.stringify(m.loadOps(process.argv[2])));'
 # Independent structural read: operationId of every HTTP-method entry under paths (null if absent).
@@ -98,17 +100,48 @@ class ApiMatrixTest(unittest.TestCase):
         self.assertEqual(bad, [], 'duplicate or missing operationId')
         self.assertGreaterEqual(self.total, PINNED_OPS)
         self.assertEqual(sorted((o['id'] for o in self.ops), key=str), self.ids)
-        comments = ''.join(f"// await fetch('{concrete(o['path'])}')\n/* postJSON('{concrete(o['path'])}', {{}}) */\n" for o in self.ops)
-        e, d = self.export_url, self.detail_url
+        self.controls_credit_nothing(self.spec, self.ops)
+
+    def controls_credit_nothing(self, spec_text, ops):
+        # Empty, comment-only and response-only trees must credit nothing against the given spec.
+        comments = ''.join(f"// await fetch('{concrete(o['path'])}')\n/* postJSON('{concrete(o['path'])}', {{}}) */\n" for o in ops)
+        by_id = {o['id']: o for o in ops}
+        e = concrete(by_id.get('exportFilteredCSV', self.export)['path'])
+        d = concrete(by_id.get('getResult', self.detail)['path'])
         mock = (f"const unusedExport = '{e}';\nconst unusedDetail = '{d}';\n"
                 f"await page.route('**{e}', r => r.fulfill({{ body: '' }}));\n"
                 f"await page.waitForResponse(r => r.url().includes('{e}'));\n"
                 f"assert.ok(response('{d}'));\n")
         for name, files in [('empty', {}), ('comment', {'tests/comment.mjs': comments}), ('mock', {'tests/mock.mjs': mock})]:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                proc = run(tree(tmp, self.spec, files), '--missing')
+                proc = run(tree(tmp, spec_text, files), '--missing')
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertEqual(counts(proc), (self.total, self.total))
+                self.assertEqual(counts(proc), (len(ops), len(ops)))
+
+    def test_AC1_pinned_30705521_controls_credit_nothing(self):
+        # Jira pins 30705521 at 106 operations; the same empty, comment and response-only controls run against that spec.
+        text = PIN_SPEC.read_text()
+        self.assertEqual(len(spec_op_ids(text)), PINNED_OPS)
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = load_ops(tree(tmp, text, {}))
+        self.assertEqual(len(ops), PINNED_OPS)
+        def identity(row):
+            return row['method'], row['path'], row['id']
+
+        self.assertFalse({identity(row) for row in ops} - {identity(row) for row in self.ops})
+        self.controls_credit_nothing(text, ops)
+
+    def test_AC1_pin_fixture_matches_commit_when_history_present(self):
+        def git(*a):
+            return subprocess.run(['git', '-C', str(REPO), *a], capture_output=True)
+        if git('cat-file', '-e', '30705521^{commit}').returncode:
+            self.skipTest('commit 30705521 is not in this checkout')
+        historical = git('show', '30705521:docs/openapi.yaml')
+        self.assertEqual(historical.returncode, 0, historical.stderr)
+        with tempfile.TemporaryDirectory() as pinned, tempfile.TemporaryDirectory() as inventory:
+            original = load_ops(tree(pinned, historical.stdout.decode(), {}))
+            projected = load_ops(tree(inventory, PIN_SPEC.read_text(), {}))
+        self.assertEqual(original, projected)
 
     def test_AC2_attribution_and_gap(self):
         self.assertEqual((self.export['method'], self.detail['method']), ('GET', 'GET'))
@@ -167,6 +200,24 @@ class ApiMatrixTest(unittest.TestCase):
                 proc = run(tree(tmp, spec, {rel: src}), '--missing')
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual(counts(proc), (2, 2), proc.stdout)
+
+    def test_AC2_bound_prefix_and_nested_template(self):
+        # JOOST-280: base + '/leaf' credits only the joined route; template text, nested templates included, is never code.
+        base, leaf = self.export['path'].rsplit('/', 1)
+        base = concrete(base)
+        nested = f"const label = `${{enabled ? `fetch('{self.detail_url}')` : ''}}`;\n"
+        cases = [
+            ('bound prefix', f"const base = '{base}';\nawait fetch(base + '/{leaf}');\n", {'exportFilteredCSV'}),
+            ('unbound prefix', f"await fetch(other + '/{leaf}');\n", set()),
+            ('opaque tail', f"const base = '{base}';\nawait fetch(base + stub());\n", set()),
+            ('nested template only', nested, set()),
+            ('nested template then real request', nested + f"await fetch('{self.export_url}');\n", {'exportFilteredCSV'}),
+        ]
+        for name, src, want in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = tree(tmp, self.spec, {'tests/c.mjs': src})
+                run(root, '--write')
+                self.assertEqual({op for op, hits in rows(root).items() if hits}, want)
 
     def test_AC2_helper_route_position_with_and_without_harness_args(self):
         e, d = self.export_url, self.detail_url

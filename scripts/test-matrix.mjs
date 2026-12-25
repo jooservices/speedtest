@@ -66,10 +66,27 @@ const SKIPPED = /\b(?:test|it|describe)(?:\.describe)?\.(?:skip|todo|fixme)\s*\(
 const PLACEHOLDER = /\$\{[^}]*\}|["'`]\s*\+\s*[\w.[\]()]+\s*\+\s*["'`]|["'`]\s*\+\s*[\w.[\]()]+|%[sdv]/g;
 const ROUTE = /\/[\w.{}%~-]+(?:\/[\w.{}%~-]+)*/g;
 
+// Index after the string or template opening at i. A template's ${...} expression is scanned as code, so a nested
+// string or template inside it never ends the outer one. Iterative, linear in the text, no recursion.
 function skipString(text, i) {
-  let j = i + 1;
-  while (j < text.length && text[j] !== text[i]) j += text[j] === '\\' ? 2 : 1;
-  return j + 1;
+  const open = [text[i]];
+  let j = i + 1, code = '';
+  while (j < text.length && open.length) {
+    const top = open.at(-1), c = text[j];
+    if (top === '{') {
+      // Comments and regex literals in interpolation code can hide braces and quotes; code is the bounded recent source of this interpolation.
+      const skip = commentEnd(text, j), re = skip < 0 ? regexEnd(text, j, code) : -1;
+      if (skip >= 0 || re >= 0) { if (re >= 0) code = (code + '/').slice(-1000); j = skip >= 0 ? skip : re; continue; }
+      if (c === '{' || QUOTES.includes(c)) open.push(c);
+      else if (c === '}') open.pop();
+      code = (code + c).slice(-1000);
+      j++;
+    } else if (c === top) { open.pop(); j++; }
+    else if (c === '\\') j += 2;
+    else if (top === '`' && c === '$' && text[j + 1] === '{') { open.push('{'); j += 2; code = ''; }
+    else j++;
+  }
+  return j;
 }
 function commentEnd(text, i) {
   const two = text.slice(i, i + 2);
@@ -151,14 +168,14 @@ function mask(code) {
   }
   return out;
 }
-function splitArgs(args) {
+function splitArgs(args, separator = ',') {
   const out = [];
   let depth = 0, from = 0, i = 0;
   while (i < args.length) {
     if (QUOTES.includes(args[i])) { i = skipString(args, i); continue; }
     if ('([{'.includes(args[i])) depth++;
     else if (')]}'.includes(args[i])) depth--;
-    else if (args[i] === ',' && !depth) { out.push(args.slice(from, i).trim()); from = i + 1; }
+    else if (args[i] === separator && !depth) { out.push(args.slice(from, i).trim()); from = i + 1; }
     i++;
   }
   return [...out, args.slice(from).trim()];
@@ -341,11 +358,42 @@ function opaqueCall(arg) {
   }
   return false;
 }
+// Resolve a bound prefix only as a literal path or as an explicit protocol plus a host binding.
+function inlinePrefix(arg, bound) {
+  const lead = /^([A-Za-z_]\w*)\s*\+/.exec(arg);
+  if (!lead || !bound.has(lead[1])) return arg;
+  const value = bound.get(lead[1]), tail = arg.slice(lead[0].length);
+  if (/^(["'`])https?:\/\/\1\s*\+\s*[A-Za-z_]\w*$/.test(value)) return tail;
+  const prefix = literalValue(value, bound);
+  if (!prefix) return '';
+  return (prefix + arg.slice(lead[1].length)).replace(/(["'`])\s*\+\s*(["'`])/g, '');
+}
+const LITERAL = /^(["'`])(?:\\.|(?!\1)[^\\])*\1$/;
+// One merged literal when expr is only top-level '+' of literals and exactly bound names that fold the same way, else null.
+function literalValue(expr, bound, depth = 3) {
+  const parts = splitArgs(expr.trim(), '+').map(p => {
+    if (LITERAL.test(p)) return p;
+    const v = /^[A-Za-z_]\w*$/.test(p) && bound.get(p);
+    return typeof v === 'string' && depth > 0 ? literalValue(v, bound, depth - 1) : null;
+  });
+  return parts.every(Boolean) ? parts.reduce((a, b) => a.slice(0, -1) + b.slice(1)) : null;
+}
+// The whole argument is resolved, never its identifier substrings: a fully known concatenation becomes one path (an
+// empty segment such as '//' is rejected), a lone bound name stands for its value, anything else is read as written.
 function argRoutes(bound, candidates) {
   for (const args of candidates) {
     if (opaqueCall(args)) continue;
-    const names = args.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '').match(/(?<![\w.])[A-Za-z_]\w*(?![\w.(])/g) ?? [];
-    const found = [args, ...names.filter(n => bound.has(n)).map(n => bound.get(n)).filter(v => !opaqueCall(v))].flatMap(routesIn);
+    const known = literalValue(args, bound);
+    if (known) {
+      const path = known.replace(/\b\w+:\/\//, '').split(/[?#]/, 1)[0];
+      if (path.includes('//')) continue;
+      const hit = routesIn(known);
+      if (hit.length) return hit;
+      continue;
+    }
+    const lone = /^[A-Za-z_]\w*$/.test(args.trim()) && bound.get(args.trim());
+    const text = typeof lone === 'string' && !opaqueCall(lone) ? lone : inlinePrefix(args, bound);
+    const found = routesIn(text);
     if (found.length) return found;
   }
   return [];
@@ -390,7 +438,7 @@ export function evidence(ops, text) {
   return ids;
 }
 // Built-in controls, checked on every run, so a regression in helper recognition fails the gate.
-const CONTROL_OPS = [{ method: 'GET', path: '/api/a/{id}', id: 'getA' }, { method: 'GET', path: '/api/a/export.csv', id: 'exportA' }, { method: 'POST', path: '/api/a', id: 'createA' }, { method: 'DELETE', path: '/api/b/{id}', id: 'deleteB' }];
+const CONTROL_OPS = [{ method: 'GET', path: '/api/a/{id}', id: 'getA' }, { method: 'GET', path: '/api/a/export.csv', id: 'exportA' }, { method: 'POST', path: '/api/a', id: 'createA' }, { method: 'DELETE', path: '/api/b/{id}', id: 'deleteB' }, { method: 'GET', path: '/api/a', id: 'listA' }];
 const CONTROLS = [
   ['c.do(http.MethodGet, "/api/a/export.csv", "")', 'exportA'],
   ['do(h, http.MethodGet, "/api/a/"+id, "", nil)', 'getA'],
@@ -493,6 +541,19 @@ const CONTROLS = [
   ["if (s.includes(')')) /'/.test(s);\nawait fetch('/api/a/1');", 'getA'],
   ["x.if(a) / fetch('/api/a/1') / 2;", 'getA'],
   ["x . if(a) / fetch('/api/a/1') / 2;", 'getA'],
+  ["const base = '/api/a';\nawait fetch(base + '/export.csv');", 'exportA'],
+  ["const base = '/api/a';\nawait fetch(base + stub());", ''],
+  ["await fetch(base + '/export.csv');", ''],
+  ["const label = `${ok ? `fetch('/api/a/1')` : ''}`;", ''],
+  ["const label = `${ok ? `fetch('/api/a/1')` : ''}`;\nawait fetch('/api/a/export.csv');", 'exportA'],
+  ["const label = `${ok ? /* } */ `fetch('/api/a/1')` : ''}`;", ''],
+  ["const label = `${/}/.test(s) ? `fetch('/api/a/1')` : ''}`;", ''],
+  ["const label = `${ok ? /* } */ `fetch('/api/a/export.csv')` : ''}`;\nawait fetch('/api/a/1');", 'getA'],
+  ["const sfx = '/api/a';\nawait fetch('/api/a/' + sfx);", ''],
+  ["const a = '/api/a';\nconst b = '/export.csv';\nawait fetch(a + b);", 'exportA'],
+  ['base := "http://" + address\nhttp.NewRequest(http.MethodGet, base+"/api/a/export.csv", nil)', 'exportA'],
+  ['base := "/some/" + unknown\nhttp.NewRequest(http.MethodGet, base+"/api/a/export.csv", nil)', ''],
+
 ];
 export const controlFailures = () => CONTROLS.filter(([src, want]) => [...evidence(CONTROL_OPS, src)].join() !== want).map(([src]) => src);
 export function renderMarkdown(rows) {
