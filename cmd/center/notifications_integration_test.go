@@ -167,7 +167,7 @@ func TestNotificationCenterEndToEndAC3Integration(t *testing.T) {
 		t.Fatal("settings read")
 	}
 	data := body["data"].(map[string]any)
-	for _, k := range []string{"geoKeyConfigured", "enrollKeyConfigured"} {
+	for _, k := range []string{"geoKeyConfigured", "enrollKeyConfigured", "publicProfile"} {
 		delete(data, k)
 	}
 	channels := data["notify"].(map[string]any)
