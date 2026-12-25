@@ -82,6 +82,7 @@ var apiRoutes = map[string]bool{
 	"/api/results":                                    true,
 	"/api/results/{id}":                               true,
 	"/api/results/export.csv":                         true,
+	"/api/results/slots":                              true,
 	"/api/export/results.csv":                         true,
 	"/api/export/results.json":                        true,
 	"/api/stats/summary":                              true,

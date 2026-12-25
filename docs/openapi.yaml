@@ -1767,6 +1767,87 @@ paths:
           description: Resource identifier.
           schema:
             $ref: "#/components/schemas/ID"
+  /api/results/slots:
+    get:
+      x-rest-exception:
+        - "list-page GET /api/results/slots: The CSV contains the complete reconciliation for a bounded time window."
+      operationId: exportSlotCoverage
+      deprecated: true
+      x-canonical-path: "/api/v1/results/slots"
+      x-access-token-scope: read
+      tags:
+        - Results
+      summary: Export slot coverage
+      description: Reconciles every expected scheduled slot of one node and engine over the half-open UTC
+        window [from, to) in one repeatable-read, read-only snapshot. Requires exactly node, engine, from and to,
+        each once. CSV columns are defined in docs/api.md; the body is written only after the full report is read.
+      security:
+        - SessionCookie: []
+        - OwnerBearer: []
+      responses:
+        "200":
+          description: One summary record, then one record per expected slot; no JSON envelope.
+          headers:
+            Content-Disposition:
+              description: Attachment filename speedtest-slots-{node}-{engine}.csv.
+              schema:
+                type: string
+            Cache-Control:
+              description: Always no-store.
+              schema:
+                type: string
+          content:
+            text/csv:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown node, or slot export not supported by the configured store.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/Validation"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      parameters:
+        - name: node
+          in: query
+          required: true
+          description: Node UUID.
+          schema:
+            type: string
+            format: uuid
+        - name: engine
+          in: query
+          required: true
+          description: Measurement engine.
+          schema:
+            type: string
+            enum:
+              - ookla
+              - librespeed
+        - name: from
+          in: query
+          required: true
+          description: Inclusive window start, RFC 3339 with at most microsecond precision, not before 1970-01-01T00:01:00Z.
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: true
+          description: Exclusive window end, RFC 3339 with at most microsecond precision, after from, not in the future
+            and at most the maximum window length after from.
+          schema:
+            type: string
+            format: date-time
   /api/results/export.csv:
     get:
       x-rest-exception:
@@ -6162,6 +6243,9 @@ components:
       type: object
       additionalProperties: false
       properties:
+        slotEvidence:
+          type: boolean
+          description: Opts the agent in to slot evidence. Absent means false. The agent reports evidence only while this is true, schedules are present and revision matches SlotRevision.
         schedules:
           type: array
           minItems: 1
@@ -6330,6 +6414,8 @@ components:
       type: object
       additionalProperties: false
       properties:
+        slot:
+          $ref: "#/components/schemas/ResultSlot"
         engine:
           $ref: "#/components/schemas/Engine"
         id:
@@ -7220,11 +7306,68 @@ components:
           anyOf:
             - $ref: "#/components/schemas/AgentUpdateResult"
             - type: "null"
+        slotEvidence:
+          $ref: "#/components/schemas/HeartbeatSlotEvidence"
       required:
         - agent
         - uptime
         - lastTest
       description: Send every 30 seconds. Center records its own receive time as lastSeen.
+    SlotRevision:
+      type: string
+      pattern: "^(0|[1-9][0-9]{0,18})\\.(0|[1-9][0-9]{0,18})$"
+      maxLength: 39
+      description: Config revision in config.schedule form. Each part is a canonical nonnegative decimal without sign, whitespace or leading zeros and must not exceed 9223372036854775807.
+    UnixMinute:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 4223371679
+      description: UTC minute counted from the Unix epoch. The maximum is the last minute of year 9999.
+    ResultSlot:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          $ref: "#/components/schemas/SlotRevision"
+        minute:
+          $ref: "#/components/schemas/UnixMinute"
+      required:
+        - revision
+        - minute
+      description: Scheduled slot a result was measured for, under the config revision that scheduled it. Only scheduled results may carry it. A result with manual true and a slot is rejected.
+    SlotSkip:
+      type: object
+      additionalProperties: false
+      properties:
+        engine:
+          $ref: "#/components/schemas/Engine"
+        revision:
+          $ref: "#/components/schemas/SlotRevision"
+        from:
+          $ref: "#/components/schemas/UnixMinute"
+        through:
+          $ref: "#/components/schemas/UnixMinute"
+      required:
+        - engine
+        - revision
+        - from
+        - through
+      description: Inclusive range of scheduled minutes on one engine that were not measured. through must be greater than or equal to from.
+    HeartbeatSlotEvidence:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          $ref: "#/components/schemas/SlotRevision"
+        skips:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/SlotSkip"
+      required:
+        - revision
+      description: Acknowledges the config revision the agent has applied. Skips may refer to earlier revisions. Must not be null when present. Legacy heartbeats omit it.
     Receipt:
       type: object
       additionalProperties: false
@@ -8137,6 +8280,35 @@ components:
           type: string
         acked:
           type: boolean
+        schedule:
+          type: object
+          additionalProperties: false
+          description: Present only on test.overdue and test.on_schedule events whose payload carries the complete
+            schedule projection; omitted for every other event, including older rows. The client localizes the
+            event and kind labels and derives age from ts and dueAt.
+          properties:
+            event:
+              type: string
+              enum:
+                - test.overdue
+                - test.on_schedule
+            engine:
+              type: string
+              minLength: 1
+            dueAt:
+              type: string
+              format: date-time
+              description: Expected slot time as UTC RFC 3339, independent of the owner display timezone.
+            kind:
+              type: string
+              enum:
+                - late
+                - never_measured
+          required:
+            - event
+            - engine
+            - dueAt
+            - kind
       required:
         - id
         - ruleId

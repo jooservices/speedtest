@@ -24,6 +24,9 @@ type Collector struct {
 	// OfflineAfter is how long without a heartbeat marks an enabled node offline.
 	OfflineAfter time.Duration
 	Now          func() time.Time
+	// DeliveryGrace is how long a pending delivery may stay past next_attempt_at
+	// before it counts as overdue. Zero or negative means 10 minutes.
+	DeliveryGrace time.Duration
 }
 
 // Snapshot is one scrape.
@@ -37,6 +40,10 @@ type Snapshot struct {
 	OpenAlerts                       int64
 	Bandwidth                        []BandwidthUsage
 	BandwidthBudgetRatios            []BandwidthBudgetRatio
+	DeliveriesOverdue                int64
+	OldestSubmittedAgeSeconds        float64
+	DeliveryFailuresTotal            int64
+	DeliveryUncertainTotal           int64
 }
 
 // BandwidthUsage is the current UTC month's measured traffic for one node and engine.
@@ -61,7 +68,11 @@ SELECT
  (SELECT count(*) FROM notification_deliveries WHERE status='pending'),
  (SELECT count(*) FROM notification_deliveries WHERE status='failed'),
  COALESCE((SELECT extract(epoch FROM ($2::timestamptz - min(created_at))) FROM notification_deliveries WHERE status='pending'), 0),
- (SELECT count(*) FROM alert_state WHERE active)`
+ (SELECT count(*) FROM alert_state WHERE active),
+ (SELECT count(*) FROM notification_deliveries WHERE status='pending' AND next_attempt_at < $3::timestamptz),
+ COALESCE((SELECT GREATEST(extract(epoch FROM ($2::timestamptz - min(submitted_at))), 0)::float8 FROM notification_deliveries WHERE status='submitted'), 0),
+ COALESCE((SELECT total FROM notification_delivery_transitions WHERE outcome='failed'), 0),
+ COALESCE((SELECT total FROM notification_delivery_transitions WHERE outcome='uncertain'), 0)`
 
 // Collect takes one snapshot.
 func (c Collector) Collect(ctx context.Context) (Snapshot, error) {
@@ -69,14 +80,13 @@ func (c Collector) Collect(ctx context.Context) (Snapshot, error) {
 	if c.Now != nil {
 		now = c.Now()
 	}
-	after := c.OfflineAfter
-	if after <= 0 {
-		after = 5 * time.Minute
-	}
+	offlineCutoff := now.Add(-positiveOr(c.OfflineAfter, 5*time.Minute))
+	overdueCutoff := now.Add(-positiveOr(c.DeliveryGrace, defaultDeliveryGrace))
 	var s Snapshot
-	err := c.DB.QueryRow(ctx, query, now.Add(-after), now).Scan(&s.NodesEnabled, &s.NodesOffline,
+	err := c.DB.QueryRow(ctx, query, offlineCutoff, now, overdueCutoff).Scan(&s.NodesEnabled, &s.NodesOffline,
 		&s.LastResultAgeSeconds, &s.ResultsTotal, &s.OutboxPending, &s.DeliveriesPending,
-		&s.DeliveriesFailed, &s.OldestPendingDeliveryAgeSeconds, &s.OpenAlerts)
+		&s.DeliveriesFailed, &s.OldestPendingDeliveryAgeSeconds, &s.OpenAlerts,
+		&s.DeliveriesOverdue, &s.OldestSubmittedAgeSeconds, &s.DeliveryFailuresTotal, &s.DeliveryUncertainTotal)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -133,6 +143,17 @@ func monthStart(now time.Time) time.Time {
 	return time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
 }
 
+// defaultDeliveryGrace is used when Collector.DeliveryGrace is not positive.
+const defaultDeliveryGrace = 10 * time.Minute
+
+// positiveOr returns d, or fallback when d is not positive.
+func positiveOr(d, fallback time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return fallback
+}
+
 // Write renders the snapshot in the Prometheus text exposition format.
 func (s Snapshot) Write(w io.Writer) {
 	g := func(name, help string, v any) {
@@ -144,9 +165,16 @@ func (s Snapshot) Write(w io.Writer) {
 	g("speedtest_results_total", "Stored results.", s.ResultsTotal)
 	g("speedtest_notification_outbox_pending", "Alert events not yet turned into deliveries.", s.OutboxPending)
 	g("speedtest_notification_deliveries_pending", "Notifications waiting to be sent.", s.DeliveriesPending)
-	g("speedtest_notification_deliveries_failed", "Notifications that exhausted their retries.", s.DeliveriesFailed)
+	g("speedtest_notification_deliveries_failed", "Stored notifications with status failed, from exhausted retries or terminal rejections.", s.DeliveriesFailed)
 	g("speedtest_notification_oldest_pending_age_seconds", "Age of the oldest pending notification.", s.OldestPendingDeliveryAgeSeconds)
 	g("speedtest_alerts_open", "Alert rules currently not ok.", s.OpenAlerts)
+	g("speedtest_notification_deliveries_overdue", "Pending notifications past their retry time by more than the delivery grace.", s.DeliveriesOverdue)
+	g("speedtest_notification_oldest_submitted_age_seconds", "Seconds since the oldest submitted notification was first observed submitted, 0 when none.", s.OldestSubmittedAgeSeconds)
+	counter := func(name, help string, v int64) {
+		_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+	}
+	counter("speedtest_notification_delivery_failures_total", "Delivery transitions into failed.", s.DeliveryFailuresTotal)
+	counter("speedtest_notification_delivery_uncertain_total", "Delivery transitions into uncertain.", s.DeliveryUncertainTotal)
 	_, _ = fmt.Fprintln(w, "# HELP speedtest_bandwidth_month_to_date_bytes Measured UTC month-to-date test traffic by node and engine.")
 	_, _ = fmt.Fprintln(w, "# TYPE speedtest_bandwidth_month_to_date_bytes gauge")
 	for _, usage := range s.Bandwidth {

@@ -158,7 +158,7 @@ func configuredOptions() Options {
 		OwnerIP:            &fakeOwnerIP{},
 		OwnerNotifications: &notificationStub{},
 		Settings:           settingsWithLanguage("en"),
-		OwnerResults:       &fakeOwnerResults{},
+		OwnerResults:       &fakeOwnerSlots{},
 		OwnerStats:         &fakeOwnerStats{},
 		OwnerUsage:         &fakeOwnerUsage{},
 		OwnerISP:           &fakeOwnerISP{},

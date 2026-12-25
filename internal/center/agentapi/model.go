@@ -18,6 +18,7 @@ import (
 
 	"github.com/jooservices/speedtest/internal/shared/enginecap"
 	"github.com/jooservices/speedtest/internal/shared/failureclass"
+	"github.com/jooservices/speedtest/internal/shared/slotevidence"
 )
 
 var (
@@ -60,6 +61,10 @@ type Result struct {
 	Warnings             []string        `json:"warnings"`
 	ServerSelectionKnown bool            `json:"serverSelectionKnown"`
 	PinnedServerID       *int64          `json:"pinnedServerId,omitempty"`
+
+	// Slot is optional slot evidence for a scheduled result. omitempty keeps the
+	// encoding of legacy results, and so raw comparison and digests, unchanged.
+	Slot *slotevidence.Slot `json:"slot,omitempty"`
 }
 
 type LoadedLatency struct {
@@ -234,7 +239,7 @@ func ParseResult(data []byte) (Result, error) {
 
 func decodeResultFields(data []byte, result *Result) (map[string]json.RawMessage, error) {
 	fields, err := decodeFields(data, result, "id", "ts", "status", "down", "up", "ping", "jitter", "dLat", "uLat", "loss", "serverId", "ip", "threads", "bytesDown", "bytesUp", "duration", "error", "manual")
-	if err != nil || !nonNullFields(fields, "id", "ts", "status", "threads", "bytesDown", "bytesUp", "duration", "manual", "raw", "warnings") {
+	if err != nil || !nonNullFields(fields, "id", "ts", "status", "threads", "bytesDown", "bytesUp", "duration", "manual", "raw", "warnings", "slot") {
 		return nil, ErrInvalid
 	}
 	return fields, nil
@@ -347,11 +352,14 @@ type Heartbeat struct {
 	Uptime       int64         `json:"uptime"`
 	LastTest     *string       `json:"lastTest"`
 	UpdateResult *UpdateResult `json:"updateResult"`
+
+	// SlotEvidence is optional; legacy heartbeats omit it.
+	SlotEvidence *slotevidence.Heartbeat `json:"slotEvidence,omitempty"`
 }
 
 func ParseHeartbeat(data []byte) (Heartbeat, error) {
 	var h Heartbeat
-	if Decode(data, &h, "agent", "uptime", "lastTest") != nil || !nonNull(data, "agent", "uptime") || utf8.RuneCountInString(h.Agent) > 64 || h.Uptime < 0 || h.LastTest != nil && !timestamp(*h.LastTest) {
+	if Decode(data, &h, "agent", "uptime", "lastTest") != nil || !nonNull(data, "agent", "uptime", "slotEvidence") || utf8.RuneCountInString(h.Agent) > 64 || h.Uptime < 0 || h.LastTest != nil && !timestamp(*h.LastTest) {
 		return h, ErrInvalid
 	}
 	seenEngines := map[string]bool{}
@@ -360,6 +368,10 @@ func ParseHeartbeat(data []byte) (Heartbeat, error) {
 			return h, ErrInvalid
 		}
 		seenEngines[name] = true
+	}
+	// Decode already enforced the evidence shape recursively; nonNull rejected an explicit null.
+	if h.SlotEvidence != nil && !h.SlotEvidence.Valid() {
+		return h, ErrInvalid
 	}
 	if h.UpdateResult != nil {
 		var fields map[string]json.RawMessage
@@ -471,6 +483,16 @@ func sameAck(a, b Command) bool {
 }
 func equalString(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
 
+// validateSlot checks optional result slot evidence independently of status;
+// a manual result must not carry a slot. The slot shape was already enforced
+// while decoding the result.
+func (r Result) validateSlot() error {
+	if r.Slot != nil && (r.Manual || !r.Slot.Valid()) {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func serverOptionsDigest(servers []ServerOption) ([]byte, error) {
 	ordered := append([]ServerOption(nil), servers...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
@@ -483,6 +505,9 @@ func serverOptionsDigest(servers []ServerOption) ([]byte, error) {
 }
 
 func (r Result) validateDetails(fields map[string]json.RawMessage) error {
+	if err := r.validateSlot(); err != nil {
+		return err
+	}
 	for key, loaded := range map[string]*LoadedLatency{"loadedDown": r.LoadedDown, "loadedUp": r.LoadedUp} {
 		if loaded != nil {
 			if Decode(fields[key], new(LoadedLatency), "low", "iqm", "high") != nil || !number(loaded.Low) || !number(loaded.IQM) || !number(loaded.High) {

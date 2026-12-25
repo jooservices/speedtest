@@ -2,6 +2,7 @@
 package alerts
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"regexp"
@@ -64,16 +65,49 @@ type Rule struct {
 
 // Event is an alert's durable history row.
 type Event struct {
-	ID         string  `json:"id"`
-	RuleID     *string `json:"ruleId"`
-	NodeID     *string `json:"nodeId"`
-	ISPID      *string `json:"ispId"`
-	Severity   string  `json:"severity"`
-	TS         string  `json:"ts"`
-	ResolvedAt *string `json:"resolvedAt"`
-	Title      string  `json:"title"`
-	Detail     string  `json:"detail"`
-	Acked      bool    `json:"acked"`
+	ID         string            `json:"id"`
+	RuleID     *string           `json:"ruleId"`
+	NodeID     *string           `json:"nodeId"`
+	ISPID      *string           `json:"ispId"`
+	Severity   string            `json:"severity"`
+	TS         string            `json:"ts"`
+	ResolvedAt *string           `json:"resolvedAt"`
+	Title      string            `json:"title"`
+	Detail     string            `json:"detail"`
+	Acked      bool              `json:"acked"`
+	Schedule   *ScheduleActivity `json:"schedule,omitempty"`
+}
+
+// ScheduleActivity is the narrow public projection of a test.overdue or test.on_schedule event: only what Alert
+// Activity needs for age, expected time and engine. Event and Kind are stable codes the client localizes.
+type ScheduleActivity struct {
+	Event  string `json:"event"`
+	Engine string `json:"engine"`
+	DueAt  string `json:"dueAt"`
+	Kind   string `json:"kind"`
+}
+
+var scheduleKinds = map[string]bool{"late": true, "never_measured": true}
+
+// scheduleProjection validates the row's schedule column. Unrelated or incomplete events, including rows written
+// before due_at_utc existed, yield nil so the field is omitted.
+func scheduleProjection(raw []byte) *ScheduleActivity {
+	if len(raw) == 0 {
+		return nil
+	}
+	var s ScheduleActivity
+	if json.Unmarshal(raw, &s) != nil {
+		return nil
+	}
+	if s.Event != "test.overdue" && s.Event != "test.on_schedule" {
+		return nil
+	}
+	due, err := time.Parse(time.RFC3339, s.DueAt)
+	if err != nil || s.Engine == "" || strings.TrimSpace(s.Engine) != s.Engine || !scheduleKinds[s.Kind] {
+		return nil
+	}
+	s.DueAt = due.UTC().Format(time.RFC3339)
+	return &s
 }
 
 // EventFilter selects alert activity without changing its stable ordering. State "open" keeps the historical

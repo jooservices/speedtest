@@ -325,7 +325,7 @@ func (s *Store) settle(ctx context.Context, tx pgx.Tx, d Delivery, now time.Time
 			streak = 0
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE notification_deliveries SET status=$2,attempts=$3,last_attempt=$4,error=$5,next_attempt_at=$6,service_receipt_id=COALESCE($7::uuid,service_receipt_id),service_text=CASE WHEN $2 IN ('submitted','sent','failed','uncertain') THEN NULL ELSE service_text END,service_failure_streak=$8 WHERE id=$1`, d.ID, o.status, o.attempts, o.last, o.safeError, o.next, o.receiptID, streak); err != nil {
+	if err := persistSettlement(ctx, tx, d, o, streak, now); err != nil {
 		return err
 	}
 	failureThreshold := o.attemptErr != nil && o.attempts >= 3
