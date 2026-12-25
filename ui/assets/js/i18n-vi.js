@@ -1040,6 +1040,7 @@
     'Test message failed': 'Tin kiểm tra thất bại',
     'Test message sent to {name}': 'Đã gửi tin kiểm tra tới {name}',
     'Delivery of the test was not confirmed. Check Delivery history for the latest status.': 'Chưa xác nhận đã gửi thông báo thử. Xem Lịch sử gửi để biết trạng thái mới nhất.',
+    'Test outcome uncertain. Check Delivery history before retrying.': 'Chưa rõ kết quả kiểm tra. Xem Lịch sử gửi trước khi thử lại.',
     'Test server': 'Máy chủ kiểm tra',
     'Test submitted to service. Check Delivery history for the final result.': 'Đã gửi bản kiểm tra tới dịch vụ. Xem Lịch sử gửi để biết kết quả cuối cùng.',
     'Testing download': 'Đang kiểm tra tải xuống',
