@@ -236,7 +236,7 @@ For a local replay with no other traffic and no counter resets, the change in
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
 | Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `status`, `down` |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 16 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 17 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
@@ -264,12 +264,13 @@ only reads.
 
 ### Alerts
 
-Sixteen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
+Seventeen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
 
 | Alert | Fires when | Runbook |
 |---|---|---|
-| speedtest-center-down | the probe gets no answer from `/readyz` twice in 3 min | center-down |
-| speedtest-readyz-failing | `/readyz` answers but not 200 twice in 5 min | readyz-failing |
+| speedtest-probe-unreachable | same target gives two unanswered probes in 3 min since its latest HTTP reply | probe-unreachable |
+| speedtest-readyz-failing | same target answers `/readyz` with two non-200 responses in 5 min since its latest HTTP 200 | readyz-failing |
+| speedtest-probe-target-invalid | the probe logged `outcome=invalid_target` (unusable `PROBE_URL`, or curl exit 3) in the last 5 min; a separate configuration alert, one qualifying log line is enough | probe-target-invalid |
 | speedtest-5xx-rate | more than 0.05 server errors per second for 5 min | server-errors |
 | speedtest-error-burst | 20 or more ERROR log lines in 5 min | server-errors |
 | speedtest-latency-p95 | p95 request latency above 1 s for 10 min | slow-requests |
@@ -284,6 +285,21 @@ Sixteen rules, each linked to a runbook entry in [operations.md](operations.md#r
 | speedtest-daily-job-stale | a loop that runs once a day (retention, geolocation backfill) has not succeeded for 26 h | background-jobs |
 | speedtest-disk-low | under 15% disk free | disk-space |
 | speedtest-certificate-expiring | certificate expires in under 14 days | certificate-expiry |
+
+**Probe outcomes and the two alert families.** Each probe line carries a bounded `outcome` (`ready`, `unready`, `http_other`, `dns_failure`,
+`dns_timeout`, `connect_failed`, `connect_timeout`, `post_connect_timeout`, `tls_failure`, `response_timeout`, `transfer_timeout`,
+`invalid_target`, `unknown`), a `stage` and a `curl_family`. `connect_failed` is every curl exit 7, a refused connection included: curl
+gives no portable OS error number, so the probe does not guess a refusal from curl's error text and there is no `connect_refused` outcome.
+Use `stage=connect` with `curl_family=connect` to find these lines.
+
+`invalid_target` means the probe could not build its request (an unusable `PROBE_URL`, logged with `target=invalid` and no request sent, or
+curl exit 3). It is kept out of the transport/HTTP outage rules (`speedtest-probe-unreachable`, `speedtest-readyz-failing`) so a
+misconfiguration is never reported as the center being down. It has its own scheduled rule, `speedtest-probe-target-invalid`: a SQL query
+that returns one row (`outcome`, `stage`, `curl_family`; never the target or a URL) per qualifying probe line in the last 5 minutes. It is
+deliberately not an aggregate, because OpenObserve v1.1.2 compares the threshold (1) with the number of rows the query returns, and it
+searches the `alerts` event type like the other probe rules. It clears by itself five minutes after the probe stops logging
+`invalid_target`. The rule is created by `--apply` under a new name; no existing rule, ID, name or threshold changes, and the
+`speedtest-center-down` to `speedtest-probe-unreachable` rename is unchanged.
 
 **Where alerts go.** OpenObserve needs a destination for every alert. Give `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (or
 `SPEEDTEST_ALERT_WEBHOOK_URL`) to the provisioning script and run it again: it creates the destination and points every rule at it. Until

@@ -321,16 +321,30 @@ change. Sign-ins and sign-outs are not recorded (they carry no change).
 Each alert in [observability.md](observability.md#alerts) links here. Commands assume the systemd install; for the Docker staging stack
 use `sg docker -c "docker logs speedtest-staging"` and `deploy/docker/stg.sh status`.
 
-### center-down
-The probe cannot reach `/readyz`. 1) `systemctl --user status speedtest-center` and `journalctl --user -u speedtest-center -n 100`. 2) Is
-the process listening (`ss -ltnp | grep 8080`) and does `curl -sS http://127.0.0.1:8080/healthz` answer? 3) A crash loop with
-`invalid configuration` means a bad `.env` edit; a database error means the wrong `SPEEDTEST_DB_*` values. 4) Restart with
-`systemctl --user restart speedtest-center`. Agents keep their results and deliver them after the center is back (nothing is lost).
+<a id="center-down"></a>
+
+### probe-unreachable
+A probe received no HTTP reply from the same target twice in three minutes, since its last reply. In the readiness logs,
+check the target, outcome and stage of each probe. Verify internal readiness at `http://127.0.0.1:8080/readyz`. If it answers
+200, check the public path through DNS, TCP and TLS. If internal readiness also fails, inspect
+`systemctl --user status speedtest-center` and `journalctl --user -u speedtest-center -n 100` before restarting.
+A `connect_failed` outcome (stage `connect`) covers every refused or otherwise failed connection; it cannot tell a refusal from an unreachable network. Any new HTTP reply ends the reachability condition. A non-200 reply is evaluated separately.
+
+### probe-target-invalid
+The uptime probe logged `outcome=invalid_target`: it could not build its request, so **it is checking nothing** (this is a
+configuration fault, not evidence that the center is down, and no outage alert fires for it). Look at the `PROBE_URL` of the probe
+container or unit: it must be `http://` or `https://` in lower case, an ASCII host or a bracketed IPv6 literal, an optional port from 1 to
+65535, and a base path of letters, digits and `._~%/+=,:@-` only (no space or `;`). Fix it and restart the probe; the alert clears five
+minutes after the last `invalid_target` line. The alert row carries only `outcome`, `stage` and `curl_family`; `target=invalid` in
+the log line is deliberate, the raw value is never logged. `curl_family=url` on a normal-looking target means curl itself rejected the URL
+(exit 3).
+
+When upgrading the probe, deploy the updated probe before reconciling its alerts in OpenObserve. Confirm a fresh `component=probe` record in `speedtest_logs` and check that `outcome`, `stage` and `curl_family` exist in the stream schema. The OpenObserve stream schema API is `GET /api/{org}/streams/speedtest_logs/schema?type=logs`. Keep the current alert definitions until those fields exist. The outage queries can then also evaluate older records that have a null outcome.
 
 ### readyz-failing
-The center runs but the database check fails. 1) `curl -sS http://127.0.0.1:8080/readyz` (the reason is in the body). 2) `psql` to the
-database with the center's settings: is PostgreSQL up, is the password still valid, is the disk full (see disk-space)? 3) Check
-`speedtest_db_pool_*` on the dashboard. The pool reconnects by itself when the database returns.
+A target returned two non-200 readiness responses within five minutes since its last HTTP 200. Compare the public and internal
+responses before attributing the failure to the Center. An internal 503 can indicate database connectivity. Inspect the response
+body, PostgreSQL availability and the `speedtest_db_pool_*` metrics.
 
 ### server-errors
 5xx answers or ERROR lines. 1) Sentry shows the grouped issue with its release; open it first. 2) In OpenObserve logs:
