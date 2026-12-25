@@ -18,9 +18,12 @@ const (
 )
 
 // Limit is a provider's free quota; zero means "no limit of that kind".
+// DatabaseClock opts the provider into admission and cooldown timed by one PostgreSQL clock reading taken under a
+// provider lock. It orders admission only; it does not guarantee when a request reaches the provider's network.
 type Limit struct {
 	PerMinute, PerDay int
 	MinuteWindow      bool
+	DatabaseClock     bool
 }
 
 // Reservation is one quota dimension in an atomic multi-provider reservation.
@@ -95,6 +98,9 @@ func (b *Broker) Allow(ctx context.Context, provider string, p Purpose) (bool, e
 	if !known {
 		return false, ErrUnknownProvider
 	}
+	if limit.DatabaseClock {
+		return b.allowDatabaseClock(ctx, p, provider)
+	}
 	now := b.now().UTC()
 	if limit.MinuteWindow {
 		store, ok := b.store.(MultiReserver)
@@ -112,6 +118,11 @@ func (b *Broker) AllowTogether(ctx context.Context, p Purpose, providers ...stri
 	store, ok := b.store.(MultiReserver)
 	if !ok {
 		return false, errors.New("geolocation budget store does not support atomic multi-reservations")
+	}
+	for _, provider := range providers {
+		if b.limits[provider].DatabaseClock {
+			return b.allowDatabaseClock(ctx, p, providers...)
+		}
 	}
 	now := b.now().UTC()
 	reservations := make([]Reservation, 0, len(providers))
@@ -148,10 +159,17 @@ func (b *Broker) ObserveQuota(ctx context.Context, provider string, remaining in
 	if remaining != 0 && status != 429 {
 		return nil
 	}
-	now := b.now().UTC()
 	if ttl <= 0 {
 		ttl = time.Minute
 	}
+	if b.limits[provider].DatabaseClock {
+		store, err := b.databaseClock()
+		if err != nil {
+			return err
+		}
+		return store.blockAtDatabaseTime(ctx, provider, ttl)
+	}
+	now := b.now().UTC()
 	return b.store.BlockUntil(ctx, provider, now, now.Add(ttl))
 }
 
@@ -168,7 +186,7 @@ func (b *Broker) Remaining(ctx context.Context, provider string, p Purpose) (int
 	if ceiling < 0 {
 		return 0, nil
 	}
-	used, err := b.store.Used(ctx, provider, utcDay(b.now()))
+	used, err := b.used(ctx, provider, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -181,7 +199,7 @@ func (b *Broker) Usage(ctx context.Context, provider string) (Usage, error) {
 	if !known {
 		return Usage{}, ErrUnknownProvider
 	}
-	used, err := b.store.Used(ctx, provider, utcDay(b.now()))
+	used, err := b.used(ctx, provider, limit)
 	if err != nil {
 		return Usage{}, err
 	}
@@ -205,6 +223,62 @@ func (b *Broker) dailyCeiling(perDay int, p Purpose) int {
 		return -1
 	}
 	return ceiling
+}
+
+// databaseClockStore is implemented by stores that can lock a provider and read one database instant in a transaction.
+// It is unexported on purpose: stores without it fail closed for database-clock providers.
+// The guarantee covers admission ordering, not when a request reaches the provider's network.
+type databaseClockStore interface {
+	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time) []Reservation) (bool, error)
+	blockAtDatabaseTime(ctx context.Context, provider string, ttl time.Duration) error
+	usedAtDatabaseTime(ctx context.Context, provider string) (int, error)
+}
+
+func (b *Broker) databaseClock() (databaseClockStore, error) {
+	store, ok := b.store.(databaseClockStore)
+	if !ok {
+		return nil, errors.New("geolocation budget store does not support the database clock required by this provider")
+	}
+	return store, nil
+}
+
+// allowDatabaseClock reserves every dimension at one database instant read after the provider locks are held.
+func (b *Broker) allowDatabaseClock(ctx context.Context, purpose Purpose, providers ...string) (bool, error) {
+	store, err := b.databaseClock()
+	if err != nil {
+		return false, err
+	}
+	seen := make(map[string]struct{}, len(providers))
+	for _, provider := range providers {
+		if _, duplicate := seen[provider]; duplicate {
+			return false, fmt.Errorf("duplicate geolocation provider reservation %q", provider)
+		}
+		seen[provider] = struct{}{}
+		limit, known := b.limits[provider]
+		if !known {
+			return false, ErrUnknownProvider
+		}
+		if !limit.DatabaseClock {
+			return false, errors.New("geolocation reservation mixes database-clock and process-clock providers")
+		}
+	}
+	return store.reserveAtDatabaseTime(ctx, providers, func(now time.Time) []Reservation {
+		now = now.UTC()
+		reservations := make([]Reservation, 0, len(providers))
+		for _, provider := range providers {
+			reservations = append(reservations, b.reservation(provider, b.limits[provider], now, purpose))
+		}
+		return reservations
+	})
+}
+
+func (b *Broker) used(ctx context.Context, provider string, limit Limit) (int, error) {
+	if store, ok := b.store.(databaseClockStore); limit.DatabaseClock && ok {
+		return store.usedAtDatabaseTime(ctx, provider)
+	}
+	// A compatibility store can still report its read-only usage. It cannot
+	// admit database-clock providers or persist their cooldowns.
+	return b.store.Used(ctx, provider, utcDay(b.now()))
 }
 
 func reservationDay(now time.Time, limit Limit) time.Time {

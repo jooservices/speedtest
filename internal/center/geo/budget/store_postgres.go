@@ -20,6 +20,8 @@ type DB interface {
 // PostgresStore keeps the daily counts in geo_provider_usage, so a restart does not reset a quota.
 type PostgresStore struct {
 	db DB
+	// databaseNow is an internal test seam; nil reads the real PostgreSQL clock_timestamp().
+	databaseNow func(context.Context, DB) (time.Time, error)
 }
 
 // NewPostgresStore wraps db; the caller owns the pool and its lifetime.
@@ -113,7 +115,11 @@ func (s *PostgresStore) ReserveMany(ctx context.Context, reservations []Reservat
 
 // BlockUntil persists provider supplied cooldown windows across restarts and UTC day changes.
 func (s *PostgresStore) BlockUntil(ctx context.Context, provider string, now, until time.Time) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO geo_provider_usage(provider,day,blocked_until)
+	return blockUntil(ctx, s.db, provider, now, until)
+}
+
+func blockUntil(ctx context.Context, db DB, provider string, now, until time.Time) error {
+	_, err := db.Exec(ctx, `INSERT INTO geo_provider_usage(provider,day,blocked_until)
 VALUES($1,$2::date,$3)
 ON CONFLICT(provider,day) DO UPDATE SET blocked_until=GREATEST(COALESCE(geo_provider_usage.blocked_until,EXCLUDED.blocked_until),EXCLUDED.blocked_until)`,
 		provider, utcDay(now), until.UTC())
@@ -121,6 +127,110 @@ ON CONFLICT(provider,day) DO UPDATE SET blocked_until=GREATEST(COALESCE(geo_prov
 		return fmt.Errorf("persist geolocation provider cooldown: %w", err)
 	}
 	return nil
+}
+
+// readDatabaseTime returns one authoritative database instant in UTC.
+func (s *PostgresStore) readDatabaseTime(ctx context.Context, db DB) (time.Time, error) {
+	if s.databaseNow != nil {
+		now, err := s.databaseNow(ctx, db)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("read geolocation database clock: %w", err)
+		}
+		return now.UTC(), nil
+	}
+	var now time.Time
+	if err := db.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("read geolocation database clock: %w", err)
+	}
+	return now.UTC(), nil
+}
+
+// beginLocked starts a transaction and takes transaction-scoped provider locks in sorted order.
+// Callers must read the database clock only after it returns, so the instant cannot predate a lock wait.
+func (s *PostgresStore) beginLocked(ctx context.Context, providers []string) (pgx.Tx, error) {
+	starter, ok := s.db.(interface {
+		Begin(context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		return nil, errors.New("geolocation budget database does not support transactions")
+	}
+	locks := append([]string(nil), providers...)
+	sort.Strings(locks)
+	tx, err := starter.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin geolocation database-clock transaction: %w", err)
+	}
+	for i, provider := range locks {
+		if i > 0 && locks[i-1] == provider {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('geo-budget:'||$1::text, 0))`, provider); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, fmt.Errorf("lock geolocation provider %q: %w", provider, err)
+		}
+	}
+	return tx, nil
+}
+
+// reserveAtDatabaseTime counts every dimension at one database instant read under the provider locks.
+// Any refusal or error rolls back all dimensions. It orders admission only, not network arrival.
+func (s *PostgresStore) reserveAtDatabaseTime(ctx context.Context, providers []string, build func(time.Time) []Reservation) (bool, error) {
+	if len(providers) == 0 {
+		return true, nil
+	}
+	tx, err := s.beginLocked(ctx, providers)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	now, err := s.readDatabaseTime(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	reservations := build(now)
+	sort.Slice(reservations, func(i, j int) bool { return reservations[i].Provider < reservations[j].Provider })
+	for _, reservation := range reservations {
+		allowed, reserveErr := reserve(ctx, tx, reservation)
+		if reserveErr != nil {
+			return false, reserveErr
+		}
+		if !allowed {
+			return false, nil
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit geolocation budget reservation: %w", err)
+	}
+	return true, nil
+}
+
+// blockAtDatabaseTime persists a cooldown whose start, UTC day and deadline all come from one locked database instant.
+func (s *PostgresStore) blockAtDatabaseTime(ctx context.Context, provider string, ttl time.Duration) error {
+	tx, err := s.beginLocked(ctx, []string{provider})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	now, err := s.readDatabaseTime(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := blockUntil(ctx, tx, provider, now, now.Add(ttl)); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit geolocation provider cooldown: %w", err)
+	}
+	return nil
+}
+
+// usedAtDatabaseTime reads today's count where today is the UTC day of the database clock.
+func (s *PostgresStore) usedAtDatabaseTime(ctx context.Context, provider string) (int, error) {
+	now, err := s.readDatabaseTime(ctx, s.db)
+	if err != nil {
+		return 0, err
+	}
+	return s.Used(ctx, provider, utcDay(now))
 }
 
 // Used returns the day's count, or zero when no request was counted that day.

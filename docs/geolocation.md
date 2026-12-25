@@ -282,10 +282,15 @@ Limits change; check the page before relying on a number.
 | ip-api.com | 45 requests/minute; batch of 100 IPs per request, 15 batch requests/minute | no | **no (HTTP only)** | **no (non-commercial)** | city, region, coordinates, timezone, ISP, ASN | over the limit: HTTP 429, repeated: 1-hour ban; `X-Rl`/`X-Ttl` headers; IPs travel unencrypted |
 | ipgeolocation.io | 1,000 credits/day, no per-minute limit | free key | yes | yes (within the limit) | country, state, city, coordinates, ASN, timezone | resets 00:00 UTC; calls from a server only |
 | ipwho.is | 1,000 requests/day | no | yes | yes | country, region, city, coordinates, ASN, ISP, timezone | no bulk on the free plan |
-| freeipapi.com | 60 requests/minute | no | yes | yes | country, region, city, ASN, timezone | European servers; no bulk on free |
+| freeipapi.com | 10 requests per 10 seconds and 60 per minute ([limits](https://freeipapi.com/rate-limit), checked 2026-12-25) | no | yes | yes | country, region, city, ASN, timezone | European servers; no bulk on free |
 | GeoJS | not published on the docs page | no | yes | see its terms | country, city, coordinates, ASN, organisation | accepts several IPs in one call |
 | ipapi.co | 1,000 requests/day on a trial | trial | yes | **trial is "not meant for production"** | city, coordinates, ASN | keep off in production |
 | RIPEstat network-info | no key; fair use | no | yes | public RIPE data | prefix and ASN only | possible ASN fallback |
 
 Because of these limits the providers are used sparingly: the offline database answers first, and a free provider is asked
 only when the offline answer is missing or weak, in the order and with the budgets of the quota-aware policy (JOOST-88).
+
+Speedtest instances using the same PostgreSQL quota ledger share FreeIPAPI admission and cooldown times on the database
+clock. At the default limit, the ledger spaces permitted requests a little over one second apart. A lower configured
+minute limit and any configured daily limit still apply. An over-budget lookup is skipped before opening the provider
+request. Use the updated version on every Center sharing the allowance. Network arrival times are outside this pacing contract.
