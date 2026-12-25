@@ -349,6 +349,9 @@ Messages are failing or waiting. 1) Settings > Notifications > Send a test for t
 2) `curl -sS .../metrics | grep notification` for backlog, failures and the age of the oldest message. 3) Wrong chat id, revoked token
 or an unreachable SMTP/webhook host are the usual causes; fix the setting and the held messages are retried by themselves
 (they expire after 24 h). Notification quiet hours also hold alert messages on purpose.
+Use the installed `speedtest-center mail-preflight` executable with the service environment and an explicit recipient on stdin.
+[Mail-preflight commands for systemd and Docker](mail-preflight.md#usage). The probe confirms envelope acceptance. Verify delivery with an authorized mailbox receipt.
+
 The stuck alert counts only overdue messages: pending more than 10 minutes past their next attempt. Held messages and
 scheduled retries are pending but not overdue. The failing alert follows the failure counter, so deleting old failed rows
 neither raises nor hides it.

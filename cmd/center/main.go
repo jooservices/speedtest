@@ -37,6 +37,10 @@ var subcommands = map[string]func(ctx context.Context, args []string, stdout io.
 func mainRun(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// mail-preflight must not log or report to Sentry, so it runs before either is set up.
+	if code, ok := dispatchMailPreflight(ctx, args, stdout); ok {
+		return code
+	}
 
 	logger := slog.New(slog.NewJSONHandler(stdout, nil))
 	flush := startErrorTracking("center", logger)
