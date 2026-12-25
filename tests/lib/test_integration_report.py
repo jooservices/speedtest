@@ -99,6 +99,27 @@ def phase_stream(*attempts, package=PHASE_PACKAGE, result="fail"):
     return event("start", package) + "".join(attempts) + event(result, package)
 
 
+IPWATCH_PACKAGE = "github.com/jooservices/speedtest/internal/center/ipwatch"
+IPWATCH_TEST = "TestAC1NeverSeenAddressLockIsNotHeldDuringLookupIntegration"
+IPWATCH_PHASES = ("open-transaction", "node-lock-unavailable", "waiter-missing")
+
+
+def watch_line(label, line=77):
+    return f"    outside_tx_integration_test.go:{line}: ipwatch-phase failed={label}\n"
+
+
+def watch_entry(label):
+    return f"{label} {IPWATCH_PACKAGE} {IPWATCH_TEST}"
+
+
+def watch_attempt(outputs=(), result="fail", test=IPWATCH_TEST, package=IPWATCH_PACKAGE):
+    return attempt(test, outputs, result, package)
+
+
+def watch_stream(*attempts, package=IPWATCH_PACKAGE):
+    return phase_stream(*attempts, package=package)
+
+
 class IntegrationReportTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -730,6 +751,56 @@ class IntegrationReportTest(unittest.TestCase):
 
     def phases(self, summary):
         return re.findall(r"^phase (.+)$", summary, re.M)
+
+    def test_AC1_each_ipwatch_label_is_reported_once_without_leaking_output(self):
+        for label in IPWATCH_PHASES:
+            with self.subTest(label):
+                outputs = [SENTINEL + "\n", watch_line(label), watch_line(label), SENTINEL + "\n"]
+                code, out, err = self.run_report(watch_stream(watch_attempt(outputs)), exit_code=1,
+                                                 FAKE_GO_STDERR=SENTINEL + "\n")
+                self.assertEqual(code, 1)
+                summary = self.summary(out)
+                self.assertEqual(self.phases(summary), [watch_entry(label)])
+                self.assertLess(summary.index("\nphase "), summary.index(f"\nfail {IPWATCH_PACKAGE} {IPWATCH_TEST}\n"))
+                self.assertIn("result: FAIL (exit 1)", summary)
+                self.assert_private(out, err, SENTINEL, "ipwatch-phase", "outside_tx_integration_test.go")
+
+    def test_AC2_ipwatch_marker_is_dropped_unless_current_exact_failed_run(self):
+        marker = [watch_line("waiter-missing")]
+        pkg = IPWATCH_PACKAGE
+        sub = IPWATCH_TEST + "/sub"
+        no_run = (event("start", pkg) + event("output", pkg, IPWATCH_TEST, Output=marker[0])
+                  + event("fail", pkg, IPWATCH_TEST) + event("fail", pkg))
+        subtest = (event("start", pkg) + event("run", pkg, IPWATCH_TEST) + event("run", pkg, sub)
+                   + event("output", pkg, sub, Output=marker[0]) + event("fail", pkg, sub)
+                   + event("fail", pkg, IPWATCH_TEST) + event("fail", pkg))
+        other = "github.com/jooservices/speedtest/internal/other"
+        cases = {
+            "stale-pass": watch_stream(watch_attempt(marker, "pass"), watch_attempt()),
+            "no-run-event": no_run,
+            "subtest-marker": subtest,
+            "wrong-package": watch_stream(watch_attempt(marker, package=other), package=other),
+            "sentinel-label": watch_stream(watch_attempt([watch_line("waiter-missing-" + SENTINEL)])),
+            "unknown-label": watch_stream(watch_attempt([watch_line(SENTINEL)])),
+        }
+        for name, stream in cases.items():
+            with self.subTest(name):
+                code, out, err = self.run_report(stream, exit_code=1, FAKE_GO_STDERR=SENTINEL + "\n")
+                self.assertEqual(code, 1)
+                self.assertEqual(self.phases(self.summary(out)), [])
+                self.assert_private(out, err, SENTINEL, "ipwatch-phase", "outside_tx_integration_test.go")
+        with self.subTest("old-attempt"):
+            stream = watch_stream(watch_attempt(marker), watch_attempt())
+            code, out, err = self.run_report(stream, exit_code=1)
+            self.assertEqual(self.phases(self.summary(out)), [watch_entry("waiter-missing")])
+        many = [attempt(f"TestOther{index:04d}", package=IPWATCH_PACKAGE) for index in range(400)]
+        stream = watch_stream(watch_attempt(marker), *many)
+        code, out, err = self.run_report(stream, exit_code=1, FAKE_GO_STDERR=SENTINEL + "\n")
+        self.assertEqual(code, 1)
+        self.assertLessEqual(len(out.encode("utf-8")), 8192)
+        self.assertEqual(self.phases(self.summary(out)), [watch_entry("waiter-missing")])
+        self.assertIn("tests: 0 passed, 401 failed, 0 skipped", out)
+        self.assert_private(out, err, SENTINEL, "ipwatch-phase")
 
     def test_each_failed_phase_is_reported_once_without_leaking_output(self):
         seen = set()
