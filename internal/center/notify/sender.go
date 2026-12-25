@@ -139,16 +139,9 @@ func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password 
 	if err := client.Hello("localhost"); err != nil {
 		return false, sessionStage(err, errGreeting)
 	}
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-			state, started := client.TLSConnectionState()
-			// Once the relay accepts the upgrade, an EOF during the unfinished handshake is a TLS failure.
-			if started && !state.HandshakeComplete && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-				return false, errTLS
-			}
-			return state.HandshakeComplete, sessionStage(err, errTLS)
-		}
-		tlsNegotiated = true
+	tlsNegotiated, err = negotiateSTARTTLS(client, host)
+	if err != nil {
+		return tlsNegotiated, err
 	}
 	if password != "" {
 		if err := client.Auth(smtp.PlainAuth("", s.SMTPUser, password, host)); err != nil {
@@ -156,6 +149,23 @@ func (s *Transport) withSMTP(ctx context.Context, conn net.Conn, host, password 
 		}
 	}
 	return tlsNegotiated, run(client)
+}
+
+// negotiateSTARTTLS upgrades the session when the relay offers STARTTLS (system roots, TLS 1.2+). It must run after Hello.
+// The bool reports whether the TLS handshake completed, also when the call fails afterwards.
+func negotiateSTARTTLS(client *smtp.Client, host string) (bool, error) {
+	if ok, _ := client.Extension("STARTTLS"); !ok {
+		return false, nil
+	}
+	if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+		state, started := client.TLSConnectionState()
+		// Once the relay accepts the upgrade, an EOF during the unfinished handshake is a TLS failure.
+		if started && !state.HandshakeComplete && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return false, errTLS
+		}
+		return state.HandshakeComplete, sessionStage(err, errTLS)
+	}
+	return true, nil
 }
 
 // smtpTarget validates the envelope addresses and returns the relay host used for TLS and AUTH.
