@@ -338,7 +338,8 @@ func (s *Store) Trend(ctx context.Context, q Query) ([]Series, error) {
 		var bucket time.Time
 		var value *float64
 		var count int
-		if err := rows.Scan(&id, &name, &bucket, &count, &value); err != nil {
+		var summary MetricSummary
+		if err := rows.Scan(append([]any{&id, &name, &bucket, &count, &value}, metricDest(&summary)...)...); err != nil {
 			return nil, fmt.Errorf("scan statistics trend: %w", err)
 		}
 		idx, found := byID[id]
@@ -346,7 +347,8 @@ func (s *Store) Trend(ctx context.Context, q Query) ([]Series, error) {
 			copyID := id
 			idx = len(items)
 			byID[id] = idx
-			items = append(items, Series{NodeID: &copyID, Name: name, Metric: q.Metric, Unit: q.Metric.unit(), Points: make([]Point, 0)})
+			summary.setPercentiles()
+			items = append(items, Series{NodeID: &copyID, Name: name, Metric: q.Metric, Unit: q.Metric.unit(), Points: make([]Point, 0), Summary: summary})
 		}
 		items[idx].Points = append(items[idx].Points, Point{TS: bucket.UTC(), Value: value, Count: count})
 	}
@@ -354,15 +356,6 @@ func (s *Store) Trend(ctx context.Context, q Query) ([]Series, error) {
 		return nil, fmt.Errorf("read statistics trend: %w", err)
 	}
 
-	summaries, err := s.metricSummaries(ctx, q, column, "r.status = 'ok'")
-	if err != nil {
-		return nil, err
-	}
-	for idx := range items {
-		if summary, ok := summaries[*items[idx].NodeID]; ok {
-			items[idx].Summary = summary
-		}
-	}
 	if q.Combined && len(items) > 1 {
 		items = append(items, combinedSeries(items, q.Metric))
 	}
@@ -370,7 +363,8 @@ func (s *Store) Trend(ctx context.Context, q Query) ([]Series, error) {
 }
 
 func trendSQL(column string) string {
-	return `WITH selected_nodes AS (` + selectedNodes + `), calendar AS (
+	// Both aggregates use the same scoped rows without a second scan of results.
+	return `WITH selected_nodes AS MATERIALIZED (` + selectedNodes + `), calendar AS (
  SELECT local_bucket, local_bucket AT TIME ZONE $5 AS bucket_ts
  FROM generate_series(
    date_trunc($4, $2::timestamptz AT TIME ZONE $5),
@@ -378,16 +372,24 @@ func trendSQL(column string) string {
    CASE WHEN $4 = 'hour' THEN interval '1 hour' ELSE interval '1 day' END
  ) AS generated(local_bucket)
  WHERE (local_bucket AT TIME ZONE $5) AT TIME ZONE $5 = local_bucket
-), grouped AS (
- SELECT r.node_id, date_trunc($4, r.ts AT TIME ZONE $5) AS local_bucket,
-        count(r.` + column + `)::int AS sample_count, avg(r.` + column + `)::float8 AS value
+), filtered AS MATERIALIZED (
+ SELECT r.node_id, r.ts, r.status, r.` + column + ` AS value
  FROM results r JOIN selected_nodes n ON r.node_id = n.id
  WHERE r.ts >= $2 AND r.ts < $3 AND r.status = 'ok' AND r.` + column + ` IS NOT NULL
- GROUP BY r.node_id, local_bucket
+), grouped AS (
+ SELECT node_id, date_trunc($4, ts AT TIME ZONE $5) AS local_bucket,
+        count(value)::int AS sample_count, avg(value)::float8 AS value
+ FROM filtered
+ GROUP BY node_id, local_bucket
+), metrics(node_id, sample_count, mean, metric_min, metric_max, sd, percentiles) AS (
+ SELECT r.node_id, ` + joinSQL(metricAggregate("r.value")) + `
+ FROM filtered r GROUP BY r.node_id
 )
-SELECT n.id::text, n.name, c.bucket_ts, coalesce(g.sample_count, 0), g.value
+SELECT n.id::text, n.name, c.bucket_ts, coalesce(g.sample_count, 0), g.value,
+       coalesce(m.sample_count, 0), m.mean, m.metric_min, m.metric_max, m.sd, m.percentiles
 FROM selected_nodes n CROSS JOIN calendar c
 LEFT JOIN grouped g ON g.node_id = n.id AND g.local_bucket = c.local_bucket
+LEFT JOIN metrics m ON m.node_id = n.id AND c.local_bucket = (SELECT min(local_bucket) FROM calendar)
 ORDER BY n.name, n.id, c.local_bucket`
 }
 

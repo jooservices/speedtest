@@ -117,3 +117,63 @@ func assertFilteredDistribution(t *testing.T, store *Store, ctx context.Context,
 		t.Fatalf("distribution filtered to %v: %+v %v", q.ISPIDs, rows, err)
 	}
 }
+
+func TestAC3TrendScopedBucketsAndPeriodSummaryIntegration(t *testing.T) {
+	pool, ctx, store := openStatsIntegrationStore(t)
+	// Local midnight and the skipped 02:00 bucket on the New York spring transition.
+	from := time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC)
+	to := from.Add(4 * time.Hour)
+	seedStatsISPs(t, ctx, pool, from)
+	const empty = "00000000-0000-4000-8000-0000000000ed"
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES ($1,'No trend results',100,50)`, empty); err != nil {
+		t.Fatal("seed empty node:", err)
+	}
+	for _, fixture := range []struct {
+		id, engine, status string
+		at                 time.Time
+	}{
+		{"00000000-0000-4000-8000-0000000000ea", "ookla", "ok", to},
+		{"00000000-0000-4000-8000-0000000000eb", "librespeed", "ok", from.Add(2 * time.Hour)},
+		{"00000000-0000-4000-8000-0000000000ec", "ookla", "degraded", from.Add(3 * time.Hour)},
+	} {
+		row, err := pool.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,server_id,server,threads,engine,ip,isp_id)
+			SELECT $1,node_id,$2,$3,700,up_mbps,ping_ms,server_id,server,threads,$4,ip,isp_id
+			FROM results WHERE id='00000000-0000-4000-8000-0000000000e4'`, fixture.id, fixture.at, fixture.status, fixture.engine)
+		if err != nil || row.RowsAffected() != 1 {
+			t.Fatalf("seed scope control: %v, %v", row, err)
+		}
+	}
+	query := Query{NodeIDs: []string{statsISPNode, empty}, NodesSet: true, From: from, To: to,
+		Metric: Download, Engine: "ookla", ISPIDs: []string{statsISPA}, ISPsSet: true,
+		Timezone: "America/New_York", Bucket: "hour"}
+	got, err := store.Trend(ctx, query)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("trend = %+v, err=%v", got, err)
+	}
+	for _, series := range got {
+		if series.NodeID == nil || len(series.Points) != 4 {
+			t.Fatalf("trend scaffold = %+v", series)
+		}
+		for i, point := range series.Points {
+			if want := from.Add(time.Duration(i) * time.Hour); !point.TS.Equal(want) {
+				t.Fatalf("bucket %d = %s, want %s", i, point.TS, want)
+			}
+			if *series.NodeID == statsISPNode && i == 1 {
+				if point.Count != 1 || point.Value == nil || *point.Value != 100 {
+					t.Fatalf("scoped measurement = %+v", point)
+				}
+			} else if point.Count != 0 || point.Value != nil {
+				t.Fatalf("empty bucket = %+v", point)
+			}
+		}
+		summary := series.Summary
+		if *series.NodeID == empty {
+			if summary.N != 0 || summary.Mean != nil || summary.P50 != nil {
+				t.Fatalf("empty series summary = %+v", summary)
+			}
+		} else if *series.NodeID != statsISPNode || summary.N != 1 || summary.Mean == nil || *summary.Mean != 100 ||
+			summary.P50 == nil || *summary.P50 != 100 {
+			t.Fatalf("scoped period summary = %+v", summary)
+		}
+	}
+}
