@@ -58,7 +58,7 @@ func (s *Transport) Preflight(ctx context.Context, to, password string) Prefligh
 }
 
 func (s *Transport) preflightConn(ctx context.Context, conn net.Conn, host, to, password string) PreflightResult {
-	negotiated, err := s.withSMTP(ctx, conn, host, password, func(client *smtp.Client) error {
+	negotiated, _, err := s.withSMTP(ctx, conn, host, password, func(client *smtp.Client) error {
 		probeErr := probeEnvelope(client, s.SMTPFrom, to)
 		_ = client.Quit()
 		return probeErr

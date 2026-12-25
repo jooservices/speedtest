@@ -842,7 +842,11 @@ func assertReissuePayload(t *testing.T, response *httptest.ResponseRecorder) {
 func TestReissuePendingInstallTokenOwnerRoute(t *testing.T) {
 	t.Run("owner session same origin with idempotency issues token", func(t *testing.T) {
 		handler := newNodeHandler(Options{NodeCredentials: &fakeNodeCredentialService{}})
-		response := serveReissue(handler, http.MethodPost, "install-token-reissue-1", nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/nodes/"+reissueTestNodeID+"/install-token", nil)
+		ownerWrite(req)
+		req.Header.Set("Idempotency-Key", "install-token-reissue-1")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
 		assertReissueHeaders(t, response)
 		assertReissuePayload(t, response)
 	})
