@@ -203,7 +203,7 @@ func TestAC1MissingServedArtifactWarnsOnceNamingTheFile(t *testing.T) {
 	}
 }
 
-func TestMissingArtifactWarningResetsOnChangeAndRecovery(t *testing.T) {
+func TestMissingArtifactWarningIdentifiesChangedFile(t *testing.T) {
 	dir, _ := fixture(t)
 	amd64 := filepath.Join(dir, "speedtest-agent-linux-amd64")
 	arm64 := filepath.Join(dir, "speedtest-agent-linux-arm64")
@@ -228,6 +228,21 @@ func TestMissingArtifactWarningResetsOnChangeAndRecovery(t *testing.T) {
 	_ = c.Advertisement("speedtest-agent/1.0.0")
 	if !strings.Contains(logs.String(), "speedtest-agent-linux-arm64") || !strings.Contains(logs.String(), "unreadable_seconds=60") {
 		t.Fatalf("a changed missing artifact must warn promptly: %s", logs.String())
+	}
+}
+
+func TestMissingArtifactWarningResetsOnRecovery(t *testing.T) {
+	dir, _ := fixture(t)
+	arm64 := filepath.Join(dir, "speedtest-agent-linux-arm64")
+	if err := os.Remove(arm64); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if !strings.Contains(logs.String(), "unreadable_seconds=0") {
+		t.Fatalf("the first warning must have age zero: %s", logs.String())
 	}
 	if err := os.WriteFile(arm64, []byte("binary"), 0600); err != nil {
 		t.Fatal(err)
