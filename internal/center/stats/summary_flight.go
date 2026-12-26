@@ -35,24 +35,7 @@ type summaryCompute func(context.Context, Query) ([]SummaryComparison, error)
 func (f *summaryFlights) do(ctx context.Context, ttl time.Duration, clock func() time.Time, q Query, compute summaryCompute) ([]SummaryComparison, error) {
 	now := clock()
 	key := summaryKey(q, ttl)
-	f.mu.Lock()
-	if f.entries == nil {
-		f.entries = map[string]*summaryFlight{}
-	}
-	e := f.entries[key]
-	if e != nil && !e.expires.IsZero() && !now.Before(e.expires) {
-		delete(f.entries, key)
-		e = nil
-	}
-	if e == nil {
-		cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-		e = &summaryFlight{done: make(chan struct{}), cancel: cancel}
-		f.entries[key] = e
-		f.pruneLocked(key, now)
-		go f.run(cctx, key, e, q, now.Add(ttl), compute)
-	}
-	e.waiters++
-	f.mu.Unlock()
+	e := f.join(ctx, key, now, ttl, q, compute)
 
 	select {
 	case <-e.done:
@@ -76,6 +59,28 @@ func (f *summaryFlights) do(ctx context.Context, ttl time.Duration, clock func()
 		f.mu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+func (f *summaryFlights) join(ctx context.Context, key string, now time.Time, ttl time.Duration, q Query, compute summaryCompute) *summaryFlight {
+	f.mu.Lock()
+	if f.entries == nil {
+		f.entries = map[string]*summaryFlight{}
+	}
+	e := f.entries[key]
+	if e != nil && !e.expires.IsZero() && !now.Before(e.expires) {
+		delete(f.entries, key)
+		e = nil
+	}
+	if e == nil {
+		cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		e = &summaryFlight{done: make(chan struct{}), cancel: cancel}
+		f.entries[key] = e
+		f.pruneLocked(key, now)
+		go f.run(cctx, key, e, q, now.Add(ttl), compute)
+	}
+	e.waiters++
+	f.mu.Unlock()
+	return e
 }
 
 func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, q Query, expires time.Time, compute summaryCompute) {
