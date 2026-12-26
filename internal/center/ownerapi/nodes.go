@@ -160,6 +160,17 @@ type extras struct {
 	isp                map[string]map[string]any
 }
 
+const latestNodeLocationSQL = `SELECT r.node_id::text, host(r.ip), a.source, a.geo,
+		i.id::text, i.asn, i.organisation, i.name
+		FROM nodes n CROSS JOIN LATERAL (
+			SELECT r.node_id, r.ip, r.isp_id FROM results r
+			WHERE r.node_id = n.id AND r.ip IS NOT NULL
+			ORDER BY r.ts DESC, r.id DESC LIMIT 1
+		) r
+		LEFT JOIN ip_addresses a ON a.ip = r.ip
+		LEFT JOIN isps i ON i.id = COALESCE(r.isp_id, a.isp_id)
+		WHERE n.id = ANY($1::uuid[]) ORDER BY r.node_id`
+
 func (s *Store) loadExtras(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, ids []string) (extras, error) {
@@ -193,16 +204,7 @@ func (s *Store) loadExtras(ctx context.Context, q interface {
 			return ex, err
 		}
 	}
-	rows, err := q.Query(ctx, `SELECT r.node_id::text, host(r.ip), a.source, a.geo,
-		i.id::text, i.asn, i.organisation, i.name
-		FROM nodes n CROSS JOIN LATERAL (
-			SELECT r.node_id, r.ip, r.isp_id FROM results r
-			WHERE r.node_id = n.id AND r.ip IS NOT NULL
-			ORDER BY r.ts DESC, r.id DESC LIMIT 1
-		) r
-		LEFT JOIN ip_addresses a ON a.ip = r.ip
-		LEFT JOIN isps i ON i.id = COALESCE(r.isp_id, a.isp_id)
-		WHERE n.id = ANY($1::uuid[]) ORDER BY r.node_id`, ids)
+	rows, err := q.Query(ctx, latestNodeLocationSQL, ids)
 	if err != nil {
 		return ex, err
 	}
