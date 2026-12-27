@@ -2,6 +2,7 @@ package budget
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,6 +34,8 @@ type Reservation struct {
 	DailyLimit, MinuteLimit int
 	MinuteWindow            bool
 	MinimumInterval         time.Duration
+	// LeaseToken marks the pacing row as held by one in-flight request; empty takes no lease.
+	LeaseToken string
 }
 
 // MultiReserver atomically reserves multiple provider dimensions or none.
@@ -229,6 +232,7 @@ func (b *Broker) dailyCeiling(perDay int, p Purpose) int {
 // It is unexported on purpose: stores without it fail closed for database-clock providers.
 // The guarantee covers admission ordering, not when a request reaches the provider's network.
 type databaseClockStore interface {
+	releaseAtDatabaseTime(ctx context.Context, provider, token string, interval time.Duration) error
 	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time) []Reservation) (bool, error)
 	blockAtDatabaseTime(ctx context.Context, provider string, ttl time.Duration) error
 	usedAtDatabaseTime(ctx context.Context, provider string) (int, error)
@@ -242,8 +246,37 @@ func (b *Broker) databaseClock() (databaseClockStore, error) {
 	return store, nil
 }
 
+// Acquire reserves provider and its pacing window together and holds the window for one request in flight.
+// The returned release starts the minimum interval at completion. A holder that never releases blocks
+// every peer for hold plus that interval; a release arriving after another holder took over does nothing.
+func (b *Broker) Acquire(ctx context.Context, purpose Purpose, hold time.Duration, provider, window string) (func(context.Context) error, bool, error) {
+	store, err := b.databaseClock()
+	if err != nil {
+		return nil, false, err
+	}
+	token := rand.Text()
+	var interval time.Duration
+	allowed, err := b.reserveDatabaseClock(ctx, purpose, func(reservation *Reservation) {
+		if reservation.Provider == window {
+			interval = reservation.MinimumInterval
+			reservation.MinimumInterval += hold
+			reservation.LeaseToken = token
+		}
+	}, provider, window)
+	if err != nil || !allowed {
+		return nil, false, err
+	}
+	return func(ctx context.Context) error {
+		return store.releaseAtDatabaseTime(ctx, window, token, interval)
+	}, true, nil
+}
+
 // allowDatabaseClock reserves every dimension at one database instant read after the provider locks are held.
 func (b *Broker) allowDatabaseClock(ctx context.Context, purpose Purpose, providers ...string) (bool, error) {
+	return b.reserveDatabaseClock(ctx, purpose, func(*Reservation) {}, providers...)
+}
+
+func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adjust func(*Reservation), providers ...string) (bool, error) {
 	store, err := b.databaseClock()
 	if err != nil {
 		return false, err
@@ -266,7 +299,9 @@ func (b *Broker) allowDatabaseClock(ctx context.Context, purpose Purpose, provid
 		now = now.UTC()
 		reservations := make([]Reservation, 0, len(providers))
 		for _, provider := range providers {
-			reservations = append(reservations, b.reservation(provider, b.limits[provider], now, purpose))
+			reservation := b.reservation(provider, b.limits[provider], now, purpose)
+			adjust(&reservation)
+			reservations = append(reservations, reservation)
 		}
 		return reservations
 	})

@@ -49,8 +49,8 @@ func (s *PostgresStore) Reserve(ctx context.Context, provider string, day, minut
 
 func reserve(ctx context.Context, db DB, reservation Reservation) (bool, error) {
 	var counted int
-	err := db.QueryRow(ctx, `INSERT INTO geo_provider_usage(provider,day,requests,minute_start,minute_requests,next_request_at)
-SELECT $1,$2::date,1,$3,1,CASE WHEN $7::boolean THEN $4::timestamptz + make_interval(secs => $8::double precision / 1000000.0) ELSE NULL::timestamptz END
+	err := db.QueryRow(ctx, `INSERT INTO geo_provider_usage(provider,day,requests,minute_start,minute_requests,next_request_at,lease_token)
+SELECT $1,$2::date,1,$3,1,CASE WHEN $7::boolean THEN $4::timestamptz + make_interval(secs => $8::double precision / 1000000.0) ELSE NULL::timestamptz END,NULLIF($9::text,'')
 WHERE $5>=0 AND ($5=0 OR $5>=1)
 	AND $6>=0 AND ($6=0 OR $6>=1)
 	AND (NOT $7::boolean OR (SELECT coalesce(max(next_request_at),'-infinity'::timestamptz) FROM geo_provider_usage WHERE provider=$1)<=$4::timestamptz)
@@ -59,13 +59,14 @@ ON CONFLICT(provider,day) DO UPDATE SET
 	requests=geo_provider_usage.requests+1,
 	minute_requests=CASE WHEN geo_provider_usage.minute_start=$3 THEN geo_provider_usage.minute_requests+1 ELSE 1 END,
 	minute_start=$3,
-	next_request_at=CASE WHEN $7::boolean THEN $4::timestamptz + make_interval(secs => $8::double precision / 1000000.0) ELSE geo_provider_usage.next_request_at END
+	next_request_at=CASE WHEN $7::boolean THEN $4::timestamptz + make_interval(secs => $8::double precision / 1000000.0) ELSE geo_provider_usage.next_request_at END,
+	lease_token=CASE WHEN $7::boolean THEN NULLIF($9::text,'') ELSE geo_provider_usage.lease_token END
 WHERE $5>=0 AND ( $5=0 OR geo_provider_usage.requests < $5 )
 	AND $6>=0 AND ( $6=0 OR geo_provider_usage.minute_start<>$3 OR geo_provider_usage.minute_requests<$6 )
 	AND (NOT $7::boolean OR coalesce(geo_provider_usage.next_request_at,'-infinity'::timestamptz)<=$4::timestamptz)
 	AND (SELECT coalesce(max(blocked_until),'-infinity'::timestamptz) FROM geo_provider_usage WHERE provider=$1)<=$4::timestamptz
 	RETURNING requests`, reservation.Provider, reservation.Day.UTC(), reservation.Minute.UTC(), reservation.Now.UTC(),
-		reservation.DailyLimit, reservation.MinuteLimit, reservation.MinuteWindow, reservation.MinimumInterval.Microseconds()).Scan(&counted)
+		reservation.DailyLimit, reservation.MinuteLimit, reservation.MinuteWindow, reservation.MinimumInterval.Microseconds(), reservation.LeaseToken).Scan(&counted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -220,6 +221,20 @@ func (s *PostgresStore) blockAtDatabaseTime(ctx context.Context, provider string
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit geolocation provider cooldown: %w", err)
+	}
+	return nil
+}
+
+// releaseAtDatabaseTime ends the lease named by token and restarts the pacing interval from the database instant.
+func (s *PostgresStore) releaseAtDatabaseTime(ctx context.Context, provider, token string, interval time.Duration) error {
+	now, err := s.readDatabaseTime(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE geo_provider_usage
+SET next_request_at=$3::timestamptz + make_interval(secs => $4::double precision / 1000000.0), lease_token=NULL
+WHERE provider=$1 AND lease_token=$2`, provider, token, now, interval.Microseconds()); err != nil {
+		return fmt.Errorf("release geolocation provider lease: %w", err)
 	}
 	return nil
 }

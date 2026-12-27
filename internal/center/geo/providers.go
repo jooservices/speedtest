@@ -26,6 +26,11 @@ const maxProviderResponse = 1 << 20
 // error text stable while allowing the breaker to distinguish it from HTTP failures.
 var errQuotaStoreUnavailable = errors.New("cannot reserve provider quota")
 
+var errCooldownNotPersisted = errors.New("cannot persist provider quota cooldown")
+
+// Bounds the ledger writes that must still happen after the request context has ended.
+const quotaSettleTimeout = 2 * time.Second
+
 // ProviderConfig controls the free fallback services. IPInfoToken is a secret;
 // never log this configuration value.
 type ProviderConfig struct {
@@ -523,7 +528,7 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 		// Reserve at the last application-controlled outbound boundary. Request
 		// preparation and redirect handling cannot consume the shared window;
 		// each outbound redirect attempt gets its own reservation.
-		client.Transport = &freeIPAPIDispatchTransport{base: http.DefaultTransport, budget: cfg.Budget}
+		client.Transport = &freeIPAPIDispatchTransport{base: newSingleAttemptTransport(), budget: cfg.Budget, hold: cfg.Timeout}
 	}
 	return &providerCore{
 		name:     name,
@@ -534,23 +539,81 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 	}, nil
 }
 
-// freeIPAPIDispatchTransport counts each outbound HTTP attempt, including a
-// same-host redirect, immediately before delegating to the network transport.
-// The database transaction completes before network I/O begins.
+// newSingleAttemptTransport never reuses a connection: net/http silently replays a GET only on a
+// reused HTTP/1 connection or over HTTP/2, and a replay would be an unreserved request.
+func newSingleAttemptTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	transport.ForceAttemptHTTP2 = false
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	// A used default transport carries HTTP/2 in its ALPN list and upgrade table.
+	transport.TLSClientConfig, transport.TLSNextProto = nil, nil
+	return transport
+}
+
+// freeIPAPIDispatchTransport lets one outbound attempt at a time run across every Center, counting
+// each one, including a same-host redirect, immediately before the network transport.
+// No database transaction or connection is held during network I/O.
 type freeIPAPIDispatchTransport struct {
 	base   http.RoundTripper
 	budget *budget.Broker
+	hold   time.Duration
 }
 
 func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	allowed, err := t.budget.AllowTogether(req.Context(), providerPurpose(req.Context()), "freeipapi", freeIPAPIWindowKey)
+	release, allowed, err := t.budget.Acquire(req.Context(), providerPurpose(req.Context()), t.hold, "freeipapi", freeIPAPIWindowKey)
 	if err != nil {
 		return nil, errQuotaStoreUnavailable
 	}
 	if !allowed {
 		return nil, ErrBudgetExhausted
 	}
-	return t.base.RoundTrip(req)
+	settle := func(write func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), quotaSettleTimeout)
+		defer cancel()
+		return write(ctx)
+	}
+	// A failed release is safe: the lease expires on its own.
+	done := func() { _ = settle(release) }
+	response, err := t.base.RoundTrip(req)
+	if err != nil {
+		done()
+		return nil, err
+	}
+	// The cooldown must be durable before a peer can take the lease; if it is not, keep the lease.
+	remaining, ttl := quotaHeaders(response.Header)
+	if err := settle(func(ctx context.Context) error {
+		return t.budget.ObserveQuota(ctx, "freeipapi", remaining, ttl, response.StatusCode)
+	}); err != nil {
+		_ = response.Body.Close()
+		return nil, errCooldownNotPersisted
+	}
+	response.Body = &releasingBody{ReadCloser: response.Body, release: done}
+	return response, nil
+}
+
+type releasingBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *releasingBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
+// quotaHeaders reads the provider's remaining count (-1 when absent) and reset delay.
+func quotaHeaders(header http.Header) (int, time.Duration) {
+	remaining := -1
+	if value, err := strconv.Atoi(header.Get("X-Rl")); err == nil {
+		remaining = value
+	}
+	ttl := time.Duration(0)
+	if value, err := strconv.Atoi(header.Get("X-Ttl")); err == nil && value > 0 {
+		ttl = time.Duration(value) * time.Second
+	}
+	return remaining, ttl
 }
 
 func isLoopbackHost(host string) bool {
@@ -623,21 +686,18 @@ func (c *providerCore) requestWithQuota(ctx context.Context, method, endpoint, t
 		if errors.Is(err, errQuotaStoreUnavailable) {
 			return nil, 0, errQuotaStoreUnavailable
 		}
+		if errors.Is(err, errCooldownNotPersisted) {
+			return nil, 0, errCooldownNotPersisted
+		}
 		return nil, 0, errors.New("provider request failed")
 	}
 	defer func() { _ = response.Body.Close() }()
 	limiter.ObserveResponse(response.Header, response.StatusCode)
-	if c.budget != nil {
-		remaining := -1
-		if value, parseErr := strconv.Atoi(response.Header.Get("X-Rl")); parseErr == nil {
-			remaining = value
-		}
-		ttl := time.Duration(0)
-		if value, parseErr := strconv.Atoi(response.Header.Get("X-Ttl")); parseErr == nil && value > 0 {
-			ttl = time.Duration(value) * time.Second
-		}
+	// FreeIPAPI's transport has already recorded its cooldown.
+	if c.budget != nil && quotaProvider != "freeipapi" {
+		remaining, ttl := quotaHeaders(response.Header)
 		if err := c.budget.ObserveQuota(ctx, quotaProvider, remaining, ttl, response.StatusCode); err != nil {
-			return nil, response.StatusCode, errors.New("cannot persist provider quota cooldown")
+			return nil, response.StatusCode, errCooldownNotPersisted
 		}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxProviderResponse+1))
