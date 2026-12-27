@@ -53,10 +53,25 @@ export function statisticsSuite(T) {
       await verifySeededBandwidthSwitch(T);
       await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
       await page.getByRole('columnheader', { name: 'Average' }).waitFor();
-      const summary = (await T.api('/api/stats/summary?range=7d')).body;
-      const vm1 = summary.data.find(x => x.nodeId === '10000000-0000-4000-8000-000000000001').current.down.mean;
+      // The bandwidth fixture was just removed. The center shares relative summaries for five seconds,
+      // so wait for its exact page scope to reflect that removal before checking the rendered value.
+      const summaryPath = await page.evaluate(() => '/api/stats/summary?range=' + encodeURIComponent(ST.settings().range)
+        + '&timezone=' + encodeURIComponent(ST.timezone())
+        + '&nodes=' + encodeURIComponent(ST.nodes().map(node => node.id).join(',')) + ST.engineQuery());
+      const expectedCount = Number(T.db("SELECT count(*) FROM results WHERE node_id='10000000-0000-4000-8000-000000000001' AND ts>=now()-interval '7 days'"));
+      let vm1;
+      await T.eventually(async () => {
+        const summary = (await T.api(summaryPath)).body;
+        vm1 = summary.data.find(x => x.nodeId === '10000000-0000-4000-8000-000000000001')?.current;
+        return vm1?.count === expectedCount;
+      }, 'the center summary reflects fixture removal', 10000);
+      await page.reload();
+      await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
       const summaryCard = page.locator('.card').filter({ hasText: 'Summary by node' });
-      assert.ok((await summaryCard.getByRole('row').filter({ hasText: 'VM1' }).innerText()).includes(vm1.toFixed(1)), 'the summary shows the center average');
+      const vm1Cells = summaryCard.getByRole('row').filter({ hasText: 'VM1' }).getByRole('cell');
+      const formattedMean = await page.evaluate(value => ST.fmt.metric('down', value), vm1.down.mean);
+      assert.equal(await vm1Cells.nth(1).innerText(), await page.evaluate(value => ST.fmt.count(value), expectedCount), 'the summary shows the current result count');
+      assert.equal(await vm1Cells.nth(3).innerText(), formattedMean, 'the summary shows the center average');
       const before = await summaryCard.locator('table').innerText();
       await T.tab('Upload');
       await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
