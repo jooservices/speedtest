@@ -5,28 +5,44 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/jooservices/speedtest/docs"
+	"gopkg.in/yaml.v3"
 )
 
-func TestOperationsIncludeScopedAPIAndResolveNestedSchemas(t *testing.T) {
-	operations, err := Operations()
-	if err != nil {
-		t.Fatal(err)
+const creationReceiptPath = "/api/nodes/creation-receipt"
+
+// bearerlessPrefixes are the owner-API areas that never take an access-token scope.
+var bearerlessPrefixes = []string{"/api/auth/", "/api/agent/", "/api/access-tokens", "/api/viewers"}
+
+// requiresTokenScope reports whether an operation belongs to the scoped owner API.
+func requiresTokenScope(operation Operation) bool {
+	if !strings.HasPrefix(operation.Path, "/api/") {
+		return false
 	}
-	if len(operations) < 50 {
-		t.Fatalf("loaded %d API operations, expected the complete contract", len(operations))
-	}
-	for _, operation := range operations {
-		if strings.HasPrefix(operation.Path, "/api/") && !strings.HasPrefix(operation.Path, "/api/auth/") &&
-			!strings.HasPrefix(operation.Path, "/api/agent/") && !strings.HasPrefix(operation.Path, "/api/access-tokens") && !strings.HasPrefix(operation.Path, "/api/viewers") && operation.Scope == "" {
-			t.Errorf("owner operation %s %s has no access-token scope", operation.Method, operation.Path)
-		}
-		if operation.Tool != "" {
-			input, err := operation.InputSchema()
-			if err != nil || strings.Contains(string(input), `"$ref"`) {
-				t.Errorf("tool %s input schema unresolved: %s (%v)", operation.Tool, input, err)
-			}
+	for _, prefix := range bearerlessPrefixes {
+		if strings.HasPrefix(operation.Path, prefix) {
+			return false
 		}
 	}
+	return true
+}
+
+// isCreationReceipt matches only the one documented session-only operation.
+func isCreationReceipt(operation Operation) bool {
+	return operation.Method == "GET" && operation.Path == creationReceiptPath
+}
+
+func requireResolvedToolSchema(t *testing.T, operation Operation) {
+	t.Helper()
+	input, err := operation.InputSchema()
+	if err != nil || strings.Contains(string(input), `"$ref"`) {
+		t.Errorf("tool %s input schema unresolved: %s (%v)", operation.Tool, input, err)
+	}
+}
+
+func requireNodeDetailSchema(t *testing.T) {
+	t.Helper()
 	operation, ok, err := Find("GET", "/api/nodes/123e4567-e89b-12d3-a456-426614174000")
 	if err != nil || !ok || operation.ID != "getNode" || operation.Scope != ScopeRead {
 		t.Fatalf("Find node detail = (%+v, %v, %v)", operation, ok, err)
@@ -42,6 +58,72 @@ func TestOperationsIncludeScopedAPIAndResolveNestedSchemas(t *testing.T) {
 	if err := json.Unmarshal(input, &decoded); err != nil {
 		t.Fatalf("input schema is not JSON: %v", err)
 	}
+}
+
+func TestOperationsIncludeScopedAPIAndResolveNestedSchemas(t *testing.T) {
+	operations, err := Operations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(operations) < 50 {
+		t.Fatalf("loaded %d API operations, expected the complete contract", len(operations))
+	}
+	for _, operation := range operations {
+		// The receipt is the single explicit exception; TestCreationReceiptOpenAPISecurity pins its metadata.
+		if !isCreationReceipt(operation) && requiresTokenScope(operation) && operation.Scope == "" {
+			t.Errorf("owner operation %s %s has no access-token scope", operation.Method, operation.Path)
+		}
+		if operation.Tool != "" {
+			requireResolvedToolSchema(t, operation)
+		}
+	}
+	requireNodeDetailSchema(t)
+}
+
+func TestCreationReceiptOpenAPISecurity(t *testing.T) {
+	operations, err := Operations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt *Operation
+	for i := range operations {
+		if isCreationReceipt(operations[i]) {
+			receipt = &operations[i]
+		}
+	}
+	if receipt == nil {
+		t.Fatal("creation receipt operation missing from contract")
+	}
+	if receipt.ID != "getNodeCreationReceipt" || receipt.Scope != "" || receipt.Tool != "" {
+		t.Fatalf("creation receipt must have no bearer scope and no MCP tool: %+v", *receipt)
+	}
+	if security := receiptSecurity(t); !isSessionCookieOnly(security) {
+		t.Fatalf("creation receipt security = %v, want exactly [{SessionCookie: []}]", security)
+	}
+}
+
+// receiptSecurity reads the raw security alternatives, which the production catalog does not carry.
+func receiptSecurity(t *testing.T) []map[string][]string {
+	t.Helper()
+	var doc struct {
+		Paths map[string]struct {
+			Get struct {
+				Security []map[string][]string `yaml:"security"`
+			} `yaml:"get"`
+		} `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(docs.OpenAPI, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Paths[creationReceiptPath].Get.Security
+}
+
+func isSessionCookieOnly(security []map[string][]string) bool {
+	if len(security) != 1 || len(security[0]) != 1 {
+		return false
+	}
+	scopes, ok := security[0]["SessionCookie"]
+	return ok && len(scopes) == 0
 }
 
 func TestNotificationOperationsDeclareAccessTokenScopes(t *testing.T) {

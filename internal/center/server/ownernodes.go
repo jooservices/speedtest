@@ -19,6 +19,7 @@ type OwnerNodesStore interface {
 	Update(ctx context.Context, id string, patch map[string]json.RawMessage, ifMatch string) (map[string]any, string, error)
 	Delete(ctx context.Context, id, ifMatch string) error
 	QueueCommand(ctx context.Context, id, typ, version string) (map[string]any, error)
+	QueueRun(ctx context.Context, id, commandID string) (map[string]any, error)
 	Command(ctx context.Context, id, commandID string) (map[string]any, error)
 }
 
@@ -46,6 +47,9 @@ func newOwnerNodesHandler(store OwnerNodesStore, auth *serverAuth) http.Handler 
 // ownerNodesRoute reports whether the request belongs to the owner node API. Creating a node and the
 // credential routes stay with the enrolment handler.
 func ownerNodesRoute(path string) bool {
+	if path == creationReceiptPath {
+		return false
+	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) < 2 || parts[0] != "api" || parts[1] != "nodes" {
 		return false
@@ -104,7 +108,12 @@ func (h *ownerNodes) runNow(w http.ResponseWriter, r *http.Request, nodeID strin
 		methodNotAllowed(w, r, http.MethodPost)
 		return
 	}
-	h.command(w, r, nodeID, "run_now", "")
+	var commandID string
+	if keys := r.Header.Values("Idempotency-Key"); len(keys) == 1 && uuidPattern.MatchString(keys[0]) {
+		commandID = keys[0]
+	}
+	cmd, err := h.store.QueueRun(r.Context(), nodeID, commandID)
+	writeQueuedCommand(w, r, nodeID, cmd, err)
 }
 
 // createCommand queues a typed command such as an agent update (POST /api/nodes/{id}/commands).
@@ -221,6 +230,10 @@ func (h *ownerNodes) node(w http.ResponseWriter, r *http.Request, id string) {
 
 func (h *ownerNodes) command(w http.ResponseWriter, r *http.Request, id, typ, version string) {
 	cmd, err := h.store.QueueCommand(r.Context(), id, typ, version)
+	writeQueuedCommand(w, r, id, cmd, err)
+}
+
+func writeQueuedCommand(w http.ResponseWriter, r *http.Request, id string, cmd map[string]any, err error) {
 	if err != nil {
 		writeOwnerError(w, r, err)
 		return
