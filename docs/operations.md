@@ -334,8 +334,9 @@ A `connect_failed` outcome (stage `connect`) covers every refused or otherwise f
 The uptime probe logged `outcome=invalid_target`: it could not build its request, so **it is checking nothing** (this is a
 configuration fault, not evidence that the center is down, and no outage alert fires for it). Look at the `PROBE_URL` of the probe
 container or unit: it must be `http://` or `https://` in lower case, an ASCII host or a bracketed IPv6 literal, an optional port from 1 to
-65535, and a base path of letters, digits and `._~%/+=,:@-` only (no space or `;`). Fix it and restart the probe; the alert clears five
-minutes after the last `invalid_target` line. The alert row carries only `outcome`, `stage` and `curl_family`; `target=invalid` in
+65535, and a base path of letters, digits and `._~%/+=,:-` only (no space, `;` or `@`). An `@` anywhere after the
+authority split, including a query or fragment, is rejected to avoid ambiguous userinfo. Fix it and restart the probe; the alert
+clears five minutes after the last `invalid_target` line. The alert row carries only `outcome`, `stage` and `curl_family`; `target=invalid` in
 the log line is deliberate, the raw value is never logged. `curl_family=url` on a normal-looking target means curl itself rejected the URL
 (exit 3).
 

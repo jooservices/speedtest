@@ -115,6 +115,16 @@ def panel(n: int, title: str, kind: str, queries: list[tuple[str, str]], x: int,
     }
 
 
+# The only target labels probe.sh emits today: scheme://host[:port], host = ASCII lower-case DNS name/IPv4 exactly as requested (a-z 0-9 . _ -, <= 253 chars, no colon) or
+# a bracketed lower-case IPv6, port = digits only. A colon is allowed only inside brackets or before a numeric port, so a raw legacy
+# PROBE_URL with userinfo ("https://user:secret"), path, query, quote or newline is not a safe label. The literal "invalid" is handled apart. One pattern, shared by the alert SQL and dashboard panels 10 and 13.
+SAFE_TARGET_PATTERN = r"^https?://([a-z0-9._-]{1,253}|\[[0-9a-f:.]{2,45}\])(:[0-9]{1,5})?$"
+SAFE_TARGET_PREDICATE = f"re_match(target, '{SAFE_TARGET_PATTERN}')"
+UNSAFE_TARGET_LABEL = "unsafe or legacy target (hidden)"
+# target column for dashboard queries: the raw value only when safe (or the literal 'invalid', a visible operator cue), otherwise one constant label (grouped and counted, never shown).
+DASHBOARD_TARGET_SQL = f"CASE WHEN target = 'invalid' OR {SAFE_TARGET_PREDICATE} THEN target ELSE '{UNSAFE_TARGET_LABEL}' END AS target"
+
+
 def dashboard() -> dict:
     panels = [
         panel(1, "Requests per second by status class", "line", [("sum by (status_class) (rate(http_requests_total[5m]))", "http_requests_total")], 0, 0, "short",
@@ -141,12 +151,13 @@ def dashboard() -> dict:
               "SUM(CASE WHEN readyz = 200 THEN 1 ELSE 0 END) AS healthy, "
               "SUM(CASE WHEN readyz = 0 THEN 1 ELSE 0 END) AS no_reply, "
               "SUM(CASE WHEN readyz <> 0 AND readyz <> 200 THEN 1 ELSE 0 END) AS unhealthy "
-              "FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL GROUP BY target ORDER BY target", "speedtest_logs")], 12, 28, "short",
+              f"FROM (SELECT {DASHBOARD_TARGET_SQL}, readyz FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t "
+              "GROUP BY target ORDER BY target", "speedtest_logs")], 12, 28, "short",
               "Observed HTTP 200, no-reply and non-200 counts for each target in the selected range. Missing scheduled probes require the separate paired ledger.", columns=("target", ["healthy", "no_reply", "unhealthy"])),
         panel(11, "Disk free (%) and certificate days left", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, min(disk_free_pct) AS disk_free_pct, min(CASE WHEN cert_days >= 0 THEN cert_days END) AS cert_days FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 35, "short",
               "Certificate days ignore cert_days = -1 (no certificate read, e.g. the internal HTTP probe); disk free is unchanged.", columns=("ts", ["disk_free_pct", "cert_days"])),
         panel(12, "Results accepted, duplicate and rejected per minute", "line", [("sum by (status) (rate(speedtest_results_ingested_total[5m])) * 60", "speedtest_results_ingested_total")], 12, 35, "short"),
-        panel(13, "Probe outcomes per target (observed lines)", "table", [("SELECT target, COALESCE(outcome, 'unknown (no outcome logged)') AS outcome, COUNT(*) AS probes FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL GROUP BY target, outcome ORDER BY target, outcome", "speedtest_logs")], 0, 42, "short",
+        panel(13, "Probe outcomes per target (observed lines)", "table", [(f"SELECT target, COALESCE(outcome, 'unknown (no outcome logged)') AS outcome, COUNT(*) AS probes FROM (SELECT {DASHBOARD_TARGET_SQL}, outcome FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t GROUP BY target, outcome ORDER BY target, outcome", "speedtest_logs")], 0, 42, "short",
               "Counts the probe log lines that were observed in the selected range, per target and outcome. Lines from before the outcome field show as unknown. "
               "Scheduled probes that logged nothing are not inferred, so a gap is invisible here; the separate 24h paired ledger is the complete record of scheduled probes.",
               columns=("target", ["outcome", "probes"])),
@@ -182,7 +193,7 @@ def _probe_sql(failure: str, recovery: str) -> str:
     return (f"SELECT target, COUNT(DISTINCT _timestamp) AS n FROM (SELECT target, readyz, _timestamp, "
             f"MAX(CASE WHEN {recovery} THEN _timestamp END) OVER (PARTITION BY target) AS recovered "
             f"FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND target IS NOT NULL AND target NOT IN ('', 'invalid') "
-            f"AND COALESCE(outcome, '') <> 'invalid_target') AS p "
+            f"AND {SAFE_TARGET_PREDICATE} AND COALESCE(outcome, '') <> 'invalid_target') AS p "
             f"WHERE {failure} AND (recovered IS NULL OR _timestamp > recovered) "
             f"GROUP BY target HAVING COUNT(DISTINCT _timestamp) >= 2")
 

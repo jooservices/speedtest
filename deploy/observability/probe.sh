@@ -8,15 +8,16 @@
 #   PROBE_URL        base URL, http:// or https:// (default http://127.0.0.1:18090). The request uses scheme, host, optional numeric
 #                    port (bracketed IPv6 literals such as http://[::1]:18090 included) and the base path; /readyz is always appended.
 #                    Userinfo, query and fragment are never sent and never logged. A malformed authority or path gives
-#                    invalid_target and no request (nothing is stripped and then sent as a different target); so does a port outside 1-65535,
+#                    invalid_target and no request (nothing is stripped and then sent as a different target); so does an empty, over-long (label > 63, host > 253) or otherwise unsupported host label (never truncated or edited),
+#                    so does a port outside 1-65535,
 #                    and so does curl exit 3 (URL malformed) for a target that passed the checks above.
 #   PROBE_DATA_DIR   disk to watch (default /)
 #   PROBE_TIMEOUT    whole-request timeout in positive seconds, fractions allowed (e.g. 0.5), up to 5 (default 5, larger or invalid values give 5)
 #   PROBE_INTERVAL   seconds between runs in -loop mode (default 60)
 #
 # Existing fields (meaning unchanged):
-#   target          scheme://host[:port] of the probe, sanitized (host lowercased, only a-z 0-9 . - kept, labels <= 63
-#                   chars, host <= 253 chars), "invalid" when PROBE_URL is unusable. Never contains credentials, path or query.
+#   target          scheme://host[:port] of the probe, (host ASCII-lowercased, otherwise exactly as requested: a-z 0-9 . _ -,
+#                   labels 1-63 chars, host <= 253 chars; port in canonical decimal, so :00080 logs as :80), "invalid" when PROBE_URL is unusable. Never contains credentials, path or query.
 #   readyz          numeric HTTP status of /readyz, 0 = no HTTP reply
 #   readyz_ms       total request time in ms (same value as total_ms, 0 when unavailable)
 #   cert_days       days until the leaf TLS certificate of an https PROBE_URL expires, read from the same single curl request
@@ -91,10 +92,13 @@ parse_target() {
   esac
   auth=${rest%%[/?#]*}
   tail=${rest#"$auth"}
+  # Conservative fail-closed: userinfo may only precede the first '/', '?' or '#'. An '@' anywhere after that split
+  # (path, query, fragment) is ambiguous with a malformed userinfo such as user:12/x@host, so the URL is rejected, never retargeted.
+  case "$tail" in *@*) return 0;; esac
   bpath=""
   case "$tail" in /*) bpath=${tail%%[?#]*};; esac
   while :; do case "$bpath" in */) bpath=${bpath%/};; *) break;; esac; done
-  case "$bpath" in *[!A-Za-z0-9._~%/+=,:@-]*) return 0;; esac
+  case "$bpath" in *[!A-Za-z0-9._~%/+=,:-]*) return 0;; esac
   auth=${auth##*@}
   V6=0; lit=""
   case "$auth" in
@@ -107,6 +111,7 @@ parse_target() {
   if [ -n "$PORT" ]; then
     dec "$PORT"
     [ "$N" -ge 1 ] && [ "$N" -le 65535 ] || return 0
+    PORT=$N  # canonical decimal: :00080 and :80 are one target and one request destination
   fi
   if [ "$V6" = 1 ]; then
     case "$lit" in ""|*[!0-9A-Fa-f:.]*|*:::*) return 0;; esac
@@ -120,16 +125,16 @@ parse_target() {
   fi
   [ -n "$HOSTRAW" ] || return 0
   case "$HOSTRAW" in *[!A-Za-z0-9._-]*) return 0;; esac
-  h=$(printf '%s' "$HOSTRAW" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz' | tr -cd 'a-z0-9.-')
-  host=""
+  # Exact hostname characters, ASCII lower-cased: nothing is deleted or truncated, so two different requests never share a label.
+  # An empty label (leading, trailing or double dot), a label > 63 chars or a host > 253 chars is invalid_target with no request.
+  host=$(printf '%s' "$HOSTRAW" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+  [ "${#host}" -le 253 ] || return 0
+  case "$host" in .*|*.|*..*) return 0;; esac
+  badlabel=0
   oldifs=$IFS; IFS=.; set -f
-  for l in $h; do
-    l=$(printf '%.63s' "$l")
-    if [ -n "$l" ]; then host="${host:+$host.}$l"; fi
-  done
+  for l in $host; do [ "${#l}" -le 63 ] || badlabel=1; done
   set +f; IFS=$oldifs
-  host=$(printf '%.253s' "$host")
-  [ -n "$host" ] || return 0
+  [ "$badlabel" = 0 ] || return 0
   case "$host" in *[!0-9.]*) ;; *) ISIP=1;; esac
   TARGET="$SCHEME://$host"
   finish_target

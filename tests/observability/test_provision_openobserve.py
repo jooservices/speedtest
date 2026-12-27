@@ -56,6 +56,11 @@ _CANARY = "synthetic-canary-7f3e9a"
 _SCRIPT = pathlib.Path(SPEC.origin)
 
 
+def register_re_match(conn):
+    """OpenObserve's re_match(field, pattern) for SQLite. Python re is only a stand-in: the green control is the real OpenObserve v1.1.2 run."""
+    conn.create_function("re_match", 2, lambda value, pattern: int(value is not None and re.search(pattern, value) is not None))
+
+
 class _RecordingClient:
     """A client that records every call and fails the test if one is made."""
     org = "org"
@@ -410,6 +415,7 @@ class ReadinessRuleTests(unittest.TestCase):
         self.assertEqual(body["trigger_condition"]["operator"], ">=")
         self.assertEqual(body["trigger_condition"]["period"], 3 if name.endswith("unreachable") else 5)
         with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            register_re_match(conn)
             conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT)")
             cutoff = at - body["trigger_condition"]["period"] * 60
             # A sample is (timestamp, target, readyz) or (timestamp, target, readyz, outcome); no outcome = a line from before the field existed.
@@ -436,6 +442,40 @@ class ReadinessRuleTests(unittest.TestCase):
         self.assertEqual(self.rows(name, [(60, "invalid", 0), (120, "invalid", 0)]), {})
         with_two_attempts = [failure, failure, (120, self.public, 0), (120, self.internal, 0)]
         self.assertEqual(self.rows(name, with_two_attempts), {self.public: 2})
+
+    LEGACY = "https://user:synthetic@legacy.example.invalid/path?q=\"x\""
+    IPV6 = "http://[2001:db8::1]:18090"
+    LONGEST = "https://" + ".".join(["a" * 63] * 3 + ["b" * 61]) + ":65535"
+
+    def test_the_longest_current_target_and_bracketed_ipv6_are_admitted(self):
+        self.assertEqual(len(self.LONGEST), 8 + 253 + 6)
+        for name in ("speedtest-probe-unreachable",):
+            both = [(60, self.LONGEST, 0), (120, self.LONGEST, 0), (60, self.IPV6, 0), (120, self.IPV6, 0)]
+            self.assertEqual(self.rows(name, both), {self.LONGEST: 2, self.IPV6: 2})
+
+    def test_a_raw_legacy_target_never_reaches_the_rows_of_either_probe_rule(self):
+        legacy = [(60, self.LEGACY, 0), (120, self.LEGACY, 0), (60, self.LEGACY, 503), (120, self.LEGACY, 503),
+                  (60, "HTTPS://Upper.example", 0), (120, "HTTPS://Upper.example", 0), (60, "https://h/p", 0), (120, "https://h/p", 0)]
+        for name in ("speedtest-probe-unreachable", "speedtest-readyz-failing"):
+            self.assertEqual(self.rows(name, legacy + [(60, self.public, 503), (120, self.public, 503)]),
+                             {self.public: 2} if name.endswith("failing") else {})
+        self.assertEqual(self.rows("speedtest-probe-unreachable", legacy + [(60, self.public, 0), (120, self.public, 0)]), {self.public: 2})
+
+    def test_colon_followed_by_text_is_not_a_safe_target(self):
+        colon = "https://user:synthetic"
+        pairs = [(60, colon, 0), (120, colon, 0), (60, colon, 503), (120, colon, 503)]
+        for name in ("speedtest-probe-unreachable", "speedtest-readyz-failing"):
+            self.assertEqual(self.rows(name, pairs), {})
+        for bad in ("https://user@h", "https://h/p", "https://h?q", 'https://h"', "https://h:80a", "https://user:synthetic", "https://h:80a", "https://h:", "https://a:b:c", "https://[::1", "https://h\n"):
+            self.assertIsNone(re.fullmatch(provision.SAFE_TARGET_PATTERN, bad), bad)
+        for good in ("https://h.example:1", "http://[2001:db8::1]:65535", "https://10.0.0.1", "http://my_host", "http://my_host.int_ernal:8080"):
+            self.assertIsNotNone(re.fullmatch(provision.SAFE_TARGET_PATTERN, good), good)
+
+    def test_one_shared_pattern_is_used_by_the_alert_and_both_panels(self):
+        pattern = provision.SAFE_TARGET_PATTERN
+        self.assertIn(pattern, provision._probe_sql("readyz = 0", "readyz > 0"))
+        for n in (10, 13):
+            self.assertIn(pattern, next(p for p in provision.dashboard()["tabs"][0]["panels"] if p["id"] == f"Panel_ID{n}")["queries"][0]["query"])
 
     def test_http_failures_stay_separate_and_end_on_200(self):
         name = "speedtest-readyz-failing"
@@ -503,6 +543,7 @@ class DashboardProbeViewTests(unittest.TestCase):
         sql = self.panel(n)["queries"][0]["query"]
         with contextlib.closing(sqlite3.connect(":memory:")) as conn:
             conn.create_function("histogram", 2, lambda ts, _i: ts // 300 * 300)
+            register_re_match(conn)
             conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, cert_days INTEGER, disk_free_pct INTEGER)")
             conn.executemany("INSERT INTO speedtest_logs VALUES (?, ?, ?, ?, ?, ?, ?)", lines)
             return conn.execute(sql).fetchall()
@@ -533,6 +574,23 @@ class DashboardProbeViewTests(unittest.TestCase):
         self.assertIn("24h", text)
         self.assertIn("ledger", text)
         self.assertEqual([c["column"] for c in p["queries"][0]["fields"]["y"]], ["outcome", "probes"])
+
+    def test_panels_group_unsafe_legacy_targets_under_a_constant_label_and_never_show_them(self):
+        legacy = "https://user:synthetic@legacy.example.invalid/path?q=\"x\""
+        colon = "https://user:synthetic"
+        ipv6 = "https://[2001:db8::1]:8443"
+        longest = "https://" + ".".join(["a" * 63] * 3 + ["b" * 61]) + ":65535"
+        hidden = provision.UNSAFE_TARGET_LABEL
+        lines = [(10, "probe", legacy, 0, None, -1, 50), (20, "probe", legacy, 200, "ready", -1, 50), (30, "probe", "invalid", 0, "invalid_target", -1, 50), (35, "probe", colon, 0, None, -1, 50),
+                 (40, "probe", ipv6, 200, "ready", -1, 50), (50, "probe", longest, 0, "connect_failed", -1, 50)]
+        rows10 = self.run_sql(10, lines)
+        self.assertEqual(sorted(rows10), sorted([(hidden, 1, 2, 0), ("invalid", 0, 1, 0), (ipv6, 1, 0, 0), (longest, 0, 1, 0)]))
+        rows13 = self.run_sql(13, lines)
+        self.assertEqual(sorted(rows13), sorted([(hidden, "ready", 1), (hidden, "unknown (no outcome logged)", 2), ("invalid", "invalid_target", 1),
+                                                 (ipv6, "ready", 1), (longest, "connect_failed", 1)]))
+        for row in rows10 + rows13:
+            self.assertNotIn("synthetic", repr(row))
+            self.assertNotIn("legacy.example", repr(row))
 
     def test_per_target_query_does_not_infer_missing_samples(self):
         sql = self.panel(13)["queries"][0]["query"].upper()

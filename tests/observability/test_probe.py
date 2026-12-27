@@ -598,7 +598,7 @@ class DoubleTests(ProbeCase):
         dns_fail = ("000|0|0|0|0|0.010000|", 6)
         url = "http://probe-user:probe-pass-9f3@Ex_ample.COM:8080/ignored/path?token=tok-123#frag-9"
         r = self.probe(url, curl=dns_fail)
-        self.assertEqual(r.record["target"], "http://example.com:8080")
+        self.assertEqual(r.record["target"], "http://ex_ample.com:8080")
         self.assertEqual(r.calls, 1)
         self.assertEqual(r.args[-1], "http://Ex_ample.COM:8080/ignored/path/readyz")
         for secret in ("probe-user", "probe-pass-9f3", "tok-123", "frag-9"):
@@ -606,12 +606,41 @@ class DoubleTests(ProbeCase):
         r = self.probe('http://exa"mple;.test/x', curl=dns_fail)  # invalid authority: rejected, never stripped and sent
         self.assertEqual((r.calls, r.record["target"], r.record["outcome"]), (0, "invalid", "invalid_target"))
 
-    def test_labels_and_host_are_bounded(self):
+    def test_distinct_hosts_get_distinct_targets_and_match_the_request(self):
         dns_fail = ("000|0|0|0|0|0.010000|", 6)
-        rec = self.probe("http://" + "a" * 70 + ".example.test", curl=dns_fail).record
-        self.assertEqual(rec["target"], "http://" + "a" * 63 + ".example.test")
-        rec = self.probe("http://" + ".".join(["abcdefghi"] * 40), curl=dns_fail).record
-        self.assertLessEqual(len(rec["target"]) - len("http://"), 253)
+        seen = {}
+        for host in ("my_host", "myhost", "my-host", "My_Host.Example"):
+            r = self.probe(f"http://{host}:8080", curl=dns_fail)
+            self.assertEqual((r.calls, r.args[-1]), (1, f"http://{host}:8080/readyz"))
+            self.assertEqual(r.record["target"], f"http://{host.lower()}:8080")
+            seen[r.record["target"]] = host
+        self.assertEqual(len(seen), 4)  # all four distinct request hosts keep distinct labels
+
+    def test_malformed_or_oversized_hosts_are_invalid_without_a_request(self):
+        urls = ("http://a..b", "http://.a.b", "http://a.b.", "http://.", "http://a..b:80",
+                "http://" + "a" * 64 + ".example.test", "http://" + "a" * 70 + ".example.test",
+                "http://" + ".".join(["abcdefghi"] * 26),
+                "http://" + "a" * 64)
+        for url in urls:
+            with self.subTest(url=url[:40]):
+                r = self.probe(url, curl=("200|0|0|0|0|0|", 0))
+                self.assertEqual((r.calls, r.record["target"], r.record["outcome"]), (0, "invalid", "invalid_target"))
+
+    def test_label_and_host_limits_are_still_accepted(self):
+        ok = ("200|0|0|0|0|0|", 0)
+        longest = ".".join(["a" * 63] * 3 + ["b" * 61])
+        self.assertEqual(len(longest), 253)
+        for host in ("a" * 63, longest):
+            r = self.probe("http://" + host, curl=ok)
+            self.assertEqual((r.calls, r.record["target"], r.args[-1]), (1, "http://" + host, f"http://{host}/readyz"))
+
+    def test_zero_padded_port_is_the_same_target_and_destination(self):
+        ok = ("200|0|0|0|0|0|", 0)
+        runs = [self.probe(f"http://probe.example.test:{port}", curl=ok) for port in ("80", "00080")]
+        for r in runs:
+            self.assertEqual((r.calls, r.record["target"], r.args[-1]), (1, "http://probe.example.test:80", "http://probe.example.test:80/readyz"))
+        r = self.probe("http://[::1]:01809", curl=ok)
+        self.assertEqual((r.record["target"], r.args[-1]), ("http://[::1]:1809", "http://[::1]:1809/readyz"))
 
     def test_invalid_targets_do_not_run_curl(self):
         for url in ("ftp://example.test", "example.test", "http://", "http://host:port", "http://u@:80"):
@@ -680,6 +709,24 @@ class DoubleTests(ProbeCase):
                 r = self.probe(url, curl=("200|0|0|0|0|0|", 0))
                 self.assertEqual(r.calls, 0)
                 self.assertEqual((r.record["target"], r.record["readyz"], r.record["outcome"]), ("invalid", 0, "invalid_target"))
+
+    def test_at_sign_after_authority_split_is_rejected_without_a_request(self):
+        urls = ("https://user:12/x@127.0.0.1:1", "https://user:99?q@127.0.0.1:1", "https://user:77#f@127.0.0.1:1",
+                "http://user:sec-12/x@127.0.0.1:1", "http://127.0.0.1:1/p@x", "http://127.0.0.1:1/?a=b@c", "http://127.0.0.1:1/#f@")
+        for url in urls:
+            with self.subTest(url=url):
+                r = self.probe(url, curl=("200|0|0|0|0|0|", 0))
+                self.assertEqual(r.calls, 0)
+                self.assertEqual((r.record["target"], r.record["readyz"], r.record["outcome"]), ("invalid", 0, "invalid_target"))
+                for secret in ("user", "sec-12", "99", "77"):
+                    self.assertNotIn(secret, r.proc.stdout + r.proc.stderr)
+
+    def test_well_formed_userinfo_and_plain_path_still_work(self):
+        ok = ("200|0|0|0|0|0|", 0)
+        r = self.probe("http://u:pw-5@127.0.0.1:1/base/p?q=1#f", curl=ok)
+        self.assertEqual((r.calls, r.record["target"], r.record["outcome"]), (1, "http://127.0.0.1:1", "ready"))
+        self.assertEqual(r.args[-1], "http://127.0.0.1:1/base/p/readyz")
+        self.assertNotIn("pw-5", r.proc.stdout + r.proc.stderr + "".join(r.args))
 
     def test_disk_metric(self):
         self.assertTrue(0 <= self.probe("http://probe.example.test", curl=("200|0|0|0|0|0|", 0)).record["disk_free_pct"] <= 100)

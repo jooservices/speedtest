@@ -269,11 +269,25 @@ lines from before the `outcome` field shown as `unknown (no outcome logged)`. It
 a missing line is invisible there; the separate 24-hour paired ledger is the complete record of scheduled probes. Panel 11 draws
 certificate days only from probe lines with `cert_days >= 0` (the internal HTTP probe reports -1); disk free is unchanged.
 
+Panels 10 and 13 show a target only when it is a label the current probe emits (`scheme://host[:port]`, host = the requested name ASCII-lower-cased with `a-z 0-9 . _ -` kept exactly, or
+bracketed IPv6, port in canonical decimal) or the literal `invalid` (the operator cue for an unusable `PROBE_URL`). Any other historical value, such
+as a raw legacy `PROBE_URL` with userinfo, path or query, is grouped under `unsafe or legacy target (hidden)` and never displayed.
+
+The probe never edits a host to make it fit: an empty label (leading, trailing or double dot), a label over 63 characters or a host over 253 characters is `invalid_target` with no request, so `my_host` and `myhost`, or `a..b` and `a.b`, are never one alert target. `:00080` and `:80` are the same target and the same request.
+
+The probe rejects (`target=invalid`, `outcome=invalid_target`, no request) any `PROBE_URL` containing `@` after the authority ends at the first `/`, `?` or `#`, such as `https://user:12/x@host`: that form is ambiguous with malformed userinfo and is never retargeted. Well-formed userinfo before the first `/`, `?` or `#` is still accepted and stripped; `@` in a path, query or fragment is rejected conservatively.
+
 ### Alert notification rows
 
 `speedtest-probe-unreachable` and `speedtest-readyz-failing` set the OpenObserve alert `row_template` to `[{target} failures={n}] `, one
 per affected target, and the Telegram and webhook destination templates end with `{rows}`. Other alerts have an empty row template, so
-`{rows}` renders empty for them. Rendering was checked in unit tests only; delivery is not verified.
+`{rows}` renders empty for them. Rendering was checked in unit tests and a disposable OpenObserve v1.1.2 loopback; production delivery is not verified.
+
+**Rollout order.** (1) Install the sanitized current probe (`observe.sh probe`) first. (2) Once it has logged sanitized lines, run the
+provisioning with `--apply` to create these alerts. The two probe alert rows exclude `invalid` and every target that is not a safe label,
+so legacy unsafe targets are hidden on the panels and left out of alert rows until the old samples age out of the log retention. The
+safe-target regex passed unit tests and an isolated OpenObserve v1.1.2 `re_match` query with safe and unsafe historical labels.
+Production alert delivery is unverified.
 
 OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
 every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
