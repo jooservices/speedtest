@@ -18,6 +18,8 @@ func TestFreeIPAPIPersistsCooldownsLongerThanADayIntegration(t *testing.T) {
 		atLeast             time.Duration
 	}{
 		{"retry-after two days", "Retry-After", "172800", 48*time.Hour - time.Minute},
+		{"retry-after http date", "Retry-After", time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat),
+			48*time.Hour - time.Minute},
 		{"x-ttl two days", "X-Ttl", "172800", 48*time.Hour - time.Minute},
 		{"retry-after beyond a duration", "Retry-After", "9223372036854775807", 200 * 365 * 24 * time.Hour},
 		{"x-ttl beyond an integer", "X-Ttl", "99999999999999999999", 200 * 365 * 24 * time.Hour},

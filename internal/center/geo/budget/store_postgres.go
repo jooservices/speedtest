@@ -310,6 +310,64 @@ WHERE provider=$1 AND lease_token=$2`, provider, token, now, hold.Microseconds()
 	return nil
 }
 
+// pacingState is what the two pacing rows hold at one database instant.
+type pacingState struct {
+	blocked                                  bool
+	requests, minuteRequests, windowRequests int
+	allowance                                *int
+	next                                     *time.Time
+}
+
+// wait reports when the slot reopens. A cooldown or the daily cap is not waitable. A full calendar minute is,
+// because at low rates the request holding the slot also fills it, and it turns over within a minute.
+func (s pacingState) wait(query pacingQuery, now time.Time) (time.Duration, bool) {
+	if s.blocked || exhausted(s.requests, query.dailyCeiling) {
+		return 0, false
+	}
+	var delay time.Duration
+	if s.next != nil {
+		delay = max(s.next.Sub(now), 0)
+	}
+	if exhausted(s.minuteRequests, query.minuteLimit) || exhausted(s.windowRequests, s.windowLimit(query.windowLimit)) {
+		delay = max(delay, now.Truncate(time.Minute).Add(time.Minute).Sub(now))
+	}
+	return delay, true
+}
+
+// windowLimit is the lower of the configured limit and the shared allowance.
+func (s pacingState) windowLimit(configured int) int {
+	if s.allowance != nil && (configured == 0 || *s.allowance < configured) {
+		return *s.allowance
+	}
+	return configured
+}
+
+// exhausted treats a zero limit as unlimited.
+func exhausted(used, limit int) bool { return limit != 0 && used >= limit }
+
+// pacingAtDatabaseTime reads, in one statement without locks, why a reservation would be refused now.
+func (s *PostgresStore) pacingAtDatabaseTime(ctx context.Context, query pacingQuery) (time.Duration, bool, error) {
+	now, err := s.readDatabaseTime(ctx, s.db)
+	if err != nil {
+		return 0, false, err
+	}
+	var state pacingState
+	if err := s.db.QueryRow(ctx, `SELECT coalesce(bool_or(blocked_until > $3::timestamptz), false),
+	coalesce(max(requests) FILTER (WHERE provider=$1 AND day=$4::date), 0),
+	coalesce(max(minute_requests) FILTER (WHERE provider=$1 AND day=$4::date AND minute_start=$5::timestamptz), 0),
+	coalesce(max(minute_requests) FILTER (WHERE provider=$2 AND day=$6::date AND minute_start=$5::timestamptz), 0),
+	max(minute_allowance) FILTER (WHERE provider=$2 AND day=$6::date),
+	max(next_request_at) FILTER (WHERE provider=$2)
+FROM geo_provider_usage WHERE provider IN ($1,$2)`, query.provider, query.window, now, utcDay(now),
+		now.Truncate(time.Minute), reservationDay(now, Limit{MinuteWindow: true})).
+		Scan(&state.blocked, &state.requests, &state.minuteRequests, &state.windowRequests, &state.allowance,
+			&state.next); err != nil {
+		return 0, false, fmt.Errorf("read geolocation pacing state: %w", err)
+	}
+	delay, waitable := state.wait(query, now)
+	return delay, waitable, nil
+}
+
 // usedAtDatabaseTime reads today's count where today is the UTC day of the database clock.
 func (s *PostgresStore) usedAtDatabaseTime(ctx context.Context, provider string) (int, error) {
 	now, err := s.readDatabaseTime(ctx, s.db)

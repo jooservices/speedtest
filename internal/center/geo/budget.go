@@ -2,6 +2,8 @@ package geo
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/jooservices/speedtest/internal/center/geo/budget"
 )
@@ -58,6 +60,8 @@ func NewBudgetBroker(cfg ProviderConfig, store budget.Store) (*budget.Broker, er
 
 type budgetedFallback struct {
 	provider Fallback
+	// wait is a test seam; nil sleeps on a real timer.
+	wait func(context.Context, time.Duration) error
 }
 
 func (p budgetedFallback) Source() string { return p.provider.Source() }
@@ -66,9 +70,63 @@ func (p budgetedFallback) Lookup(ctx context.Context, ip string) (Location, erro
 	return p.LookupFor(ctx, ip, budget.Background)
 }
 
+// LookupFor waits out a pacing refusal, which only a context from withPacingWait receives. The wait sits outside
+// the provider call, so it holds no database lock and does not spend the request timeout.
 func (p budgetedFallback) LookupFor(ctx context.Context, ip string, purpose budget.Purpose) (Location, error) {
-	return p.provider.Lookup(withProviderPurpose(ctx, purpose), ip)
+	ctx = withProviderPurpose(ctx, purpose)
+	wait := p.wait
+	if wait == nil {
+		wait = sleepContext
+	}
+	var waited time.Duration
+	for waits := 0; ; waits++ {
+		location, err := p.provider.Lookup(ctx, ip)
+		var pacing *pacingRefusal
+		if !errors.As(err, &pacing) || waits == maxPacingWaits || pacing.delay > maxPacingWaitTotal-waited {
+			return location, err
+		}
+		waited += pacing.delay
+		if err := wait(ctx, pacing.delay); err != nil {
+			return Location{}, err
+		}
+	}
 }
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// The bounds of one lookup's waiting. The total covers one slot at 1/min (60.01s); contention beyond either
+// bound is an ordinary refusal.
+const (
+	maxPacingWaits     = 5
+	maxPacingWaitTotal = 65 * time.Second
+)
+
+type pacingWaitKey struct{}
+
+func withPacingWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pacingWaitKey{}, true)
+}
+
+func pacingWaitRequested(ctx context.Context) bool {
+	requested, _ := ctx.Value(pacingWaitKey{}).(bool)
+	return requested
+}
+
+// pacingRefusal is a refusal caused only by the shared pacing slot, which reopens after delay.
+type pacingRefusal struct{ delay time.Duration }
+
+func (*pacingRefusal) Error() string { return ErrBudgetExhausted.Error() }
+
+func (*pacingRefusal) Unwrap() error { return ErrBudgetExhausted }
 
 func budgetProviders(providers []Fallback, broker *budget.Broker) []Fallback {
 	if broker == nil {

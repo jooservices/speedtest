@@ -300,7 +300,8 @@ func (b *Backfill) resolveCandidate(ctx context.Context, candidate backfillCandi
 	var location Location
 	var err error
 	if resolver != nil {
-		location, err = resolver.Lookup(ctx, candidate.address)
+		// The nightly run has time to spare: it waits for the shared pacing slot instead of skipping or stopping.
+		location, err = resolver.Lookup(withPacingWait(ctx), candidate.address)
 		if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrBudgetExhausted) {
 			return Location{}, err
 		}

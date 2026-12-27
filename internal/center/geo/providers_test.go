@@ -1222,7 +1222,6 @@ func TestFreeIPAPIQuotaUsesTheLongerAdvertisedDelay(t *testing.T) {
 		{"x-ttl longer", 429, "90", "65", 90 * time.Second},
 		{"missing", 429, "", "", 0},
 		{"not a number", 429, "", "soon", 0},
-		{"http date", 429, "", "Sun, 27 Dec 2026 00:00:00 GMT", 0},
 		{"negative", 429, "5", "-65", 5 * time.Second},
 		{"zero", 429, "", "0", 0},
 		{"not a 429", 200, "", "65", 0},
@@ -1239,11 +1238,46 @@ func TestFreeIPAPIQuotaUsesTheLongerAdvertisedDelay(t *testing.T) {
 		header := http.Header{}
 		header.Set("X-Ttl", tc.ttlHeader)
 		header.Set("Retry-After", tc.retry)
-		if _, ttl := freeIPAPIQuota(&http.Response{StatusCode: tc.status, Header: header}); ttl != tc.want {
+		if _, ttl := freeIPAPIQuota(&http.Response{StatusCode: tc.status, Header: header}, time.Time{}); ttl != tc.want {
 			t.Errorf("%s: ttl=%v, want %v", tc.name, ttl, tc.want)
 		}
 		if _, ttl := quotaHeaders(header); tc.ttlHeader == "" && ttl != 0 {
 			t.Errorf("%s: the shared parser read Retry-After: %v", tc.name, ttl)
+		}
+	}
+}
+
+func TestFreeIPAPIQuotaReadsARetryAfterDate(t *testing.T) {
+	now := time.Date(2026, time.December, 28, 12, 0, 0, 0, time.UTC)
+	const served = "Mon, 28 Dec 2026 09:00:00 GMT"
+	const later = "Mon, 28 Dec 2026 12:05:00 GMT"
+	for _, tc := range []struct {
+		name                   string
+		status                 int
+		date, ttlHeader, retry string
+		want                   time.Duration
+	}{
+		{"counts from the response Date", 429, served, "", "Mon, 28 Dec 2026 09:02:00 GMT", 2 * time.Minute},
+		{"without Date counts from now", 429, "", "", later, 5 * time.Minute},
+		{"invalid Date counts from now", 429, "yesterday", "", later, 5 * time.Minute},
+		{"over a day", 429, served, "", "Wed, 30 Dec 2026 09:00:00 GMT", 48 * time.Hour},
+		{"rfc 850", 429, served, "", "Monday, 28-Dec-26 09:02:00 GMT", 2 * time.Minute},
+		{"asctime", 429, served, "", "Mon Dec 28 09:02:00 2026", 2 * time.Minute},
+		{"x-ttl longer", 429, served, "300", "Mon, 28 Dec 2026 09:02:00 GMT", 5 * time.Minute},
+		{"date longer than x-ttl", 429, served, "5", "Mon, 28 Dec 2026 09:02:00 GMT", 2 * time.Minute},
+		{"past date", 429, served, "", "Mon, 28 Dec 2026 08:00:00 GMT", 0},
+		{"past date keeps x-ttl", 429, "", "5", served, 5 * time.Second},
+		{"malformed", 429, served, "", "Mon, 28 Dec 2026", 0},
+		{"beyond a duration", 429, served, "", "Fri, 31 Dec 9999 23:59:59 GMT", time.Duration(math.MaxInt64)},
+		{"not a 429", 200, served, "", later, 0},
+	} {
+		header := http.Header{}
+		header.Set("Date", tc.date)
+		header.Set("X-Ttl", tc.ttlHeader)
+		header.Set("Retry-After", tc.retry)
+		_, ttl := freeIPAPIQuota(&http.Response{StatusCode: tc.status, Header: header}, now)
+		if ttl != tc.want {
+			t.Errorf("%s: ttl=%v, want %v", tc.name, ttl, tc.want)
 		}
 	}
 }

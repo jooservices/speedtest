@@ -577,7 +577,7 @@ func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Respons
 		return nil, errQuotaStoreUnavailable
 	}
 	if !allowed {
-		return nil, ErrBudgetExhausted
+		return nil, t.refusal(req.Context())
 	}
 	settle := func(write func(context.Context) error) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), quotaSettleTimeout)
@@ -594,7 +594,7 @@ func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Respons
 	// The cooldown must be durable before a peer can take the lease; if it is not, keep the lease.
 	// Extend it over the cooldown first: the lease is another row, which can still be written when
 	// the cooldown cannot. A successful release below shortens it again.
-	remaining, ttl := freeIPAPIQuota(response)
+	remaining, ttl := freeIPAPIQuota(response, time.Now())
 	if cooldown, cooling := budget.Cooldown(remaining, ttl, response.StatusCode); cooling {
 		// A failed extension leaves the cooldown write as the remaining protection.
 		_ = settle(func(ctx context.Context) error { return lease.Extend(ctx, cooldown) })
@@ -610,6 +610,39 @@ func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Respons
 	}
 	response.Body = &releasingBody{ReadCloser: response.Body, release: done}
 	return response, nil
+}
+
+// pacingMargin keeps a waiter from waking a rounding step before the database window opens.
+const pacingMargin = 5 * time.Millisecond
+
+// refusal tells a caller that can wait whether only pacing refused it.
+func (t *freeIPAPIDispatchTransport) refusal(ctx context.Context) error {
+	if !pacingWaitRequested(ctx) {
+		return ErrBudgetExhausted
+	}
+	delay, waitable, err := t.budget.PacingDelay(ctx, providerPurpose(ctx), "freeipapi", freeIPAPIWindowKey)
+	if err != nil {
+		return errQuotaStoreUnavailable
+	}
+	// A delay nobody would wait for is an ordinary refusal; this also keeps a saturated delay from wrapping.
+	if !waitable || delay > maxPacingWaitTotal-pacingMargin {
+		return ErrBudgetExhausted
+	}
+	return &pacingRefusal{delay: delay + pacingMargin}
+}
+
+// dispatchError keeps the transport's own errors and hides every other transport detail.
+func dispatchError(err error) error {
+	var pacing *pacingRefusal
+	if errors.As(err, &pacing) {
+		return pacing
+	}
+	for _, known := range []error{ErrBudgetExhausted, errQuotaStoreUnavailable, errCooldownNotPersisted} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	return errors.New("provider request failed")
 }
 
 type releasingBody struct {
@@ -636,14 +669,28 @@ func quotaHeaders(header http.Header) (int, time.Duration) {
 }
 
 // freeIPAPIQuota reads X-Rl and X-Ttl, plus on 429 the Retry-After header FreeIPAPI names without a format
-// (https://freeipapi.com/rate-limit). Both are read as whole seconds; the longer delay wins and neither is shortened.
-func freeIPAPIQuota(response *http.Response) (int, time.Duration) {
+// (https://freeipapi.com/rate-limit). X-Ttl is whole seconds; the longer delay wins and neither is shortened.
+func freeIPAPIQuota(response *http.Response, now time.Time) (int, time.Duration) {
 	remaining, _ := quotaHeaders(response.Header)
 	ttl := advertisedSeconds(response.Header.Get("X-Ttl"))
 	if response.StatusCode == http.StatusTooManyRequests {
-		ttl = max(ttl, advertisedSeconds(response.Header.Get("Retry-After")))
+		ttl = max(ttl, retryAfterDelay(response.Header, now))
 	}
 	return remaining, ttl
+}
+
+// retryAfterDelay reads delay-seconds or an HTTP-date. A date counts from the response Date, which
+// avoids local clock skew, or from now without a valid one. Sub saturates at the unbounded cooldown.
+func retryAfterDelay(header http.Header, now time.Time) time.Duration {
+	value := header.Get("Retry-After")
+	until, err := http.ParseTime(value)
+	if err != nil {
+		return advertisedSeconds(value)
+	}
+	if served, err := http.ParseTime(header.Get("Date")); err == nil {
+		now = served
+	}
+	return until.Sub(now)
 }
 
 // advertisedSeconds returns zero for anything but a whole number of seconds.
@@ -723,20 +770,14 @@ func (c *providerCore) requestWithQuota(ctx context.Context, method, endpoint, t
 	}
 	response, err := c.client.Do(request)
 	if err != nil {
-		if errors.Is(err, ErrBudgetExhausted) {
-			return nil, 0, ErrBudgetExhausted
-		}
-		if errors.Is(err, errQuotaStoreUnavailable) {
-			return nil, 0, errQuotaStoreUnavailable
-		}
-		if errors.Is(err, errCooldownNotPersisted) {
-			return nil, 0, errCooldownNotPersisted
-		}
-		return nil, 0, errors.New("provider request failed")
+		return nil, 0, dispatchError(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	limiter.ObserveResponse(response.Header, response.StatusCode)
-	// FreeIPAPI's transport has already recorded its cooldown.
+	// FreeIPAPI's transport has already recorded its cooldown in the shared ledger. A local block as well
+	// would turn the next refusal into a timeout, which the backfill does not stop on.
+	if c.budget == nil || quotaProvider != "freeipapi" {
+		limiter.ObserveResponse(response.Header, response.StatusCode)
+	}
 	if c.budget != nil && quotaProvider != "freeipapi" {
 		remaining, ttl := quotaHeaders(response.Header)
 		if err := c.budget.ObserveQuota(ctx, quotaProvider, remaining, ttl, response.StatusCode); err != nil {
@@ -788,9 +829,12 @@ func (c *providerCore) lookup(ctx context.Context, request func(context.Context)
 }
 
 func lookupOutcome(err error) string {
+	var pacing *pacingRefusal
 	switch {
 	case err == nil:
 		return "success"
+	case errors.As(err, &pacing):
+		return "pacing_wait"
 	case errors.Is(err, ErrBudgetExhausted):
 		return "budget_exhausted"
 	case errors.Is(err, ErrNotFound):

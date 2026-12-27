@@ -237,6 +237,29 @@ func (b *Broker) dailyCeiling(perDay int, p Purpose) int {
 	return ceiling
 }
 
+// PacingDelay reports how long until the pacing slot and the calendar minute both reopen, by the database clock.
+// waitable is false when a cooldown or the daily quota also refuses. It reserves nothing.
+func (b *Broker) PacingDelay(ctx context.Context, purpose Purpose, provider, window string) (time.Duration, bool, error) {
+	store, err := b.databaseClock()
+	if err != nil {
+		return 0, false, err
+	}
+	limit, known := b.limits[provider]
+	paced, windowKnown := b.limits[window]
+	if !known || !windowKnown {
+		return 0, false, ErrUnknownProvider
+	}
+	return store.pacingAtDatabaseTime(ctx, pacingQuery{
+		provider: provider, window: window, dailyCeiling: b.dailyCeiling(limit.PerDay, purpose),
+		minuteLimit: limit.PerMinute, windowLimit: paced.PerMinute,
+	})
+}
+
+type pacingQuery struct {
+	provider, window                       string
+	dailyCeiling, minuteLimit, windowLimit int
+}
+
 // databaseClockStore is implemented by stores that can lock a provider and read one database instant in a transaction.
 // It is unexported on purpose: stores without it fail closed for database-clock providers.
 // The guarantee covers admission ordering, not when a request reaches the provider's network.
@@ -247,6 +270,7 @@ type databaseClockStore interface {
 	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time) []Reservation) (bool, error)
 	blockAtDatabaseTime(ctx context.Context, provider string, ttl time.Duration) error
 	usedAtDatabaseTime(ctx context.Context, provider string) (int, error)
+	pacingAtDatabaseTime(ctx context.Context, query pacingQuery) (time.Duration, bool, error)
 }
 
 func (b *Broker) databaseClock() (databaseClockStore, error) {
