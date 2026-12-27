@@ -22,6 +22,10 @@ import (
 
 const maxProviderResponse = 1 << 20
 
+// A local reservation failure has not contacted the provider. Keep its public
+// error text stable while allowing the breaker to distinguish it from HTTP failures.
+var errQuotaStoreUnavailable = errors.New("cannot reserve provider quota")
+
 // ProviderConfig controls the free fallback services. IPInfoToken is a secret;
 // never log this configuration value.
 type ProviderConfig struct {
@@ -582,7 +586,7 @@ func (c *providerCore) requestWithQuota(ctx context.Context, method, endpoint, t
 			allowed, err = c.budget.Allow(ctx, quotaProvider, purpose)
 		}
 		if err != nil {
-			return nil, 0, errors.New("cannot reserve provider quota")
+			return nil, 0, errQuotaStoreUnavailable
 		}
 		if !allowed {
 			return nil, 0, ErrBudgetExhausted
@@ -665,14 +669,14 @@ func lookupOutcome(err error) string {
 }
 
 // settleBreaker records the request result. Caller cancellation wins and
-// abandons the probe. A local quota refusal never reached the provider, so it
-// abandons the probe and leaves the failure count untouched.
+// abandons the probe. A quota refusal or local reservation error never reached
+// the provider, so neither changes the provider failure count.
 func (c *providerCore) settleBreaker(ctx, requestCtx context.Context, probe, failed bool, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		c.breaker.Abandon(probe)
 		return ctxErr
 	}
-	if errors.Is(err, ErrBudgetExhausted) {
+	if errors.Is(err, ErrBudgetExhausted) || errors.Is(err, errQuotaStoreUnavailable) {
 		c.breaker.Abandon(probe)
 		return nil
 	}

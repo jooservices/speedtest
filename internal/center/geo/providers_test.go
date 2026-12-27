@@ -1076,3 +1076,55 @@ func TestProviderLookupQuotaTimeoutCountsAsFailure(t *testing.T) {
 		t.Fatal("provider timeout was not counted as a failure")
 	}
 }
+
+func TestAC3LocalQuotaStoreFailureDoesNotOpenProviderCircuit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, `{"ip":"8.8.8.8","country_code":"US"}`)
+	}))
+	defer server.Close()
+
+	store := newProviderBudgetStore()
+	store.err = errors.New("simulated local PostgreSQL reservation failure")
+	broker, err := budget.New(map[string]budget.Limit{"ipinfo-lite": {PerDay: 10}}, store, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := providerTestConfig()
+	cfg.IPInfoURL, cfg.IPInfoRequestsPerMinute, cfg.Budget = server.URL+"/lite", 0, broker
+	provider, err := NewIPInfoLiteProvider(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.core.breaker = newCircuitBreaker(2, time.Hour)
+	provider.core.limiter = newRateLimiter(0)
+	for i := 0; i < 2; i++ {
+		if _, err := provider.Lookup(context.Background(), "8.8.8.8"); err == nil {
+			t.Fatalf("local quota-store failure %d unexpectedly succeeded", i)
+		}
+	}
+	beforeRecoveryCalls := calls.Load()
+	provider.core.breaker.mu.Lock()
+	failures, openUntil := provider.core.breaker.failures, provider.core.breaker.openUntil
+	provider.core.breaker.mu.Unlock()
+	store.err = nil
+	_, recoveryErr := provider.Lookup(context.Background(), "8.8.8.8")
+	if beforeRecoveryCalls != 0 || failures != 0 || !openUntil.IsZero() || recoveryErr != nil || calls.Load() != 1 {
+		t.Fatalf("local quota-store failure affected provider circuit: HTTP before=%d after=%d, failures=%d, open=%t, recovery=%v", beforeRecoveryCalls, calls.Load(), failures, !openUntil.IsZero(), recoveryErr)
+	}
+}
+
+func TestAC3LocalQuotaStoreFailureReleasesHalfOpenProbe(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	if _, err := h.lookup(context.Background(), true, errQuotaStoreUnavailable); !errors.Is(err, errQuotaStoreUnavailable) {
+		t.Fatalf("local quota-store failure = %v", err)
+	}
+	if failures, probe, openUntil := h.state(); failures != 2 || probe || !openUntil.Before(time.Now()) {
+		t.Fatalf("local failure changed half-open state: failures=%d probe=%v openUntil=%v", failures, probe, openUntil)
+	}
+	if _, err := h.lookup(context.Background(), false, nil); err != nil {
+		t.Fatalf("available quota could not recover the released probe: %v", err)
+	}
+}
