@@ -635,8 +635,8 @@ func quotaHeaders(header http.Header) (int, time.Duration) {
 	return remaining, ttl
 }
 
-// freeIPAPIQuota reads X-Rl and X-Ttl, plus the Retry-After seconds FreeIPAPI documents for 429
-// (https://freeipapi.com/rate-limit); the longer delay wins and neither is shortened.
+// freeIPAPIQuota reads X-Rl and X-Ttl, plus on 429 the Retry-After header FreeIPAPI names without a format
+// (https://freeipapi.com/rate-limit). Both are read as whole seconds; the longer delay wins and neither is shortened.
 func freeIPAPIQuota(response *http.Response) (int, time.Duration) {
 	remaining, _ := quotaHeaders(response.Header)
 	ttl := advertisedSeconds(response.Header.Get("X-Ttl"))

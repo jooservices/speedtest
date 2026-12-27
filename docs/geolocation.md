@@ -299,14 +299,17 @@ The ledger keeps the lowest per-minute allowance that any Center has used, and e
 value. A Center joins with its first FreeIPAPI attempt, even a refused one; before that attempt the others keep their
 rate. When the stored allowance drops, the Center that lowers it logs a warning and FreeIPAPI is refused on every Center
 for one minute, so requests sent at the higher rate age out. The value survives restarts and UTC day changes and never
-rises by itself. To raise it, set the new value on every Center, stop them all, run the statement below and start them:
+rises by itself. To raise it, set the new value on every Center and stop them all. Confirm that you are connected to the
+intended database and have a current backup, run the statement below, then start them:
 
 ```sql
 UPDATE geo_provider_usage SET minute_allowance = NULL WHERE provider = 'freeipapi-window';
 ```
 
-A FreeIPAPI cooldown lasts for the longer of `X-Ttl` and, on HTTP 429, `Retry-After` in seconds
-([documented](https://freeipapi.com/rate-limit)), and is not capped; one minute when neither is a whole number of seconds.
+A FreeIPAPI cooldown lasts for the longer of `X-Ttl` and, on HTTP 429, `Retry-After`, both read as whole seconds, and is
+not capped; one minute when neither is a whole number. FreeIPAPI [names](https://freeipapi.com/rate-limit) `Retry-After`
+but states no format (checked 2026-12-28). Limitation: the HTTP-date form of `Retry-After` is not read, so such a value
+also gives one minute, even when the date is later.
 A value above 9223372036 seconds (about 292 years) cannot be represented: the Center then blocks FreeIPAPI for that
 maximum and logs an error. To end such a block, run
 `UPDATE geo_provider_usage SET blocked_until = NULL WHERE provider = 'freeipapi';`. Before storing a cooldown,
