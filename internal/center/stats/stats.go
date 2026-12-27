@@ -196,6 +196,7 @@ func (s *Store) Summary(ctx context.Context, q Query) ([]SummaryComparison, erro
 		return []SummaryComparison{}, nil
 	}
 	if s.SummaryTTL > 0 && q.Relative {
+		q = CanonicalRelativeWindow(q, s.SummaryTTL)
 		return s.summaries.do(ctx, s.SummaryTTL, time.Now, q, s.summaryUncached)
 	}
 	return s.summaryUncached(ctx, q)

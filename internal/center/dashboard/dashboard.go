@@ -191,11 +191,7 @@ func (s *Store) nodesAndSummaries(ctx context.Context, q stats.Query) ([]NodeVie
 	if err != nil {
 		return nil, nil, err
 	}
-	// The snapshot also queries fleet ping for q's exact window. Reusing a
-	// summary computed for another instant in the same TTL step could mix
-	// counts and ping from different windows in one response. The outer
-	// dashboard cache still shares the complete snapshot with other callers.
-	summaries, err := s.Stats.Summary(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo})
+	summaries, err := s.Stats.Summary(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo, Relative: q.Relative})
 	if err != nil {
 		return nil, nil, err
 	}

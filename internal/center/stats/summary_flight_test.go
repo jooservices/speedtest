@@ -81,6 +81,24 @@ func TestSummaryFlightsShareEquivalentSetOrder(t *testing.T) {
 	}
 }
 
+func TestCanonicalRelativeWindowSharesStepAndKeepsPeriodLengths(t *testing.T) {
+	first := relativeQuery(flightBase.Add(100*time.Millisecond), 24*time.Hour)
+	second := relativeQuery(flightBase.Add(3900*time.Millisecond), 24*time.Hour)
+	a := CanonicalRelativeWindow(first, 5*time.Second)
+	b := CanonicalRelativeWindow(second, 5*time.Second)
+	if !a.From.Equal(b.From) || !a.To.Equal(b.To) || !a.PreviousFrom.Equal(b.PreviousFrom) || !a.PreviousTo.Equal(b.PreviousTo) {
+		t.Fatalf("equivalent relative windows differ: %+v vs %+v", a, b)
+	}
+	if a.To.Sub(a.From) != first.To.Sub(first.From) || a.PreviousTo.Sub(a.PreviousFrom) != first.PreviousTo.Sub(first.PreviousFrom) {
+		t.Fatal("canonicalization changed the requested period length")
+	}
+	explicit := first
+	explicit.Relative = false
+	if got := CanonicalRelativeWindow(explicit, 5*time.Second); !reflect.DeepEqual(got, explicit) {
+		t.Fatalf("explicit window changed: %+v", got)
+	}
+}
+
 func flightMetric(v float64) MetricSummary {
 	return MetricSummary{N: 4, Mean: number(v), Median: number(v + 1), Min: number(v + 2), Max: number(v + 3), P5: number(v + 4),
 		P50: number(v + 5), P95: number(v + 6), P99: number(v + 7), Std: number(v + 8), percentiles: []float64{v, v + 1, v + 2, v + 3}}

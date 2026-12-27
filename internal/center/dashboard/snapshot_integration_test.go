@@ -143,12 +143,13 @@ func TestSnapshotUsesOneWindowAfterRelativeSummaryWasCached(t *testing.T) {
 	second.From = second.To.Add(-2 * time.Hour)
 	second.PreviousTo = second.From
 	second.PreviousFrom = second.PreviousTo.Add(-2 * time.Hour)
-	store := Store{DB: pool, Nodes: dashboardNodeSource{id: node}, Stats: summaryOnlyStats{statsStore}, Results: &fakeResults{}, Alerts: &fakeAlerts{}, Now: func() time.Time { return second.To }}
-	snapshot, err := store.Snapshot(ctx, second)
+	store := &Store{DB: pool, Nodes: dashboardNodeSource{id: node}, Stats: summaryOnlyStats{statsStore}, Results: &fakeResults{}, Alerts: &fakeAlerts{}, Now: func() time.Time { return second.To }}
+	cache := &Cached{Source: store, TTL: 5 * time.Second, Now: func() time.Time { return second.To }}
+	snapshot, err := cache.Snapshot(ctx, second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Current.Count != 2 || snapshot.Current.Ping == nil || *snapshot.Current.Ping != 20 {
+	if snapshot.Current.Count != 1 || snapshot.Current.Ping == nil || *snapshot.Current.Ping != 10 {
 		t.Fatalf("dashboard mixed cached count with current ping: %+v", snapshot.Current)
 	}
 }

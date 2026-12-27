@@ -147,7 +147,8 @@ func buildServices(ctx context.Context, pool *pgxpool.Pool, cfg config.CenterCon
 	nodeService := nodes.NewService(pool, cfg.AppKey)
 	releases := &release.Catalog{Dir: cfg.ReleaseDir, PublicURL: cfg.PublicURL, Logger: logger}
 	owner := &ownerapi.Store{DB: pool, Releases: releases}
-	statsStore := &stats.Store{DB: pool, SummaryTTL: 5 * time.Second}
+	const summaryStep = 5 * time.Second
+	statsStore := &stats.Store{DB: pool, SummaryTTL: summaryStep}
 	usageStore := &usage.Store{DB: pool}
 	preferences, notifications, err := buildPreferences(pool, cfg, logger)
 	if err != nil {
@@ -200,7 +201,7 @@ func buildServices(ctx context.Context, pool *pgxpool.Pool, cfg config.CenterCon
 		OwnerReport:        &report.Store{DB: pool},
 		Settings:           preferences,
 		OwnerIP:            &ipapi.Store{DB: pool, Resolver: geo.NewResolver(geo.NewPostgresCache(pool), watcher.Offline, watcher.Fallbacks...), ProviderSettings: &watcher.Providers, Reader: watcher.Reader},
-		OwnerDashboard:     &dashboard.Cached{Source: &dashboard.Store{DB: pool, Nodes: owner, Stats: statsStore, Results: owner, Alerts: alertStore}, TTL: 5 * time.Second},
+		OwnerDashboard:     &dashboard.Cached{Source: &dashboard.Store{DB: pool, Nodes: owner, Stats: statsStore, Results: owner, Alerts: alertStore}, TTL: summaryStep},
 		OwnerAlerts:        alertStore,
 		OwnerJobs:          &jobs.Registry{DB: pool},
 		Audit:              &audit.Store{DB: pool},

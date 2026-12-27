@@ -47,6 +47,7 @@ func (c *Cached) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) 
 	if c.TTL <= 0 {
 		return c.Source.Snapshot(ctx, q)
 	}
+	q = stats.CanonicalRelativeWindow(q, c.TTL)
 	now := time.Now()
 	if c.Now != nil {
 		now = c.Now()

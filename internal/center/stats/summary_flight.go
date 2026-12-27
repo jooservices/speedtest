@@ -116,6 +116,22 @@ func summaryKey(q Query, step time.Duration) string {
 		q.To.Truncate(step).UnixNano(), int64(q.To.Sub(q.From)), int64(q.From.Sub(q.PreviousTo)), int64(q.PreviousTo.Sub(q.PreviousFrom)))
 }
 
+// CanonicalRelativeWindow gives all callers in one TTL step the same bounds.
+// Moving every boundary together preserves the requested period lengths and
+// keeps cached summaries no more than one step behind the requested end.
+// Explicit windows retain their exact bounds.
+func CanonicalRelativeWindow(q Query, step time.Duration) Query {
+	if !q.Relative || step <= 0 {
+		return q
+	}
+	shift := q.To.Truncate(step).Sub(q.To)
+	q.From = q.From.Add(shift)
+	q.To = q.To.Add(shift)
+	q.PreviousFrom = q.PreviousFrom.Add(shift)
+	q.PreviousTo = q.PreviousTo.Add(shift)
+	return q
+}
+
 func canonicalIDs(ids []string) string {
 	ordered := slices.Clone(ids)
 	slices.Sort(ordered)
