@@ -1,9 +1,12 @@
+import hashlib
 import json
+import subprocess
 import unittest
 from datetime import datetime
 from pathlib import Path
 
 EVIDENCE = Path(__file__).resolve().parents[2] / "docs" / "benchmark-evidence" / "joost-272.json"
+ROOT = EVIDENCE.parents[2]
 DOMINANT_GROUP = "statistics_summary"
 REQUIRED_NUMBERS = ("requests", "p50", "p95", "max", "centerCpuPercent")
 
@@ -83,6 +86,34 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
             self.assertLess(trial["p95"], 300)
             self.assertLess(trial["centerCpuPercent"], 50)
             self.assertEqual(trial["errors"], {})
+
+    def test_AC3_current_target_comparison_matches_runtime_blobs(self):
+        current = self.data["currentComparison"]
+        self.assertEqual(current["baseline"], "a61e2b65e63896ee294afa2cea690f9eace8f0e0")
+        self.assertEqual(current["measuredCandidate"], "1e1844d1d382f61bc587f35f978d50db403256a5")
+        self.assertEqual(current["order"], ["A", "B", "B", "A", "A", "B"])
+        self.assertRegex(current["sourceReceiptSha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(current["benchmarkSha256"], hashlib.sha256((ROOT / "tests/perf/dashboard.mjs").read_bytes()).hexdigest())
+        self.assertEqual(len(current["trials"]), 6)
+        for trial in current["trials"]:
+            self.assertEqual(trial["sha"], current["baseline"] if trial["arm"] == "A" else current["measuredCandidate"])
+            self.assertEqual(trial["seededResults"], self.settings["results"])
+            self.assertEqual(trial["secondsConfigured"], self.settings["seconds"])
+            self.assertEqual(trial["result"]["users"], self.settings["users"])
+        candidates = [trial for trial in current["trials"] if trial["arm"] == "B"]
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(current["summary"]["candidateP95Ms"], [trial["result"]["p95"] for trial in candidates])
+        for trial in candidates:
+            self.assertEqual(trial["exit"], 0)
+            self.assertLess(trial["result"]["p95"], 300)
+            self.assertLess(trial["result"]["centerCpuPercent"], 50)
+            self.assertEqual(trial["result"]["errors"], {})
+        identity = current["runtimeEquivalence"]
+        self.assertEqual(identity["referenceCommit"], current["measuredCandidate"])
+        self.assertEqual(identity["changedPathsAtCheck"], ["tests/e2e/suites/statistics.mjs"])
+        for path, blob in identity["unchangedBlobIds"].items():
+            actual = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", f"HEAD:{path}"], text=True).strip()
+            self.assertEqual(actual, blob, path)
 
 
 if __name__ == "__main__":
