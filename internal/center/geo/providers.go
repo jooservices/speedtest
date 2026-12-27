@@ -539,6 +539,9 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 		// Reserve at the last application-controlled outbound boundary. Request
 		// preparation cannot consume the shared window.
 		client.Transport = &freeIPAPIDispatchTransport{base: newSingleAttemptTransport(), budget: cfg.Budget, hold: cfg.Timeout}
+		// An expired client timer replaces the transport's error, which would count a local database fault
+		// against the breaker. The request context already carries the same timeout.
+		client.Timeout = 0
 	}
 	return &providerCore{
 		name:     name,
@@ -625,10 +628,11 @@ func (t *freeIPAPIDispatchTransport) refusal(ctx context.Context) error {
 		return errQuotaStoreUnavailable
 	}
 	// A delay nobody would wait for is an ordinary refusal; this also keeps a saturated delay from wrapping.
-	if !waitable || delay > maxPacingWaitTotal-pacingMargin {
+	bound := pacingWaitBound(t.hold)
+	if !waitable || delay > bound-pacingMargin {
 		return ErrBudgetExhausted
 	}
-	return &pacingRefusal{delay: delay + pacingMargin}
+	return &pacingRefusal{delay: delay + pacingMargin, bound: bound}
 }
 
 // dispatchError keeps the transport's own errors and hides every other transport detail.

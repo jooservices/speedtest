@@ -84,6 +84,9 @@ func TestOnlyBrokeredFreeIPAPIReplacesTheTransport(t *testing.T) {
 		if got := core.client.Transport != nil; got != tc.replaced || core.client.CheckRedirect == nil {
 			t.Fatalf("%s brokered=%v: transport replaced=%v", tc.provider, tc.brokered, got)
 		}
+		if timeout := core.client.Timeout; (timeout == 0) != tc.replaced {
+			t.Fatalf("%s brokered=%v: client timeout=%v", tc.provider, tc.brokered, timeout)
+		}
 	}
 }
 

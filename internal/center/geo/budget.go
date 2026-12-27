@@ -3,6 +3,7 @@ package geo
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/jooservices/speedtest/internal/center/geo/budget"
@@ -82,7 +83,8 @@ func (p budgetedFallback) LookupFor(ctx context.Context, ip string, purpose budg
 	for waits := 0; ; waits++ {
 		location, err := p.provider.Lookup(ctx, ip)
 		var pacing *pacingRefusal
-		if !errors.As(err, &pacing) || waits == maxPacingWaits || pacing.delay > maxPacingWaitTotal-waited {
+		if !errors.As(err, &pacing) || waits == maxPacingWaits || pacing.delay > pacing.bound-waited ||
+			endsWithin(ctx, pacing.delay) {
 			return location, err
 		}
 		waited += pacing.delay
@@ -103,12 +105,25 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-// The bounds of one lookup's waiting. The total covers one slot at 1/min (60.01s); contention beyond either
-// bound is an ordinary refusal.
-const (
-	maxPacingWaits     = 5
-	maxPacingWaitTotal = 65 * time.Second
-)
+// endsWithin reports a deadline that the wait could not outlast.
+func endsWithin(ctx context.Context, delay time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) <= delay
+}
+
+// maxPacingWaits and pacingWaitBound limit one lookup's waiting; contention beyond either is an ordinary refusal.
+const maxPacingWaits = 5
+
+// longestPacingInterval is the slot interval at 1/min, which the shared allowance can impose on any Center.
+const longestPacingInterval = time.Minute + 10*time.Millisecond
+
+// pacingWaitBound limits one lookup's total waiting, derived from this Center's configured provider timeout: one
+// 1/min slot held that long, the cooldown and release writes after it, and the wake margin. It saturates instead of
+// overflowing. It does not guarantee that every candidate is looked up the same night when peers contend.
+func pacingWaitBound(hold time.Duration) time.Duration {
+	const overhead = 2*quotaSettleTimeout + longestPacingInterval + pacingMargin
+	return min(hold, math.MaxInt64-overhead) + overhead
+}
 
 type pacingWaitKey struct{}
 
@@ -122,7 +137,8 @@ func pacingWaitRequested(ctx context.Context) bool {
 }
 
 // pacingRefusal is a refusal caused only by the shared pacing slot, which reopens after delay.
-type pacingRefusal struct{ delay time.Duration }
+// bound is the most one lookup may wait in total.
+type pacingRefusal struct{ delay, bound time.Duration }
 
 func (*pacingRefusal) Error() string { return ErrBudgetExhausted.Error() }
 

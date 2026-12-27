@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestFreeIPAPIPersistsCooldownsLongerThanADayIntegration(t *testing.T) {
@@ -55,17 +57,8 @@ func TestFreeIPAPIPersistsCooldownsLongerThanADayIntegration(t *testing.T) {
 func TestFreeIPAPIUnrepresentableCooldownHoldsTheSlotWhenItCannotBeStoredIntegration(t *testing.T) {
 	pool, ctx := freeIPAPIBudgetPool(t)
 	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
-	if _, err := pool.Exec(ctx, `CREATE OR REPLACE FUNCTION joost298_refuse_cooldown() RETURNS trigger LANGUAGE plpgsql
-AS $$ BEGIN IF NEW.blocked_until IS NOT NULL THEN RAISE EXCEPTION 'cooldown refused'; END IF; RETURN NEW; END $$`); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS joost298_refuse_cooldown() CASCADE`)
-	})
-	if _, err := pool.Exec(ctx, `CREATE TRIGGER joost298_refuse_cooldown BEFORE INSERT OR UPDATE ON geo_provider_usage
-FOR EACH ROW EXECUTE FUNCTION joost298_refuse_cooldown()`); err != nil {
-		t.Fatal(err)
-	}
+	freeIPAPIUsageTrigger(t, ctx, pool,
+		`IF NEW.blocked_until IS NOT NULL THEN RAISE EXCEPTION 'cooldown refused'; END IF;`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "99999999999999999999")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -78,5 +71,64 @@ FOR EACH ROW EXECUTE FUNCTION joost298_refuse_cooldown()`); err != nil {
 	remaining := nextFreeIPAPIAdmission(t, ctx, pool).Sub(freeIPAPIDatabaseNow(t, ctx, pool))
 	if remaining < 200*365*24*time.Hour {
 		t.Fatalf("slot is held for %v, want the unbounded cooldown", remaining)
+	}
+}
+
+// freeIPAPIUsageTrigger injects a database fault into every ledger write until the returned function runs.
+func freeIPAPIUsageTrigger(t *testing.T, ctx context.Context, pool *pgxpool.Pool, body string) func() {
+	t.Helper()
+	drop := func() {
+		if _, err := pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS joost298_usage_fault() CASCADE`); err != nil {
+			t.Errorf("drop the fault trigger: %v", err)
+		}
+	}
+	t.Cleanup(drop)
+	if _, err := pool.Exec(ctx, `CREATE OR REPLACE FUNCTION joost298_usage_fault() RETURNS trigger LANGUAGE plpgsql
+AS $$ BEGIN `+body+` RETURN NEW; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TRIGGER joost298_usage_fault BEFORE INSERT OR UPDATE ON geo_provider_usage
+FOR EACH ROW EXECUTE FUNCTION joost298_usage_fault()`); err != nil {
+		t.Fatal(err)
+	}
+	return drop
+}
+
+// Each fault outlasts the provider timeout, so it surfaces only after the request deadline has passed.
+func TestFreeIPAPIDelayedLedgerFaultLeavesTheBreakerClosedIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault string
+		want        error
+		accepted    bool
+	}{
+		{"cooldown write", `IF NEW.blocked_until IS NOT NULL THEN PERFORM pg_sleep(1); RAISE EXCEPTION 'cooldown refused'; END IF;`,
+			errCooldownNotPersisted, false},
+		{"reservation", `PERFORM pg_sleep(1);`, errQuotaStoreUnavailable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, ctx := freeIPAPIBudgetPool(t)
+			freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
+			var limited atomic.Bool
+			limited.Store(tc.want == errCooldownNotPersisted)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if limited.Load() {
+					w.Header().Set("Retry-After", "30")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				_, _ = w.Write([]byte(`{"ipAddress":"198.51.100.7","countryCode":"US","cityName":"Fixture"}`))
+			}))
+			t.Cleanup(server.Close)
+			provider, _ := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0, func(cfg *ProviderConfig) {
+				cfg.Timeout, cfg.FailureThreshold = 500*time.Millisecond, 1
+			})
+			drop := freeIPAPIUsageTrigger(t, ctx, pool, tc.fault)
+			if _, err := provider.Lookup(ctx, "198.51.100.7"); !errors.Is(err, tc.want) {
+				t.Fatalf("lookup with a delayed ledger fault = %v, want %v", err, tc.want)
+			}
+			drop()
+			// An open breaker would answer neither with success nor with a quota refusal.
+			expectFreeIPAPILookup(t, ctx, provider, tc.accepted)
+		})
 	}
 }

@@ -66,12 +66,15 @@ func freeIPAPIRecorder(t *testing.T) (*httptest.Server, *atomic.Int32, func() []
 	}
 }
 
-func freeIPAPIBudgetTestInstance(t *testing.T, pool *pgxpool.Pool, now func() time.Time, endpoint string, rate, day int) (Fallback, *budget.Broker) {
+func freeIPAPIBudgetTestInstance(t *testing.T, pool *pgxpool.Pool, now func() time.Time, endpoint string, rate, day int, configure ...func(*ProviderConfig)) (Fallback, *budget.Broker) {
 	t.Helper()
 	cfg := defaultProviderConfig()
 	cfg.FreeIPAPIRequestsPerMinute, cfg.FreeIPAPIRequestsPerDay = rate, day
 	cfg.FreeIPAPIURL = endpoint
 	cfg.IPWhoEnabled, cfg.RIPEStatEnabled = false, false
+	for _, apply := range configure {
+		apply(&cfg)
+	}
 	broker, err := NewBudgetBroker(cfg, budget.NewPostgresStore(pool))
 	if err != nil {
 		t.Fatal(err)

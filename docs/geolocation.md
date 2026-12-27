@@ -295,16 +295,21 @@ flight at a time; the next one may start a little over one second after the prev
 configured minute limit), by the database clock. A refused attempt is not sent and counts against no quota. If a Center
 stops while holding the slot, the others wait for the provider timeout plus that interval.
 
-When only pacing refuses a request, the nightly backfill waits and tries again: at most 5 times and 65 seconds in total
-per provider lookup, which covers one slot at every accepted rate (1 to 60 per minute). This includes a full calendar
-minute, which at low rates the previous request has already used. Cancelling the run ends the wait. Other lookups do not
-wait. A cooldown, the daily quota, or a wait beyond these limits is an ordinary refusal for the backfill too. A low rate
-makes the run long: at 1 per minute, 100 addresses that all need FreeIPAPI take about 100 minutes.
+When only pacing refuses a request, the nightly backfill waits for the delay the ledger reports and tries again: at most
+5 times per provider lookup, and in total at most the provider timeout plus 64.015 seconds (69.015 seconds with the
+default 5-second timeout). That total is one slot held for the whole timeout, two 2-second ledger writes after it, the
+60.01-second interval at 1 per minute (another Center can impose that allowance) and a 5 ms margin. It also covers a full
+calendar minute. It assumes that the Center holding the slot has no longer provider timeout, and it does not give a
+waiting Center priority: a peer may take the reopened slot first, and then the backfill may give up. The run has no
+nightly deadline of its own; it uses the Center's context, which ends at shutdown, and cancelling it ends the wait. Other
+lookups do not wait. A cooldown, the daily quota, or a wait beyond these limits is an ordinary refusal for the backfill
+too, so not every address is certain to be looked up that night. A low rate makes the run long: at 1 per minute, 100
+addresses that all need FreeIPAPI take about 100 minutes.
 
 In `speedtest_geo_lookups_total`, exposed on the Center's [`/metrics`](observability.md), `outcome="pacing_wait"`
 counts backfill attempts that only pacing refused, including the last one if the backfill then gives up.
 `outcome="budget_exhausted"` counts the other refusals: interactive and other non-waiting calls, cooldowns, the daily
-quota, and waits over 65 seconds.
+quota, and waits beyond that total.
 
 The ledger keeps the lowest per-minute allowance that any Center has used, and every Center sharing it is paced to that
 value. A Center joins with its first FreeIPAPI attempt, even a refused one; before that attempt the others keep their

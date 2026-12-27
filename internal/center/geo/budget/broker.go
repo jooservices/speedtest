@@ -302,7 +302,8 @@ func (b *Broker) Acquire(ctx context.Context, purpose Purpose, hold time.Duratio
 	allowed, err := b.reserveDatabaseClock(ctx, purpose, func(reservation *Reservation) {
 		if reservation.Provider == window {
 			interval = reservation.MinimumInterval
-			reservation.MinimumInterval += hold
+			// Saturate: a wrapped sum would expire the lease in the past and admit a second request.
+			reservation.MinimumInterval += min(hold, math.MaxInt64-interval)
 			reservation.LeaseToken = token
 		}
 	}, provider, window)
