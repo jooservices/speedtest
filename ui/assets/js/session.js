@@ -39,6 +39,7 @@
     var record = { nodeId: value.nodeId, commandId: value.commandId || '', startedAt: value.startedAt };
     var notification = setupNotification(value.notification);
     if (notification) record.notification = notification;
+    if (value.activating === true && record.commandId) record.activating = true; // enablement was requested; the first run is not queued yet
     return record;
   }
   function getSetup() {

@@ -133,7 +133,7 @@
     var startedAt = Date.now(), resumedCommand = '', resumedWait = false;
     var pending = real && ST.session.pendingNodeSetup(), resuming = false;
     var recovering = real && ST.session.nodeSetup();
-    function rememberSetup(commandID, notification) {
+    function rememberSetup(commandID, notification, activating) {
       if (!real) return;
       if (notification === undefined) {
         var saved = ST.session.nodeSetup();
@@ -141,6 +141,7 @@
       }
       var setup = { nodeId: created.id, commandId: commandID, startedAt: startedAt };
       if (notification) setup.notification = { channel: notification.channel, id: notification.id };
+      if (activating) setup.activating = true;
       ST.session.saveNodeSetup(setup);
     }
     function adoptSetup(setup, fromReceipt) {
@@ -388,6 +389,7 @@
         if (d.status === 'sent') view(channel === 'email' ? tr('Test email accepted by the mail server. Delivery to the inbox is not confirmed.') : tr('Test message sent to {name}', n));
         else if (d.status === 'submitted') view(tr('Test submitted to service. Check Delivery history for the final result.'), [refreshBtn(channel, id)]);
         else if (d.status === 'uncertain') uncertain(channel, id);
+        else if (d.status === 'pending' && d.attemptFailed) view(tr('The last attempt to {name} did not go through, but the center may retry it. This is not a final failure. Check Settings or Delivery history.', n), [settingsBtn(), refreshBtn(channel, id)]);
         else if (d.status === 'pending') view(tr('Test is still pending. Check Delivery history.'), [refreshBtn(channel, id)]);
         else view(d.error ? tr('The test to {name} did not go through: {error}', { name: n.name, error: d.error }) : tr('The test to {name} did not go through.', n), [settingsBtn()]);
       }
@@ -439,7 +441,7 @@
       var heading = h('h2');
       var content = h('div', { class: 'stack', 'aria-live': 'polite' });
       panel.appendChild(heading); panel.appendChild(content);
-      var waitUntil = Date.now() + 60000, nextCheck;
+      var waitUntil = Date.now() + 60000, nextCheck, uncertain = false;
       // Memory/DOM only. The box lives on `panel`, not `content`, so refresh() polling doesn't wipe the command.
       var reissue = { gen: 0, key: null, busy: false, controller: null, box: null, note: null, output: null, button: null };
       timers.push(function () { if (reissue.controller) reissue.controller.abort(); });
@@ -514,8 +516,13 @@
           if (node.lastSeen || node.enabled) dropReissue();
           created.name = node.name || created.name;
           heading.textContent = node.lastSeen ? tr('{name} is online', { name: created.name }) : '';
-          if (resumedCommand) {
-            showRun(resumedCommand, false);
+          var saved = ST.session.nodeSetup();
+          var activating = !!(resumedCommand && saved && saved.nodeId === created.id && saved.activating);
+          // Enablement not visible yet: the PUT may still commit later, so keep the UUID and let the owner read again or retry with it.
+          uncertain = !!(resumedCommand && activating && !node.enabled);
+          if (resumedCommand && !uncertain) {
+            // Enablement was confirmed after a lost reply or reload: replay the run with the same UUID (idempotent).
+            showRun(resumedCommand, activating);
             return;
           }
           if (node.enabled) {
@@ -535,7 +542,7 @@
             return;
           }
           ST.reviewNodeSchedule(created.id).then(function (schedule) {
-            if (panel.isConnected) showChoice(engines, schedule);
+            if (panel.isConnected) showChoice(engines, schedule, uncertain);
           }, showFailure);
         }, function (failure) {
           if (!panel.isConnected) return;
@@ -553,19 +560,23 @@
       }
       function showRun(commandID, queue) {
         U.clear(content);
-        rememberSetup(commandID);
+        rememberSetup(commandID, undefined, queue);
         var controller = new AbortController();
         timers.push(function () { controller.abort(); });
         var status = h('p', null, tr('Checking the first speed test…'));
         content.appendChild(status);
+        function queued() { // the center confirmed the run: a reload must not replay it (a lost reply keeps the flag)
+          var saved = ST.session.nodeSetup();
+          if (saved && saved.nodeId === created.id) rememberSetup(commandID);
+        }
         var ready = queue ? ST.queueTest(created.id, commandID).then(function (command) {
           commandID = command.id;
-          rememberSetup(commandID);
+          queued();
           return commandID;
         }) : Promise.resolve(commandID);
         ready.catch(function () { return commandID; }).then(function (id) {
           if (!panel.isConnected) return;
-          return ST.followTest(created.id, id, function (progress) { status.textContent = progress.phase; }, controller.signal);
+          return ST.followTest(created.id, id, function (progress) { queued(); status.textContent = progress.phase; }, controller.signal);
         }).then(function (result) {
           if (!result || !panel.isConnected) return;
           status.textContent = resultMessage(result);
@@ -586,7 +597,7 @@
           }
         });
       }
-      function showChoice(engines, schedule) {
+      function showChoice(engines, schedule, wasUncertain) {
         U.clear(content);
         var chosen = engines.length === 1 ? engines[0].value : '';
         var choices = [{ value: '', label: tr('Choose a test engine') }].concat(engines);
@@ -600,11 +611,17 @@
         function activateNode() {
           if (!chosen || !consent.checked || activate.disabled) return;
           activate.disabled = true; picker.disabled = true; consent.disabled = true;
+          var commandID = wasUncertain ? resumedCommand : ST.api.key(); // a retry reuses the saved UUID: either write queues at most one run
+          rememberSetup(commandID, undefined, true); // saved before the PUT so a lost reply or reload still replays this exact run
           var requested = { engine: chosen, interval: schedule.config.interval, offset: schedule.config.offset || 0, enabled: true };
           ST.saveSchedule(created.id, { engines: [requested], activate: true }, schedule.reviewed).then(function () {
             if (!panel.isConnected) return;
-            showRun(ST.api.key(), true);
+            showRun(commandID, true);
           }, showFailure);
+        }
+        if (wasUncertain) {
+          content.appendChild(U.callout(tr('Enabling tests was not confirmed. Refresh to read the current state, or enable again; the first test will run only once.'), 'warn', 'alert'));
+          content.appendChild(U.btn(tr('Refresh'), { onClick: refresh }));
         }
         content.appendChild(h('p', null, tr('The node stays paused until you enable tests.')));
         content.appendChild(U.field(tr('Test engine'), picker));

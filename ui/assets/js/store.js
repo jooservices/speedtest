@@ -951,6 +951,8 @@
         var d = (await API.request(path, { signal: signal })).data;
         signal?.throwIfAborted();
         if (d.status === 'sent' || d.status === 'failed' || d.status === 'uncertain') return d;
+        // An attempt already failed and the center will retry: report it now instead of waiting out the poll.
+        if (d.status === 'pending' && d.attempts > 0 && d.error) return { status: 'pending', error: d.error, attemptFailed: true };
         if (Date.now() - started > 30000) {
           return d.status === 'submitted' ? { status: 'submitted', error: tr('Shared service is still processing. Check Delivery history.') }
             : d.status === 'pending' ? { status: 'pending', error: tr('Delivery is still pending. Check Delivery history.') }

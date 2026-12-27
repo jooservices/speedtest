@@ -1050,6 +1050,8 @@
     'Template saved': 'Đã lưu mẫu',
     'Test engines': 'Engine kiểm tra',
     'Test fails': 'Kiểm tra thất bại',
+    'The last attempt to {name} did not go through, but the center may retry it. This is not a final failure. Check Settings or Delivery history.': 'Lần thử gần nhất tới {name} chưa thành công, nhưng trung tâm có thể thử lại. Đây chưa phải thất bại cuối cùng. Xem Cài đặt hoặc Lịch sử gửi.',
+    'Enabling tests was not confirmed. Refresh to read the current state, or enable again; the first test will run only once.': 'Chưa xác nhận đã bật kiểm tra. Hãy làm mới để đọc trạng thái hiện tại, hoặc bật lại; bản kiểm tra đầu tiên chỉ chạy một lần.',
     'Test is still pending. Check Delivery history.': 'Bản kiểm tra vẫn đang chờ. Xem Lịch sử gửi.',
     'Test email accepted by the mail server. Delivery to the inbox is not confirmed.': 'Máy chủ thư đã nhận email kiểm tra. Chưa xác nhận email đã đến hộp thư.',
     'Test message delivered': 'Đã gửi tin kiểm tra',

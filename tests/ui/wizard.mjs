@@ -11,14 +11,18 @@ const page = await browser.newPage();
 const coverage = await trackCoverage(page);
 const problems = [];
 const EMAIL_ACCEPTED_TEXT = 'Test email accepted by the mail server. Delivery to the inbox is not confirmed.';
-let activated = false, queuedID, resumeReady = false, delayedResult = false;
+let releasePut, heldPut = new Promise(r => { releasePut = r; }), passRun = false, activated = false, dropActivation = null, dropRun = false, lostRunID = null, queuedID, resumeReady = false, delayedResult = false;
 await page.route('**/api/nodes/node-contract/run', async route => {
+  if (dropRun) { dropRun = false; lostRunID = queuedID = route.request().headers()['idempotency-key']; await route.abort(); return; }
+  if (lostRunID === route.request().headers()['idempotency-key']) lostRunID = null; // lost before the center commits it
   const response = await route.fetch();
   assert.equal(response.status(), 202);
   queuedID = route.request().headers()['idempotency-key'];
+  if (passRun) { const json = await response.json(); json.data.id = queuedID; return route.fulfill({ response, json }); }
   await route.abort();
 });
 await page.route('**/api/nodes/node-contract/commands/*', async route => {
+  if (lostRunID && route.request().url().endsWith('/' + lostRunID)) { expectLostLookup++; await route.fulfill({ status: 404, contentType: 'application/json', json: { error: { code: 'not_found', message: 'command not found' } } }); return; }
   const response = await route.fetch();
   const json = await response.json();
   assert.equal(new URL(route.request().url()).pathname.split('/').at(-1), queuedID);
@@ -42,14 +46,17 @@ await page.route('**/api/nodes/node-contract', async route => {
   await route.fulfill({ response, json });
 });
 await page.route('**/api/schedules/node-contract', async route => {
+  if (route.request().method() === 'PUT' && dropActivation === 'before') { dropActivation = null; await route.abort(); return; }
+  if (route.request().method() === 'PUT' && dropActivation === 'delay') { dropActivation = null; await heldPut; } // commits after the page moved on
   const response = await route.fetch();
   if (route.request().method() !== 'PUT' || !route.request().postDataJSON().activate) return route.fulfill({ response });
   const request = route.request().postDataJSON();
   activated = true;
+  if (dropActivation === 'after') { dropActivation = null; await route.abort(); return; } // committed, reply lost
   const json = await response.json();
   const choice = request.engines[0];
   Object.assign(json.data, { engine: choice.engine, config: choice });
-  await route.fulfill({ response, json });
+  await route.fulfill({ response, json }).catch(() => {}); // the page may already be gone
 });
 page.on('pageerror', e => problems.push(e.message));
 
@@ -78,10 +85,12 @@ page.on('request', r => {
   if (r.method() === 'GET' && pathname.startsWith('/api/notifications/deliveries/')) deliveryLookups.push(pathname.split('/').at(-1));
 });
 
-let expectedDroppedResponse = 0, expectedDroppedNotify = 0;
+let expectLostLookup = 0, expectRunBefore = false, expectedDroppedActivation = 0, expectedDroppedRunBefore = 0, expectedDroppedResponse = 0, expectedDroppedNotify = 0;
 page.on('console', m => {
   const dropped = m.type() === 'error' && m.text() === 'Failed to load resource: net::ERR_FAILED';
-  if (dropped && m.location().url === server.origin + '/api/nodes/node-contract/run') expectedDroppedResponse++;
+  if (dropped && m.location().url === server.origin + '/api/nodes/node-contract/run') { if (expectRunBefore) { expectRunBefore = false; expectedDroppedRunBefore++; } else expectedDroppedResponse++; }
+  else if (m.type() === 'error' && /status of 404/.test(m.text()) && expectLostLookup > 0) { /* the lost run was never committed */ }
+  else if (dropped && m.location().url === server.origin + '/api/schedules/node-contract') expectedDroppedActivation++;
   else if (dropped && m.location().url === notifyTestURL) expectedDroppedNotify++;
   else if (['error', 'warning'].includes(m.type())) problems.push(m.text());
 });
@@ -218,6 +227,156 @@ try {
   assert.equal(trackedWrites().length, 4, 'the rejection path writes nothing');
   server.control.deliveryFails = false;
 
+  // JOOST-250 AC3: a backend-shaped pending delivery with a failed attempt is not final and is not resent.
+  const pendingNotifyID = '5b7e1c34-2a9d-4f68-8c10-9d3e6a4b7f21';
+  await page.evaluate(s => ST.session.saveNodeSetup(s),
+    { ...snapshot, notification: { channel: 'email', id: pendingNotifyID } });
+  server.control.deliveryPendingError = true;
+  await page.evaluate(() => { location.hash = '#/nodes'; });
+  await page.waitForFunction(() => location.hash === '#/nodes' && ST.remote.status === 'ready');
+  await page.getByRole('button', { name: 'Add a node' }).first().click();
+  dialog = page.getByRole('dialog', { name: 'Add a node' });
+  await dialog.getByRole('button', { name: 'Resume existing setup' }).click();
+  await dialog.getByText(/did not go through, but the center may retry it\. This is not a final failure/).waitFor();
+  assert.equal(await dialog.getByText(/did not go through: /).count(), 0, 'not shown as a final failure');
+  assert.equal(await dialog.getByRole('button', { name: /Send test via|Retry test via/ }).count(), 0, 'no second send is offered');
+  const pendingLookup = page.waitForResponse(r => r.request().method() === 'GET' && r.url() === `${server.origin}/api/notifications/deliveries/${pendingNotifyID}`);
+  await dialog.getByRole('button', { name: 'Refresh' }).click();
+  await pendingLookup;
+  await dialog.getByRole('button', { name: 'Settings' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => location.hash), '#/settings');
+  assert.equal(notifyPosts().length, 1, 'a pending attempt failure is not sent again');
+  assert.equal(trackedWrites().length, 4, 'the pending path writes nothing');
+  server.control.deliveryPendingError = false;
+
+  // JOOST-250 AC1/AC2: the run UUID is saved before enablement; a lost reply or reload replays that run once.
+  const activations = () => server.control.requests.filter(r => r.method === 'PUT' && r.body?.activate);
+  const runs = () => server.control.requests.filter(r => r.path.endsWith('/run'));
+  async function openActivation() {
+    await page.evaluate(s => ST.session.saveNodeSetup(s), { nodeId: 'node-contract', commandId: '', startedAt: Date.now() });
+    await page.goto(`${server.origin}/#/nodes`);
+    await page.waitForFunction(() => ST.remote.status === 'ready');
+    await page.getByRole('button', { name: 'Add a node' }).first().click();
+    const d = page.getByRole('dialog', { name: 'Add a node' });
+    await d.getByRole('button', { name: 'Resume existing setup' }).click();
+    return d;
+  }
+  async function expectPutCommitted(count) {
+    for (let i = 0; i < 50 && activations().length <= count; i++) await new Promise(r => setTimeout(r, 100));
+    assert.ok(activations().length > count, 'the delayed activation committed');
+  }
+  async function enableFromChoice(d) {
+    await d.getByLabel('Test engine').selectOption('librespeed');
+    await d.getByRole('checkbox', { name: 'Allow speed tests from this node' }).check();
+    await d.getByRole('button', { name: 'Enable tests and run the first test' }).click();
+  }
+  async function reopenWizard() {
+    await page.reload();
+    await page.waitForFunction(() => ST.remote.status === 'ready');
+    await page.getByRole('button', { name: 'Add a node' }).first().click();
+    const d = page.getByRole('dialog', { name: 'Add a node' });
+    await d.getByRole('button', { name: 'Resume existing setup' }).click();
+    return d;
+  }
+  passRun = true;
+
+  // Enablement committed but its reply was lost, then the page reloaded: same UUID, one run, no second PUT.
+  activated = false; dropActivation = 'after';
+  let before = { puts: activations().length, runs: runs().length };
+  dialog = await openActivation();
+  await enableFromChoice(dialog);
+  await dialog.getByText('Check the node and its schedules before trying again.').waitFor();
+  const saved = await setupState();
+  assert.match(saved.commandId, UUID);
+  assert.equal(saved.activating, true, 'the run UUID is saved before enablement is confirmed');
+  assert.equal(runs().length, before.runs, 'no run before enablement is confirmed');
+  await page.keyboard.press('Escape');
+  dialog = await reopenWizard();
+  await dialog.getByText(/First result:/).waitFor();
+  assert.equal(runs().length, before.runs + 1, 'the interrupted activation queues exactly one run');
+  assert.equal(runs().at(-1).headers['idempotency-key'], saved.commandId, 'the run replays the saved UUID');
+  assert.equal(activations().length, before.puts + 1, 'no second activation write');
+  assert.equal(server.control.requests.filter(r => r.method === 'POST' && (r.path === '/api/nodes' || r.path.endsWith('/installations'))).length, 2, 'no extra node or install writes');
+  assert.equal((await setupState())?.activating, undefined, 'the replay is not repeated on the next resume');
+  await page.keyboard.press('Escape');
+  dialog = await reopenWizard();
+  await dialog.getByText(/First result:/).waitFor();
+  assert.equal(runs().length, before.runs + 1, 'a second reload does not run again');
+  await page.keyboard.press('Escape');
+
+  // Enablement confirmed but POST /run lost before commit: the flag survives, reload replays the same UUID once.
+  activated = false; dropRun = true; expectRunBefore = true;
+  before = { puts: activations().length, runs: runs().length };
+  dialog = await openActivation();
+  await enableFromChoice(dialog);
+  await dialog.getByRole('button', { name: 'Retry the first test' }).waitFor();
+  const lost = await setupState();
+  assert.match(lost.commandId, UUID);
+  assert.equal(lost.activating, true, 'an unconfirmed run keeps the replay flag');
+  assert.equal(runs().length, before.runs, 'the lost run never reached the center');
+  await page.keyboard.press('Escape');
+  dialog = await reopenWizard();
+  await dialog.getByText(/First result:/).waitFor();
+  assert.equal(runs().length, before.runs + 1, 'the reload queues the run exactly once');
+  assert.equal(runs().at(-1).headers['idempotency-key'], lost.commandId, 'the retry reuses the same UUID');
+  assert.equal(activations().length, before.puts + 1, 'no second activation write');
+  assert.equal((await setupState())?.activating, undefined, 'the confirmed run clears the flag');
+  await page.keyboard.press('Escape');
+  dialog = await reopenWizard();
+  await dialog.getByText(/First result:/).waitFor();
+  assert.equal(runs().length, before.runs + 1, 'a later reload does not run again');
+  await page.keyboard.press('Escape');
+
+  // Enablement PUT commits only after a reload read saw it disabled: the UUID survives, the owner reads again, one run.
+  for (const how of ['refresh', 'retry']) {
+    activated = false; dropActivation = 'delay';
+    heldPut = new Promise(r => { releasePut = r; });
+    before = { puts: activations().length, runs: runs().length };
+    dialog = await openActivation();
+    await enableFromChoice(dialog);
+    await page.waitForFunction(() => ST.session.nodeSetup()?.activating === true);
+    const held = await setupState();
+    assert.match(held.commandId, UUID);
+    await page.keyboard.press('Escape');
+    dialog = await reopenWizard();
+    await dialog.getByText(/Enabling tests was not confirmed/).waitFor();
+    assert.equal((await setupState()).commandId, held.commandId, 'a disabled read keeps the UUID');
+    assert.equal(runs().length, before.runs, 'no run while enablement is unconfirmed');
+    if (how === 'retry') {
+      await enableFromChoice(dialog);
+      releasePut(); // the original write commits after the retry
+    } else {
+      releasePut();
+      await expectPutCommitted(before.puts);
+      await dialog.getByRole('button', { name: 'Refresh' }).first().click();
+    }
+    await dialog.getByText(/First result:/).waitFor();
+    assert.equal(runs().length, before.runs + 1, how + ': exactly one run');
+    assert.equal(runs().at(-1).headers['idempotency-key'], held.commandId, how + ': the saved UUID is reused');
+    await page.keyboard.press('Escape');
+    dialog = await reopenWizard();
+    await dialog.getByText(/First result:/).waitFor();
+    assert.equal(runs().length, before.runs + 1, how + ': a later reload does not run again');
+    await page.keyboard.press('Escape');
+  }
+
+  // Enablement never committed: after a reload nothing runs and the choice is offered again.
+  activated = false; dropActivation = 'before';
+  before = { puts: activations().length, runs: runs().length };
+  dialog = await openActivation();
+  await enableFromChoice(dialog);
+  await dialog.getByText('Check the node and its schedules before trying again.').waitFor();
+  assert.equal((await setupState()).activating, true);
+  await page.keyboard.press('Escape');
+  dialog = await reopenWizard();
+  await dialog.getByRole('button', { name: 'Enable tests and run the first test' }).waitFor();
+  assert.equal(runs().length, before.runs, 'a disabled schedule never gets a first run');
+  assert.match((await setupState()).commandId, UUID, 'the UUID is kept: the write may still commit');
+  await dialog.getByText(/Enabling tests was not confirmed/).waitFor();
+  await page.keyboard.press('Escape');
+  passRun = false;
+
   // Failure path: a plain-language reason, nothing left half installed, and a way back.
   server.control.installFails = true;
   dialog = await describeNode('Wizard 2');
@@ -291,6 +450,8 @@ try {
   await removal.getByRole('button', { name: /^Remove Contract node/ }).click();
   await page.waitForFunction(() => location.hash === '#/nodes');
   assert.equal(deletes().length, 3);
+  assert.equal(expectedDroppedRunBefore, 1, 'the pre-commit run drop was observed');
+  assert.ok(expectedDroppedActivation >= 2, 'the requested activation reply drops were observed');
   assert.equal(expectedDroppedResponse, 1, 'the requested fixture abort was observed');
   assert.equal(expectedDroppedNotify, 1, 'exactly one dropped test-email response was observed');
   assert.equal(notifyPosts().length, 1, 'only one test email POST over the whole run');
