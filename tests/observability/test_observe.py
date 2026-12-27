@@ -1,0 +1,84 @@
+"""observe.sh probe: separate public and internal probe containers (JOOST-245 review 3), run against a fake docker."""
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "deploy" / "observability" / "observe.sh"
+FAKE_DOCKER = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+exit 0
+"""
+
+
+class ObserveProbeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        (self.dir / "docker").write_text(FAKE_DOCKER)
+        (self.dir / "docker").chmod(0o755)
+        self.log = self.dir / "docker.log"
+
+    def run_observe(self, *args, **env):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("PROBE_", "OBSERVE_"))}
+        e.update({"PATH": f"{self.dir}:{e['PATH']}", "FAKE_DOCKER_LOG": str(self.log)}, **env)
+        r = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=30)
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return r, calls
+
+    def test_default_keeps_the_existing_container_name(self):
+        r, calls = self.run_observe("probe")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls[0], "rm -f speedtest-probe")
+        self.assertIn("--name speedtest-probe ", calls[1])
+        self.assertIn("PROBE_URL=http://127.0.0.1:18090", calls[1])
+
+    def test_public_and_internal_coexist_and_never_remove_each_other(self):
+        pub, c1 = self.run_observe("probe", PROBE_CONTAINER="speedtest-probe-public", PROBE_URL="https://speedtest.example.test")
+        self.log.unlink()
+        internal, c2 = self.run_observe("probe", PROBE_CONTAINER="speedtest-probe-internal", PROBE_URL="http://127.0.0.1:18090")
+        self.assertEqual((pub.returncode, internal.returncode), (0, 0))
+        self.assertEqual(c1[0], "rm -f speedtest-probe-public")
+        self.assertIn("--name speedtest-probe-public ", c1[1])
+        self.assertIn("PROBE_URL=https://speedtest.example.test", c1[1])
+        self.assertEqual(c2[0], "rm -f speedtest-probe-internal")
+        self.assertIn("--name speedtest-probe-internal ", c2[1])
+        self.assertIn("PROBE_URL=http://127.0.0.1:18090", c2[1])
+        for call in c1 + c2:
+            self.assertNotIn("speedtest-probe ", call + " ")
+
+    def test_invalid_names_fail_before_any_docker_action(self):
+        for bad in ("speedtest-vector", "speedtest-probe-other", "x; docker rm -f y", "", "speedtest-probe-public ", "../x", "SPEEDTEST-PROBE", "*", "speedtest-probe-*", "speedtest-probe speedtest-probe-public", "?"):
+            for cmd in ("probe", "probe-status", "probe-down"):
+                r, calls = self.run_observe(cmd, PROBE_CONTAINER=bad)
+                self.assertNotEqual(r.returncode, 0, (cmd, bad))
+                self.assertEqual(calls, [], (cmd, bad))
+                self.assertIn("PROBE_CONTAINER", r.stderr)
+
+    def test_probe_status_and_down_touch_only_the_named_probe(self):
+        r, calls = self.run_observe("probe-status", PROBE_CONTAINER="speedtest-probe-internal")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertIn("speedtest-probe-internal", call)
+            self.assertNotIn("speedtest-vector", call)
+        self.log.unlink()
+        r, calls = self.run_observe("probe-down", PROBE_CONTAINER="speedtest-probe-public")
+        self.assertEqual(calls, ["rm -f speedtest-probe-public"])
+
+    def test_vector_status_and_down_cannot_target_a_probe_container(self):
+        for cmd in ("status", "down", "up"):
+            r, calls = self.run_observe(cmd, OBSERVE_CONTAINER="speedtest-probe-public")
+            self.assertNotEqual(r.returncode, 0, cmd)
+            self.assertEqual(calls, [], cmd)
+
+    def test_vector_down_default_is_unchanged(self):
+        r, calls = self.run_observe("down")
+        self.assertEqual(calls, ["rm -f speedtest-vector"])
+
+
+if __name__ == "__main__":
+    unittest.main()

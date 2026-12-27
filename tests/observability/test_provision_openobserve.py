@@ -195,7 +195,7 @@ class DashboardTests(unittest.TestCase):
         panels = provision.dashboard()["tabs"][0]["panels"]
         ids = [p["id"] for p in panels]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(panels), 12)
+        self.assertEqual(len(panels), 13)
         for p in panels:
             self.assertTrue(p["queries"][0]["query"])
             self.assertIn(p["queryType"], ("promql", "sql"))
@@ -452,6 +452,100 @@ class ReadinessRuleTests(unittest.TestCase):
         # Rows written before the outcome field existed (NULL) still count, and real outages still count beside the fault.
         self.assertEqual(self.rows("speedtest-probe-unreachable", [(60, self.public, 0), (120, self.public, 0)]), {self.public: 2})
         self.assertEqual(self.rows("speedtest-probe-unreachable", bad + [(60, self.public, 0, "connect_failed"), (120, self.public, 0, "connect_failed")]), {self.public: 2})
+
+
+class ProbeNotificationRowTests(unittest.TestCase):
+    """JOOST-245 review 1: the notification names the affected target and its failure count (OpenObserve alert row_template + destination {rows})."""
+    PROBE_RULES = ("speedtest-probe-unreachable", "speedtest-readyz-failing")
+    CFG = {"webhook": "https://hooks.example.test/x", "bot": "123:abc", "chat": "42"}
+
+    def body(self, name):
+        return provision.alert_body(next(a for a in provision.ALERTS if a["name"] == name), ["d"])
+
+    def test_only_the_per_target_probe_rules_carry_a_row_template(self):
+        for a in provision.ALERTS:
+            want = provision.PROBE_ROW_TEMPLATE if a["name"] in self.PROBE_RULES else ""
+            self.assertEqual(provision.alert_body(a, ["d"])["row_template"], want, a["name"])
+        self.assertEqual(provision.PROBE_ROW_TEMPLATE.count("{"), 2)
+        self.assertIn("{target}", provision.PROBE_ROW_TEMPLATE)
+        self.assertIn("{n}", provision.PROBE_ROW_TEMPLATE)
+
+    def test_row_template_uses_only_columns_the_query_selects_and_has_no_line_break(self):
+        for name in self.PROBE_RULES:
+            sql = self.body(name)["query_condition"]["sql"]
+            selected = sql[len("SELECT "):sql.index(" FROM ")]
+            self.assertEqual(selected, "target, COUNT(DISTINCT _timestamp) AS n")
+        self.assertNotRegex(provision.PROBE_ROW_TEMPLATE, r"[\r\n\"\\]")
+
+    def test_every_real_destination_template_renders_rows_and_stays_valid_json(self):
+        wanted = provision._wanted_destinations(self.CFG)
+        self.assertEqual([w[0] for w in wanted], ["speedtest-webhook", "speedtest-telegram"])
+        rows = "".join(provision.PROBE_ROW_TEMPLATE.format(target=t, n=n) for t, n in (("https://speedtest.example.test", 2), ("http://127.0.0.1:18090", 3)))
+        for name, _url, text in wanted:
+            self.assertIn("{rows}", text, name)
+            rendered = json.loads(text.replace("{alert_name}", "speedtest-probe-unreachable").replace("{alert_description}", "d").replace("{rows}", rows))
+            body = rendered["text"]
+            self.assertIn("https://speedtest.example.test", body)
+            self.assertIn("2", body)
+            self.assertIn("http://127.0.0.1:18090", body)
+
+    def test_unrouted_placeholder_stays_unchanged(self):
+        self.assertEqual(provision._wanted_destinations({"webhook": "", "bot": "", "chat": ""}), [])
+
+
+class DashboardProbeViewTests(unittest.TestCase):
+    """JOOST-245 review 2: per-target observed outcomes, honest unknowns, and certificate days that ignore the internal HTTP probe."""
+
+    def panel(self, n):
+        return next(p for p in provision.dashboard()["tabs"][0]["panels"] if p["id"] == f"Panel_ID{n}")
+
+    def run_sql(self, n, lines):
+        sql = self.panel(n)["queries"][0]["query"]
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.create_function("histogram", 2, lambda ts, _i: ts // 300 * 300)
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, cert_days INTEGER, disk_free_pct INTEGER)")
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, ?, ?, ?, ?, ?, ?)", lines)
+            return conn.execute(sql).fetchall()
+
+    PUB, INT = "https://speedtest.example.test", "http://127.0.0.1:18090"
+
+    def test_panel_10_shows_each_target_without_healthy_target_masking_failure(self):
+        p = self.panel(10)
+        self.assertEqual(p["type"], "table")
+        self.assertEqual([c["column"] for c in p["queries"][0]["fields"]["y"]], ["healthy", "no_reply", "unhealthy"])
+        rows = self.run_sql(10, [(10, "probe", self.PUB, 0, "connect_failed", -1, 50),
+                                 (20, "probe", self.PUB, 503, "http_unhealthy", 20, 50),
+                                 (30, "probe", self.INT, 200, "ready", -1, 50),
+                                 (40, "probe", self.INT, 200, "ready", -1, 50)])
+        self.assertEqual(rows, [(self.INT, 2, 0, 0), (self.PUB, 0, 1, 1)])
+        self.assertIn("separate paired ledger", p["description"].lower())
+
+    def test_per_target_panel_counts_observed_outcomes_and_marks_missing_unknown(self):
+        p = self.panel(13)
+        self.assertEqual(p["type"], "table")
+        rows = self.run_sql(13, [(10, "probe", self.PUB, 0, "connect_failed", -1, 50), (20, "probe", self.PUB, 0, "connect_failed", -1, 50),
+                                 (30, "probe", self.PUB, 200, "ready", 30, 50), (40, "probe", self.INT, 200, "ready", -1, 50),
+                                 (50, "probe", self.INT, 0, None, -1, 50), (60, "center", "x", 0, "ready", -1, 1)])
+        self.assertEqual(sorted(rows), sorted([(self.INT, "ready", 1), (self.INT, "unknown (no outcome logged)", 1),
+                                                (self.PUB, "connect_failed", 2), (self.PUB, "ready", 1)]))
+        text = p["description"].lower()
+        self.assertIn("scheduled", text)
+        self.assertIn("24h", text)
+        self.assertIn("ledger", text)
+        self.assertEqual([c["column"] for c in p["queries"][0]["fields"]["y"]], ["outcome", "probes"])
+
+    def test_per_target_query_does_not_infer_missing_samples(self):
+        sql = self.panel(13)["queries"][0]["query"].upper()
+        for banned in ("LAG(", "LEAD(", "GENERATE_SERIES", "SEQUENCE", "HISTOGRAM"):
+            self.assertNotIn(banned, sql)
+
+    def test_certificate_days_ignore_minus_one_but_disk_is_preserved(self):
+        rows = self.run_sql(11, [(10, "probe", self.INT, 200, "ready", -1, 40), (20, "probe", self.PUB, 200, "ready", 30, 55), (30, "probe", self.PUB, 200, "ready", 12, 60)])
+        self.assertEqual(rows, [(0, 40, 12)])
+        only_internal = self.run_sql(11, [(10, "probe", self.INT, 200, "ready", -1, 40)])
+        self.assertEqual(only_internal, [(0, 40, None)])
+        expired = self.run_sql(11, [(10, "probe", self.PUB, 200, "ready", 0, 40), (20, "probe", self.INT, 200, "ready", -1, 70)])
+        self.assertEqual(expired, [(0, 40, 0)])
 
 
 class InvalidTargetRuleTests(unittest.TestCase):

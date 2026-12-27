@@ -4,15 +4,36 @@
 #   observe.sh env      create a template deploy/observability/vector.env (0600) to fill in
 #   observe.sh up       start the vector container (host network, Docker socket read-only)
 #   observe.sh probe    start the uptime/disk/certificate probe container (one JSON line a minute)
-#   observe.sh status   container state and its last lines
-#   observe.sh down     stop and remove it
+#   observe.sh probe-status | probe-down   state / removal of one probe container only
+#   observe.sh status   Vector container state and its last lines
+#   observe.sh down     stop and remove the Vector container
 #
+# Public and internal probes run side by side: PROBE_CONTAINER (default speedtest-probe, unchanged) must be one of
+# speedtest-probe, speedtest-probe-public, speedtest-probe-internal, and each command touches only that container:
+#   PROBE_CONTAINER=speedtest-probe-public   PROBE_URL=https://speedtest.example.test observe.sh probe
+#   PROBE_CONTAINER=speedtest-probe-internal PROBE_URL=http://127.0.0.1:18090         observe.sh probe
+#   PROBE_CONTAINER=speedtest-probe-public observe.sh probe-status      (and probe-down)
+# Any other PROBE_CONTAINER value is refused before Docker is called. OBSERVE_CONTAINER may not name a probe container.
 # Needs Docker access (sg docker -c "deploy/observability/observe.sh up"). The credentials are never printed by this script.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ENV_FILE="${OBSERVE_ENV_FILE:-deploy/observability/vector.env}"
 NAME="${OBSERVE_CONTAINER:-speedtest-vector}"
 IMAGE="${VECTOR_IMAGE:-timberio/vector:0.43.1-alpine}"
+PROBE_NAMES="speedtest-probe speedtest-probe-public speedtest-probe-internal"
+
+# Refuse before any Docker action: a probe name outside the allowed set, or a Vector name that would clash with a probe.
+probe_name() {
+  PNAME="${PROBE_CONTAINER-speedtest-probe}"
+  # Exact match only: a quoted pattern would let "*" or two names separated by a space through.
+  case "$PNAME" in speedtest-probe|speedtest-probe-public|speedtest-probe-internal) return 0 ;; esac
+  echo "PROBE_CONTAINER must be one of: $PROBE_NAMES" >&2
+  exit 2
+}
+vector_name() {
+  case "$NAME" in speedtest-probe|speedtest-probe-public|speedtest-probe-internal) echo "OBSERVE_CONTAINER must not be a probe container name" >&2; exit 2 ;; esac
+  case "$NAME" in *[!a-zA-Z0-9_.-]*|"") echo "OBSERVE_CONTAINER has unsupported characters" >&2; exit 2 ;; esac
+}
 
 case "${1:-status}" in
 env)
@@ -22,6 +43,7 @@ env)
   echo "wrote a template $ENV_FILE (mode 0600): fill in OPENOBSERVE_USER and OPENOBSERVE_PASSWORD"
   ;;
 up)
+  vector_name
   [ -f "$ENV_FILE" ] || { echo "missing $ENV_FILE: run observe.sh env"; exit 1; }
   # The error branch must run when either grep fails, so the A && B || C chain is intended.
   # shellcheck disable=SC2015
@@ -34,10 +56,13 @@ up)
     -v /var/run/docker.sock:/var/run/docker.sock:ro "$IMAGE" --config /etc/vector/vector.yaml
   ;;
 probe)
-  docker rm -f speedtest-probe >/dev/null 2>&1 || true
-  docker run -d --name speedtest-probe --restart unless-stopped --network host -e PROBE_URL="${PROBE_URL:-http://127.0.0.1:18090}" -e PROBE_INTERVAL=60     -v "$PWD/deploy/observability/probe.sh":/probe.sh:ro --entrypoint /bin/sh "${PROBE_IMAGE:-speedtest-staging:latest}" /probe.sh -loop
+  probe_name
+  docker rm -f "$PNAME" >/dev/null 2>&1 || true
+  docker run -d --name "$PNAME" --restart unless-stopped --network host -e PROBE_URL="${PROBE_URL:-http://127.0.0.1:18090}" -e PROBE_INTERVAL=60     -v "$PWD/deploy/observability/probe.sh":/probe.sh:ro --entrypoint /bin/sh "${PROBE_IMAGE:-speedtest-staging:latest}" /probe.sh -loop
   ;;
-status) docker ps -a --filter "name=^${NAME}$" --format 'table {{.Names}}\t{{.Status}}'; docker logs --tail 8 "$NAME" 2>&1 | cut -c1-200 ;;
-down) docker rm -f "$NAME" ;;
-*) sed -n 2,10p "$0"; exit 1 ;;
+probe-status) probe_name; docker ps -a --filter "name=^${PNAME}$" --format 'table {{.Names}}\t{{.Status}}'; docker logs --tail 8 "$PNAME" 2>&1 | cut -c1-200 ;;
+probe-down) probe_name; docker rm -f "$PNAME" ;;
+status) vector_name; docker ps -a --filter "name=^${NAME}$" --format 'table {{.Names}}\t{{.Status}}'; docker logs --tail 8 "$NAME" 2>&1 | cut -c1-200 ;;
+down) vector_name; docker rm -f "$NAME" ;;
+*) sed -n 2,19p "$0"; exit 1 ;;
 esac

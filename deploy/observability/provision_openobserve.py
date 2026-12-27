@@ -137,10 +137,19 @@ def dashboard() -> dict:
         panel(7, "Database pool", "line", [("speedtest_db_pool_acquired_connections", "speedtest_db_pool_acquired_connections"), ("speedtest_db_pool_max_connections", "speedtest_db_pool_max_connections")], 0, 21, "short"),
         panel(8, "Seconds since each background job last succeeded", "line", [("time() - speedtest_job_last_success_timestamp_seconds", "speedtest_job_last_success_timestamp_seconds")], 12, 21, "seconds"),
         panel(9, "Errors in the logs", "bar", [("SELECT histogram(_timestamp, '5 minutes') AS ts, count(*) AS errors FROM \"speedtest_logs\" WHERE level = 'ERROR' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 28, "short", columns=("ts", ["errors"])),
-        panel(10, "Uptime probe: /readyz status", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, max(readyz) AS readyz FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 12, 28, "short",
-              "200 is healthy, 0 is no answer.", columns=("ts", ["readyz"])),
-        panel(11, "Disk free (%) and certificate days left", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, min(disk_free_pct) AS disk_free_pct, min(cert_days) AS cert_days FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 35, "short", columns=("ts", ["disk_free_pct", "cert_days"])),
+        panel(10, "Probe replies by target (observed)", "table", [("SELECT target, "
+              "SUM(CASE WHEN readyz = 200 THEN 1 ELSE 0 END) AS healthy, "
+              "SUM(CASE WHEN readyz = 0 THEN 1 ELSE 0 END) AS no_reply, "
+              "SUM(CASE WHEN readyz <> 0 AND readyz <> 200 THEN 1 ELSE 0 END) AS unhealthy "
+              "FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL GROUP BY target ORDER BY target", "speedtest_logs")], 12, 28, "short",
+              "Observed HTTP 200, no-reply and non-200 counts for each target in the selected range. Missing scheduled probes require the separate paired ledger.", columns=("target", ["healthy", "no_reply", "unhealthy"])),
+        panel(11, "Disk free (%) and certificate days left", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, min(disk_free_pct) AS disk_free_pct, min(CASE WHEN cert_days >= 0 THEN cert_days END) AS cert_days FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 35, "short",
+              "Certificate days ignore cert_days = -1 (no certificate read, e.g. the internal HTTP probe); disk free is unchanged.", columns=("ts", ["disk_free_pct", "cert_days"])),
         panel(12, "Results accepted, duplicate and rejected per minute", "line", [("sum by (status) (rate(speedtest_results_ingested_total[5m])) * 60", "speedtest_results_ingested_total")], 12, 35, "short"),
+        panel(13, "Probe outcomes per target (observed lines)", "table", [("SELECT target, COALESCE(outcome, 'unknown (no outcome logged)') AS outcome, COUNT(*) AS probes FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL GROUP BY target, outcome ORDER BY target, outcome", "speedtest_logs")], 0, 42, "short",
+              "Counts the probe log lines that were observed in the selected range, per target and outcome. Lines from before the outcome field show as unknown. "
+              "Scheduled probes that logged nothing are not inferred, so a gap is invisible here; the separate 24h paired ledger is the complete record of scheduled probes.",
+              columns=("target", ["outcome", "probes"])),
     ]
     return {"version": 5, "title": DASHBOARD_TITLE, "description": "Health of the Speedtest center: traffic, errors, latency, stale nodes, notifications, database pool and jobs.",
             "role": "", "owner": "", "tabs": [{"tabId": "default", "name": "Overview", "panels": panels}],
@@ -160,6 +169,12 @@ def promql_alert(name: str, metric: str, query: str, operator: str, threshold: f
 def sql_alert(name: str, sql: str, threshold: int, minutes: int, description: str, silence: int = 30, event_type: str = "ui") -> dict:
     return {"name": name, "stream": LOG_STREAM, "stream_type": "logs", "kind": "sql", "sql": sql, "operator": ">=", "threshold": threshold,
             "period": minutes, "description": description, "silence": silence, "event_type": event_type}
+
+
+# One line per affected target in the alert notification (OpenObserve row_template; the destination template renders them as {rows}).
+# {target} and {n} are the two columns _probe_sql selects. No quote, backslash or line break, so the rendered destination JSON stays valid.
+PROBE_ROW_TEMPLATE = "[{target} failures={n}] "
+PROBE_ROW_RULES = ("speedtest-probe-unreachable", "speedtest-readyz-failing")
 
 
 def _probe_sql(failure: str, recovery: str) -> str:
@@ -213,7 +228,7 @@ def alert_body(a: dict, destinations: list[str]) -> dict:
         cond["promql"] = a["promql"]
         cond["promql_condition"] = {"column": "value", "operator": a["operator"], "value": a["threshold"]}
     return {"name": a["name"], "stream_type": a["stream_type"], "stream_name": a["stream"], "is_real_time": False, "enabled": True,
-            "description": a["description"], "destinations": destinations, "context_attributes": {}, "row_template": "", "query_condition": cond,
+            "description": a["description"], "destinations": destinations, "context_attributes": {}, "row_template": PROBE_ROW_TEMPLATE if a["name"] in PROBE_ROW_RULES else "", "query_condition": cond,
             "trigger_condition": {"period": a["period"], "operator": a["operator"], "threshold": int(a["threshold"]) if a["kind"] == "sql" else 1,
                                   "frequency": 1, "cron": "", "frequency_type": "minutes", "silence": a["silence"]}}
 
@@ -601,10 +616,10 @@ def _wanted_destinations(cfg: dict) -> list[tuple[str, str, str]]:
     """Telegram or a webhook when supplied, as (name, url, template body)."""
     wanted = []
     if cfg["webhook"]:
-        wanted.append(("speedtest-webhook", cfg["webhook"], json.dumps({"text": "Speedtest alert {alert_name}: {alert_description}"})))
+        wanted.append(("speedtest-webhook", cfg["webhook"], json.dumps({"text": "Speedtest alert {alert_name}: {alert_description} {rows}"})))
     if cfg["bot"] and cfg["chat"]:
         wanted.append(("speedtest-telegram", f"https://api.telegram.org/bot{cfg['bot']}/sendMessage",
-                       json.dumps({"chat_id": cfg["chat"], "text": "Speedtest alert {alert_name}\n{alert_description}"})))
+                       json.dumps({"chat_id": cfg["chat"], "text": "Speedtest alert {alert_name}\n{alert_description}\n{rows}"})))
     return wanted
 
 

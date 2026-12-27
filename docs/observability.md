@@ -234,9 +234,9 @@ For a local replay with no other traffic and no counter resets, the change in
 | Piece | File | What it does |
 |---|---|---|
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
-| Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `status`, `down` |
+| Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `probe-status`, `probe-down`, `status`, `down` (see "Public and internal probes") |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 17 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (13 panels) and 17 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
@@ -245,6 +245,35 @@ sg docker -c "deploy/observability/observe.sh probe"
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --apply
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --verify
 ```
+
+### Public and internal probes
+
+`observe.sh probe` runs one probe container. `PROBE_CONTAINER` selects its name and must be one of `speedtest-probe` (the default, as
+before), `speedtest-probe-public` or `speedtest-probe-internal`; any other value, including an empty one, is refused before Docker is
+called. Each command starts, inspects or removes only that container, so both probes can run side by side:
+
+```bash
+PROBE_CONTAINER=speedtest-probe-public   PROBE_URL=https://speedtest.example.test sg docker -c "deploy/observability/observe.sh probe"
+PROBE_CONTAINER=speedtest-probe-internal PROBE_URL=http://127.0.0.1:18090         sg docker -c "deploy/observability/observe.sh probe"
+PROBE_CONTAINER=speedtest-probe-public sg docker -c "deploy/observability/observe.sh probe-status"
+PROBE_CONTAINER=speedtest-probe-public sg docker -c "deploy/observability/observe.sh probe-down"
+```
+
+`status` and `down` without the `probe-` prefix act on the Vector container only, and `OBSERVE_CONTAINER` may not be set to a probe name.
+
+### Dashboard probe panels
+
+Panel 10 counts observed HTTP 200, no-reply and non-200 responses separately for each target in the selected range, so a
+healthy internal target cannot mask a failing public one. Panel 13 is the detailed per-target table: probe log lines observed in the selected range, counted per target and outcome, with
+lines from before the `outcome` field shown as `unknown (no outcome logged)`. It never infers scheduled probes that logged nothing, so
+a missing line is invisible there; the separate 24-hour paired ledger is the complete record of scheduled probes. Panel 11 draws
+certificate days only from probe lines with `cert_days >= 0` (the internal HTTP probe reports -1); disk free is unchanged.
+
+### Alert notification rows
+
+`speedtest-probe-unreachable` and `speedtest-readyz-failing` set the OpenObserve alert `row_template` to `[{target} failures={n}] `, one
+per affected target, and the Telegram and webhook destination templates end with `{rows}`. Other alerts have an empty row template, so
+`{rows}` renders empty for them. Rendering was checked in unit tests only; delivery is not verified.
 
 OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
 every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
