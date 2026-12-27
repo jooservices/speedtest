@@ -208,7 +208,7 @@
     ],
     "kind": "sql-attribution"
   },
-  "historicalComparisonNote": "comparison and baselineQueryProfile below document the earlier 61f8ec78 to 28423c2f study. currentComparison records the later matched a61e2b65 to 1e1844d1 run and runtime-equivalence proof for successor commits.",
+  "historicalComparisonNote": "comparison and baselineQueryProfile document the earlier 61f8ec78 to 28423c2f study. previousMatchedComparison retains the matched a61e2b65 to 1e1844d1 run. currentComparison records the measured 8ad4452c to 799825b1 run and its immutable raw receipt; a later delivery commit needs one-time runtime-equivalence proof.",
   "previousMatchedComparison": {
     "baseline": "a61e2b65e63896ee294afa2cea690f9eace8f0e0",
     "measuredCandidate": "1e1844d1d382f61bc587f35f978d50db403256a5",
