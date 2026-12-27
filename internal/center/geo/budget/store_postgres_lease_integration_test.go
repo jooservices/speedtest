@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestLeaseExpiresAfterACrashAndIgnoresAStaleReleaseIntegration(t *testing.T) {
+func TestAC2LeaseExpiresAfterACrashAndIgnoresAStaleReleaseIntegration(t *testing.T) {
 	pool, ctx := budgetIntegrationPool(t)
 	clock := &scriptedDatabaseClock{}
 	const provider, window = "freeipapi", "freeipapi-window"

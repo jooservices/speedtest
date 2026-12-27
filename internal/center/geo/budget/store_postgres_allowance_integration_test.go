@@ -9,7 +9,7 @@ import (
 )
 
 // Admissions are counted on the shared ledger at scripted PostgreSQL instants, so no real minute passes.
-func TestLowerConfiguredAllowanceHoldsAcrossMixedSourcesIntegration(t *testing.T) {
+func TestAC1LowerConfiguredAllowanceHoldsAcrossMixedSourcesIntegration(t *testing.T) {
 	const (
 		provider, window = "freeipapi", "freeipapi-window"
 		step             = 250 * time.Millisecond

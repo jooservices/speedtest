@@ -89,7 +89,7 @@ func q298AssertRollingWindow(t *testing.T, arrivals []time.Time, window time.Dur
 
 // JOOST-298 AC1: two instances sharing the PostgreSQL ledger never exceed 10 arrivals in 10s or 60 in 60s.
 // Runs in real time for about a minute.
-func TestFreeIPAPISharedLedgerHoldsBothRollingWindowsIntegration(t *testing.T) {
+func TestAC1FreeIPAPISharedLedgerHoldsBothRollingWindowsIntegration(t *testing.T) {
 	pool, _ := freeIPAPIBudgetPool(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()

@@ -189,7 +189,7 @@ func nextFreeIPAPIAdmission(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 	return next
 }
 
-func TestFreeIPAPISharedDatabaseClockIgnoresProcessSkewIntegration(t *testing.T) {
+func TestAC2FreeIPAPISharedDatabaseClockIgnoresProcessSkewIntegration(t *testing.T) {
 	pool, ctx := freeIPAPIBudgetPool(t)
 	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
 	server, requests, arrivalTimes := freeIPAPIRecorder(t)
