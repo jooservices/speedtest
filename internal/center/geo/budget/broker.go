@@ -159,11 +159,9 @@ func (b *Broker) ObserveQuota(ctx context.Context, provider string, remaining in
 	if _, known := b.limits[provider]; !known {
 		return ErrUnknownProvider
 	}
-	if remaining != 0 && status != 429 {
+	ttl, cooling := Cooldown(remaining, ttl, status)
+	if !cooling {
 		return nil
-	}
-	if ttl <= 0 {
-		ttl = time.Minute
 	}
 	if b.limits[provider].DatabaseClock {
 		store, err := b.databaseClock()
@@ -174,6 +172,17 @@ func (b *Broker) ObserveQuota(ctx context.Context, provider string, remaining in
 	}
 	now := b.now().UTC()
 	return b.store.BlockUntil(ctx, provider, now, now.Add(ttl))
+}
+
+// Cooldown reports whether a response starts a provider cooldown, and for how long; ttl <= 0 means one minute.
+func Cooldown(remaining int, ttl time.Duration, status int) (time.Duration, bool) {
+	if remaining != 0 && status != 429 {
+		return 0, false
+	}
+	if ttl <= 0 {
+		ttl = time.Minute
+	}
+	return ttl, true
 }
 
 // Remaining returns how many more requests today the provider may get for the purpose; -1 means unlimited.
@@ -233,6 +242,7 @@ func (b *Broker) dailyCeiling(perDay int, p Purpose) int {
 // The guarantee covers admission ordering, not when a request reaches the provider's network.
 type databaseClockStore interface {
 	releaseAtDatabaseTime(ctx context.Context, provider, token string, interval time.Duration) error
+	extendAtDatabaseTime(ctx context.Context, provider, token string, hold time.Duration) error
 	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time) []Reservation) (bool, error)
 	blockAtDatabaseTime(ctx context.Context, provider string, ttl time.Duration) error
 	usedAtDatabaseTime(ctx context.Context, provider string) (int, error)
@@ -246,13 +256,21 @@ func (b *Broker) databaseClock() (databaseClockStore, error) {
 	return store, nil
 }
 
+// Lease is the pacing window held for one request in flight. Both calls do nothing once another holder took over.
+type Lease struct {
+	// Release starts the minimum interval at completion.
+	Release func(context.Context) error
+	// Extend keeps the window held for at least d from now; it never shortens the lease.
+	Extend func(ctx context.Context, d time.Duration) error
+}
+
 // Acquire reserves provider and its pacing window together and holds the window for one request in flight.
-// The returned release starts the minimum interval at completion. A holder that never releases blocks
-// every peer for hold plus that interval; a release arriving after another holder took over does nothing.
-func (b *Broker) Acquire(ctx context.Context, purpose Purpose, hold time.Duration, provider, window string) (func(context.Context) error, bool, error) {
+// A holder that never releases blocks every peer until the lease expires: hold plus the minimum interval,
+// or later when extended.
+func (b *Broker) Acquire(ctx context.Context, purpose Purpose, hold time.Duration, provider, window string) (Lease, bool, error) {
 	store, err := b.databaseClock()
 	if err != nil {
-		return nil, false, err
+		return Lease{}, false, err
 	}
 	token := rand.Text()
 	var interval time.Duration
@@ -264,10 +282,15 @@ func (b *Broker) Acquire(ctx context.Context, purpose Purpose, hold time.Duratio
 		}
 	}, provider, window)
 	if err != nil || !allowed {
-		return nil, false, err
+		return Lease{}, false, err
 	}
-	return func(ctx context.Context) error {
-		return store.releaseAtDatabaseTime(ctx, window, token, interval)
+	return Lease{
+		Release: func(ctx context.Context) error {
+			return store.releaseAtDatabaseTime(ctx, window, token, interval)
+		},
+		Extend: func(ctx context.Context, d time.Duration) error {
+			return store.extendAtDatabaseTime(ctx, window, token, d)
+		},
 	}, true, nil
 }
 

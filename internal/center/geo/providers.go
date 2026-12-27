@@ -28,6 +28,12 @@ var errQuotaStoreUnavailable = errors.New("cannot reserve provider quota")
 
 var errCooldownNotPersisted = errors.New("cannot persist provider quota cooldown")
 
+// FreeIPAPI documents no redirect, and a followed leg would need its own reservation.
+var errRedirectRejected = errors.New("provider redirect is not allowed")
+
+// Caps the advertised FreeIPAPI cooldown, so a wild header cannot overflow or stop lookups for good.
+const freeIPAPIMaxCooldown = 24 * time.Hour
+
 // Bounds the ledger writes that must still happen after the request context has ended.
 const quotaSettleTimeout = 2 * time.Second
 
@@ -521,13 +527,15 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 			if len(via) >= 3 || len(via) == 0 || !strings.EqualFold(req.URL.Host, via[0].URL.Host) || (via[0].URL.Scheme == "https" && req.URL.Scheme != "https") {
 				return errors.New("unsafe provider redirect")
 			}
+			if name == "freeipapi" {
+				return errRedirectRejected
+			}
 			return nil
 		},
 	}
 	if name == "freeipapi" && cfg.Budget != nil {
 		// Reserve at the last application-controlled outbound boundary. Request
-		// preparation and redirect handling cannot consume the shared window;
-		// each outbound redirect attempt gets its own reservation.
+		// preparation cannot consume the shared window.
 		client.Transport = &freeIPAPIDispatchTransport{base: newSingleAttemptTransport(), budget: cfg.Budget, hold: cfg.Timeout}
 	}
 	return &providerCore{
@@ -553,7 +561,7 @@ func newSingleAttemptTransport() *http.Transport {
 }
 
 // freeIPAPIDispatchTransport lets one outbound attempt at a time run across every Center, counting
-// each one, including a same-host redirect, immediately before the network transport.
+// each one immediately before the network transport.
 // No database transaction or connection is held during network I/O.
 type freeIPAPIDispatchTransport struct {
 	base   http.RoundTripper
@@ -562,7 +570,7 @@ type freeIPAPIDispatchTransport struct {
 }
 
 func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	release, allowed, err := t.budget.Acquire(req.Context(), providerPurpose(req.Context()), t.hold, "freeipapi", freeIPAPIWindowKey)
+	lease, allowed, err := t.budget.Acquire(req.Context(), providerPurpose(req.Context()), t.hold, "freeipapi", freeIPAPIWindowKey)
 	if err != nil {
 		return nil, errQuotaStoreUnavailable
 	}
@@ -575,14 +583,20 @@ func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Respons
 		return write(ctx)
 	}
 	// A failed release is safe: the lease expires on its own.
-	done := func() { _ = settle(release) }
+	done := func() { _ = settle(lease.Release) }
 	response, err := t.base.RoundTrip(req)
 	if err != nil {
 		done()
 		return nil, err
 	}
 	// The cooldown must be durable before a peer can take the lease; if it is not, keep the lease.
-	remaining, ttl := quotaHeaders(response.Header)
+	// Extend it over the cooldown first: the lease is another row, which can still be written when
+	// the cooldown cannot. A successful release below shortens it again.
+	remaining, ttl := freeIPAPIQuota(response)
+	if cooldown, cooling := budget.Cooldown(remaining, ttl, response.StatusCode); cooling {
+		// A failed extension leaves the cooldown write as the remaining protection.
+		_ = settle(func(ctx context.Context) error { return lease.Extend(ctx, min(cooldown, freeIPAPIMaxCooldown)) })
+	}
 	if err := settle(func(ctx context.Context) error {
 		return t.budget.ObserveQuota(ctx, "freeipapi", remaining, ttl, response.StatusCode)
 	}); err != nil {
@@ -614,6 +628,18 @@ func quotaHeaders(header http.Header) (int, time.Duration) {
 		ttl = time.Duration(value) * time.Second
 	}
 	return remaining, ttl
+}
+
+// freeIPAPIQuota adds the Retry-After seconds FreeIPAPI documents for 429 (https://freeipapi.com/rate-limit);
+// the longer of it and X-Ttl wins.
+func freeIPAPIQuota(response *http.Response) (int, time.Duration) {
+	remaining, ttl := quotaHeaders(response.Header)
+	if response.StatusCode == http.StatusTooManyRequests {
+		if seconds, err := strconv.Atoi(response.Header.Get("Retry-After")); err == nil && seconds > 0 {
+			ttl = max(ttl, time.Duration(min(seconds, int(freeIPAPIMaxCooldown/time.Second)))*time.Second)
+		}
+	}
+	return remaining, min(ttl, freeIPAPIMaxCooldown)
 }
 
 func isLoopbackHost(host string) bool {
@@ -759,13 +785,15 @@ func lookupOutcome(err error) string {
 
 // settleBreaker records the request result. Caller cancellation wins and
 // abandons the probe. A quota refusal or local reservation error never reached
-// the provider, so neither changes the provider failure count.
+// the provider, and a FreeIPAPI cooldown write failure is a local database fault,
+// so none of them changes the provider failure count.
 func (c *providerCore) settleBreaker(ctx, requestCtx context.Context, probe, failed bool, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		c.breaker.Abandon(probe)
 		return ctxErr
 	}
-	if errors.Is(err, ErrBudgetExhausted) || errors.Is(err, errQuotaStoreUnavailable) {
+	localCooldownFault := c.name == "freeipapi" && errors.Is(err, errCooldownNotPersisted)
+	if localCooldownFault || errors.Is(err, ErrBudgetExhausted) || errors.Is(err, errQuotaStoreUnavailable) {
 		c.breaker.Abandon(probe)
 		return nil
 	}

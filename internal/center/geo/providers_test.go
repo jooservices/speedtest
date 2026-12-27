@@ -1166,3 +1166,54 @@ func TestAC3LocalQuotaStoreFailureReleasesHalfOpenProbe(t *testing.T) {
 		t.Fatalf("available quota could not recover the released probe: %v", err)
 	}
 }
+
+func TestProviderLookupCooldownWriteFailureIsLocalForFreeIPAPIOnly(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		failures int
+	}{{"freeipapi", 1}, {"ipwho", 2}} {
+		h := newLookupHarness(2)
+		h.core.name = tc.provider
+		h.core.breaker.failures = 1
+		if _, err := h.lookup(context.Background(), true, errCooldownNotPersisted); !errors.Is(err, errCooldownNotPersisted) {
+			t.Fatalf("%s: error=%v", tc.provider, err)
+		}
+		if failures, _, _ := h.state(); failures != tc.failures {
+			t.Fatalf("%s: breaker failures=%d, want %d", tc.provider, failures, tc.failures)
+		}
+	}
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	_, _ = h.lookup(context.Background(), true, errCooldownNotPersisted)
+	h.requireHalfOpenIntact(t, 2)
+}
+
+func TestFreeIPAPIQuotaUsesTheLongerAdvertisedDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		status           int
+		ttlHeader, retry string
+		want             time.Duration
+	}{
+		{"retry-after only", 429, "", "65", 65 * time.Second},
+		{"retry-after longer", 429, "5", "65", 65 * time.Second},
+		{"x-ttl longer", 429, "90", "65", 90 * time.Second},
+		{"missing", 429, "", "", 0},
+		{"not a number", 429, "", "soon", 0},
+		{"http date", 429, "", "Sun, 27 Dec 2026 00:00:00 GMT", 0},
+		{"negative", 429, "5", "-65", 5 * time.Second},
+		{"zero", 429, "", "0", 0},
+		{"not a 429", 200, "", "65", 0},
+		{"huge", 429, "", "9223372036854775807", freeIPAPIMaxCooldown},
+	} {
+		header := http.Header{}
+		header.Set("X-Ttl", tc.ttlHeader)
+		header.Set("Retry-After", tc.retry)
+		if _, ttl := freeIPAPIQuota(&http.Response{StatusCode: tc.status, Header: header}); ttl != tc.want {
+			t.Errorf("%s: ttl=%v, want %v", tc.name, ttl, tc.want)
+		}
+		if _, ttl := quotaHeaders(header); tc.ttlHeader == "" && ttl != 0 {
+			t.Errorf("%s: the shared parser read Retry-After: %v", tc.name, ttl)
+		}
+	}
+}

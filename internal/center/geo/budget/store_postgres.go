@@ -239,6 +239,20 @@ WHERE provider=$1 AND lease_token=$2`, provider, token, now, interval.Microsecon
 	return nil
 }
 
+// extendAtDatabaseTime pushes the expiry of the lease named by token to at least hold after the database instant.
+func (s *PostgresStore) extendAtDatabaseTime(ctx context.Context, provider, token string, hold time.Duration) error {
+	now, err := s.readDatabaseTime(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE geo_provider_usage
+SET next_request_at=GREATEST(next_request_at, $3::timestamptz + make_interval(secs => $4::double precision / 1000000.0))
+WHERE provider=$1 AND lease_token=$2`, provider, token, now, hold.Microseconds()); err != nil {
+		return fmt.Errorf("extend geolocation provider lease: %w", err)
+	}
+	return nil
+}
+
 // usedAtDatabaseTime reads today's count where today is the UTC day of the database clock.
 func (s *PostgresStore) usedAtDatabaseTime(ctx context.Context, provider string) (int, error) {
 	now, err := s.readDatabaseTime(ctx, s.db)

@@ -174,36 +174,51 @@ func TestFreeIPAPIClosedConnectionIsNotRetriedIntegration(t *testing.T) {
 	}
 }
 
-func TestFreeIPAPIRedirectCannotBypassSharedQuotaIntegration(t *testing.T) {
+func TestFreeIPAPIRedirectIsRejectedWithoutASecondLegIntegration(t *testing.T) {
 	pool, ctx := freeIPAPIBudgetPool(t)
 	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
-	var arrivals atomic.Int32
+	var arrivals, followed atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		arrivals.Add(1)
-		if r.URL.Path != "/redirected" {
-			w.Header().Set("Location", "/redirected")
-			w.WriteHeader(http.StatusFound)
-			return
+		if r.URL.Path == "/redirected" {
+			followed.Add(1)
 		}
-		_, _ = fmt.Fprint(w, `{"ipAddress":"198.51.100.7","countryCode":"US"}`)
+		w.Header().Set("Location", "/redirected")
+		w.WriteHeader(http.StatusFound)
 	}))
 	t.Cleanup(server.Close)
 	provider, broker := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0)
-	_, err := provider.Lookup(ctx, "198.51.100.7")
-	if !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("redirect attempt should be refused by the shared short window: %v", err)
+	for call := int32(1); call <= 2; call++ {
+		if call > 1 {
+			freeIPAPISleepUntil(t, ctx, pool, nextFreeIPAPIAdmission(t, ctx, pool).Add(10*time.Millisecond))
+		}
+		_, err := provider.Lookup(ctx, "198.51.100.7")
+		if err == nil || errors.Is(err, ErrBudgetExhausted) {
+			t.Fatalf("redirected lookup %d = %v, want a provider error", call, err)
+		}
+		expectFreeIPAPICount(t, ctx, broker, &arrivals, int(call), call)
 	}
-	if got := arrivals.Load(); got != 1 {
-		t.Fatalf("HTTP arrivals=%d, want only the first redirected response", got)
+	if followed.Load() != 0 {
+		t.Fatalf("redirect legs sent=%d, want none", followed.Load())
 	}
-	usage, err := broker.Usage(ctx, "freeipapi")
-	if err != nil || usage.RequestsToday != 1 {
-		t.Fatalf("durable usage=%d, error=%v, want one outbound attempt", usage.RequestsToday, err)
+	if failures := provider.(*jsonProvider).core.breaker.failures; failures != 2 {
+		t.Fatalf("breaker failures=%d, want each rejected redirect counted", failures)
 	}
-	breaker := provider.(*jsonProvider).core.breaker
-	breaker.mu.Lock()
-	defer breaker.mu.Unlock()
-	if breaker.failures != 0 || !breaker.openUntil.IsZero() {
-		t.Fatalf("quota refusal after redirect changed provider circuit: failures=%d openUntil=%v", breaker.failures, breaker.openUntil)
+
+	var fallbacks atomic.Int32
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fallbacks.Add(1)
+		_, _ = fmt.Fprint(w, `{"ip":"198.51.100.7","success":true,"country_code":"US"}`)
+	}))
+	t.Cleanup(next.Close)
+	cfg := defaultProviderConfig()
+	second, err := newJSONProvider("ipwho", next.URL, 0, "", cfg, parseIPWho, ipwhoEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeIPAPISleepUntil(t, ctx, pool, nextFreeIPAPIAdmission(t, ctx, pool).Add(10*time.Millisecond))
+	location, err := NewResolver(nil, nil, provider, second).Lookup(ctx, "198.51.100.7")
+	if err != nil || location.Country != "US" || arrivals.Load() != 3 || fallbacks.Load() != 1 {
+		t.Fatalf("next fallback: country=%q error=%v freeipapi=%d ipwho=%d", location.Country, err, arrivals.Load(), fallbacks.Load())
 	}
 }

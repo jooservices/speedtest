@@ -134,15 +134,51 @@ AS $$ BEGIN IF NEW.blocked_until IS NOT NULL THEN RAISE EXCEPTION 'cooldown refu
 FOR EACH ROW EXECUTE FUNCTION joost298_refuse_cooldown()`); err != nil {
 		t.Fatal(err)
 	}
-	server, requests, limited := freeIPAPIQuotaServer(t)
-	limited.Store(true)
+	server, requests := freeIPAPIRetryAfterServer(t)
 	a, broker := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0)
 	b, _ := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0)
 	if _, err := a.Lookup(ctx, "198.51.100.7"); !errors.Is(err, errCooldownNotPersisted) {
 		t.Fatalf("lookup with an unstorable cooldown = %v", err)
 	}
+	if failures := a.(*jsonProvider).core.breaker.failures; failures != 0 {
+		t.Fatalf("a local cooldown write failure counted against the provider: failures=%d", failures)
+	}
+	remaining := nextFreeIPAPIAdmission(t, ctx, pool).Sub(freeIPAPIDatabaseNow(t, ctx, pool))
+	if remaining < 63*time.Second || remaining > 65*time.Second {
+		t.Fatalf("lease holds for %v, want the advertised 65s", remaining)
+	}
 	// Beyond the spacing interval the unreleased lease still refuses the peer.
 	time.Sleep(1200 * time.Millisecond)
+	expectFreeIPAPILookup(t, ctx, b, false)
+	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
+}
+
+// freeIPAPIRetryAfterServer answers every request with 429 and only the documented Retry-After.
+func freeIPAPIRetryAfterServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "65")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	return server, &requests
+}
+
+func TestFreeIPAPIRetryAfterIsDurableAcrossInstancesIntegration(t *testing.T) {
+	pool, ctx := freeIPAPIBudgetPool(t)
+	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
+	server, requests := freeIPAPIRetryAfterServer(t)
+	a, _ := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0)
+	b, broker := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0)
+	_, _ = a.Lookup(ctx, "198.51.100.7")
+	remaining := freeIPAPIPersistedDeadline(t, ctx, pool).Sub(freeIPAPIDatabaseNow(t, ctx, pool))
+	if remaining < 63*time.Second || remaining > 65*time.Second {
+		t.Fatalf("persisted cooldown is %v away, want the advertised 65s", remaining)
+	}
+	// Pacing has elapsed here, so only the cooldown can refuse the peer.
+	freeIPAPISleepUntil(t, ctx, pool, nextFreeIPAPIAdmission(t, ctx, pool).Add(150*time.Millisecond))
 	expectFreeIPAPILookup(t, ctx, b, false)
 	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
 }

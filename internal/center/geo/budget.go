@@ -45,7 +45,8 @@ func NewBudgetBroker(cfg ProviderConfig, store budget.Store) (*budget.Broker, er
 		"ipapi-co":      {PerMinute: cfg.IPAPICoRequestsPerMinute, PerDay: cfg.IPAPICoRequestsPerDay},
 		"ipgeolocation": {PerMinute: cfg.IPGeoRequestsPerMinute, PerDay: cfg.IPGeoRequestsPerDay},
 		// Only the two freeipapi rows opt into the shared database clock; every other provider keeps process-clock semantics.
-		// The database clock orders admission across processes; the transport lease bounds arrival at the provider.
+		// The database clock orders admission across processes; the transport lease allows one request in flight and
+		// spaces the next from its completion. It does not bound when a timed-out, abandoned request still arrives.
 		"freeipapi": {PerMinute: freeIPAPILimit, PerDay: cfg.FreeIPAPIRequestsPerDay, DatabaseClock: true},
 		// Keep the cross-process pacing state across midnight without changing the per-day usage row.
 		freeIPAPIWindowKey: {PerMinute: freeIPAPILimit, MinuteWindow: true, DatabaseClock: true},

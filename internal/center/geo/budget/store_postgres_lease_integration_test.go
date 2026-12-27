@@ -26,18 +26,18 @@ func TestLeaseExpiresAfterACrashAndIgnoresAStaleReleaseIntegration(t *testing.T)
 			window:   {PerMinute: tc.perMinute, MinuteWindow: true, DatabaseClock: true},
 		}
 		// A new broker per attempt stands for a restarted or peer Center.
-		acquire := func(at time.Time, want bool) func(context.Context) error {
+		acquire := func(at time.Time, want bool) Lease {
 			t.Helper()
 			clock.set(at)
 			broker, err := New(limits, scriptedPostgresStore(pool, clock), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			release, ok, err := broker.Acquire(ctx, Interactive, hold, provider, window)
+			lease, ok, err := broker.Acquire(ctx, Interactive, hold, provider, window)
 			if err != nil || ok != want {
 				t.Fatalf("%d/min at %s: acquire=(%v,%v), want %v", tc.perMinute, at.Format("15:04:05.000"), ok, err, want)
 			}
-			return release
+			return lease
 		}
 		expectUsed := func(want int) {
 			t.Helper()
@@ -55,31 +55,54 @@ func TestLeaseExpiresAfterACrashAndIgnoresAStaleReleaseIntegration(t *testing.T)
 		expectUsed(2)
 
 		clock.set(takeover.Add(time.Millisecond))
-		if err := crashed(ctx); err != nil {
+		if err := crashed.Extend(ctx, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := crashed.Release(ctx); err != nil {
 			t.Fatal(err)
 		}
 		acquire(takeover.Add(tc.spacing), false) // the stale release did not free the successor's lease
 
 		completed := takeover.Add(3 * time.Second)
 		clock.set(completed)
-		if err := successor(ctx); err != nil {
+		if err := successor.Extend(ctx, time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		acquire(takeover.Add(hold), false) // a shorter extension did not shorten the lease
+		clock.set(completed)
+		if err := successor.Release(ctx); err != nil {
 			t.Fatal(err)
 		}
 		acquire(completed.Add(tc.spacing-time.Millisecond), false)
 		expectUsed(2)
-		last := acquire(completed.Add(tc.spacing), true)
+		extended := acquire(completed.Add(tc.spacing), true)
 		expectUsed(3)
+		received := completed.Add(2 * tc.spacing)
+		clock.set(received)
+		const advertised = 65 * time.Second
+		if err := extended.Extend(ctx, advertised); err != nil {
+			t.Fatal(err)
+		}
+		acquire(received.Add(advertised-time.Millisecond), false) // the stale Extend of an hour above is not in force either
+		last := acquire(received.Add(advertised), true)
+		expectUsed(4)
 
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		if err := last(cancelled); err == nil {
+		if err := last.Release(cancelled); err == nil {
 			t.Fatal("a release that could not be written reported success")
+		}
+		if err := last.Extend(cancelled, advertised); err == nil {
+			t.Fatal("an extension that could not be written reported success")
 		}
 
 		broken := scriptedPostgresStore(pool, clock)
 		broken.databaseNow = func(context.Context, DB) (time.Time, error) { return time.Time{}, errors.New("no clock") }
 		if err := broken.releaseAtDatabaseTime(ctx, window, "token", tc.spacing); err == nil {
 			t.Fatal("a release without a database time reported success")
+		}
+		if err := broken.extendAtDatabaseTime(ctx, window, "token", advertised); err == nil {
+			t.Fatal("an extension without a database time reported success")
 		}
 		unclocked, err := New(limits, broken, 0)
 		if err != nil {

@@ -293,8 +293,16 @@ only when the offline answer is missing or weak, in the order and with the budge
 Speedtest instances using the same PostgreSQL quota ledger share one FreeIPAPI request slot. Only one request is in
 flight at a time; the next one may start a little over one second after the previous one completed (longer with a lower
 configured minute limit), by the database clock. A refused attempt is not sent and counts against no quota. If a Center
-stops while holding the slot, the others wait for the provider timeout plus that interval. The slot is also kept until it
-expires when a provider cooldown cannot be stored. Each FreeIPAPI request opens a new HTTP/1.1 connection, so that the
-HTTP library never repeats a request on its own; a same-host redirect needs its own reservation. Update every Center that
-shares the allowance: an older version ignores the slot. A request abandoned on timeout may still be on its way, which
-this pacing cannot control.
+stops while holding the slot, the others wait for the provider timeout plus that interval.
+
+A FreeIPAPI cooldown lasts for the longer of `X-Ttl` and, on HTTP 429, `Retry-After` in seconds
+([documented](https://freeipapi.com/rate-limit)), at most 24 hours; one minute when neither is valid. Before storing it,
+the Center extends the held slot over the same period, so a failed cooldown write still holds peers back and does not
+count against the provider's circuit breaker. If the database accepts neither write, or the Center stops before them,
+the slot expires after the provider timeout plus the interval and a peer may send before the advertised time.
+
+Each FreeIPAPI request opens a new HTTP/1.1 connection, so that the HTTP library never repeats a request on its own.
+FreeIPAPI redirects are rejected as provider errors and never followed. Update every Center that shares the allowance:
+an older version ignores the slot. A request abandoned on timeout may still be on its way and arrive late, so this
+pacing does not guarantee the limit for arrivals at FreeIPAPI after a timeout. Measured on 2026-12-27 against a loopback
+server, not FreeIPAPI: 11 consecutive completed requests from two instances at 60/min arrived over 10.26-10.27 s.
