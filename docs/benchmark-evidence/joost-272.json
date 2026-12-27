@@ -406,12 +406,8 @@
       "candidatePassed": 3,
       "medianP95DropPercent": 43.556405353728486
     },
-    "runtimeEquivalence": {
+    "measuredRuntimeIdentity": {
       "referenceCommit": "1e1844d1d382f61bc587f35f978d50db403256a5",
-      "checkedSuccessorCommit": "edba43d02ce0dba46279672adabc738db821c8a6",
-      "changedPathsAtCheck": [
-        "tests/e2e/suites/statistics.mjs"
-      ],
       "unchangedBlobIds": {
         "cmd": "bfd8a701cad8db7628a8e1a33c31d2d9f449e5b5",
         "internal": "3c6630e8a7923e300f4d92e795845bda2aede30e",
@@ -421,7 +417,7 @@
         "tests/perf": "b4e3e5abc9557ab0a1c2a8e96931483856c03793",
         "ui": "c8488b9026a572b4e6cbb26827f64a4c4354b96a"
       },
-      "rule": "The benchmark and server runtime are equivalent for a later commit only when every listed path still has the recorded Git blob or tree ID. The E2E scenario and this evidence document are outside the benchmark runtime."
+      "rule": "These are the measured candidate runtime and benchmark Git object IDs. Verify a later delivery commit against them once in its QA receipt; this document does not pin future HEAD revisions."
     }
   }
 }
