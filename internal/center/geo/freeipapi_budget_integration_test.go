@@ -70,18 +70,22 @@ func freeIPAPIBudgetTestInstance(t *testing.T, pool *pgxpool.Pool, now func() ti
 	t.Helper()
 	cfg := defaultProviderConfig()
 	cfg.FreeIPAPIRequestsPerMinute, cfg.FreeIPAPIRequestsPerDay = rate, day
+	cfg.FreeIPAPIURL = endpoint
+	cfg.IPWhoEnabled, cfg.RIPEStatEnabled = false, false
 	broker, err := NewBudgetBroker(cfg, budget.NewPostgresStore(pool))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Budget = broker.WithClock(now)
-	// Disable only the instance-local pacing in this test. The shared PostgreSQL pacing
-	// and daily quotas remain active, so a simulated timestamp can straddle midnight.
-	provider, err := newJSONProvider("freeipapi", endpoint, 0, "", cfg, parseFreeIPAPI, freeIPAPIEndpoint)
-	if err != nil {
-		t.Fatal(err)
+	// Exercise the production provider constructor, including its decision to
+	// use the durable ledger as the sole pace source when a broker is present.
+	// Keep the underlying provider so this fixture's explicit interactive purpose
+	// is not overwritten by the background-only fallback wrapper.
+	providers, err := extraProviders(cfg, nil)
+	if err != nil || len(providers) != 1 || providers[0].Source() != "freeipapi" {
+		t.Fatalf("FreeIPAPI fallback providers = %d, %v", len(providers), err)
 	}
-	return provider, broker
+	return providers[0], broker
 }
 
 func expectFreeIPAPILookup(t *testing.T, ctx context.Context, provider Fallback, accepted bool) {
@@ -207,13 +211,23 @@ func TestFreeIPAPISharedDatabaseClockIgnoresProcessSkewIntegration(t *testing.T)
 
 	admitted, lastProvider := 1, 0
 	for i := 1; i < attempts; i++ {
+		// Reach the next real PostgreSQL admission time for requests 2–10.
+		// Requests 11–12 arrive immediately after the tenth and must be refused
+		// before HTTP, proving the provider path near the 10-in-10s boundary.
+		if i < 10 {
+			freeIPAPISleepUntil(t, burstCtx, pool, deadline.Add(10*time.Millisecond))
+		}
 		provider := a
 		if i%2 == 1 {
 			provider = b
 		}
 		_, err := provider.Lookup(burstCtx, "198.51.100.7")
-		if err != nil && !errors.Is(err, ErrBudgetExhausted) {
-			t.Fatalf("burst attempt %d after %v: %v", i+1, time.Since(start), err)
+		wantAccepted := i < 10
+		if wantAccepted && err != nil {
+			t.Fatalf("expected accepted burst attempt %d after %v: %v", i+1, time.Since(start), err)
+		}
+		if !wantAccepted && !errors.Is(err, ErrBudgetExhausted) {
+			t.Fatalf("expected refused burst attempt %d after %v: %v", i+1, time.Since(start), err)
 		}
 		next := nextFreeIPAPIAdmission(t, ctx, pool)
 		if err == nil {
@@ -232,11 +246,14 @@ func TestFreeIPAPISharedDatabaseClockIgnoresProcessSkewIntegration(t *testing.T)
 	if elapsed > window {
 		t.Fatalf("burst took %v, want at most %v", elapsed, window)
 	}
-	if len(arrivals) < 1 || len(arrivals) > 10 || len(arrivals) != admitted {
-		t.Fatalf("HTTP arrivals=%d, admissions=%d, want equal counts from 1 through 10", len(arrivals), admitted)
+	if len(arrivals) != 10 || admitted != 10 {
+		t.Fatalf("HTTP arrivals=%d, admissions=%d, want exactly 10 within the real 10-second window", len(arrivals), admitted)
 	}
 	expectFreeIPAPICount(t, ctx, broker, requests, admitted, int32(admitted))
 	first, last := arrivals[0], arrivals[len(arrivals)-1]
+	if span := last.Sub(first); span >= window {
+		t.Fatalf("10 provider arrivals span %v, want less than %v", span, window)
+	}
 	t.Logf("%d attempts, %d admissions in %v; first arrival=%s, last arrival=%s, span=%v",
 		attempts, admitted, elapsed, first.Format(time.RFC3339Nano), last.Format(time.RFC3339Nano), last.Sub(first))
 

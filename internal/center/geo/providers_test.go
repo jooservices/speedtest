@@ -1077,6 +1077,44 @@ func TestProviderLookupQuotaTimeoutCountsAsFailure(t *testing.T) {
 	}
 }
 
+// The durable shared reservation owns FreeIPAPI pacing when present. Running
+// the old one-second local limiter alongside its 1.010-second database interval
+// made an otherwise idle Center refuse its own next request.
+func TestFreeIPAPISharedBudgetAvoidsDoublePacing(t *testing.T) {
+	for _, rate := range []int{60, 30} {
+		cfg := defaultProviderConfig()
+		cfg.IPWhoEnabled, cfg.RIPEStatEnabled = false, false
+		cfg.FreeIPAPIRequestsPerMinute = rate
+		broker, err := NewBudgetBroker(cfg, newProviderBudgetStore())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name   string
+			broker *budget.Broker
+			want   time.Duration
+		}{
+			{name: "shared ledger", broker: broker, want: 0},
+			{name: "local fallback", want: time.Minute / time.Duration(rate)},
+		} {
+			t.Run(fmt.Sprintf("%d/min/%s", rate, tc.name), func(t *testing.T) {
+				cfg.Budget = tc.broker
+				providers, err := extraProviders(cfg, nil)
+				if err != nil || len(providers) != 1 {
+					t.Fatalf("FreeIPAPI providers = %d, %v", len(providers), err)
+				}
+				provider, ok := providers[0].(*jsonProvider)
+				if !ok {
+					t.Fatalf("FreeIPAPI provider type = %T", providers[0])
+				}
+				if provider.core.limiter.interval != tc.want {
+					t.Fatalf("local interval = %v, want %v when shared budget is %t", provider.core.limiter.interval, tc.want, tc.broker != nil)
+				}
+			})
+		}
+	}
+}
+
 func TestAC3LocalQuotaStoreFailureDoesNotOpenProviderCircuit(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
