@@ -181,7 +181,7 @@
       }, function (failure) {
         if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
         resuming = false; button.disabled = false;
-        error(failure.status === 404 ? tr('The previous setup has no confirmed node. Retry or discard it to start again.') : failure.message);
+        error(failure.status === 404 ? tr('No record of the previous setup was found. It may still be finishing, or its record may have expired, so a node may already exist. Look again, check the node list, and discard only if you accept starting over.') : failure.message);
       });
     }
     function forgetSavedSetup(nodeID) {
@@ -643,7 +643,7 @@
     function holdForPending() {
       if (!ST.session.pendingNodeSetup()) return false;
       render();
-      error(tr('The previous setup has no confirmed node. Retry or discard it to start again.'));
+      error(tr('The previous setup is not resolved yet. Look it up again or discard it before creating another node.'));
       return true;
     }
     // In real mode the node is created on the center as soon as it is described: that is what issues its one-time enrolment key.

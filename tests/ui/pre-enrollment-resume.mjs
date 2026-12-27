@@ -112,6 +112,7 @@ try {
   let conflicts = 0;
   let competingNode;
   let receiptReads = 0;
+  let lateProof;
   const conflictName = 'Concurrent node creation';
   const competingID = '00000000-0000-4000-8000-000000000250';
   const deletedID = '00000000-0000-4000-8000-000000000251';
@@ -119,7 +120,7 @@ try {
     assert.equal(route.request().method(), 'GET');
     const proof = route.request().headers()['x-node-creation-receipt'];
     receiptReads++;
-    if (proof === receiptFingerprint) return route.fulfill({ json: envelope({ nodeId: recoveredID }) });
+    if (proof === receiptFingerprint || proof === lateProof) return route.fulfill({ json: envelope({ nodeId: recoveredID }) });
     return route.fulfill({ status: 404, contentType: 'application/problem+json',
       json: { title: 'Not found', status: 404, detail: 'No receipt' } });
   });
@@ -202,15 +203,47 @@ try {
     'an unmatched pending name leaves the new node form available');
   assert.equal(acceptedCreates, 1);
 
+  // A pending proof older than the 24 hour server receipt is dropped locally and never looked up.
+  const readsBeforeExpiry = receiptReads;
+  await page.evaluate(() => ST.session.savePendingNodeSetup({ fingerprint: '1'.repeat(64), startedAt: Date.now() - 25 * 60 * 60 * 1000 }));
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
+  await create.getByLabel('Node name').waitFor();
+  assert.equal(await create.getByRole('button', { name: 'Resume existing setup' }).count(), 0);
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
+  assert.equal(receiptReads, readsBeforeExpiry, 'an expired proof sends no receipt lookup');
+
   await page.evaluate(() => ST.session.savePendingNodeSetup({ fingerprint: '0'.repeat(64), startedAt: Date.now() }));
   await page.reload();
   await page.waitForFunction(() => ST.remote.status === 'ready');
   create = await openWizard();
   await create.getByRole('button', { name: 'Resume existing setup' }).click();
-  await create.getByText('The previous setup has no confirmed node. Retry or discard it to start again.').waitFor();
+  const unresolved = create.getByText('No record of the previous setup was found.');
+  await unresolved.waitFor();
+  const unresolvedText = await unresolved.innerText();
+  assert.match(unresolvedText, /a node may already exist/);
+  assert.doesNotMatch(unresolvedText, /no confirmed node|does not exist/i,
+    'a missing receipt never claims that no node exists');
   assert.equal(receiptReads, 2);
   assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()?.fingerprint), '0'.repeat(64),
     'an unresolved receipt can be retried if the original server request is still in flight');
+  // The in-flight create commits after the first lookup: the same proof now resolves to the one node.
+  lateProof = '0'.repeat(64);
+  await create.getByRole('button', { name: 'Resume existing setup' }).click();
+  await create.getByRole('button', { name: 'Get a new install command' }).waitFor();
+  assert.equal(receiptReads, 3);
+  assert.equal(await page.evaluate(() => ST.session.nodeSetup()?.nodeId), recoveredID);
+  assert.equal(await page.evaluate(() => ST.session.pendingNodeSetup()), null);
+  assert.equal(acceptedCreates, 1, 'a late commit is adopted, never created again');
+  lateProof = undefined;
+  await page.evaluate(() => {
+    ST.session.saveNodeSetup(null);
+    ST.session.savePendingNodeSetup({ fingerprint: '0'.repeat(64), startedAt: Date.now() });
+  });
+  await page.reload();
+  await page.waitForFunction(() => ST.remote.status === 'ready');
+  create = await openWizard();
   await create.getByLabel('Node name').fill('New name after an unresolved attempt');
   await create.getByLabel('Expected download').fill('100');
   await create.getByLabel('Expected upload').fill('50');
