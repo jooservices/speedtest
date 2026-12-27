@@ -519,6 +519,12 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 			return nil
 		},
 	}
+	if name == "freeipapi" && cfg.Budget != nil {
+		// Reserve at the last application-controlled outbound boundary. Request
+		// preparation and redirect handling cannot consume the shared window;
+		// each outbound redirect attempt gets its own reservation.
+		client.Transport = &freeIPAPIDispatchTransport{base: http.DefaultTransport, budget: cfg.Budget}
+	}
 	return &providerCore{
 		name:     name,
 		endpoint: strings.TrimRight(endpoint, "/"), timeout: cfg.Timeout,
@@ -526,6 +532,25 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 		breaker: newCircuitBreaker(cfg.FailureThreshold, cfg.BreakerReset),
 		client:  client, budget: cfg.Budget, observe: cfg.Observe,
 	}, nil
+}
+
+// freeIPAPIDispatchTransport counts each outbound HTTP attempt, including a
+// same-host redirect, immediately before delegating to the network transport.
+// The database transaction completes before network I/O begins.
+type freeIPAPIDispatchTransport struct {
+	base   http.RoundTripper
+	budget *budget.Broker
+}
+
+func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	allowed, err := t.budget.AllowTogether(req.Context(), providerPurpose(req.Context()), "freeipapi", freeIPAPIWindowKey)
+	if err != nil {
+		return nil, errQuotaStoreUnavailable
+	}
+	if !allowed {
+		return nil, ErrBudgetExhausted
+	}
+	return t.base.RoundTrip(req)
 }
 
 func isLoopbackHost(host string) bool {
@@ -574,14 +599,12 @@ func (c *providerCore) requestWithQuota(ctx context.Context, method, endpoint, t
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	if c.budget != nil {
+	if c.budget != nil && quotaProvider != "freeipapi" {
 		var allowed bool
 		purpose := providerPurpose(ctx)
 		switch quotaProvider {
 		case "ip-api-batch":
 			allowed, err = c.budget.AllowTogether(ctx, purpose, c.name, quotaProvider)
-		case "freeipapi":
-			allowed, err = c.budget.AllowTogether(ctx, purpose, quotaProvider, freeIPAPIWindowKey)
 		default:
 			allowed, err = c.budget.Allow(ctx, quotaProvider, purpose)
 		}
@@ -594,6 +617,12 @@ func (c *providerCore) requestWithQuota(ctx context.Context, method, endpoint, t
 	}
 	response, err := c.client.Do(request)
 	if err != nil {
+		if errors.Is(err, ErrBudgetExhausted) {
+			return nil, 0, ErrBudgetExhausted
+		}
+		if errors.Is(err, errQuotaStoreUnavailable) {
+			return nil, 0, errQuotaStoreUnavailable
+		}
 		return nil, 0, errors.New("provider request failed")
 	}
 	defer func() { _ = response.Body.Close() }()

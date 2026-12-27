@@ -290,7 +290,9 @@ Limits change; check the page before relying on a number.
 Because of these limits the providers are used sparingly: the offline database answers first, and a free provider is asked
 only when the offline answer is missing or weak, in the order and with the budgets of the quota-aware policy (JOOST-88).
 
-Speedtest instances using the same PostgreSQL quota ledger share FreeIPAPI admission and cooldown times on the database
-clock. At the default limit, the ledger spaces permitted requests a little over one second apart. A lower configured
-minute limit and any configured daily limit still apply. An over-budget lookup is skipped before opening the provider
-request. Use the updated version on every Center sharing the allowance. Network arrival times are outside this pacing contract.
+Speedtest instances using the same PostgreSQL quota ledger reserve each FreeIPAPI HTTP attempt at the transport
+dispatch boundary, using the database clock for the shared pacing and cooldown. At the default limit, the ledger
+spaces permitted attempts a little over one second apart. A lower configured minute limit and any configured daily
+limit still apply. An over-budget attempt is refused before network dispatch; each same-host redirect needs its own
+reservation. Use the updated version on every Center sharing the allowance. This controls application send starts;
+network delay and remote arrival order remain outside the pacing contract.
