@@ -69,6 +69,32 @@ class ObserveProbeTests(unittest.TestCase):
         r, calls = self.run_observe("probe-down", PROBE_CONTAINER="speedtest-probe-public")
         self.assertEqual(calls, ["rm -f speedtest-probe-public"])
 
+    def test_probe_status_shows_diagnostic_fields_and_never_a_legacy_target(self):
+        import json
+        new = {"level": "INFO", "msg": "probe", "component": "probe", "target": "https://speedtest.example.test",
+               "readyz": 0, "readyz_ms": 5001, "outcome": "dns_failure", "stage": "dns", "curl_family": "dns",
+               "dns_ms": 5000, "connect_ms": None, "tls_ms": None, "first_byte_ms": 4999, "total_ms": 5001, "cert_days": -1, "disk_free_pct": 40,
+               "padding": "x" * 300}
+        legacy = dict(new, target="https://admin:s3cr3t-pw@legacy.example/path?token=tok-9", outcome="ready", readyz=200)
+        newline = dict(new, target="https://nl-legacy.example\n", outcome="ready")
+        # fake docker prints logs for "logs" calls, one malformed line and one non-JSON line
+        (self.dir / "docker").write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\n"
+            "[ \"$1\" = logs ] && cat \"$FAKE_LOGS\"\nexit 0\n")
+        logs = self.dir / "logs.txt"
+        logs.write_text("\n".join([json.dumps(legacy), json.dumps(newline), "not json s3cr3t-pw", '{"target": "http://u:s3cr3t-pw@h", "outcome":', json.dumps(dict(new, outcome="newline-canary\n")), json.dumps(new)]) + "\n")
+        r, _ = self.run_observe("probe-status", PROBE_CONTAINER="speedtest-probe-public", FAKE_LOGS=str(logs))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout + r.stderr
+        for needle in ("dns_failure", '"stage"', '"curl_family"', "dns_ms", "5000", "readyz_ms", "first_byte_ms", "4999", "total_ms", "5001"):
+            self.assertIn(needle, out)
+        for secret in ("s3cr3t", "tok-9", "admin", "legacy.example", "nl-legacy", "/path", "newline-canary"):
+            self.assertNotIn(secret, out)
+        self.assertNotIn("x" * 50, out)
+        self.assertNotIn("ttfb_ms", out)
+        self.assertIn('"target": "hidden"', out)
+        self.assertIn('"target": "https://speedtest.example.test"', out)
+
     def test_vector_status_and_down_cannot_target_a_probe_container(self):
         for cmd in ("status", "down", "up"):
             r, calls = self.run_observe(cmd, OBSERVE_CONTAINER="speedtest-probe-public")

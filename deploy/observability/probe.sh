@@ -99,7 +99,16 @@ parse_target() {
   case "$tail" in /*) bpath=${tail%%[?#]*};; esac
   while :; do case "$bpath" in */) bpath=${bpath%/};; *) break;; esac; done
   case "$bpath" in *[!A-Za-z0-9._~%/+=,:-]*) return 0;; esac
-  auth=${auth##*@}
+  # Userinfo is validated before it is stripped: at most one '@', non-empty, and only RFC 3986 userinfo characters
+  # (no whitespace, quotes, brackets or a second '@'). Anything else is invalid, never retargeted.
+  case "$auth" in
+    *@*)
+      ui=${auth%%@*}
+      case "${auth#*@}" in *@*) return 0;; esac
+      case "$ui" in ""|:*) return 0;; esac
+      case "$ui" in *[!A-Za-z0-9._~%!\$\&\'\(\)\*+,\;=:-]*) return 0;; esac
+      auth=${auth#*@};;
+  esac
   V6=0; lit=""
   case "$auth" in
     \[*\]) V6=1; lit=${auth#\[}; lit=${lit%\]};;

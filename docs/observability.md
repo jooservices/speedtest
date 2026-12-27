@@ -234,14 +234,14 @@ For a local replay with no other traffic and no counter resets, the change in
 | Piece | File | What it does |
 |---|---|---|
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
-| Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `probe-status`, `probe-down`, `status`, `down` (see "Public and internal probes") |
+| Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `probe-status` (prints only the known diagnostic fields of the last probe lines as bounded JSON, never a raw log line or legacy `target`), `probe-down`, `status`, `down` (see "Public and internal probes") |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
 | Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (13 panels) and 17 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
 sg docker -c "deploy/observability/observe.sh up"
-sg docker -c "deploy/observability/observe.sh probe"
+sg docker -c "deploy/observability/observe.sh probe"   # repeat per named PROBE_CONTAINER, see "Public and internal probes"
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --apply
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --verify
 ```
@@ -275,7 +275,7 @@ as a raw legacy `PROBE_URL` with userinfo, path or query, is grouped under `unsa
 
 The probe never edits a host to make it fit: an empty label (leading, trailing or double dot), a label over 63 characters or a host over 253 characters is `invalid_target` with no request, so `my_host` and `myhost`, or `a..b` and `a.b`, are never one alert target. `:00080` and `:80` are the same target and the same request.
 
-The probe rejects (`target=invalid`, `outcome=invalid_target`, no request) any `PROBE_URL` containing `@` after the authority ends at the first `/`, `?` or `#`, such as `https://user:12/x@host`: that form is ambiguous with malformed userinfo and is never retargeted. Well-formed userinfo before the first `/`, `?` or `#` is still accepted and stripped; `@` in a path, query or fragment is rejected conservatively.
+The probe rejects (`target=invalid`, `outcome=invalid_target`, no request) any `PROBE_URL` containing `@` after the authority ends at the first `/`, `?` or `#`, such as `https://user:12/x@host`: that form is ambiguous with malformed userinfo and is never retargeted. Userinfo before the first `/`, `?` or `#` is validated before it is stripped: exactly one `@`, non-empty user, and only unreserved, percent-encoded or sub-delimiter characters (whitespace, quotes, brackets or a second `@` give `invalid_target`, e.g. `http://u@@host`). Well-formed userinfo is still accepted and stripped; `@` in a path, query or fragment is rejected conservatively.
 
 ### Alert notification rows
 
@@ -283,8 +283,7 @@ The probe rejects (`target=invalid`, `outcome=invalid_target`, no request) any `
 per affected target, and the Telegram and webhook destination templates end with `{rows}`. Other alerts have an empty row template, so
 `{rows}` renders empty for them. Rendering was checked in unit tests and a disposable OpenObserve v1.1.2 loopback; production delivery is not verified.
 
-**Rollout order.** (1) Install the sanitized current probe (`observe.sh probe`) first. (2) Once it has logged sanitized lines, run the
-provisioning with `--apply` to create these alerts. The two probe alert rows exclude `invalid` and every target that is not a safe label,
+**Rollout order.** (1) Reinstall the sanitized current probe in **every** running probe container, one `PROBE_CONTAINER` at a time: for each of `speedtest-probe` (default), `speedtest-probe-public` and `speedtest-probe-internal` that is running, re-run `PROBE_CONTAINER=<name> PROBE_URL=<that container's existing URL> observe.sh probe`. An unqualified `observe.sh probe` replaces only `speedtest-probe`, so it never updates the public or internal container. (2) Run `PROBE_CONTAINER=<name> observe.sh probe-status` for each of them and wait until each target has a fresh sanitized line (`target` is a safe label or `invalid`, `outcome` present); a target still logging old lines blocks the next step. `probe-status` requires Python 3 on the Docker host; `target=hidden` or `unparsed` is not a sanitized current line. (3) Only then run the provisioning with `--apply` to create these alerts. The two probe alert rows exclude `invalid` and every target that is not a safe label,
 so legacy unsafe targets are hidden on the panels and left out of alert rows until the old samples age out of the log retention. The
 safe-target regex passed unit tests and an isolated OpenObserve v1.1.2 `re_match` query with safe and unsafe historical labels.
 Production alert delivery is unverified.

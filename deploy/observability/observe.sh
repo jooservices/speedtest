@@ -60,7 +60,35 @@ probe)
   docker rm -f "$PNAME" >/dev/null 2>&1 || true
   docker run -d --name "$PNAME" --restart unless-stopped --network host -e PROBE_URL="${PROBE_URL:-http://127.0.0.1:18090}" -e PROBE_INTERVAL=60     -v "$PWD/deploy/observability/probe.sh":/probe.sh:ro --entrypoint /bin/sh "${PROBE_IMAGE:-speedtest-staging:latest}" /probe.sh -loop
   ;;
-probe-status) probe_name; docker ps -a --filter "name=^${PNAME}$" --format 'table {{.Names}}\t{{.Status}}'; docker logs --tail 8 "$PNAME" 2>&1 | cut -c1-200 ;;
+probe-status) probe_name; docker ps -a --filter "name=^${PNAME}$" --format 'table {{.Names}}\t{{.Status}}'
+  # Only known diagnostic fields are printed, one bounded JSON record per line. Raw log lines, and the legacy "target"
+  # (which old logs may have filled with a URL carrying credentials), are never shown; malformed lines are only counted.
+  docker logs --tail 8 "$PNAME" 2>&1 | python3 -c '
+import json, re, sys
+KEYS = ("ts", "time", "readyz", "readyz_ms", "outcome", "stage", "curl_family", "dns_ms", "connect_ms", "tls_ms", "first_byte_ms", "total_ms", "cert_days", "cert_status", "disk_free_pct")
+SAFE = re.compile(r"^[A-Za-z0-9_.:+-]{0,40}$")
+TARGET = re.compile(r"^https?://(\[[0-9a-f:.]{2,45}\]|[a-z0-9._-]{1,253})(:[0-9]{1,5})?$")
+for line in sys.stdin:
+    try:
+        d = json.loads(line)
+        if not isinstance(d, dict) or d.get("msg") != "probe":
+            raise ValueError
+    except ValueError:
+        print(json.dumps({"unparsed": "line ignored"}))
+        continue
+    out = {}
+    t = d.get("target")
+    if isinstance(t, str) and (t == "invalid" or TARGET.fullmatch(t)):
+        out["target"] = t
+    elif "target" in d:
+        out["target"] = "hidden"
+    for k in KEYS:
+        v = d.get(k)
+        if v is None or isinstance(v, (int, float)) and not isinstance(v, bool) or isinstance(v, str) and SAFE.fullmatch(v):
+            if k in d:
+                out[k] = v
+    print(json.dumps(out))
+' ;;
 probe-down) probe_name; docker rm -f "$PNAME" ;;
 status) vector_name; docker ps -a --filter "name=^${NAME}$" --format 'table {{.Names}}\t{{.Status}}'; docker logs --tail 8 "$NAME" 2>&1 | cut -c1-200 ;;
 down) vector_name; docker rm -f "$NAME" ;;
