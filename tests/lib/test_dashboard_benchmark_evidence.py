@@ -32,6 +32,11 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
         self.assertEqual(trial["users"], self.settings["users"])
         self.assertEqual(trial["results"], self.settings["results"])
 
+    @staticmethod
+    def measured_pass(trial):
+        result = trial["result"]
+        return result["p95"] < 300 and result["centerCpuPercent"] < 50 and result["errors"] == {}
+
     def test_AC1_matched_runs_are_serial_and_workload_is_unchanged(self):
         self.assertEqual(self.settings, {"users": 10, "seconds": 30, "nodes": 50, "results": 70050})
         self.assertEqual(len(self.trials), 6)
@@ -97,6 +102,7 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
             self.assertEqual(trial["seededResults"], self.settings["results"])
             self.assertEqual(trial["secondsConfigured"], self.settings["seconds"])
             self.assertEqual(trial["result"]["users"], self.settings["users"])
+            self.assertEqual(trial["meetsThresholds"], self.measured_pass(trial))
         candidates = [trial for trial in current["trials"] if trial["arm"] == "B"]
         self.assertEqual(len(candidates), 3)
         baselines = [trial for trial in current["trials"] if trial["arm"] == "A"]
@@ -106,8 +112,8 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
         self.assertEqual(summary["candidateP95Ms"], [trial["result"]["p95"] for trial in candidates])
         self.assertEqual(summary["baselineCpuPercent"], [trial["result"]["centerCpuPercent"] for trial in baselines])
         self.assertEqual(summary["candidateCpuPercent"], [trial["result"]["centerCpuPercent"] for trial in candidates])
-        self.assertEqual(summary["baselinePassed"], sum(trial["meetsThresholds"] for trial in baselines))
-        self.assertEqual(summary["candidatePassed"], sum(trial["meetsThresholds"] for trial in candidates))
+        self.assertEqual(summary["baselinePassed"], sum(self.measured_pass(t) for t in baselines))
+        self.assertEqual(summary["candidatePassed"], sum(self.measured_pass(t) for t in candidates))
         base_median = sorted(summary["baselineP95Ms"])[1]
         candidate_median = sorted(summary["candidateP95Ms"])[1]
         self.assertAlmostEqual(summary["medianP95DropPercent"], (base_median - candidate_median) / base_median * 100)

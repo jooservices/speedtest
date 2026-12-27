@@ -112,8 +112,14 @@ func (f *summaryFlights) pruneLocked(keep string, now time.Time) {
 
 func summaryKey(q Query, step time.Duration) string {
 	return fmt.Sprintf("%q|%q|%t|%q|%t|%q|%d|%d|%d|%d", q.Engine, q.ISP,
-		q.NodesSet, strings.Join(q.NodeIDs, ","), q.ISPsSet, strings.Join(q.ISPIDs, ","),
+		q.NodesSet, canonicalIDs(q.NodeIDs), q.ISPsSet, canonicalIDs(q.ISPIDs),
 		q.To.Truncate(step).UnixNano(), int64(q.To.Sub(q.From)), int64(q.From.Sub(q.PreviousTo)), int64(q.PreviousTo.Sub(q.PreviousFrom)))
+}
+
+func canonicalIDs(ids []string) string {
+	ordered := slices.Clone(ids)
+	slices.Sort(ordered)
+	return strings.Join(ordered, ",")
 }
 
 // cloneSummaries gives each caller its own non-nil slice, matching Summary's

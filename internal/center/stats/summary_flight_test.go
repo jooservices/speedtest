@@ -55,6 +55,32 @@ func TestSummaryFlightsShareEquivalentRelativeWindow(t *testing.T) {
 	}
 }
 
+func TestSummaryFlightsShareEquivalentSetOrder(t *testing.T) {
+	var f summaryFlights
+	var calls atomic.Int32
+	compute := func(context.Context, Query) ([]SummaryComparison, error) {
+		calls.Add(1)
+		return []SummaryComparison{{NodeID: "a"}}, nil
+	}
+	first := relativeQuery(flightBase, time.Hour)
+	first.NodesSet, first.NodeIDs = true, []string{"n2", "n1"}
+	first.ISPsSet, first.ISPIDs = true, []string{"i2", "i1"}
+	second := first
+	second.NodeIDs = []string{"n1", "n2"}
+	second.ISPIDs = []string{"i1", "i2"}
+	for _, q := range []Query{first, second} {
+		if _, err := f.do(context.Background(), 5*time.Second, fixedClock, q, compute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("computations = %d, want 1 for equivalent sets", got)
+	}
+	if !reflect.DeepEqual(first.NodeIDs, []string{"n2", "n1"}) || !reflect.DeepEqual(first.ISPIDs, []string{"i2", "i1"}) {
+		t.Fatal("key construction mutated the caller's selected ID order")
+	}
+}
+
 func flightMetric(v float64) MetricSummary {
 	return MetricSummary{N: 4, Mean: number(v), Median: number(v + 1), Min: number(v + 2), Max: number(v + 3), P5: number(v + 4),
 		P50: number(v + 5), P95: number(v + 6), P99: number(v + 7), Std: number(v + 8), percentiles: []float64{v, v + 1, v + 2, v + 3}}
