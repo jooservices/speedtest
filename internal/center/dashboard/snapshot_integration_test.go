@@ -116,6 +116,43 @@ func TestSnapshotKeepsDashboardCountsConsistentDuringRateLimitIngestion(t *testi
 	}
 }
 
+func TestSnapshotUsesOneWindowAfterRelativeSummaryWasCached(t *testing.T) {
+	pool, ctx := openDashboardIntegrationDB(t)
+	const node = "00000000-0000-4000-8000-000000000090"
+	firstTo := time.Now().UTC().Truncate(5 * time.Second).Add(time.Second)
+	from := firstTo.Add(-2 * time.Hour)
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps) VALUES ($1,'Window consistency',100,50)`, node); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ('203.0.113.80')`); err != nil {
+		t.Fatal(err)
+	}
+	insertDashboardSuccess(t, pool, ctx, node, 1, from.Add(time.Hour))
+	insertDashboardSuccess(t, pool, ctx, node, 2, firstTo.Add(time.Second))
+	if _, err := pool.Exec(ctx, `UPDATE results SET ping_ms=30 WHERE id='00000000-0000-4000-8000-000000000082'`); err != nil {
+		t.Fatal(err)
+	}
+	statsStore := &stats.Store{DB: pool, SummaryTTL: 5 * time.Second}
+	first := stats.Query{From: from, To: firstTo, PreviousFrom: from.Add(-2 * time.Hour), PreviousTo: from, Relative: true}
+	primed, err := statsStore.Summary(ctx, first)
+	if err != nil || len(primed) != 1 || primed[0].Current.Count != 1 {
+		t.Fatalf("primed summary = %+v, err = %v", primed, err)
+	}
+	second := first
+	second.To = firstTo.Add(2 * time.Second)
+	second.From = second.To.Add(-2 * time.Hour)
+	second.PreviousTo = second.From
+	second.PreviousFrom = second.PreviousTo.Add(-2 * time.Hour)
+	store := Store{DB: pool, Nodes: dashboardNodeSource{id: node}, Stats: summaryOnlyStats{statsStore}, Results: &fakeResults{}, Alerts: &fakeAlerts{}, Now: func() time.Time { return second.To }}
+	snapshot, err := store.Snapshot(ctx, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Current.Count != 2 || snapshot.Current.Ping == nil || *snapshot.Current.Ping != 20 {
+		t.Fatalf("dashboard mixed cached count with current ping: %+v", snapshot.Current)
+	}
+}
+
 func insertDashboardSuccess(t *testing.T, pool *pgxpool.Pool, ctx context.Context, node string, index int, at time.Time) {
 	t.Helper()
 	id := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x80+index)
