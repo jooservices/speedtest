@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"time"
 
@@ -223,6 +224,62 @@ func (s *PostgresStore) blockAtDatabaseTime(ctx context.Context, provider string
 		return fmt.Errorf("commit geolocation provider cooldown: %w", err)
 	}
 	return nil
+}
+
+// joinAllowanceAtDatabaseTime keeps the lowest per-minute allowance any source has brought to a window provider
+// and returns it. Lowering it also blocks the window for one minute, so sends at the higher rate age out first.
+func (s *PostgresStore) joinAllowanceAtDatabaseTime(ctx context.Context, provider string, perMinute int) (int, error) {
+	tx, err := s.beginLocked(ctx, []string{provider})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	day := reservationDay(time.Time{}, Limit{MinuteWindow: true})
+	stored, err := readAllowance(ctx, tx, provider, day)
+	if err != nil {
+		return 0, err
+	}
+	if stored != nil && *stored <= perMinute {
+		return *stored, nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO geo_provider_usage(provider,day,minute_allowance) VALUES($1,$2::date,$3)
+ON CONFLICT(provider,day) DO UPDATE SET minute_allowance=EXCLUDED.minute_allowance`,
+		provider, day, perMinute); err != nil {
+		return 0, fmt.Errorf("persist geolocation minute allowance: %w", err)
+	}
+	if stored != nil {
+		if err := s.blockForOneMinute(ctx, tx, provider, day); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit geolocation minute allowance: %w", err)
+	}
+	if stored != nil {
+		slog.Warn("geolocation allowance lowered for every source sharing the ledger",
+			"provider", provider, "from_per_minute", *stored, "to_per_minute", perMinute)
+	}
+	return perMinute, nil
+}
+
+// readAllowance returns nil when no source has joined yet.
+func readAllowance(ctx context.Context, db DB, provider string, day time.Time) (*int, error) {
+	var stored *int
+	err := db.QueryRow(ctx, `SELECT minute_allowance FROM geo_provider_usage WHERE provider=$1 AND day=$2::date`,
+		provider, day).Scan(&stored)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("read geolocation minute allowance: %w", err)
+	}
+	return stored, nil
+}
+
+// blockForOneMinute blocks the window row from the database instant; it never shortens a longer block.
+func (s *PostgresStore) blockForOneMinute(ctx context.Context, db DB, provider string, day time.Time) error {
+	now, err := s.readDatabaseTime(ctx, db)
+	if err != nil {
+		return err
+	}
+	return blockUntil(ctx, db, provider, day, now.Add(time.Minute))
 }
 
 // releaseAtDatabaseTime ends the lease named by token and restarts the pacing interval from the database instant.

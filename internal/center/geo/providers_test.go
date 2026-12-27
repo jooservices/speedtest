@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -908,6 +909,27 @@ func TestProviderBodyLimitAndRedirectIsolation(t *testing.T) {
 	})
 }
 
+func TestFreeIPAPIWithoutABrokerFollowsASafeRedirect(t *testing.T) {
+	var followed atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/redirected" {
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+			return
+		}
+		followed.Add(1)
+		_, _ = fmt.Fprint(w, `{"ipAddress":"198.51.100.7","countryCode":"US"}`)
+	}))
+	t.Cleanup(server.Close)
+	provider, err := newJSONProvider("freeipapi", server.URL, 0, "", defaultProviderConfig(), parseFreeIPAPI, freeIPAPIEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location, err := provider.Lookup(context.Background(), "198.51.100.7")
+	if err != nil || location.Country != "US" || followed.Load() != 1 {
+		t.Fatalf("lookup without a broker: country=%q error=%v followed=%d", location.Country, err, followed.Load())
+	}
+}
+
 var errLookupHarnessDown = errors.New("provider down")
 
 type lookupHarness struct {
@@ -1204,7 +1226,15 @@ func TestFreeIPAPIQuotaUsesTheLongerAdvertisedDelay(t *testing.T) {
 		{"negative", 429, "5", "-65", 5 * time.Second},
 		{"zero", 429, "", "0", 0},
 		{"not a 429", 200, "", "65", 0},
-		{"huge", 429, "", "9223372036854775807", freeIPAPIMaxCooldown},
+		{"retry-after over a day", 429, "", "172800", 48 * time.Hour},
+		{"x-ttl over a day", 200, "172800", "", 48 * time.Hour},
+		{"largest representable", 429, "", "9223372036", 9223372036 * time.Second},
+		{"first unrepresentable", 429, "", "9223372037", time.Duration(math.MaxInt64)},
+		{"retry-after beyond a duration", 429, "5", "9223372036854775807", time.Duration(math.MaxInt64)},
+		{"retry-after beyond an integer", 429, "", "99999999999999999999", time.Duration(math.MaxInt64)},
+		{"x-ttl beyond a duration", 200, "9223372036854775807", "", time.Duration(math.MaxInt64)},
+		{"x-ttl beyond an integer", 429, "99999999999999999999", "65", time.Duration(math.MaxInt64)},
+		{"overflowing garbage", 429, "", "99999999999999999999x", 0},
 	} {
 		header := http.Header{}
 		header.Set("X-Ttl", tc.ttlHeader)

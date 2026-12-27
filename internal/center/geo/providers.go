@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,11 +30,11 @@ var errQuotaStoreUnavailable = errors.New("cannot reserve provider quota")
 
 var errCooldownNotPersisted = errors.New("cannot persist provider quota cooldown")
 
-// FreeIPAPI documents no redirect, and a followed leg would need its own reservation.
+// FreeIPAPI documents no redirect, and under a shared ledger a followed leg would need its own reservation.
 var errRedirectRejected = errors.New("provider redirect is not allowed")
 
-// Caps the advertised FreeIPAPI cooldown, so a wild header cannot overflow or stop lookups for good.
-const freeIPAPIMaxCooldown = 24 * time.Hour
+// Stands for an advertised delay that time.Duration cannot hold: about 292 years, so only an operator ends it.
+const freeIPAPIUnboundedCooldown = time.Duration(math.MaxInt64)
 
 // Bounds the ledger writes that must still happen after the request context has ended.
 const quotaSettleTimeout = 2 * time.Second
@@ -527,7 +529,7 @@ func newProviderCore(name, endpoint string, requestsPerMinute int, cfg ProviderC
 			if len(via) >= 3 || len(via) == 0 || !strings.EqualFold(req.URL.Host, via[0].URL.Host) || (via[0].URL.Scheme == "https" && req.URL.Scheme != "https") {
 				return errors.New("unsafe provider redirect")
 			}
-			if name == "freeipapi" {
+			if name == "freeipapi" && cfg.Budget != nil {
 				return errRedirectRejected
 			}
 			return nil
@@ -595,7 +597,10 @@ func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Respons
 	remaining, ttl := freeIPAPIQuota(response)
 	if cooldown, cooling := budget.Cooldown(remaining, ttl, response.StatusCode); cooling {
 		// A failed extension leaves the cooldown write as the remaining protection.
-		_ = settle(func(ctx context.Context) error { return lease.Extend(ctx, min(cooldown, freeIPAPIMaxCooldown)) })
+		_ = settle(func(ctx context.Context) error { return lease.Extend(ctx, cooldown) })
+		if cooldown == freeIPAPIUnboundedCooldown {
+			slog.Error("FreeIPAPI advertised an unrepresentable cooldown; lookups stay blocked until an operator clears it")
+		}
 	}
 	if err := settle(func(ctx context.Context) error {
 		return t.budget.ObserveQuota(ctx, "freeipapi", remaining, ttl, response.StatusCode)
@@ -630,16 +635,28 @@ func quotaHeaders(header http.Header) (int, time.Duration) {
 	return remaining, ttl
 }
 
-// freeIPAPIQuota adds the Retry-After seconds FreeIPAPI documents for 429 (https://freeipapi.com/rate-limit);
-// the longer of it and X-Ttl wins.
+// freeIPAPIQuota reads X-Rl and X-Ttl, plus the Retry-After seconds FreeIPAPI documents for 429
+// (https://freeipapi.com/rate-limit); the longer delay wins and neither is shortened.
 func freeIPAPIQuota(response *http.Response) (int, time.Duration) {
-	remaining, ttl := quotaHeaders(response.Header)
+	remaining, _ := quotaHeaders(response.Header)
+	ttl := advertisedSeconds(response.Header.Get("X-Ttl"))
 	if response.StatusCode == http.StatusTooManyRequests {
-		if seconds, err := strconv.Atoi(response.Header.Get("Retry-After")); err == nil && seconds > 0 {
-			ttl = max(ttl, time.Duration(min(seconds, int(freeIPAPIMaxCooldown/time.Second)))*time.Second)
-		}
+		ttl = max(ttl, advertisedSeconds(response.Header.Get("Retry-After")))
 	}
-	return remaining, min(ttl, freeIPAPIMaxCooldown)
+	return remaining, ttl
+}
+
+// advertisedSeconds returns zero for anything but a whole number of seconds.
+func advertisedSeconds(value string) time.Duration {
+	digits := strings.TrimPrefix(value, "+")
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return 0
+	}
+	seconds, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || seconds > int64(math.MaxInt64/time.Second) {
+		return freeIPAPIUnboundedCooldown
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func isLoopbackHost(host string) bool {

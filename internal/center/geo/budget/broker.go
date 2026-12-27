@@ -241,6 +241,7 @@ func (b *Broker) dailyCeiling(perDay int, p Purpose) int {
 // It is unexported on purpose: stores without it fail closed for database-clock providers.
 // The guarantee covers admission ordering, not when a request reaches the provider's network.
 type databaseClockStore interface {
+	joinAllowanceAtDatabaseTime(ctx context.Context, provider string, perMinute int) (int, error)
 	releaseAtDatabaseTime(ctx context.Context, provider, token string, interval time.Duration) error
 	extendAtDatabaseTime(ctx context.Context, provider, token string, hold time.Duration) error
 	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time) []Reservation) (bool, error)
@@ -304,12 +305,11 @@ func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adju
 	if err != nil {
 		return false, err
 	}
-	seen := make(map[string]struct{}, len(providers))
+	limits := make(map[string]Limit, len(providers))
 	for _, provider := range providers {
-		if _, duplicate := seen[provider]; duplicate {
+		if _, duplicate := limits[provider]; duplicate {
 			return false, fmt.Errorf("duplicate geolocation provider reservation %q", provider)
 		}
-		seen[provider] = struct{}{}
 		limit, known := b.limits[provider]
 		if !known {
 			return false, ErrUnknownProvider
@@ -317,17 +317,38 @@ func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adju
 		if !limit.DatabaseClock {
 			return false, errors.New("geolocation reservation mixes database-clock and process-clock providers")
 		}
+		limits[provider] = limit
+	}
+	if err := joinAllowances(ctx, store, limits); err != nil {
+		return false, err
 	}
 	return store.reserveAtDatabaseTime(ctx, providers, func(now time.Time) []Reservation {
 		now = now.UTC()
 		reservations := make([]Reservation, 0, len(providers))
 		for _, provider := range providers {
-			reservation := b.reservation(provider, b.limits[provider], now, purpose)
+			reservation := b.reservation(provider, limits[provider], now, purpose)
 			adjust(&reservation)
 			reservations = append(reservations, reservation)
 		}
 		return reservations
 	})
+}
+
+// joinAllowances lowers each paced window to the shared allowance. It commits on its own,
+// so a source counts even when its reservation is then refused.
+func joinAllowances(ctx context.Context, store databaseClockStore, limits map[string]Limit) error {
+	for provider, limit := range limits {
+		if !limit.MinuteWindow || limit.PerMinute == 0 {
+			continue
+		}
+		allowance, err := store.joinAllowanceAtDatabaseTime(ctx, provider, limit.PerMinute)
+		if err != nil {
+			return err
+		}
+		limit.PerMinute = allowance
+		limits[provider] = limit
+	}
+	return nil
 }
 
 func (b *Broker) used(ctx context.Context, provider string, limit Limit) (int, error) {

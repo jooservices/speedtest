@@ -105,8 +105,10 @@ and the `notification_delivery_transitions` table keyed by outcome, with
 time as `submitted_at`, which is a lower bound. Its down migration drops the
 column and the table, so the counters restart from 0 after a rollback.
 `00051_geo_provider_lease.sql` adds the nullable token of the one in-flight request
-of a paced geolocation provider; its down migration drops only that column, and a
-center that expects it must be stopped first. Its number follows `00050` of
+of a paced geolocation provider and the lowest per-minute allowance used on the
+shared ledger. Its down migration drops those two columns; every center that
+expects them must be stopped first, because reservations for all providers use
+the same statement. Its number follows `00050` of
 JOOST-272, so merge and release it only after that migration.
 SQL files are embedded by
 `migrations.Files`; the migration binary needs no source directory at runtime.

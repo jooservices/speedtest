@@ -295,14 +295,28 @@ flight at a time; the next one may start a little over one second after the prev
 configured minute limit), by the database clock. A refused attempt is not sent and counts against no quota. If a Center
 stops while holding the slot, the others wait for the provider timeout plus that interval.
 
+The ledger keeps the lowest per-minute allowance that any Center has used, and every Center sharing it is paced to that
+value. A Center joins with its first FreeIPAPI attempt, even a refused one; before that attempt the others keep their
+rate. When the stored allowance drops, the Center that lowers it logs a warning and FreeIPAPI is refused on every Center
+for one minute, so requests sent at the higher rate age out. The value survives restarts and UTC day changes and never
+rises by itself. To raise it, set the new value on every Center, stop them all, run the statement below and start them:
+
+```sql
+UPDATE geo_provider_usage SET minute_allowance = NULL WHERE provider = 'freeipapi-window';
+```
+
 A FreeIPAPI cooldown lasts for the longer of `X-Ttl` and, on HTTP 429, `Retry-After` in seconds
-([documented](https://freeipapi.com/rate-limit)), at most 24 hours; one minute when neither is valid. Before storing it,
+([documented](https://freeipapi.com/rate-limit)), and is not capped; one minute when neither is a whole number of seconds.
+A value above 9223372036 seconds (about 292 years) cannot be represented: the Center then blocks FreeIPAPI for that
+maximum and logs an error. To end such a block, run
+`UPDATE geo_provider_usage SET blocked_until = NULL WHERE provider = 'freeipapi';`. Before storing a cooldown,
 the Center extends the held slot over the same period, so a failed cooldown write still holds peers back and does not
-count against the provider's circuit breaker. If the database accepts neither write, or the Center stops before them,
-the slot expires after the provider timeout plus the interval and a peer may send before the advertised time.
+count against the provider's circuit breaker. A shared database outage is a limit of this protection: if the database
+accepts neither write, or the Center stops before them, only the original slot remains. It expires after the provider
+timeout plus the interval, and a peer may then send before the advertised time, however long that was.
 
 Each FreeIPAPI request opens a new HTTP/1.1 connection, so that the HTTP library never repeats a request on its own.
-FreeIPAPI redirects are rejected as provider errors and never followed. Update every Center that shares the allowance:
+With the shared ledger, FreeIPAPI redirects are rejected as provider errors and never followed. Update every Center that shares the allowance:
 an older version ignores the slot. A request abandoned on timeout may still be on its way and arrive late, so this
 pacing does not guarantee the limit for arrivals at FreeIPAPI after a timeout. Measured on 2026-12-27 against a loopback
 server, not FreeIPAPI: 11 consecutive completed requests from two instances at 60/min arrived over 10.26-10.27 s.
