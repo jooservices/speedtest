@@ -725,7 +725,8 @@ class DoubleTests(ProbeCase):
         urls = ("http://u@@127.0.0.1:1", "http://u:s3cr3t@@127.0.0.1:1", "http://u:s3 cr3t@127.0.0.1:1",
                 "http://u:s3cr3t\t@127.0.0.1:1", "http://:s3cr3t@127.0.0.1:1", "http://@127.0.0.1:1",
                 "http://u:s3cr3t@x@127.0.0.1:1", "http://u:s3[cr3t@127.0.0.1:1", 'http://u:s3"cr3t@127.0.0.1:1',
-                "http://u:s3%GG@127.0.0.1:1", "http://u:s3%2@127.0.0.1:1", "http://u:s3%@127.0.0.1:1")
+                "http://u:s3%GG@127.0.0.1:1", "http://u:s3%2@127.0.0.1:1", "http://u:s3%@127.0.0.1:1",
+                "http://u:s3%G2@127.0.0.1:1", "http://u:s3%2G@127.0.0.1:1")
         for url in urls:
             with self.subTest(url=url):
                 r = self.probe(url, curl=("200|0|0|0|0|0|", 0))
