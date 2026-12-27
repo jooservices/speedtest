@@ -20,7 +20,7 @@ import (
 )
 
 const historyOrderBaseline = int64(49)
-const historyOrderCandidate = int64(50) // Provisional until the target branch is frozen.
+const historyOrderCandidate = int64(50)
 
 // historyOrderBaselineFS excludes the index migration so the legacy candidate
 // reproduces the real stage journal: 49 is applied, and 48 never was.
@@ -74,10 +74,16 @@ const historyOrderRows = `SELECT jsonb_agg(to_jsonb(r) ORDER BY ts DESC NULLS LA
 
 func expectHistoryOrderState(t *testing.T, ctx context.Context, pool *pgxpool.Pool, version int64, indexed bool, baselineRows string) {
 	t.Helper()
-	if actual := currentMigrationVersion(t, ctx, pool); actual != version {
+	actual := currentMigrationVersion(t, ctx, pool)
+	if indexed && actual < version {
+		t.Fatalf("schema version = %d, want at least %d", actual, version)
+	}
+	if !indexed && actual != version {
 		t.Fatalf("schema version = %d, want %d", actual, version)
 	}
 	if indexed {
+		expectSQL(t, ctx, pool, `SELECT EXISTS (
+			SELECT 1 FROM goose_db_version WHERE version_id = 50 AND is_applied)`)
 		expectSQL(t, ctx, pool, `SELECT EXISTS (SELECT 1 FROM pg_index
 			WHERE indexrelid = to_regclass('public.results_ts_id_idx') AND indrelid = 'public.results'::regclass
 			AND indisvalid AND indisready
@@ -106,7 +112,7 @@ func TestHistoryIndexUpgradeFromStage49(t *testing.T) {
 
 	dbtest.MigrateUp(t, pool)
 	expectHistoryOrderState(t, ctx, pool, historyOrderCandidate, true, rows)
-	if err := db.Migrate(ctx, pool, "down"); err != nil {
+	if err := db.MigrateDownTo(ctx, pool, historyOrderBaseline); err != nil {
 		t.Fatal(err)
 	}
 	expectHistoryOrderState(t, ctx, pool, historyOrderBaseline, false, rows)

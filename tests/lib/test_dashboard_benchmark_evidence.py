@@ -99,7 +99,18 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
             self.assertEqual(trial["result"]["users"], self.settings["users"])
         candidates = [trial for trial in current["trials"] if trial["arm"] == "B"]
         self.assertEqual(len(candidates), 3)
-        self.assertEqual(current["summary"]["candidateP95Ms"], [trial["result"]["p95"] for trial in candidates])
+        baselines = [trial for trial in current["trials"] if trial["arm"] == "A"]
+        self.assertEqual(len(baselines), 3)
+        summary = current["summary"]
+        self.assertEqual(summary["baselineP95Ms"], [trial["result"]["p95"] for trial in baselines])
+        self.assertEqual(summary["candidateP95Ms"], [trial["result"]["p95"] for trial in candidates])
+        self.assertEqual(summary["baselineCpuPercent"], [trial["result"]["centerCpuPercent"] for trial in baselines])
+        self.assertEqual(summary["candidateCpuPercent"], [trial["result"]["centerCpuPercent"] for trial in candidates])
+        self.assertEqual(summary["baselinePassed"], sum(trial["meetsThresholds"] for trial in baselines))
+        self.assertEqual(summary["candidatePassed"], sum(trial["meetsThresholds"] for trial in candidates))
+        base_median = sorted(summary["baselineP95Ms"])[1]
+        candidate_median = sorted(summary["candidateP95Ms"])[1]
+        self.assertAlmostEqual(summary["medianP95DropPercent"], (base_median - candidate_median) / base_median * 100)
         for trial in candidates:
             self.assertEqual(trial["exit"], 0)
             self.assertLess(trial["result"]["p95"], 300)
