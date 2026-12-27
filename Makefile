@@ -168,6 +168,7 @@ ui-coverage:
 	node tests/e2e/main.mjs
 	UI_TEST_PORT=$${E2E_HTTP_PORT:-0} node tests/ui/smoke.mjs
 	UI_TEST_PORT=$${E2E_HTTP_PORT:-0} node tests/ui/wizard.mjs
+	UI_TEST_PORT=$${E2E_HTTP_PORT:-0} node tests/ui/pre-enrollment-resume.mjs
 	node tests/ui/coverage.mjs
 	node scripts/ui-coverage.mjs --min 85
 
