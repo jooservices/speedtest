@@ -1,3 +1,4 @@
+import hashlib
 import json
 import unittest
 from datetime import datetime
@@ -91,10 +92,17 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
 
     def test_AC3_current_target_comparison_matches_runtime_blobs(self):
         current = self.data["currentComparison"]
-        self.assertEqual(current["baseline"], "a61e2b65e63896ee294afa2cea690f9eace8f0e0")
-        self.assertEqual(current["measuredCandidate"], "1e1844d1d382f61bc587f35f978d50db403256a5")
+        self.assertEqual(current["baseline"], "8ad4452c800ca28217e7194772bb8714d02e6a63")
+        self.assertEqual(current["measuredCandidate"], "799825b16c07af115963b4fa6e56210dfc9ab9ce")
         self.assertEqual(current["order"], ["A", "B", "B", "A", "A", "B"])
-        self.assertRegex(current["sourceReceiptSha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(Path(current["rawReceiptFile"]).name, current["rawReceiptFile"])
+        raw = (EVIDENCE.parent / current["rawReceiptFile"]).read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), current["sourceReceiptSha256"])
+        receipt = json.loads(raw)
+        for key in ("baseline", "candidate", "order"):
+            expected = current["measuredCandidate"] if key == "candidate" else current[key]
+            self.assertEqual(receipt[key], expected, key)
+        self.assertEqual(receipt["trials"], current["trials"])
         self.assertRegex(current["benchmarkSha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(len(current["trials"]), 6)
         for trial in current["trials"]:

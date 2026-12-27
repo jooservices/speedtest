@@ -209,7 +209,7 @@
     "kind": "sql-attribution"
   },
   "historicalComparisonNote": "comparison and baselineQueryProfile below document the earlier 61f8ec78 to 28423c2f study. currentComparison records the later matched a61e2b65 to 1e1844d1 run and runtime-equivalence proof for successor commits.",
-  "currentComparison": {
+  "previousMatchedComparison": {
     "baseline": "a61e2b65e63896ee294afa2cea690f9eace8f0e0",
     "measuredCandidate": "1e1844d1d382f61bc587f35f978d50db403256a5",
     "observedAtUtc": "2026-12-26T03:19:29.810+00:00",
@@ -426,6 +426,240 @@
         "candidate": {
           "count": 231,
           "sha256": "9b4d2f66a61f3525d24c7816570a157102e96627b5f31759fd6b85ffe8f4c992"
+        }
+      }
+    }
+  },
+  "currentComparison": {
+    "baseline": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+    "measuredCandidate": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+    "observedAtUtc": "2026-12-27T15:09:25.261+00:00",
+    "rawReceiptFile": "joost-272-799825b.json",
+    "sourceReceiptSha256": "cb7039da328a323880a91707002a612ede013d6d600f532c0154ed6d4586bef0",
+    "benchmarkSha256": "b0f93108427c6a79b067bbc2f86c0957e2e78c4159c89696f6f77281822cd356",
+    "order": [
+      "A",
+      "B",
+      "B",
+      "A",
+      "A",
+      "B"
+    ],
+    "trials": [
+      {
+        "arm": "A",
+        "sha": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+        "seededResults": 70050,
+        "secondsConfigured": 30,
+        "exit": 1,
+        "result": {
+          "users": 10,
+          "requests": 1379,
+          "p50": 4.5,
+          "p95": 335.2,
+          "max": 954.9,
+          "centerCpuPercent": 17.4,
+          "errors": {}
+        },
+        "perPathP95": {
+          "/api/dashboard": 937.9,
+          "/api/nodes?page=1&size=100": 17.3,
+          "/api/results?page=1&size=100": 143.3,
+          "/api/stats/summary": 364.6,
+          "/api/alerts/events?page=1&size=50": 7.3,
+          "/api/schedules": 8.6,
+          "/api/settings": 8.6
+        },
+        "meetsThresholds": false,
+        "startedUtc": "2026-12-27T15:02:27.194+00:00",
+        "endedUtc": "2026-12-27T15:03:17.459+00:00"
+      },
+      {
+        "arm": "B",
+        "sha": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+        "seededResults": 70050,
+        "secondsConfigured": 30,
+        "exit": 0,
+        "result": {
+          "users": 10,
+          "requests": 1610,
+          "p50": 5.1,
+          "p95": 149.5,
+          "max": 1082.8,
+          "centerCpuPercent": 16.8,
+          "errors": {}
+        },
+        "perPathP95": {
+          "/api/dashboard": 895.9,
+          "/api/nodes?page=1&size=100": 14.5,
+          "/api/results?page=1&size=100": 155.3,
+          "/api/stats/summary": 300.3,
+          "/api/alerts/events?page=1&size=50": 15.8,
+          "/api/schedules": 12.1,
+          "/api/settings": 12.7
+        },
+        "meetsThresholds": true,
+        "startedUtc": "2026-12-27T15:03:17.547+00:00",
+        "endedUtc": "2026-12-27T15:04:05.487+00:00"
+      },
+      {
+        "arm": "B",
+        "sha": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+        "seededResults": 70050,
+        "secondsConfigured": 30,
+        "exit": 0,
+        "result": {
+          "users": 10,
+          "requests": 1540,
+          "p50": 5.4,
+          "p95": 157.7,
+          "max": 974.9,
+          "centerCpuPercent": 15.6,
+          "errors": {}
+        },
+        "perPathP95": {
+          "/api/dashboard": 829.6,
+          "/api/nodes?page=1&size=100": 16.5,
+          "/api/results?page=1&size=100": 153.2,
+          "/api/stats/summary": 14.8,
+          "/api/alerts/events?page=1&size=50": 13.1,
+          "/api/schedules": 10.9,
+          "/api/settings": 13.2
+        },
+        "meetsThresholds": true,
+        "startedUtc": "2026-12-27T15:04:35.573+00:00",
+        "endedUtc": "2026-12-27T15:05:13.135+00:00"
+      },
+      {
+        "arm": "A",
+        "sha": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+        "seededResults": 70050,
+        "secondsConfigured": 30,
+        "exit": 0,
+        "result": {
+          "users": 10,
+          "requests": 1540,
+          "p50": 4.6,
+          "p95": 262.2,
+          "max": 837.7,
+          "centerCpuPercent": 18.7,
+          "errors": {}
+        },
+        "perPathP95": {
+          "/api/dashboard": 485,
+          "/api/nodes?page=1&size=100": 21.5,
+          "/api/results?page=1&size=100": 144.2,
+          "/api/stats/summary": 308.8,
+          "/api/alerts/events?page=1&size=50": 8.5,
+          "/api/schedules": 7.7,
+          "/api/settings": 9.2
+        },
+        "meetsThresholds": true,
+        "startedUtc": "2026-12-27T15:05:13.230+00:00",
+        "endedUtc": "2026-12-27T15:05:52.323+00:00"
+      },
+      {
+        "arm": "A",
+        "sha": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+        "seededResults": 70050,
+        "secondsConfigured": 30,
+        "exit": 1,
+        "result": {
+          "users": 10,
+          "requests": 1330,
+          "p50": 5,
+          "p95": 496.9,
+          "max": 766.7,
+          "centerCpuPercent": 16.6,
+          "errors": {}
+        },
+        "perPathP95": {
+          "/api/dashboard": 753.2,
+          "/api/nodes?page=1&size=100": 14.2,
+          "/api/results?page=1&size=100": 144.5,
+          "/api/stats/summary": 345.1,
+          "/api/alerts/events?page=1&size=50": 8.1,
+          "/api/schedules": 6.2,
+          "/api/settings": 8.3
+        },
+        "meetsThresholds": false,
+        "startedUtc": "2026-12-27T15:06:42.412+00:00",
+        "endedUtc": "2026-12-27T15:07:22.472+00:00"
+      },
+      {
+        "arm": "B",
+        "sha": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+        "seededResults": 70050,
+        "secondsConfigured": 30,
+        "exit": 0,
+        "result": {
+          "users": 10,
+          "requests": 1638,
+          "p50": 5,
+          "p95": 172.9,
+          "max": 927.7,
+          "centerCpuPercent": 16.1,
+          "errors": {}
+        },
+        "perPathP95": {
+          "/api/dashboard": 754.5,
+          "/api/nodes?page=1&size=100": 13.7,
+          "/api/results?page=1&size=100": 150.7,
+          "/api/stats/summary": 266.6,
+          "/api/alerts/events?page=1&size=50": 11.8,
+          "/api/schedules": 9.8,
+          "/api/settings": 11.2
+        },
+        "meetsThresholds": true,
+        "startedUtc": "2026-12-27T15:08:42.559+00:00",
+        "endedUtc": "2026-12-27T15:09:24.001+00:00"
+      }
+    ],
+    "summary": {
+      "baselineP95Ms": [
+        335.2,
+        262.2,
+        496.9
+      ],
+      "candidateP95Ms": [
+        149.5,
+        157.7,
+        172.9
+      ],
+      "baselineCpuPercent": [
+        17.4,
+        18.7,
+        16.6
+      ],
+      "candidateCpuPercent": [
+        16.8,
+        15.6,
+        16.1
+      ],
+      "baselinePassed": 1,
+      "candidatePassed": 3,
+      "medianP95DropPercent": 52.953460620525064
+    },
+    "measuredRuntimeIdentity": {
+      "referenceCommit": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+      "unchangedBlobIds": {
+        "cmd": "40dceecdfbee3eb15fabc95d6a0b59f6087f0120",
+        "migrations": "6c5c76b8bffd4b0e195c0d1eef4f42cf841b66fc",
+        "go.mod": "bb2e2829044c7fa9f27a0552eb98570dbd11e41d",
+        "go.sum": "9de0114dbdb043486a48f0bb8fdf04506c8fc37e",
+        "tests/perf": "b4e3e5abc9557ab0a1c2a8e96931483856c03793",
+        "ui": "c8488b9026a572b4e6cbb26827f64a4c4354b96a"
+      },
+      "rule": "The immutable raw receipt and these measured runtime blobs identify this comparison. Later doc/test-only delivery commits may have another HEAD; verify runtime equivalence once in the active QA handoff. Historical evidence remains valid after later source changes.",
+      "internalProductionManifest": {
+        "excludedSuffix": "_test.go",
+        "baseline": {
+          "count": 230,
+          "sha256": "7e0762d24ce1a581de520d351e38f42d473dd4201a4afe48edf6cf4a551031a1"
+        },
+        "candidate": {
+          "count": 231,
+          "sha256": "c30d85d6e094499266c50e28921cea943014292cf0418d5948a79463b45f9bc6"
         }
       }
     }
