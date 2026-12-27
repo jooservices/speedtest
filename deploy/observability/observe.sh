@@ -68,12 +68,17 @@ import json, re, sys
 KEYS = ("ts", "time", "readyz", "readyz_ms", "outcome", "stage", "curl_family", "dns_ms", "connect_ms", "tls_ms", "first_byte_ms", "total_ms", "cert_days", "cert_status", "disk_free_pct")
 SAFE = re.compile(r"^[A-Za-z0-9_.:+-]{0,40}$")
 TARGET = re.compile(r"^https?://(\[[0-9a-f:.]{2,45}\]|[a-z0-9._-]{1,253})(:[0-9]{1,5})?$")
+MAXLINE = 4096
+MAXINT = 10**13
 for line in sys.stdin:
+    # Oversized lines are dropped before JSON parsing; deeply nested ones raise RecursionError, not ValueError.
     try:
+        if len(line) > MAXLINE:
+            raise ValueError
         d = json.loads(line)
         if not isinstance(d, dict) or d.get("msg") != "probe":
             raise ValueError
-    except ValueError:
+    except (ValueError, RecursionError):
         print(json.dumps({"unparsed": "line ignored"}))
         continue
     out = {}
@@ -84,7 +89,8 @@ for line in sys.stdin:
         out["target"] = "hidden"
     for k in KEYS:
         v = d.get(k)
-        if v is None or isinstance(v, (int, float)) and not isinstance(v, bool) or isinstance(v, str) and SAFE.fullmatch(v):
+        # The probe emits integers or null: floats (NaN, Infinity), bools and huge integers are not printed.
+        if v is None or isinstance(v, int) and not isinstance(v, bool) and abs(v) <= MAXINT or isinstance(v, str) and SAFE.fullmatch(v):
             if k in d:
                 out[k] = v
     print(json.dumps(out))

@@ -95,6 +95,28 @@ class ObserveProbeTests(unittest.TestCase):
         self.assertIn('"target": "hidden"', out)
         self.assertIn('"target": "https://speedtest.example.test"', out)
 
+    def test_probe_status_survives_nested_oversized_and_non_finite_lines(self):
+        import json
+        good = {"msg": "probe", "target": "https://speedtest.example.test", "outcome": "ready", "readyz": 200,
+                "first_byte_ms": 12, "total_ms": 34, "cert_days": -1}
+        (self.dir / "docker").write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\n"
+            "[ \"$1\" = logs ] && cat \"$FAKE_LOGS\"\nexit 0\n")
+        logs = self.dir / "logs.txt"
+        bad = dict(good, readyz_ms=10 ** 40, dns_ms=float("nan"), connect_ms=1.5)
+        logs.write_text("\n".join(["[" * 3000, '{"msg": "probe", "padding": "' + "x" * 5000 + '"}',
+                                   json.dumps(bad), '{"msg": "probe", "tls_ms": Infinity}', json.dumps(good)]) + "\n")
+        r, _ = self.run_observe("probe-status", PROBE_CONTAINER="speedtest-probe-public", FAKE_LOGS=str(logs))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout + r.stderr
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(out.count('"unparsed"'), 2)
+        for bad_field in ("readyz_ms", "dns_ms", "connect_ms", "tls_ms", "NaN", "Infinity", "xxxx"):
+            self.assertNotIn(bad_field, out)
+        last = out.strip().splitlines()[-1]
+        self.assertEqual(json.loads(last), {"target": "https://speedtest.example.test", "readyz": 200, "outcome": "ready",
+                                            "first_byte_ms": 12, "total_ms": 34, "cert_days": -1})
+
     def test_vector_status_and_down_cannot_target_a_probe_container(self):
         for cmd in ("status", "down", "up"):
             r, calls = self.run_observe(cmd, OBSERVE_CONTAINER="speedtest-probe-public")
