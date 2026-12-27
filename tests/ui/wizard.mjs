@@ -281,7 +281,7 @@ try {
   }
   passRun = true;
 
-  // Enablement committed but its reply was lost, then the page reloaded: same UUID, one run, no second PUT.
+  // Enablement committed but its reply was lost: same-dialog Refresh queues one run; reload never repeats it.
   activated = false; dropActivation = 'after';
   let before = { puts: activations().length, runs: runs().length };
   dialog = await openActivation();
@@ -291,10 +291,9 @@ try {
   assert.match(saved.commandId, UUID);
   assert.equal(saved.activating, true, 'the run UUID is saved before enablement is confirmed');
   assert.equal(runs().length, before.runs, 'no run before enablement is confirmed');
-  await page.keyboard.press('Escape');
-  dialog = await reopenWizard();
+  await dialog.getByRole('button', { name: 'Refresh' }).click();
   await dialog.getByText(/First result:/).waitFor();
-  assert.equal(runs().length, before.runs + 1, 'the interrupted activation queues exactly one run');
+  assert.equal(runs().length, before.runs + 1, 'same-dialog Refresh queues exactly one run');
   assert.equal(runs().at(-1).headers['idempotency-key'], saved.commandId, 'the run replays the saved UUID');
   assert.equal(activations().length, before.puts + 1, 'no second activation write');
   assert.equal(server.control.requests.filter(r => r.method === 'POST' && (r.path === '/api/nodes' || r.path.endsWith('/installations'))).length, 2, 'no extra node or install writes');

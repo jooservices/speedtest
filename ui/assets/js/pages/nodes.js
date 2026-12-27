@@ -612,6 +612,7 @@
           if (!chosen || !consent.checked || activate.disabled) return;
           activate.disabled = true; picker.disabled = true; consent.disabled = true;
           var commandID = wasUncertain ? resumedCommand : ST.api.key(); // a retry reuses the saved UUID: either write queues at most one run
+          resumedCommand = commandID; // same-dialog Refresh must see the pending run before any reload
           rememberSetup(commandID, undefined, true); // saved before the PUT so a lost reply or reload still replays this exact run
           var requested = { engine: chosen, interval: schedule.config.interval, offset: schedule.config.offset || 0, enabled: true };
           ST.saveSchedule(created.id, { engines: [requested], activate: true }, schedule.reviewed).then(function () {
