@@ -74,7 +74,7 @@ class ObserveProbeTests(unittest.TestCase):
         new = {"level": "INFO", "msg": "probe", "component": "probe", "target": "https://speedtest.example.test",
                "readyz": 0, "readyz_ms": 5001, "outcome": "dns_failure", "stage": "dns", "curl_family": "dns",
                "dns_ms": 5000, "connect_ms": None, "tls_ms": None, "first_byte_ms": 4999, "total_ms": 5001, "cert_days": -1, "disk_free_pct": 40,
-               "padding": "x" * 300}
+               "ttfb_ms": 918273, "padding": "x" * 300}
         legacy = dict(new, target="https://admin:s3cr3t-pw@legacy.example/path?token=tok-9", outcome="ready", readyz=200)
         newline = dict(new, target="https://nl-legacy.example\n", outcome="ready")
         # fake docker prints logs for "logs" calls, one malformed line and one non-JSON line
@@ -92,6 +92,7 @@ class ObserveProbeTests(unittest.TestCase):
             self.assertNotIn(secret, out)
         self.assertNotIn("x" * 50, out)
         self.assertNotIn("ttfb_ms", out)
+        self.assertNotIn("918273", out)
         self.assertIn('"target": "hidden"', out)
         self.assertIn('"target": "https://speedtest.example.test"', out)
 

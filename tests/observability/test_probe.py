@@ -724,13 +724,18 @@ class DoubleTests(ProbeCase):
     def test_malformed_userinfo_is_rejected_without_a_request(self):
         urls = ("http://u@@127.0.0.1:1", "http://u:s3cr3t@@127.0.0.1:1", "http://u:s3 cr3t@127.0.0.1:1",
                 "http://u:s3cr3t\t@127.0.0.1:1", "http://:s3cr3t@127.0.0.1:1", "http://@127.0.0.1:1",
-                "http://u:s3cr3t@x@127.0.0.1:1", "http://u:s3[cr3t@127.0.0.1:1", 'http://u:s3"cr3t@127.0.0.1:1')
+                "http://u:s3cr3t@x@127.0.0.1:1", "http://u:s3[cr3t@127.0.0.1:1", 'http://u:s3"cr3t@127.0.0.1:1',
+                "http://u:s3%GG@127.0.0.1:1", "http://u:s3%2@127.0.0.1:1", "http://u:s3%@127.0.0.1:1")
         for url in urls:
             with self.subTest(url=url):
                 r = self.probe(url, curl=("200|0|0|0|0|0|", 0))
                 self.assertEqual(r.calls, 0)
                 self.assertEqual((r.record["target"], r.record["readyz"], r.record["outcome"]), ("invalid", 0, "invalid_target"))
                 self.assertNotIn("s3", r.proc.stdout + r.proc.stderr)
+        r = self.probe("http://u%3a:s3%00%2F%aF%Fa@127.0.0.1:1", curl=("200|0|0|0|0|0|", 0))
+        self.assertEqual((r.calls, r.record["target"], r.record["outcome"]), (1, "http://127.0.0.1:1", "ready"))
+        self.assertEqual(r.args[-1], "http://127.0.0.1:1/readyz")
+        self.assertNotIn("s3", r.proc.stdout + r.proc.stderr)
 
     def test_percent_encoded_userinfo_is_still_accepted(self):
         r = self.probe("http://u%40x:p%20w-5@127.0.0.1:1", curl=("200|0|0|0|0|0|", 0))
