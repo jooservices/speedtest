@@ -174,9 +174,10 @@ func (s *PostgresStore) beginLocked(ctx context.Context, providers []string) (pg
 	return tx, nil
 }
 
-// reserveAtDatabaseTime counts every dimension at one database instant read under the provider locks.
+// reserveAtDatabaseTime counts every dimension at one database instant read under the provider locks,
+// together with the shared minute allowances persisted at that moment.
 // Any refusal or error rolls back all dimensions. It orders admission only, not network arrival.
-func (s *PostgresStore) reserveAtDatabaseTime(ctx context.Context, providers []string, build func(time.Time) []Reservation) (bool, error) {
+func (s *PostgresStore) reserveAtDatabaseTime(ctx context.Context, providers []string, build func(time.Time, map[string]int) []Reservation) (bool, error) {
 	if len(providers) == 0 {
 		return true, nil
 	}
@@ -189,7 +190,18 @@ func (s *PostgresStore) reserveAtDatabaseTime(ctx context.Context, providers []s
 	if err != nil {
 		return false, err
 	}
-	reservations := build(now)
+	allowances := make(map[string]int, len(providers))
+	window := reservationDay(now, Limit{MinuteWindow: true})
+	for _, provider := range providers {
+		stored, err := readAllowance(ctx, tx, provider, window)
+		if err != nil {
+			return false, err
+		}
+		if stored != nil {
+			allowances[provider] = *stored
+		}
+	}
+	reservations := build(now, allowances)
 	sort.Slice(reservations, func(i, j int) bool { return reservations[i].Provider < reservations[j].Provider })
 	for _, reservation := range reservations {
 		allowed, reserveErr := reserve(ctx, tx, reservation)
@@ -297,15 +309,21 @@ WHERE provider=$1 AND lease_token=$2`, provider, token, now, interval.Microsecon
 }
 
 // extendAtDatabaseTime pushes the expiry of the lease named by token to at least hold after the database instant.
+// It returns ErrLeaseLost when no row holds the token, so a stale extension is never reported as success.
 func (s *PostgresStore) extendAtDatabaseTime(ctx context.Context, provider, token string, hold time.Duration) error {
 	now, err := s.readDatabaseTime(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(ctx, `UPDATE geo_provider_usage
+	tag, err := s.db.Exec(ctx, `UPDATE geo_provider_usage
 SET next_request_at=GREATEST(next_request_at, $3::timestamptz + make_interval(secs => $4::double precision / 1000000.0))
-WHERE provider=$1 AND lease_token=$2`, provider, token, now, hold.Microseconds()); err != nil {
+WHERE provider=$1 AND lease_token=$2`, provider, token, now, hold.Microseconds())
+	if err != nil {
 		return fmt.Errorf("extend geolocation provider lease: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// Another holder took over: nothing was extended, and the caller must not rely on it.
+		return ErrLeaseLost
 	}
 	return nil
 }

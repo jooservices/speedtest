@@ -55,11 +55,26 @@ func TestAC2LeaseExpiresAfterACrashAndIgnoresAStaleReleaseIntegration(t *testing
 		expectUsed(2)
 
 		clock.set(takeover.Add(time.Millisecond))
-		if err := crashed.Extend(ctx, time.Hour); err != nil {
-			t.Fatal(err)
+		nextRequestAt := func() time.Time {
+			t.Helper()
+			var next time.Time
+			if err := pool.QueryRow(ctx, `SELECT next_request_at FROM geo_provider_usage WHERE provider=$1 AND lease_token IS NOT NULL`, window).Scan(&next); err != nil {
+				t.Fatal(err)
+			}
+			return next
+		}
+		before := nextRequestAt()
+		if err := crashed.Extend(ctx, time.Hour); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("a stale extension reported %v, want ErrLeaseLost", err)
+		}
+		if after := nextRequestAt(); !after.Equal(before) {
+			t.Fatalf("the stale Extend moved the successor's next_request_at from %s to %s", before, after)
 		}
 		if err := crashed.Release(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if after := nextRequestAt(); !after.Equal(before) {
+			t.Fatalf("the stale Release moved the successor's next_request_at from %s to %s", before, after)
 		}
 		acquire(takeover.Add(tc.spacing), false) // the stale release did not free the successor's lease
 

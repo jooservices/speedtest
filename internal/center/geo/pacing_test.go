@@ -194,3 +194,18 @@ func TestPacingRefusalHasItsOwnOutcome(t *testing.T) {
 		}
 	}
 }
+
+func TestFreeIPAPILeaseHoldCoversBothBoundedSettlementsWithoutOverflow(t *testing.T) {
+	const settlement = 2 * quotaSettleTimeout
+	longest := time.Duration(math.MaxInt64)
+	for timeout, want := range map[time.Duration]time.Duration{
+		5 * time.Second:          5*time.Second + settlement,
+		longest - settlement:     longest,
+		longest - settlement + 1: longest,
+		longest:                  longest,
+	} {
+		if got := freeIPAPILeaseHold(timeout); got != want {
+			t.Errorf("hold for timeout %d = %d, want %d", timeout, got, want)
+		}
+	}
+}

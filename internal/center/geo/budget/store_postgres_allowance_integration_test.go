@@ -3,6 +3,7 @@
 package budget
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -123,4 +124,106 @@ func TestAC1LowerConfiguredAllowanceHoldsAcrossMixedSourcesIntegration(t *testin
 			}
 		})
 	}
+}
+
+// A peer lowers the shared floor between this source's join and its reservation. The reservation must use the
+// floor persisted under its own lock, so no request leaves at the stale higher rate.
+func TestAllowanceLoweredBetweenJoinAndReserveBindsTheReservationIntegration(t *testing.T) {
+	const provider, window = "freeipapi", "freeipapi-window"
+	const hold = 5 * time.Second
+	pool, ctx := budgetIntegrationPool(t)
+	clock := &scriptedDatabaseClock{}
+	start := time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
+	limits := func(perMinute int) map[string]Limit {
+		return map[string]Limit{
+			provider: {PerMinute: perMinute, DatabaseClock: true},
+			window:   {PerMinute: perMinute, MinuteWindow: true, DatabaseClock: true},
+		}
+	}
+	// pausedStore runs between the committed join and the reservation of its own source.
+	paused := &joinPauseStore{PostgresStore: scriptedPostgresStore(pool, clock)}
+	slow, err := New(limits(60), paused, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := New(limits(1), scriptedPostgresStore(pool, clock), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.set(start)
+	paused.after = func() {
+		// The peer joins at 1/min and the one-minute block it sets is then over, as after a long pause.
+		if _, err := scriptedPostgresStore(pool, clock).joinAllowanceAtDatabaseTime(ctx, window, 1); err != nil {
+			t.Error(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE geo_provider_usage SET blocked_until=NULL WHERE provider=$1`, window); err != nil {
+			t.Error(err)
+		}
+	}
+	lease, ok, err := slow.Acquire(ctx, Interactive, hold, provider, window)
+	if err != nil || !ok {
+		t.Fatalf("the slow source's first admission = (%v, %v)", ok, err)
+	}
+	// Its completion spacing is the lowered floor's 60.01s, not the stale 1.01s.
+	clock.set(start.Add(time.Second))
+	if err := lease.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Duration{2 * time.Second, 30 * time.Second, 60*time.Second + time.Second} {
+		clock.set(start.Add(at))
+		if ok, err := peer.AllowTogether(ctx, Interactive, provider, window); err != nil || ok {
+			t.Fatalf("a request at +%s ran after the floor fell to 1/min: (%v, %v)", at, ok, err)
+		}
+	}
+	clock.set(start.Add(61100 * time.Millisecond))
+	if ok, err := peer.AllowTogether(ctx, Interactive, provider, window); err != nil || !ok {
+		t.Fatalf("the next 1/min admission was refused: (%v, %v)", ok, err)
+	}
+	// The join stayed committed and counted: another higher-configured source still sees the 1/min floor.
+	if got, err := scriptedPostgresStore(pool, clock).joinAllowanceAtDatabaseTime(ctx, window, 60); err != nil || got != 1 {
+		t.Fatalf("persisted allowance = (%d, %v), want 1", got, err)
+	}
+	// The ordinary daily cap still counts every admission.
+	if used, err := scriptedPostgresStore(pool, clock).usedAtDatabaseTime(ctx, provider); err != nil || used != 2 {
+		t.Fatalf("daily count = (%d, %v), want 2", used, err)
+	}
+}
+
+// A refused admission keeps the join it already committed.
+func TestRefusedAdmissionKeepsTheCommittedJoinIntegration(t *testing.T) {
+	const provider, window = "freeipapi", "freeipapi-window"
+	pool, ctx := budgetIntegrationPool(t)
+	clock := &scriptedDatabaseClock{}
+	clock.set(time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC))
+	store := scriptedPostgresStore(pool, clock)
+	if _, err := pool.Exec(ctx, `INSERT INTO geo_provider_usage(provider,day,blocked_until) VALUES($1,$2::date,$3)`,
+		provider, utcDay(time.Date(2026, time.December, 24, 0, 0, 0, 0, time.UTC)), time.Date(2026, time.December, 24, 13, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	broker, err := New(map[string]Limit{
+		provider: {PerMinute: 20, DatabaseClock: true},
+		window:   {PerMinute: 20, MinuteWindow: true, DatabaseClock: true},
+	}, store, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := broker.AllowTogether(ctx, Interactive, provider, window); err != nil || ok {
+		t.Fatalf("a cooled-down provider admitted: (%v, %v)", ok, err)
+	}
+	if got, err := store.joinAllowanceAtDatabaseTime(ctx, window, 60); err != nil || got != 20 {
+		t.Fatalf("persisted allowance = (%d, %v), want 20", got, err)
+	}
+}
+
+type joinPauseStore struct {
+	*PostgresStore
+	after func()
+}
+
+func (s *joinPauseStore) joinAllowanceAtDatabaseTime(ctx context.Context, provider string, perMinute int) (int, error) {
+	allowance, err := s.PostgresStore.joinAllowanceAtDatabaseTime(ctx, provider, perMinute)
+	if err == nil && s.after != nil {
+		s.after()
+	}
+	return allowance, err
 }

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -181,4 +183,175 @@ func TestFreeIPAPIRetryAfterIsDurableAcrossInstancesIntegration(t *testing.T) {
 	freeIPAPISleepUntil(t, ctx, pool, nextFreeIPAPIAdmission(t, ctx, pool).Add(150*time.Millisecond))
 	expectFreeIPAPILookup(t, ctx, b, false)
 	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
+}
+
+// A 429 arrives at once, but both settlement writes stall past their 2s bound. The initial lease already covers
+// timeout plus both bounded settlements, so no peer dispatches before the cooldown could be durable, and a lease
+// that is never released still expires on its own.
+func TestFreeIPAPIDelayedSettlementKeepsThePeerOutUntilTheLeaseExpiresIntegration(t *testing.T) {
+	pool, ctx := freeIPAPIBudgetPool(t)
+	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
+	dropFault := freeIPAPIUsageTrigger(t, ctx, pool, `IF NEW.blocked_until IS NOT NULL THEN PERFORM pg_sleep(3);
+ELSIF TG_OP = 'UPDATE' THEN
+	IF NEW.lease_token IS NOT NULL AND NEW.lease_token IS NOT DISTINCT FROM OLD.lease_token
+		AND NEW.next_request_at IS DISTINCT FROM OLD.next_request_at THEN PERFORM pg_sleep(3); END IF;
+END IF;`)
+	server, requests := freeIPAPIRetryAfterServer(t)
+	const timeout = time.Second
+	short := func(cfg *ProviderConfig) { cfg.Timeout = timeout }
+	a, broker := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0, short)
+	b, _ := freeIPAPIBudgetTestInstance(t, pool, time.Now, server.URL, 60, 0, short)
+
+	started := freeIPAPIDatabaseNow(t, ctx, pool)
+	result := make(chan error, 1)
+	go func() {
+		_, err := a.Lookup(ctx, "198.51.100.7")
+		result <- err
+	}()
+	var finished bool
+	for !finished {
+		select {
+		case err := <-result:
+			if !errors.Is(err, errCooldownNotPersisted) {
+				t.Fatalf("lookup with stalled settlements = %v", err)
+			}
+			finished = true
+		case <-time.After(150 * time.Millisecond):
+			// The settlement is stalled and the cooldown is not durable yet: the peer must not dispatch. It is
+			// refused by the lease, or fails closed while waiting for the provider lock the stalled write holds.
+			if _, err := b.Lookup(ctx, "198.51.100.7"); !errors.Is(err, ErrBudgetExhausted) && !errors.Is(err, errQuotaStoreUnavailable) {
+				t.Fatalf("a peer was admitted while settlement was stalled: %v", err)
+			}
+			if sent := requests.Load(); sent != 1 {
+				t.Fatalf("%d provider requests while settlement was stalled, want 1", sent)
+			}
+		}
+	}
+	settled := freeIPAPIDatabaseNow(t, ctx, pool)
+	if settled.Sub(started) < 2*quotaSettleTimeout {
+		t.Fatalf("settlement finished after %v, the fault did not stall both writes", settled.Sub(started))
+	}
+	// Neither the extension nor the cooldown was stored; the unreleased lease is the only protection left.
+	var blocked bool
+	if err := pool.QueryRow(ctx, `SELECT coalesce(bool_or(blocked_until IS NOT NULL), false) FROM geo_provider_usage WHERE provider=$1`, "freeipapi").Scan(&blocked); err != nil || blocked {
+		t.Fatalf("cooldown stored=%v error=%v", blocked, err)
+	}
+	if _, err := b.Lookup(ctx, "198.51.100.7"); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("a peer was admitted right after the stalled settlement: %v", err)
+	}
+	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
+
+	// Crash recovery stays bounded: the lease ends at timeout plus both settlements plus the spacing.
+	dropFault()
+	freeIPAPISleepUntil(t, ctx, pool, nextFreeIPAPIAdmission(t, ctx, pool).Add(10*time.Millisecond))
+	if bound := nextFreeIPAPIAdmission(t, ctx, pool).Sub(started); bound > timeout+2*quotaSettleTimeout+1010*time.Millisecond+time.Second {
+		t.Fatalf("the unreleased lease held for %v, more than its bound", bound)
+	}
+	if _, err := b.Lookup(ctx, "198.51.100.7"); errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("the peer was still refused after the lease expired: %v", err)
+	}
+	expectFreeIPAPICount(t, ctx, broker, requests, 2, 2)
+}
+
+// The operator procedure in docs/geolocation.md is run as written against a ledger that also holds an ordinary
+// cooldown and a shared allowance: only the verified column is cleared.
+func TestRecoveryProcedureClearsOnlyTheVerifiedStuckValueIntegration(t *testing.T) {
+	pool, ctx := freeIPAPIBudgetPool(t)
+	text, err := os.ReadFile("../../../docs/geolocation.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	section := string(text)
+	section = section[strings.Index(section, "### Recovering a stuck FreeIPAPI block"):]
+	var statements []string
+	for _, block := range strings.Split(section, "```sql\n")[1:] {
+		statements = append(statements, block[:strings.Index(block, "```")])
+	}
+	if len(statements) != 3 {
+		t.Fatalf("found %d SQL blocks in the recovery procedure, want 3", len(statements))
+	}
+	snapshot := func() map[string]string {
+		t.Helper()
+		rows, err := pool.Query(ctx, `SELECT provider || ' ' || day::text,
+	coalesce(blocked_until::text,'-') || '|' || coalesce(next_request_at::text,'-') || '|' || coalesce(lease_token,'-') || '|' || coalesce(minute_allowance::text,'-')
+FROM geo_provider_usage`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		all := map[string]string{}
+		for rows.Next() {
+			var key, value string
+			if err := rows.Scan(&key, &value); err != nil {
+				t.Fatal(err)
+			}
+			all[key] = value
+		}
+		return all
+	}
+	run := func(sql string, values map[string]string) {
+		t.Helper()
+		for key, value := range values {
+			sql = strings.ReplaceAll(sql, key, value)
+		}
+		var kept []string
+		for _, line := range strings.Split(sql, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+				kept = append(kept, line)
+			}
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		body := strings.TrimSpace(strings.Join(kept, "\n"))
+		body = strings.TrimSuffix(strings.TrimPrefix(body, "BEGIN;"), "COMMIT;")
+		tag, err := tx.Exec(ctx, body)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("recovery statement = (%v, %v), want UPDATE 1", tag, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		statement int
+		values    map[string]string
+		row       string
+		cleared   string
+	}{
+		{"cooldown", 1, map[string]string{"<day>": "2026-12-26", "<blocked_until>": "2300-01-01 00:00:00+00"},
+			"freeipapi 2026-12-26", "-|-|-|-"},
+		{"slot", 2, map[string]string{"<day>": "0001-01-01", "<next_request_at>": "2300-01-01 00:00:00+00", "<lease_token>": "stuck"},
+			"freeipapi-window 0001-01-01", "-|-|-|30"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := pool.Exec(ctx, `TRUNCATE geo_provider_usage`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `INSERT INTO geo_provider_usage(provider, day, blocked_until, next_request_at, lease_token, minute_allowance) VALUES
+('freeipapi', '2026-12-26', '2300-01-01 00:00:00+00', NULL, NULL, NULL),
+('freeipapi', '2026-12-27', '2026-12-27 10:00:30+00', NULL, NULL, NULL),
+('freeipapi-window', '0001-01-01', NULL, '2300-01-01 00:00:00+00', 'stuck', 30)`); err != nil {
+				t.Fatal(err)
+			}
+			before := snapshot()
+			run(statements[tc.statement], tc.values)
+			after := snapshot()
+			if len(after) != len(before) {
+				t.Fatalf("rows before=%d after=%d", len(before), len(after))
+			}
+			for key, value := range before {
+				want := value
+				if key == tc.row {
+					want = tc.cleared
+				}
+				if after[key] != want {
+					t.Errorf("row %q = %q, want %q", key, after[key], want)
+				}
+			}
+		})
+	}
 }

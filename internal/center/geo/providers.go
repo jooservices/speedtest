@@ -565,6 +565,15 @@ func newSingleAttemptTransport() *http.Transport {
 	return transport
 }
 
+// freeIPAPILeaseHold is how long the first lease must hold: the request timeout plus the two bounded settlements
+// (the 429 lease extension, then the cooldown write) that can still follow a response received at the timeout.
+// Without the second, a stalled extension could let the lease expire before the cooldown is durable.
+// The sum saturates, so a huge timeout cannot wrap into an expiry in the past.
+func freeIPAPILeaseHold(timeout time.Duration) time.Duration {
+	const settlement = 2 * quotaSettleTimeout
+	return min(timeout, math.MaxInt64-settlement) + settlement
+}
+
 // freeIPAPIDispatchTransport lets one outbound attempt at a time run across every Center, counting
 // each one immediately before the network transport.
 // No database transaction or connection is held during network I/O.
@@ -575,7 +584,7 @@ type freeIPAPIDispatchTransport struct {
 }
 
 func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	lease, allowed, err := t.budget.Acquire(req.Context(), providerPurpose(req.Context()), t.hold, "freeipapi", freeIPAPIWindowKey)
+	lease, allowed, err := t.budget.Acquire(req.Context(), providerPurpose(req.Context()), freeIPAPILeaseHold(t.hold), "freeipapi", freeIPAPIWindowKey)
 	if err != nil {
 		return nil, errQuotaStoreUnavailable
 	}
@@ -599,7 +608,8 @@ func (t *freeIPAPIDispatchTransport) RoundTrip(req *http.Request) (*http.Respons
 	// the cooldown cannot. A successful release below shortens it again.
 	remaining, ttl := freeIPAPIQuota(response, time.Now())
 	if cooldown, cooling := budget.Cooldown(remaining, ttl, response.StatusCode); cooling {
-		// A failed extension leaves the cooldown write as the remaining protection.
+		// A failed or stale extension leaves the cooldown write as the remaining protection; the lease
+		// already covers that write's bounded settlement, so a peer cannot dispatch before it is durable.
 		_ = settle(func(ctx context.Context) error { return lease.Extend(ctx, cooldown) })
 		if cooldown == freeIPAPIUnboundedCooldown {
 			slog.Error("FreeIPAPI advertised an unrepresentable cooldown; lookups stay blocked until an operator clears it")

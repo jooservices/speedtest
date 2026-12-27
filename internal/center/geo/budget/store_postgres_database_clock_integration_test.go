@@ -30,7 +30,7 @@ func scriptedPostgresStore(pool *pgxpool.Pool, clock *scriptedDatabaseClock) *Po
 }
 
 func reserveScriptedDaily(ctx context.Context, store *PostgresStore, provider string, dailyLimit int) (bool, error) {
-	return store.reserveAtDatabaseTime(ctx, []string{provider}, func(now time.Time) []Reservation {
+	return store.reserveAtDatabaseTime(ctx, []string{provider}, func(now time.Time, _ map[string]int) []Reservation {
 		return []Reservation{{Provider: provider, Day: utcDay(now), Minute: now.Truncate(time.Minute), Now: now, DailyLimit: dailyLimit}}
 	})
 }

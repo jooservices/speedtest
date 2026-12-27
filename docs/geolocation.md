@@ -332,8 +332,10 @@ maximum and logs an error. To end such a block, follow [Recovering a stuck FreeI
 Before storing a cooldown,
 the Center extends the held slot over the same period, so a failed cooldown write still holds peers back and does not
 count against the provider's circuit breaker. A shared database outage is a limit of this protection: if the database
-accepts neither write, or the Center stops before them, only the original slot remains. It expires after the provider
-timeout plus the interval, and a peer may then send before the advertised time, however long that was.
+accepts neither write, or the Center stops before them, only the original slot remains. It is taken for the provider
+timeout, the two 2-second ledger writes and the interval, so a slow write cannot let it lapse before the cooldown is
+stored. It expires after that, and a peer may then send before the advertised time, however long that was. An extension
+that finds the slot already taken over reports an error and extends nothing.
 
 Each FreeIPAPI request opens a new HTTP/1.1 connection, so that the HTTP library never repeats a request on its own.
 With the shared ledger, FreeIPAPI redirects are rejected as provider errors and never followed. Update every Center that shares the allowance:
@@ -343,30 +345,48 @@ server, not FreeIPAPI: 11 consecutive completed requests from two instances at 6
 
 ### Recovering a stuck FreeIPAPI block
 
-An unrepresentable cooldown can be held in two rows: `blocked_until` on `freeipapi`, and `next_request_at` with
-`lease_token` on `freeipapi-window` when storing the cooldown or releasing the slot failed. Clearing only one can leave
-FreeIPAPI refused.
+An unrepresentable cooldown can be held in two places: `blocked_until` on a `freeipapi` row, and `next_request_at`
+with `lease_token` on the `freeipapi-window` row when storing the cooldown or releasing the slot failed. Each provider
+has one row per UTC day, and other rows may carry an ordinary cooldown or the shared `minute_allowance`. Clear only the
+one value you have verified as stuck, and leave every other row and column as it is.
 
 1. Stop every Center that shares the ledger. Confirm that you are connected to the intended database and have a current
    backup.
-2. Read both rows. Continue only if `blocked_until` or `next_request_at` is implausibly far ahead; an ordinary provider
-   cooldown must be left to expire.
+2. Read the rows and keep the output.
 
    ```sql
    SELECT provider, day, blocked_until, next_request_at, lease_token, minute_allowance
    FROM geo_provider_usage WHERE provider IN ('freeipapi', 'freeipapi-window') ORDER BY provider, day;
    ```
 
-3. Clear the block in one transaction, then run the `SELECT` again before `COMMIT`. `blocked_until` of `freeipapi` and
-   `next_request_at` and `lease_token` of `freeipapi-window` must be empty, and `minute_allowance` unchanged; otherwise
-   `ROLLBACK`.
+3. Decide which single value is stuck. Continue only if it is implausibly far ahead and an independent source agrees,
+   for example the Center's `FreeIPAPI advertised an unrepresentable cooldown` error log or the provider's 429 answer.
+   An ordinary provider cooldown must be left to expire. If two values are stuck, repeat step 4 once for each.
+4. Clear that value in its own transaction. The statement names the provider, the day and the exact value read in
+   step 2 (`<day>`, `<blocked_until>`, `<next_request_at>`, `<lease_token>`), so it cannot touch another row, and it
+   must report `UPDATE 1`; any other count means the row changed, so `ROLLBACK`. Run the step 2 `SELECT` again before
+   `COMMIT`: only the cleared columns may differ, and the other rows and `minute_allowance` must equal the step 2 output;
+   otherwise `ROLLBACK`.
+
+   For a stuck cooldown:
 
    ```sql
    BEGIN;
-   UPDATE geo_provider_usage SET blocked_until = NULL WHERE provider = 'freeipapi';
-   UPDATE geo_provider_usage SET next_request_at = NULL, lease_token = NULL WHERE provider = 'freeipapi-window';
-   -- run the SELECT above, then:
+   UPDATE geo_provider_usage SET blocked_until = NULL
+   WHERE provider = 'freeipapi' AND day = '<day>'::date AND blocked_until = '<blocked_until>'::timestamptz;
+   -- UPDATE 1, then run the SELECT above, then COMMIT or ROLLBACK
    COMMIT;
    ```
 
-4. Start the Centers.
+   For a stuck slot (`next_request_at` and `lease_token` are one lease and are cleared together):
+
+   ```sql
+   BEGIN;
+   UPDATE geo_provider_usage SET next_request_at = NULL, lease_token = NULL
+   WHERE provider = 'freeipapi-window' AND day = '<day>'::date
+     AND next_request_at = '<next_request_at>'::timestamptz AND lease_token IS NOT DISTINCT FROM '<lease_token>';
+   -- UPDATE 1, then run the SELECT above, then COMMIT or ROLLBACK
+   COMMIT;
+   ```
+
+5. Start the Centers.

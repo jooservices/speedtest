@@ -59,6 +59,9 @@ type Store interface {
 // ErrUnknownProvider is returned for a provider that has no configured limit entry.
 var ErrUnknownProvider = errors.New("unknown geolocation provider")
 
+// ErrLeaseLost is returned by Extend when another holder already took the pacing window over.
+var ErrLeaseLost = errors.New("geolocation provider lease is no longer held")
+
 // Broker decides before each geolocation call whether it may be sent.
 type Broker struct {
 	limits  map[string]Limit
@@ -267,7 +270,7 @@ type databaseClockStore interface {
 	joinAllowanceAtDatabaseTime(ctx context.Context, provider string, perMinute int) (int, error)
 	releaseAtDatabaseTime(ctx context.Context, provider, token string, interval time.Duration) error
 	extendAtDatabaseTime(ctx context.Context, provider, token string, hold time.Duration) error
-	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time) []Reservation) (bool, error)
+	reserveAtDatabaseTime(ctx context.Context, providers []string, build func(now time.Time, allowances map[string]int) []Reservation) (bool, error)
 	blockAtDatabaseTime(ctx context.Context, provider string, ttl time.Duration) error
 	usedAtDatabaseTime(ctx context.Context, provider string) (int, error)
 	pacingAtDatabaseTime(ctx context.Context, query pacingQuery) (time.Duration, bool, error)
@@ -281,7 +284,8 @@ func (b *Broker) databaseClock() (databaseClockStore, error) {
 	return store, nil
 }
 
-// Lease is the pacing window held for one request in flight. Both calls do nothing once another holder took over.
+// Lease is the pacing window held for one request in flight. Once another holder took over, Release does nothing
+// and Extend extends nothing and reports ErrLeaseLost.
 type Lease struct {
 	// Release starts the minimum interval at completion.
 	Release func(context.Context) error
@@ -347,11 +351,17 @@ func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adju
 	if err := joinAllowances(ctx, store, limits); err != nil {
 		return false, err
 	}
-	return store.reserveAtDatabaseTime(ctx, providers, func(now time.Time) []Reservation {
+	return store.reserveAtDatabaseTime(ctx, providers, func(now time.Time, allowances map[string]int) []Reservation {
 		now = now.UTC()
 		reservations := make([]Reservation, 0, len(providers))
 		for _, provider := range providers {
-			reservation := b.reservation(provider, limits[provider], now, purpose)
+			// A peer may have lowered the shared floor since the join committed; the value read under the
+			// provider lock decides this admission and the spacing a lease restores on completion.
+			limit := limits[provider]
+			if allowance, joined := allowances[provider]; joined && limit.MinuteWindow && limit.PerMinute > 0 {
+				limit.PerMinute = min(limit.PerMinute, allowance)
+			}
+			reservation := b.reservation(provider, limit, now, purpose)
 			adjust(&reservation)
 			reservations = append(reservations, reservation)
 		}
@@ -360,7 +370,8 @@ func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adju
 }
 
 // joinAllowances lowers each paced window to the shared allowance. It commits on its own,
-// so a source counts even when its reservation is then refused.
+// so a source counts even when its reservation is then refused. The reservation reads the allowance
+// again under its lock, because a peer can lower it between the two transactions.
 func joinAllowances(ctx context.Context, store databaseClockStore, limits map[string]Limit) error {
 	for provider, limit := range limits {
 		if !limit.MinuteWindow || limit.PerMinute == 0 {

@@ -18,8 +18,8 @@ func (s *leaseStore) joinAllowanceAtDatabaseTime(_ context.Context, _ string, pe
 	return perMinute, nil
 }
 
-func (s *leaseStore) reserveAtDatabaseTime(_ context.Context, _ []string, build func(time.Time) []Reservation) (bool, error) {
-	for _, reservation := range build(noon) {
+func (s *leaseStore) reserveAtDatabaseTime(_ context.Context, _ []string, build func(time.Time, map[string]int) []Reservation) (bool, error) {
+	for _, reservation := range build(noon, nil) {
 		if reservation.LeaseToken != "" {
 			s.held = reservation.MinimumInterval
 		}
