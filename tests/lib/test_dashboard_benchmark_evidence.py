@@ -118,9 +118,14 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
             self.assertEqual(trial["result"]["errors"], {})
         identity = current["measuredRuntimeIdentity"]
         self.assertEqual(identity["referenceCommit"], current["measuredCandidate"])
-        self.assertEqual(set(identity["unchangedBlobIds"]), {"cmd", "internal", "migrations", "go.mod", "go.sum", "tests/perf", "ui"})
+        self.assertEqual(set(identity["unchangedBlobIds"]), {"cmd", "migrations", "go.mod", "go.sum", "tests/perf", "ui"})
         for path, blob in identity["unchangedBlobIds"].items():
             self.assertRegex(blob, r"^[0-9a-f]{40}$", path)
+        manifest = identity["internalProductionManifest"]
+        self.assertEqual(manifest["excludedSuffix"], "_test.go")
+        for arm in ("baseline", "candidate"):
+            self.assertGreater(manifest[arm]["count"], 0)
+            self.assertRegex(manifest[arm]["sha256"], r"^[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

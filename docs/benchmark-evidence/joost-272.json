@@ -410,14 +410,24 @@
       "referenceCommit": "1e1844d1d382f61bc587f35f978d50db403256a5",
       "unchangedBlobIds": {
         "cmd": "bfd8a701cad8db7628a8e1a33c31d2d9f449e5b5",
-        "internal": "3c6630e8a7923e300f4d92e795845bda2aede30e",
         "migrations": "6c5c76b8bffd4b0e195c0d1eef4f42cf841b66fc",
         "go.mod": "bb2e2829044c7fa9f27a0552eb98570dbd11e41d",
         "go.sum": "9de0114dbdb043486a48f0bb8fdf04506c8fc37e",
         "tests/perf": "b4e3e5abc9557ab0a1c2a8e96931483856c03793",
         "ui": "c8488b9026a572b4e6cbb26827f64a4c4354b96a"
       },
-      "rule": "These are the measured candidate runtime and benchmark Git object IDs. Verify a later delivery commit against them once in its QA receipt; this document does not pin future HEAD revisions."
+      "rule": "The listed Git objects and internal production-file manifest identify the measured baseline and candidate runtime. Verify any later delivery commit once in a separate QA receipt; test-only and evidence-file changes do not imply runtime drift.",
+      "internalProductionManifest": {
+        "excludedSuffix": "_test.go",
+        "baseline": {
+          "count": 230,
+          "sha256": "7e0762d24ce1a581de520d351e38f42d473dd4201a4afe48edf6cf4a551031a1"
+        },
+        "candidate": {
+          "count": 231,
+          "sha256": "9b4d2f66a61f3525d24c7816570a157102e96627b5f31759fd6b85ffe8f4c992"
+        }
+      }
     }
   }
 }
