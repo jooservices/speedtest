@@ -21,7 +21,7 @@ usage() {
 Usage: install.sh --token TOKEN --name NAME
 
   --token TOKEN   one-time enrolment token shown by the dashboard
-  --name NAME     name of this node (letters, digits, dot, dash, underscore, space)
+  --name NAME     name registered for this node in the dashboard
 EOF
 }
 
@@ -60,9 +60,11 @@ if [ -z "$token" ] || [ -z "$name" ]; then
 	exit 2
 fi
 case "$name" in
-*[!A-Za-z0-9._\ -]*) die "the node name may only contain letters, digits, dot, dash, underscore and space" ;;
+*'
+'*) die "the node name must be on one line" ;;
 esac
-if [ "${#name}" -gt 64 ]; then die "the node name is too long (64 characters at most)"; fi
+if printf '%s' "$name" | LC_ALL=C grep -q '[[:cntrl:]]'; then die "the node name may not contain control characters"; fi
+if [ "$(printf '%s' "$name" | LC_ALL=C wc -c)" -gt 400 ]; then die "the node name exceeds the supported size"; fi
 
 [ "$(uname -s)" = "Linux" ] || die "this installer supports Linux only"
 if [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
@@ -153,7 +155,8 @@ seed_config() {
 	printf 'SPEEDTEST_AGENT_CENTER=%s\n' "$CENTER_URL" >"$dir/.env"
 	# Use unambiguous paths. The generic speedtest alias may be Python's local CLI.
 	printf 'SPEEDTEST_LIBRESPEED_BINARY=/usr/local/bin/librespeed-cli\nSPEEDTEST_OOKLA_BINARY=/usr/local/bin/ookla-speedtest\n' >>"$dir/.env"
-	printf 'name: %s\nengine: librespeed\n' "$name" >"$dir/config.yaml"
+	escaped_name="$(printf '%s' "$name" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	printf 'name: "%s"\nengine: librespeed\n' "$escaped_name" >"$dir/config.yaml"
 	printf 'After the first heartbeat, enable LibreSpeed under Node settings and save engine schedules. Configure any private server list before enabling.\n'
 }
 

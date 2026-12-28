@@ -7,6 +7,7 @@ import pathlib
 import re
 import sys
 import runpy
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -53,6 +54,11 @@ def evaluate_stale_rule(rule: dict, samples: dict[str, float], now: float) -> di
 
 _CANARY = "synthetic-canary-7f3e9a"
 _SCRIPT = pathlib.Path(SPEC.origin)
+
+
+def register_re_match(conn):
+    """OpenObserve's re_match(field, pattern) for SQLite. Python re is only a stand-in: the green control is the real OpenObserve v1.1.2 run."""
+    conn.create_function("re_match", 2, lambda value, pattern: int(value is not None and re.search(pattern, value) is not None))
 
 
 class _RecordingClient:
@@ -194,7 +200,7 @@ class DashboardTests(unittest.TestCase):
         panels = provision.dashboard()["tabs"][0]["panels"]
         ids = [p["id"] for p in panels]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(panels), 12)
+        self.assertEqual(len(panels), 13)
         for p in panels:
             self.assertTrue(p["queries"][0]["query"])
             self.assertIn(p["queryType"], ("promql", "sql"))
@@ -225,8 +231,8 @@ def rule_holds(rule: dict, value: float) -> bool:
 
 
 class NotificationRuleTests(unittest.TestCase):
-    def test_the_four_notification_rules_exist_and_the_total_is_sixteen(self):
-        self.assertEqual(len(provision.ALERTS), 16)
+    def test_the_four_notification_rules_exist_and_the_total_is_seventeen(self):
+        self.assertEqual(len(provision.ALERTS), 17)  # sixteen before the probe-target-invalid configuration rule
         for name in NOTIFICATION_RULES:
             self.assertEqual(alert_named(name)["stream_type"], "metrics", name)
 
@@ -397,6 +403,485 @@ class AlertTests(unittest.TestCase):
             self.assertIn(a["name"], doc)
 
 
+class ReadinessRuleTests(unittest.TestCase):
+    public = "https://speedtest.example.test"
+    internal = "http://127.0.0.1:18090"
+
+    def rows(self, name, samples, at=180):
+        rule = next(a for a in provision.ALERTS if a["name"] == name)
+        body = provision.alert_body(rule, ["fake-receiver"])
+        self.assertEqual(body["query_condition"]["search_event_type"], "alerts")
+        self.assertEqual(body["trigger_condition"]["threshold"], 1)
+        self.assertEqual(body["trigger_condition"]["operator"], ">=")
+        self.assertEqual(body["trigger_condition"]["period"], 3 if name.endswith("unreachable") else 5)
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            register_re_match(conn)
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, probe_id TEXT)")
+            cutoff = at - body["trigger_condition"]["period"] * 60
+            # A sample is (timestamp, target, readyz) or (timestamp, target, readyz, outcome); no outcome = a line from before the field existed.
+            # These samples carry no probe_id: historical rows (the identity field did not exist yet).
+            conn.executemany("INSERT INTO speedtest_logs (_timestamp, component, target, readyz, outcome) VALUES (?, 'probe', ?, ?, ?)",
+                             ((s[0], s[1], s[2], s[3] if len(s) > 3 else None) for s in samples if cutoff <= s[0] <= at))
+            return {r[0]: r[-1] for r in conn.execute(body["query_condition"]["sql"])}
+
+    def test_no_reply_is_specific_to_the_target_and_stops_at_http_recovery(self):
+        name = "speedtest-probe-unreachable"
+        no_reply = [(60, self.public, 0), (120, self.public, 0)]
+        healthy_internal = [(60, self.internal, 200), (120, self.internal, 200)]
+        self.assertEqual(self.rows(name, healthy_internal), {})
+        self.assertEqual(self.rows(name, no_reply[:1] + healthy_internal), {})
+        self.assertEqual(self.rows(name, no_reply + healthy_internal), {self.public: 2})
+        self.assertEqual(self.rows(name, no_reply + healthy_internal + [(150, self.public, 503)]), {})
+        self.assertEqual(self.rows(name, no_reply + healthy_internal + [(150, self.public, 200)]), {})
+        self.assertEqual(self.rows(name, no_reply + [(90, self.public, 200)]), {})
+        self.assertEqual(self.rows(name, no_reply, at=251), {})
+
+    def test_replayed_rows_invalid_target_and_other_targets_do_not_inflate_a_breach(self):
+        name = "speedtest-probe-unreachable"
+        failure = (60, self.public, 0)
+        self.assertEqual(self.rows(name, [failure, failure, (120, self.internal, 0)]), {})
+        self.assertEqual(self.rows(name, [(60, "invalid", 0), (120, "invalid", 0)]), {})
+        with_two_attempts = [failure, failure, (120, self.public, 0), (120, self.internal, 0)]
+        self.assertEqual(self.rows(name, with_two_attempts), {self.public: 2})
+
+    LEGACY = "https://user:synthetic@legacy.example.invalid/path?q=\"x\""
+    IPV6 = "http://[2001:db8::1]:18090"
+    LONGEST = "https://" + ".".join(["a" * 63] * 3 + ["b" * 61]) + ":65535"
+
+    def test_the_longest_current_target_and_bracketed_ipv6_are_admitted(self):
+        self.assertEqual(len(self.LONGEST), 8 + 253 + 6)
+        for name in ("speedtest-probe-unreachable",):
+            both = [(60, self.LONGEST, 0), (120, self.LONGEST, 0), (60, self.IPV6, 0), (120, self.IPV6, 0)]
+            self.assertEqual(self.rows(name, both), {self.LONGEST: 2, self.IPV6: 2})
+
+    def test_a_raw_legacy_target_never_reaches_the_rows_of_either_probe_rule(self):
+        legacy = [(60, self.LEGACY, 0), (120, self.LEGACY, 0), (60, self.LEGACY, 503), (120, self.LEGACY, 503),
+                  (60, "HTTPS://Upper.example", 0), (120, "HTTPS://Upper.example", 0), (60, "https://h/p", 0), (120, "https://h/p", 0)]
+        for name in ("speedtest-probe-unreachable", "speedtest-readyz-failing"):
+            self.assertEqual(self.rows(name, legacy + [(60, self.public, 503), (120, self.public, 503)]),
+                             {self.public: 2} if name.endswith("failing") else {})
+        self.assertEqual(self.rows("speedtest-probe-unreachable", legacy + [(60, self.public, 0), (120, self.public, 0)]), {self.public: 2})
+
+    def test_colon_followed_by_text_is_not_a_safe_target(self):
+        colon = "https://user:synthetic"
+        pairs = [(60, colon, 0), (120, colon, 0), (60, colon, 503), (120, colon, 503)]
+        for name in ("speedtest-probe-unreachable", "speedtest-readyz-failing"):
+            self.assertEqual(self.rows(name, pairs), {})
+        for bad in ("https://user@h", "https://h/p", "https://h?q", 'https://h"', "https://h:80a", "https://user:synthetic", "https://h:80a", "https://h:", "https://a:b:c", "https://[::1", "https://h\n"):
+            self.assertIsNone(re.fullmatch(provision.SAFE_TARGET_PATTERN, bad), bad)
+        for good in ("https://h.example:1", "http://[2001:db8::1]:65535", "https://10.0.0.1", "http://my_host", "http://my_host.int_ernal:8080"):
+            self.assertIsNotNone(re.fullmatch(provision.SAFE_TARGET_PATTERN, good), good)
+
+    def test_one_shared_pattern_is_used_by_the_alert_and_both_panels(self):
+        pattern = provision.SAFE_TARGET_PATTERN
+        self.assertIn(pattern, provision._probe_sql("readyz = 0", "readyz > 0"))
+        for n in (10, 13):
+            self.assertIn(pattern, next(p for p in provision.dashboard()["tabs"][0]["panels"] if p["id"] == f"Panel_ID{n}")["queries"][0]["query"])
+
+    def test_http_failures_stay_separate_and_end_on_200(self):
+        name = "speedtest-readyz-failing"
+        self.assertEqual(self.rows(name, [(60, self.public, 503), (120, self.internal, 503)]), {})
+        two_errors = [(60, self.public, 503), (120, self.public, 503)]
+        self.assertEqual(self.rows(name, two_errors + [(150, self.public, 0)]), {self.public: 2})
+        self.assertEqual(self.rows(name, two_errors + [(150, self.public, 200)]), {})
+
+    def test_a_curl_url_error_on_a_valid_target_stays_out_of_the_outage_alerts(self):
+        """curl exit 3 logs readyz 0 and a real target label with outcome invalid_target: a configuration fault, not an outage."""
+        bad = [(60, self.public, 0, "invalid_target"), (120, self.public, 0, "invalid_target")]
+        self.assertEqual(self.rows("speedtest-probe-unreachable", bad), {})
+        self.assertEqual(self.rows("speedtest-readyz-failing", bad), {})
+        # Rows written before the outcome field existed (NULL) still count, and real outages still count beside the fault.
+        self.assertEqual(self.rows("speedtest-probe-unreachable", [(60, self.public, 0), (120, self.public, 0)]), {self.public: 2})
+        self.assertEqual(self.rows("speedtest-probe-unreachable", bad + [(60, self.public, 0, "connect_failed"), (120, self.public, 0, "connect_failed")]), {self.public: 2})
+
+
+class ProbeIdentityRuleTests(unittest.TestCase):
+    """Two managed probes on one origin but under different base paths share the safe `target` label (probe.sh never logs the path).
+    The opaque `probe_id` (host-computed keyed HMAC of the named probe's configuration; the URL and key never reach the row) keeps their state apart in the rules, rows and panels."""
+    PUB = "https://speedtest.example.test"
+    A, B, C = "a1b2c3d4e5f6", "0123456789ab", "ffffffffffff"
+    RULES = {"speedtest-probe-unreachable": 0, "speedtest-readyz-failing": 503}
+
+    def rows(self, name, samples, at=180):
+        """samples: (ts, target, probe_id, readyz[, outcome]); probe_id None = a historical row written before the field existed."""
+        rule = next(a for a in provision.ALERTS if a["name"] == name)
+        body = provision.alert_body(rule, ["fake-receiver"])
+        cutoff = at - body["trigger_condition"]["period"] * 60
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            register_re_match(conn)
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, probe_id TEXT)")
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, 'probe', ?, ?, ?, ?)",
+                             ((s[0], s[1], s[3], s[4] if len(s) > 4 else None, s[2]) for s in samples if cutoff <= s[0] <= at))
+            return sorted(conn.execute(body["query_condition"]["sql"]).fetchall())
+
+    def test_red_control_a_200_from_another_path_does_not_clear_the_failing_one(self):
+        for name, bad in self.RULES.items():
+            a_down = [(60, self.PUB, self.A, bad), (120, self.PUB, self.A, bad)]
+            self.assertEqual(self.rows(name, a_down + [(150, self.PUB, self.B, 200)]), [(self.PUB, self.A, 2)], name)
+
+    def test_the_reverse_probe_failing_is_kept_and_a_own_recovery_still_clears(self):
+        for name, bad in self.RULES.items():
+            b_down = [(60, self.PUB, self.B, bad), (120, self.PUB, self.B, bad)]
+            self.assertEqual(self.rows(name, b_down + [(150, self.PUB, self.A, 200)]), [(self.PUB, self.B, 2)], name)
+            self.assertEqual(self.rows(name, b_down + [(150, self.PUB, self.B, 200)]), [], name)
+            self.assertEqual(self.rows(name, b_down[:1] + [(150, self.PUB, self.A, 200)]), [], name)
+
+    def test_both_probes_failing_give_two_distinct_rows(self):
+        for name, bad in self.RULES.items():
+            both = [(60, self.PUB, self.A, bad), (120, self.PUB, self.A, bad), (70, self.PUB, self.B, bad), (130, self.PUB, self.B, bad), (140, self.PUB, self.B, bad)]
+            self.assertEqual(self.rows(name, both), sorted([(self.PUB, self.A, 2), (self.PUB, self.B, 3)]), name)
+
+    def test_a_changed_configuration_is_a_new_identity_so_the_old_failure_is_not_cleared(self):
+        """Same named container, path changed from /a to /c: the restart is a new probe_id, so a 200 of the new configuration cannot clear the old one's failures."""
+        for name, bad in self.RULES.items():
+            old_down = [(60, self.PUB, self.A, bad), (120, self.PUB, self.A, bad)]
+            self.assertEqual(self.rows(name, old_down + [(150, self.PUB, self.C, 200)]), [(self.PUB, self.A, 2)], name)
+            self.assertEqual(self.rows(name, old_down + [(150, self.PUB, self.C, 200)], at=420), [], name)
+
+    def test_historical_rows_without_an_identity_are_one_explicit_legacy_partition(self):
+        for name, bad in self.RULES.items():
+            legacy_down = [(60, self.PUB, None, bad), (120, self.PUB, None, bad)]
+            self.assertEqual(self.rows(name, legacy_down), [(self.PUB, "legacy", 2)], name)
+            self.assertEqual(self.rows(name, legacy_down + [(150, self.PUB, self.A, 200)]), [(self.PUB, "legacy", 2)], name)
+            self.assertEqual(self.rows(name, [(60, self.PUB, self.A, bad), (120, self.PUB, self.A, bad), (150, self.PUB, None, 200)]), [(self.PUB, self.A, 2)], name)
+            self.assertEqual(self.rows(name, legacy_down + [(150, self.PUB, None, 200)]), [], name)
+            self.assertEqual(self.rows(name, [(60, self.PUB, None, bad), (120, self.PUB, self.A, bad)]), [], name)
+
+    def test_a_malformed_or_spoofed_identity_never_reaches_a_row(self):
+        for name, bad in self.RULES.items():
+            for pid in ("A1B2C3D4E5F6", "a1b2c3d4e5f", "a1b2c3d4e5f67", "legacy", "a1b2c3d4e5f\"", "https://h/secret", "a1b2c3d4e5f\n", ""):
+                self.assertEqual(self.rows(name, [(60, self.PUB, pid, bad), (120, self.PUB, pid, bad)]), [], (name, pid))
+
+    def test_rows_and_template_show_the_target_and_the_opaque_id_only(self):
+        rendered = provision.PROBE_ROW_TEMPLATE.format(target=self.PUB, probe_id=self.A, n=2)
+        self.assertEqual(rendered, f"[{self.PUB} probe={self.A} failures=2] ")
+        self.assertNotRegex(provision.PROBE_ROW_TEMPLATE, r"[\r\n\"\\]")
+        for name in self.RULES:
+            sql = provision.alert_body(next(a for a in provision.ALERTS if a["name"] == name), ["d"])["query_condition"]["sql"]
+            self.assertIn(provision.PROBE_ID_PATTERN, sql)
+            self.assertEqual(sql[len("SELECT "):sql.index(" FROM ")], "target, probe_id, COUNT(DISTINCT _timestamp) AS n")
+
+
+class ProbeRestartAlertTests(unittest.TestCase):
+    """JOOST-245 regression: the real probe.sh (stub curl, fake key, no network) feeds the real alert SQL. A restart of an unchanged
+    named probe keeps its identity, so two no-response results across the restart still reach the alert; other paths and changed settings
+    do not share that state; historical rows stay in their own partitions."""
+    SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "deploy/observability/probe.sh"
+    KEY = "".join(('0011223344556677', '8899aabbccddeeff', '0011223344556677', '8899aabbccddeeff'))
+    NO_REPLY = ("000|0|0|0|0|0.010000|", 7)
+    HTTP_503 = ("503|0.001|0.002|0|0.003|0.004|1", 0)
+    HTTP_200 = ("200|0.001|0.002|0|0.003|0.004|1", 0)
+    ORIGIN = "http://speedtest.example.test:18090"
+    RULES = {"speedtest-probe-unreachable": NO_REPLY, "speedtest-readyz-failing": HTTP_503}
+    rows = ProbeIdentityRuleTests.rows
+
+    def line(self, path="/a", name="speedtest-probe-public", curl=NO_REPLY, **env):
+        """One real probe.sh process (one container start) -> (target, probe_id)."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp, "bin")
+            bin_dir.mkdir()
+            (bin_dir / "curl").write_text(f"#!/bin/sh\nprintf '%s' '{curl[0]}'\nexit {curl[1]}\n")
+            (bin_dir / "curl").chmod(0o755)
+            key = pathlib.Path(tmp, "state", "probe-id.key")
+            key.parent.mkdir(mode=0o700)
+            key.write_text(self.KEY + "\n")
+            key.chmod(0o600)
+            e = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "PROBE_URL": self.ORIGIN + path, "PROBE_NAME": name, "PROBE_DATA_DIR": "/"}
+            e.update(env)
+            # The identity is computed on the host exactly as observe.sh does (probe.sh -config | probe_id.py), then only the 12 digits reach probe.sh.
+            cfg = subprocess.run(["sh", str(self.SCRIPT), "-config"], env=e, capture_output=True, text=True, timeout=30, check=True).stdout
+            helper = self.SCRIPT.parent / "probe_id.py"
+            pid = subprocess.run([sys.executable, "-I", str(helper), "--key-file", str(key), "--repo-root", str(self.SCRIPT.parents[2])], input=cfg, capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+            out = subprocess.run(["sh", str(self.SCRIPT)], env={**e, "PROBE_ID": pid}, capture_output=True, text=True, timeout=30, check=True).stdout
+        rec = json.loads(out)
+        self.assertRegex(rec["probe_id"], r"^[0-9a-f]{12}$")
+        for leaked in ("/a", "/b", "secret"):
+            self.assertNotIn(leaked, rec["target"] + rec["probe_id"])
+        return rec["target"], rec["probe_id"]
+
+    def test_two_no_response_results_across_a_same_configuration_restart_still_alert(self):
+        for name, curl in self.RULES.items():
+            before, after = self.line(curl=curl), self.line(curl=curl)  # two processes: a restart between the results
+            self.assertEqual(before, after, name)
+            target, pid = before
+            self.assertEqual(self.rows(name, [(60, target, pid, 0 if curl is self.NO_REPLY else 503), (120, target, pid, 0 if curl is self.NO_REPLY else 503)]),
+                             [(target, pid, 2)], name)
+
+    def test_paths_on_one_host_and_port_keep_separate_streaks(self):
+        for name, curl in self.RULES.items():
+            bad = 0 if curl is self.NO_REPLY else 503
+            (ta, a), (tb, b) = self.line("/a", curl=curl), self.line("/b", curl=curl)
+            self.assertEqual(ta, tb)
+            self.assertNotEqual(a, b)
+            self.assertEqual(self.rows(name, [(60, ta, a, bad), (120, ta, a, bad), (150, tb, b, 200)]), [(ta, a, 2)], name)
+            self.assertEqual(self.rows(name, [(60, ta, a, bad), (120, tb, b, bad)]), [], name)
+
+    def test_a_changed_configuration_does_not_continue_the_old_streak(self):
+        for name, curl in self.RULES.items():
+            bad = 0 if curl is self.NO_REPLY else 503
+            (t, old), (_, new) = self.line(curl=curl), self.line(curl=curl, PROBE_TIMEOUT="3")
+            self.assertNotEqual(old, new)
+            self.assertEqual(self.rows(name, [(60, t, old, bad), (120, t, new, bad)]), [], name)
+            self.assertEqual(self.rows(name, [(60, t, old, bad), (120, t, old, bad), (150, t, new, 200)]), [(t, old, 2)], name)
+
+    def test_historical_rows_stay_in_their_own_partitions_next_to_keyed_ones(self):
+        for name, curl in self.RULES.items():
+            bad = 0 if curl is self.NO_REPLY else 503
+            t, pid = self.line(curl=curl)
+            old_random = "a1b2c3d4e5f6"  # a valid id written by the previous random-per-process revision
+            history = [(30, t, None, bad), (40, t, old_random, bad), (50, t, old_random, bad)]
+            self.assertEqual(self.rows(name, history + [(60, t, pid, bad), (120, t, pid, bad)]), sorted([(t, old_random, 2), (t, pid, 2)]), name)
+            self.assertEqual(self.rows(name, history + [(60, t, pid, bad)]), [(t, old_random, 2)], name)
+            self.assertEqual(self.rows(name, [(60, t, None, bad), (120, t, None, bad), (150, t, pid, 200)]), [(t, "legacy", 2)], name)
+
+    def test_new_unkeyed_direct_one_shot_producers_are_rejected_so_the_legacy_partition_only_holds_history(self):
+        """Old behaviour: two direct one-shot runs of different paths emitted probe_id null and were conflated into `legacy` (a 200 of one cleared the other).
+        Now a run without a host-computed id writes no record at all, so nothing new can reach `legacy`; only rows written before the field existed do."""
+        import subprocess
+        for name, curl in self.RULES.items():
+            bad = 0 if curl is self.NO_REPLY else 503
+            with tempfile.TemporaryDirectory() as tmp:
+                bin_dir = pathlib.Path(tmp, "bin")
+                bin_dir.mkdir()
+                (bin_dir / "curl").write_text(f"#!/bin/sh\nprintf '%s' '{curl[0]}'\nexit {curl[1]}\n")
+                (bin_dir / "curl").chmod(0o755)
+                for path in ("/a", "/b"):
+                    e = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "PROBE_URL": self.ORIGIN + path, "PROBE_DATA_DIR": "/"}
+                    r = subprocess.run(["sh", str(self.SCRIPT)], env=e, capture_output=True, text=True, timeout=30)
+                    self.assertEqual((r.returncode, r.stdout), (2, ""), (name, path))
+            # What the rejected records would have done: both paths conflate in `legacy`, and one path's 200 hides the other's outage.
+            t = self.ORIGIN
+            conflated = [(60, t, None, bad), (120, t, None, bad)]
+            self.assertEqual(self.rows(name, conflated + [(150, t, None, 200)]), [], name)
+            # Historical rows keep that behaviour explicitly, and stay apart from every keyed probe.
+            self.assertEqual(self.rows(name, conflated), [(t, "legacy", 2)], name)
+
+
+class ProbeNotificationRowTests(unittest.TestCase):
+    """JOOST-245 review 1: the notification names the affected target and its failure count (OpenObserve alert row_template + destination {rows})."""
+    PROBE_RULES = ("speedtest-probe-unreachable", "speedtest-readyz-failing")
+    CFG = {"webhook": "https://hooks.example.test/x", "bot": "123:abc", "chat": "42"}
+
+    def body(self, name):
+        return provision.alert_body(next(a for a in provision.ALERTS if a["name"] == name), ["d"])
+
+    def test_only_the_per_target_probe_rules_carry_a_row_template(self):
+        for a in provision.ALERTS:
+            want = provision.PROBE_ROW_TEMPLATE if a["name"] in self.PROBE_RULES else ""
+            self.assertEqual(provision.alert_body(a, ["d"])["row_template"], want, a["name"])
+        self.assertEqual(provision.PROBE_ROW_TEMPLATE.count("{"), 3)
+        self.assertIn("{target}", provision.PROBE_ROW_TEMPLATE)
+        self.assertIn("{probe_id}", provision.PROBE_ROW_TEMPLATE)
+        self.assertIn("{n}", provision.PROBE_ROW_TEMPLATE)
+
+    def test_row_template_uses_only_columns_the_query_selects_and_has_no_line_break(self):
+        for name in self.PROBE_RULES:
+            sql = self.body(name)["query_condition"]["sql"]
+            selected = sql[len("SELECT "):sql.index(" FROM ")]
+            self.assertEqual(selected, "target, probe_id, COUNT(DISTINCT _timestamp) AS n")
+        self.assertNotRegex(provision.PROBE_ROW_TEMPLATE, r"[\r\n\"\\]")
+
+    def test_every_real_destination_template_renders_rows_and_stays_valid_json(self):
+        wanted = provision._wanted_destinations(self.CFG)
+        self.assertEqual([w[0] for w in wanted], ["speedtest-webhook", "speedtest-telegram"])
+        rows = "".join(provision.PROBE_ROW_TEMPLATE.format(target=t, probe_id="a1b2c3d4e5f6", n=n) for t, n in (("https://speedtest.example.test", 2), ("http://127.0.0.1:18090", 3)))
+        for name, _url, text in wanted:
+            self.assertIn("{rows}", text, name)
+            rendered = json.loads(text.replace("{alert_name}", "speedtest-probe-unreachable").replace("{alert_description}", "d").replace("{rows}", rows))
+            body = rendered["text"]
+            self.assertIn("https://speedtest.example.test", body)
+            self.assertIn("2", body)
+            self.assertIn("http://127.0.0.1:18090", body)
+
+    def test_unrouted_placeholder_stays_unchanged(self):
+        self.assertEqual(provision._wanted_destinations({"webhook": "", "bot": "", "chat": ""}), [])
+
+
+class DashboardProbeViewTests(unittest.TestCase):
+    """JOOST-245 review 2: per-target observed outcomes, honest unknowns, and certificate days that ignore the internal HTTP probe."""
+
+    def panel(self, n):
+        return next(p for p in provision.dashboard()["tabs"][0]["panels"] if p["id"] == f"Panel_ID{n}")
+
+    def run_sql(self, n, lines):
+        sql = self.panel(n)["queries"][0]["query"]
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.create_function("histogram", 2, lambda ts, _i: ts // 300 * 300)
+            register_re_match(conn)
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, cert_days INTEGER, disk_free_pct INTEGER, probe_id TEXT)")
+            # A line is (ts, component, target, readyz, outcome, cert_days, disk[, probe_id]); no probe_id = a historical row.
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (tuple(x) + (None,) * (8 - len(x)) for x in lines))
+            return conn.execute(sql).fetchall()
+
+    PUB, INT = "https://speedtest.example.test", "http://127.0.0.1:18090"
+
+    def test_panel_10_shows_each_target_without_healthy_target_masking_failure(self):
+        p = self.panel(10)
+        self.assertEqual(p["type"], "table")
+        self.assertEqual([c["column"] for c in p["queries"][0]["fields"]["y"]], ["healthy", "no_reply", "unhealthy"])
+        rows = self.run_sql(10, [(10, "probe", self.PUB, 0, "connect_failed", -1, 50),
+                                 (20, "probe", self.PUB, 503, "http_unhealthy", 20, 50),
+                                 (30, "probe", self.INT, 200, "ready", -1, 50),
+                                 (40, "probe", self.INT, 200, "ready", -1, 50)])
+        self.assertEqual(rows, [(f"{self.INT} [legacy]", 2, 0, 0), (f"{self.PUB} [legacy]", 0, 1, 1)])
+        self.assertIn("separate paired ledger", p["description"].lower())
+
+    def test_per_target_panel_counts_observed_outcomes_and_marks_missing_unknown(self):
+        p = self.panel(13)
+        self.assertEqual(p["type"], "table")
+        rows = self.run_sql(13, [(10, "probe", self.PUB, 0, "connect_failed", -1, 50), (20, "probe", self.PUB, 0, "connect_failed", -1, 50),
+                                 (30, "probe", self.PUB, 200, "ready", 30, 50), (40, "probe", self.INT, 200, "ready", -1, 50),
+                                 (50, "probe", self.INT, 0, None, -1, 50), (60, "center", "x", 0, "ready", -1, 1)])
+        self.assertEqual(sorted(rows), sorted([(f"{self.INT} [legacy]", "ready", 1), (f"{self.INT} [legacy]", "unknown (no outcome logged)", 1),
+                                                (f"{self.PUB} [legacy]", "connect_failed", 2), (f"{self.PUB} [legacy]", "ready", 1)]))
+        text = p["description"].lower()
+        self.assertIn("scheduled", text)
+        self.assertIn("24h", text)
+        self.assertIn("ledger", text)
+        self.assertEqual([c["column"] for c in p["queries"][0]["fields"]["y"]], ["outcome", "probes"])
+
+    def test_panels_group_unsafe_legacy_targets_under_a_constant_label_and_never_show_them(self):
+        legacy = "https://user:synthetic@legacy.example.invalid/path?q=\"x\""
+        colon = "https://user:synthetic"
+        ipv6 = "https://[2001:db8::1]:8443"
+        longest = "https://" + ".".join(["a" * 63] * 3 + ["b" * 61]) + ":65535"
+        hidden = provision.UNSAFE_TARGET_LABEL
+        lines = [(10, "probe", legacy, 0, None, -1, 50), (20, "probe", legacy, 200, "ready", -1, 50), (30, "probe", "invalid", 0, "invalid_target", -1, 50), (35, "probe", colon, 0, None, -1, 50),
+                 (40, "probe", ipv6, 200, "ready", -1, 50), (50, "probe", longest, 0, "connect_failed", -1, 50)]
+        rows10 = self.run_sql(10, lines)
+        self.assertEqual(sorted(rows10), sorted([(f"{hidden} [legacy]", 1, 2, 0), ("invalid [legacy]", 0, 1, 0), (f"{ipv6} [legacy]", 1, 0, 0), (f"{longest} [legacy]", 0, 1, 0)]))
+        rows13 = self.run_sql(13, lines)
+        self.assertEqual(sorted(rows13), sorted([(f"{hidden} [legacy]", "ready", 1), (f"{hidden} [legacy]", "unknown (no outcome logged)", 2), ("invalid [legacy]", "invalid_target", 1),
+                                                 (f"{ipv6} [legacy]", "ready", 1), (f"{longest} [legacy]", "connect_failed", 1)]))
+        for row in rows10 + rows13:
+            self.assertNotIn("synthetic", repr(row))
+            self.assertNotIn("legacy.example", repr(row))
+
+    def test_panels_keep_two_probes_on_one_origin_apart_and_never_show_a_malformed_identity(self):
+        a, b = "a1b2c3d4e5f6", "0123456789ab"
+        lines = [(10, "probe", self.PUB, 0, "connect_failed", -1, 50, a), (20, "probe", self.PUB, 0, "connect_failed", -1, 50, a),
+                 (30, "probe", self.PUB, 200, "ready", 30, 50, b), (40, "probe", self.PUB, 0, "connect_failed", -1, 50, "https://h/secret?token=x"),
+                 (50, "probe", self.PUB, 0, "connect_failed", -1, 50)]
+        rows10 = self.run_sql(10, lines)
+        self.assertEqual(sorted(rows10), sorted([(f"{self.PUB} [{a}]", 0, 2, 0), (f"{self.PUB} [{b}]", 1, 0, 0),
+                                                 (f"{self.PUB} [hidden]", 0, 1, 0), (f"{self.PUB} [legacy]", 0, 1, 0)]))
+        rows13 = self.run_sql(13, lines)
+        self.assertEqual(sorted(rows13), sorted([(f"{self.PUB} [{a}]", "connect_failed", 2), (f"{self.PUB} [{b}]", "ready", 1),
+                                                 (f"{self.PUB} [hidden]", "connect_failed", 1), (f"{self.PUB} [legacy]", "connect_failed", 1)]))
+        for row in rows10 + rows13:
+            self.assertNotIn("secret", repr(row))
+
+    def test_per_target_query_does_not_infer_missing_samples(self):
+        sql = self.panel(13)["queries"][0]["query"].upper()
+        for banned in ("LAG(", "LEAD(", "GENERATE_SERIES", "SEQUENCE", "HISTOGRAM"):
+            self.assertNotIn(banned, sql)
+
+    def test_certificate_days_ignore_minus_one_but_disk_is_preserved(self):
+        rows = self.run_sql(11, [(10, "probe", self.INT, 200, "ready", -1, 40), (20, "probe", self.PUB, 200, "ready", 30, 55), (30, "probe", self.PUB, 200, "ready", 12, 60)])
+        self.assertEqual(rows, [(0, 40, 12)])
+        only_internal = self.run_sql(11, [(10, "probe", self.INT, 200, "ready", -1, 40)])
+        self.assertEqual(only_internal, [(0, 40, None)])
+        expired = self.run_sql(11, [(10, "probe", self.PUB, 200, "ready", 0, 40), (20, "probe", self.INT, 200, "ready", -1, 70)])
+        self.assertEqual(expired, [(0, 40, 0)])
+
+
+class InvalidTargetRuleTests(unittest.TestCase):
+    """The separate scheduled configuration alert for outcome invalid_target (JOOST-245 finding 2)."""
+    name = "speedtest-probe-target-invalid"
+    public = "https://speedtest.example.test"
+
+    def rule(self):
+        return next(a for a in provision.ALERTS if a["name"] == self.name)
+
+    def body(self):
+        return provision.alert_body(self.rule(), ["fake-receiver"])
+
+    def fired(self, samples, at=300):
+        """Evaluate like OpenObserve v1.1.2 does: run the SQL over the period and compare the number of ROWS returned with
+        the threshold (the observed behaviour; the value of a column is not read). samples: (ts, target, readyz, outcome, stage, family)."""
+        body = self.body()
+        trigger = body["trigger_condition"]
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE speedtest_logs (_timestamp INTEGER, component TEXT, target TEXT, readyz INTEGER, outcome TEXT, stage TEXT, curl_family TEXT)")
+            cutoff = at - trigger["period"] * 60
+            conn.executemany("INSERT INTO speedtest_logs VALUES (?, 'probe', ?, ?, ?, ?, ?)", (s for s in samples if cutoff <= s[0] <= at))
+            conn.execute("INSERT INTO speedtest_logs VALUES (?, 'center', 'x', 0, 'invalid_target', 'unknown', 'none')", (at,))  # not a probe line
+            rows = conn.execute(body["query_condition"]["sql"]).fetchall()
+        self.assertEqual(trigger["operator"], ">=")
+        return rows, len(rows) >= trigger["threshold"]
+
+    HEALTHY = [(60, "http://127.0.0.1:18090", 200, "ready", "response", "none"), (120, "http://127.0.0.1:18090", 503, "unready", "response", "none")]
+    DNS = [(60, "https://speedtest.example.test", 0, "dns_failure", "dns", "dns"), (120, "https://speedtest.example.test", 0, "dns_timeout", "dns", "timeout")]
+    CONNECT = [(60, "http://127.0.0.1:1", 0, "connect_failed", "connect", "connect"), (120, "http://127.0.0.1:1", 0, "connect_timeout", "connect", "timeout")]
+    LEGACY = [(60, "http://127.0.0.1:18090", 0, None, None, None)]  # a line from before the outcome field existed
+    INVALID = [(240, "invalid", 0, "invalid_target", "unknown", "none")]
+
+    def test_definition_is_new_fixed_and_scheduled_on_the_alerts_event_type(self):
+        body = self.body()
+        self.assertEqual(sum(a["name"] == self.name for a in provision.ALERTS), 1)
+        self.assertFalse(body["is_real_time"])
+        self.assertEqual(body["query_condition"]["type"], "sql")
+        self.assertEqual(body["query_condition"]["search_event_type"], "alerts")
+        self.assertEqual((body["trigger_condition"]["operator"], body["trigger_condition"]["threshold"], body["trigger_condition"]["period"],
+                          body["trigger_condition"]["frequency"], body["trigger_condition"]["frequency_type"]), (">=", 1, 5, 1, "minutes"))
+        self.assertEqual((body["stream_name"], body["stream_type"], body["enabled"]), ("speedtest_logs", "logs", True))
+        self.assertIn("docs/operations.md#probe-target-invalid", body["description"])
+        self.assertNotIn("http", body["description"].replace("https://", "").lower().split("runbook")[0])
+
+    def test_query_is_non_aggregate_and_selects_only_bounded_fields(self):
+        sql = self.rule()["sql"]
+        self.assertEqual(sql, provision.INVALID_TARGET_SQL)
+        upper = sql.upper()
+        for aggregate in ("COUNT", "SUM(", "MAX(", "MIN(", "AVG(", "GROUP BY", "HAVING", "OVER", "DISTINCT", "*"):
+            self.assertNotIn(aggregate, upper, f"v1.1.2 compares the row count with the threshold, so the query must not aggregate ({aggregate})")
+        selected = sql[len("SELECT "):sql.index(" FROM ")]
+        self.assertEqual([c.strip() for c in selected.split(",")], ["outcome", "stage", "curl_family"])
+        for raw in ("target", "url", "path", "message", "msg"):
+            self.assertNotIn(raw, [c.strip().lower() for c in selected.split(",")])
+
+    def test_healthy_dns_and_connect_rows_do_not_fire(self):
+        for label, samples in (("healthy", self.HEALTHY), ("dns", self.DNS), ("connect", self.CONNECT), ("pre-outcome", self.LEGACY),
+                               ("all of them", self.HEALTHY + self.DNS + self.CONNECT + self.LEGACY)):
+            with self.subTest(label):
+                self.assertEqual(self.fired(samples), ([], False))
+        self.assertEqual(self.fired([]), ([], False))
+
+    def test_positive_control_an_invalid_probe_fires_with_bounded_fields_only(self):
+        rows, fires = self.fired(self.INVALID)
+        self.assertTrue(fires)
+        self.assertEqual(rows, [("invalid_target", "unknown", "none")])
+        # The same fault from curl exit 3 on a well-formed target (family url) fires too, beside healthy and failing rows.
+        curl_three = [(250, self.public, 0, "invalid_target", "unknown", "url")]
+        rows, fires = self.fired(self.HEALTHY + self.DNS + self.CONNECT + curl_three)
+        self.assertTrue(fires)
+        self.assertEqual(rows, [("invalid_target", "unknown", "url")])
+        self.assertNotIn(self.public, repr(rows))
+
+    def test_the_condition_follows_the_period(self):
+        self.assertEqual(self.fired(self.INVALID, at=240 + 5 * 60 + 1)[1], False)  # cleared once the probe stops reporting it
+        self.assertEqual(self.fired(self.INVALID, at=240 + 5 * 60)[1], True)
+
+    def test_the_outage_alerts_do_not_read_the_outcome_beyond_excluding_it(self):
+        for name in ("speedtest-probe-unreachable", "speedtest-readyz-failing"):
+            sql = next(a for a in provision.ALERTS if a["name"] == name)["sql"]
+            self.assertIn("target NOT IN ('', 'invalid')", sql)
+            self.assertIn("COALESCE(outcome, '') <> 'invalid_target'", sql)
+
+    def test_existing_alert_ids_names_thresholds_and_the_rename_are_preserved(self):
+        by_name = {a["name"]: a for a in provision.ALERTS}
+        pinned = {"speedtest-probe-unreachable": (1, 3, 10, "alerts"), "speedtest-readyz-failing": (1, 5, 30, "alerts")}
+        for name, (threshold, period, silence, event) in pinned.items():
+            body = provision.alert_body(by_name[name], ["d"])
+            self.assertEqual((body["trigger_condition"]["threshold"], body["trigger_condition"]["period"], body["trigger_condition"]["silence"],
+                              body["query_condition"]["search_event_type"]), (threshold, period, silence, event))
+        self.assertEqual(provision.LEGACY_NAMES, {"speedtest-probe-unreachable": "speedtest-center-down"})
+        for old in ("speedtest-5xx-rate", "speedtest-error-burst", "speedtest-disk-low", "speedtest-certificate-expiring", "speedtest-no-results"):
+            self.assertIn(old, by_name)
+        self.assertNotIn(self.name, provision.LEGACY_NAMES)
+        self.assertNotIn(self.name, provision.LEGACY_NAMES.values())
+
+
 class DryRunTests(unittest.TestCase):
     def test_dry_run_needs_no_credentials_and_writes_nothing(self):
         import io, contextlib, sys
@@ -408,7 +893,7 @@ class DryRunTests(unittest.TestCase):
         finally:
             sys.argv = argv
         self.assertIn("dry run", out.getvalue())
-        self.assertIn("alert: speedtest-center-down", out.getvalue())
+        self.assertIn("alert: speedtest-probe-unreachable", out.getvalue())
 
 
 _GENERATED = object()
@@ -918,7 +1403,7 @@ class InstallationTests(unittest.TestCase):
         code, out = self.cli()
         self.assertEqual(code, 0)
         self.assertIn("dry run", out)
-        self.assertIn("alert: speedtest-center-down", out)
+        self.assertIn("alert: speedtest-probe-unreachable", out)
         self.assertEqual(self.fake.requests, [])
 
     def test_apply_dashboard_only_skips_alerts(self):
@@ -1116,6 +1601,33 @@ class InstallationTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 created = [w for w in self.writes() if w == ("POST", "/api/v2/default/alerts")]
                 self.assertEqual(len(created), len(provision.ALERTS))
+
+    def test_apply_renames_legacy_probe_rule_in_place_and_then_is_quiet(self):
+        self._installed()
+        previous = self.fake.alerts[0]
+        self.assertEqual(previous["name"], "speedtest-probe-unreachable")
+        previous["name"] = "speedtest-center-down"
+        alert_id = previous["alert_id"]
+        self.fake.requests.clear()
+        code, out = self.cli("--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("alert speedtest-probe-unreachable updated", out)
+        self.assertEqual(self.writes(), [("PUT", f"/api/v2/default/alerts/{alert_id}")])
+        self.assertEqual(self.fake.alerts[0]["alert_id"], alert_id)
+        self.assertEqual(self.fake.alerts[0]["name"], "speedtest-probe-unreachable")
+        self.assert_reapply_is_quiet()
+
+    def test_apply_and_verify_report_conflicting_legacy_probe_without_writes(self):
+        self._installed()
+        self.fake.alerts.append({**self.fake.alerts[0], "name": "speedtest-center-down", "alert_id": "legacy-probe"})
+        stored = self.state()
+        for flag in ("--apply", "--verify"):
+            self.fake.requests.clear()
+            code, out = self.cli(flag)
+            self.assertEqual(code, 1)
+            self.assertIn("legacy", out)
+            self.assertEqual(self.writes(), [])
+            self.assertEqual(self.state(), stored)
 
     def test_apply_keeps_duplicate_managed_alerts(self):
         self._installed()

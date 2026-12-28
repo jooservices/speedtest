@@ -159,6 +159,9 @@ func TestSMTPProtocol(t *testing.T) {
 			if (err == nil) != accepted {
 				t.Fatalf("SMTP result=%v", err)
 			}
+			if !accepted {
+				checkSMTPFailure(t, err, "smtp_"+fail)
+			}
 			if relay := finish(); accepted && !strings.Contains(relay.body, "hello\r\nworld") {
 				t.Fatal("SMTP body")
 			}
@@ -208,4 +211,11 @@ func (p preferenceStub) NotificationConfig(_ context.Context, _ pgx.Tx, _ string
 		return p.view, "", p.getErr
 	}
 	return p.view, p.secret, p.secretErr
+}
+
+func checkSMTPFailure(t *testing.T, err error, phase string) {
+	t.Helper()
+	if !errors.Is(err, ErrSend) || err.Error() != ErrSend.Error() || sendReason(err) != phase {
+		t.Fatal("SMTP error classification or public contract changed")
+	}
 }

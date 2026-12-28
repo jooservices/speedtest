@@ -13,7 +13,7 @@ const file = 'ui/assets/js/sample.js';
 // The gate judges the SOURCE TREE and requires every coverage input to exist, so the fixture creates both:
 // the files the coverage mentions (plus any extra the case asks for) and an empty document for each input
 // the case does not supply. A case that wants a missing input passes `inputs`.
-const allInputs = ['e2e', 'smoke', 'wizard', 'unit'];
+const allInputs = ['e2e', 'smoke', 'wizard', 'pre-enrollment-resume', 'unit'];
 
 function run(files, { min = 85, sources = null, inputs = allInputs } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'speedtest-ui-gate-'));
@@ -82,7 +82,23 @@ test('AC1 JOOST-208 every exclusion is printed with its reason', () => {
 test('AC2 JOOST-208 a run whose inputs are missing fails and names each one', () => {
   const result = run({ e2e: coverage(10, 10) }, { inputs: ['e2e'] });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /coverage inputs missing: .*smoke\.json.*wizard\.json.*unit\.json/);
+  assert.match(result.stderr, /coverage inputs missing: .*smoke\.json.*wizard\.json.*pre-enrollment-resume\.json.*unit\.json/);
+});
+
+test('AC2 the pre-enrollment resume input is required on its own', () => {
+  const result = run({ e2e: coverage(10, 10) }, { inputs: allInputs.filter(name => name !== 'pre-enrollment-resume') });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /coverage inputs missing: \.tmp\/coverage\/pre-enrollment-resume\.json$/m);
+});
+
+test('AC2 unique lines from the pre-enrollment resume run lift a low score over the threshold', () => {
+  const base = { lines: lines(100), covered: lines(50), functions: [] };
+  const low = run({ e2e: { [file]: base } });
+  assert.equal(low.status, 1, low.stdout);
+  const resume = { [file]: { lines: lines(100), covered: lines(100).slice(50, 90), functions: [] } };
+  const union = run({ e2e: { [file]: base }, 'pre-enrollment-resume': resume });
+  assert.equal(union.status, 0, union.stdout);
+  assert.match(union.stdout, /90\.0%\s+90\/100\s+ui\/assets\/js\/sample\.js/);
 });
 
 test('AC2 JOOST-208 a run with no source file at all fails instead of reporting success', () => {
