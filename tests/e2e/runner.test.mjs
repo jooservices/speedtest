@@ -22,12 +22,13 @@ function run(scenarios, page, extra = {}) {
   const lines = [];
   const captures = [];
   const evidence = extra.evidence || {
+    directory: '/evidence',
     setScenario(id) { this.scenario = id; },
     async captureFailure(target) {
       const viewport = target.viewportSize ? target.viewportSize() : target.viewport;
       captures.push({ scenario: this.scenario, viewport: viewport && { ...viewport } });
       if (extra.captureFails) return { diagnostic: 'screenshot-failed' };
-      return { file: `/evidence/failures/${this.scenario}.png` };
+      return { file: `/evidence/failures/${this.scenario}-1.png` };
     },
   };
   const options = { ...extra };
@@ -49,7 +50,7 @@ test('AC1 AC2 a failed narrow scenario leaves the next one at 1440x900 with one 
   assert.deepEqual(results.map(item => [item.id, item.ok]), [['SC-A', false], ['SC-B', true]]);
   assert.equal(results[0].error.message, 'detached locator');
   assert.equal(lines.filter(line => line.startsWith('FAIL')).length, 1);
-  assert.equal(lines[0], 'FAIL SC-A title of SC-A: Error detail=unclassified image=/evidence/failures/SC-A.png');
+  assert.equal(lines[0], 'FAIL SC-A title of SC-A: Error detail=unclassified image=failures/SC-A-1.png');
   assert.deepEqual(captures, [{ scenario: 'SC-A', viewport: { width: 390, height: 900 } }]);
 });
 
@@ -85,7 +86,7 @@ test('AC2 a failure and a failed restoration are reported separately and fail th
     scenario('SC-B', async () => {}),
   ], page);
   assert.deepEqual(lines.slice(0, 2), [
-    'FAIL SC-A title of SC-A: Error detail=unclassified image=/evidence/failures/SC-A.png',
+    'FAIL SC-A title of SC-A: Error detail=unclassified image=failures/SC-A-1.png',
     'CLEANUP SC-A could not restore the default viewport: Error',
   ]);
   assert.equal(failed, 3);
@@ -113,7 +114,7 @@ test('AC2 a console problem still fails a scenario that finished without throwin
   const { lines, failed, results } = await run([scenario('SC-A', async () => { problems.push('error: Failed to load resource'); })], page, { problems });
   assert.equal(failed, 1);
   assert.equal(results[0].error.message, 'console problems: error: Failed to load resource');
-  assert.equal(lines[0], 'FAIL SC-A title of SC-A: Error detail=unclassified image=/evidence/failures/SC-A.png');
+  assert.equal(lines[0], 'FAIL SC-A title of SC-A: Error detail=unclassified image=failures/SC-A-1.png');
 });
 
 test('AC1 only the selected scenarios run, and a passing one is reported with its duration', async () => {
@@ -138,6 +139,57 @@ const hostile = () => Object.create(null, {
   stack: { get() { throw new Error('/home/joos/private'); } },
 });
 
+test('AC1 a captured image reference never echoes an arbitrary evidence root path', async () => {
+  const evidence = {
+    directory: '/private/path-token',
+    setScenario() {},
+    async captureFailure() { return { file: '/private/path-token/failures/SC-A-1.png' }; },
+  };
+  const { lines, failed } = await run([
+    scenario('SC-A', async () => { throw new Error('original'); }),
+  ], fakePage(), { evidence });
+  assert.equal(failed, 1);
+  assert.deepEqual(lines, ['FAIL SC-A title of SC-A: Error detail=unclassified image=failures/SC-A-1.png']);
+  assert.ok(!lines.join(' ').includes('path-token'));
+});
+
+test('AC1 an image outside the recorder root or a throwing image getter cannot replace the primary failure', async () => {
+  const original = new Error('original');
+  const outside = {
+    directory: '/safe/evidence',
+    setScenario() {},
+    async captureFailure() { return { file: '/other/path-token/failures/SC-A-1.png' }; },
+  };
+  const first = await run([scenario('SC-A', async () => { throw original; })], fakePage(), { evidence: outside });
+  assert.equal(first.results[0].error, original);
+  assert.deepEqual(first.lines, ['FAIL SC-A title of SC-A: Error detail=unclassified']);
+  const hostile = {
+    directory: '/safe/evidence',
+    setScenario() {},
+    async captureFailure() { return Object.defineProperty({}, 'file', { get() { throw new Error('path-token'); } }); },
+  };
+  const second = await run([scenario('SC-A', async () => { throw original; })], fakePage(), { evidence: hostile });
+  assert.equal(second.results[0].error, original);
+  assert.deepEqual(second.lines, ['FAIL SC-A title of SC-A: Error detail=unclassified']);
+});
+
+test('AC1 arbitrary or throwing capture diagnostics cannot leak or replace the primary failure', async () => {
+  const original = new Error('original');
+  const hostile = [
+    { diagnostic: '/home/joos/private?token=hidden 203.0.113.77' },
+    Object.defineProperty({}, 'diagnostic', { get() { throw new Error('private'); } }),
+  ];
+  for (const result of hostile) {
+    const evidence = { setScenario() {}, async captureFailure() { return result; } };
+    const outcome = await run([scenario('SC-A', async () => { throw original; })], fakePage(), { evidence });
+    assert.equal(outcome.results[0].error, original);
+    assert.deepEqual(outcome.lines, [
+      'FAIL SC-A title of SC-A: Error detail=unclassified',
+      'EVIDENCE SC-A capture capture-diagnostic-unavailable',
+    ]);
+  }
+});
+
 test('AC1 a checkpoint and a timeout stay visible while live data never reaches the log', async () => {
   const timeout = Object.assign(new Error('locator.waitFor: Timeout 30000ms exceeded at https://customer.example/api?token=inert-label from 203.0.113.77 in /home/joos/private'), { name: 'TimeoutError' });
   const { lines, results, failed, captures } = await run([
@@ -147,8 +199,8 @@ test('AC1 a checkpoint and a timeout stay visible while live data never reaches 
   assert.equal(failed, 2);
   assert.equal(results[0].error, timeout);
   assert.deepEqual(lines, [
-    'FAIL SC-A title of SC-A: TimeoutError stage=wait-for-acknowledgement image=/evidence/failures/SC-A.png',
-    'FAIL SC-B title of SC-B: Error detail=unclassified image=/evidence/failures/SC-B.png',
+    'FAIL SC-A title of SC-A: TimeoutError stage=wait-for-acknowledgement image=failures/SC-A-1.png',
+    'FAIL SC-B title of SC-B: Error detail=unclassified image=failures/SC-B-1.png',
   ]);
   assert.equal(captures.length, 2);
   assertNoLeak(lines);
@@ -162,9 +214,9 @@ test('AC1 assertion failures expose only reviewed fixed messages, never actual o
   ], fakePage());
   assert.equal(failed, 3);
   assert.deepEqual(lines, [
-    `FAIL SC-A title of SC-A: AssertionError reason='a preview carries no idempotency key' image=/evidence/failures/SC-A.png`,
-    'FAIL SC-B title of SC-B: AssertionError detail=unclassified image=/evidence/failures/SC-B.png',
-    'FAIL SC-C title of SC-C: AssertionError detail=unclassified image=/evidence/failures/SC-C.png',
+    `FAIL SC-A title of SC-A: AssertionError reason='a preview carries no idempotency key' image=failures/SC-A-1.png`,
+    'FAIL SC-B title of SC-B: AssertionError detail=unclassified image=failures/SC-B-1.png',
+    'FAIL SC-C title of SC-C: AssertionError detail=unclassified image=failures/SC-C-1.png',
   ]);
   assertNoLeak(lines);
 });
@@ -180,10 +232,10 @@ test('AC1 a real multiline assertion message yields only the reviewed text, neve
   ], fakePage());
   assert.equal(failed, 4);
   assert.deepEqual(lines, [
-    `FAIL SC-A title of SC-A: AssertionError reason='a preview carries no idempotency key' image=/evidence/failures/SC-A.png`,
-    'FAIL SC-B title of SC-B: Error detail=unclassified image=/evidence/failures/SC-B.png',
-    'FAIL SC-C title of SC-C: AssertionError detail=unclassified image=/evidence/failures/SC-C.png',
-    'FAIL SC-D title of SC-D: TimeoutError detail=timeout image=/evidence/failures/SC-D.png',
+    `FAIL SC-A title of SC-A: AssertionError reason='a preview carries no idempotency key' image=failures/SC-A-1.png`,
+    'FAIL SC-B title of SC-B: Error detail=unclassified image=failures/SC-B-1.png',
+    'FAIL SC-C title of SC-C: AssertionError detail=unclassified image=failures/SC-C-1.png',
+    'FAIL SC-D title of SC-D: TimeoutError detail=timeout image=failures/SC-D-1.png',
   ]);
   assertNoLeak(lines);
 });
@@ -199,8 +251,8 @@ test('AC1 a failure site is a reviewed project basename and line, never a local 
   scenarios.push(scenario('SC-X', async () => { throw at('file:///qa/redacted-fixture/other.mjs:3:1'); }));
   const { lines } = await run(scenarios, fakePage());
   assert.deepEqual(lines, [
-    ...names.map((name, index) => `FAIL SC-${index} title of SC-${index}: Error site=${name}.mjs:${40 + index} image=/evidence/failures/SC-${index}.png`),
-    'FAIL SC-X title of SC-X: Error detail=unclassified image=/evidence/failures/SC-X.png',
+    ...names.map((name, index) => `FAIL SC-${index} title of SC-${index}: Error site=${name}.mjs:${40 + index} image=failures/SC-${index}-1.png`),
+    'FAIL SC-X title of SC-X: Error detail=unclassified image=failures/SC-X-1.png',
   ]);
   assertNoLeak(lines);
 });
@@ -214,7 +266,7 @@ test('AC1 a hostile exception gets the bounded fallback and a throwing cleanup n
   ], fakePage());
   assert.equal(failed, 3);
   assert.deepEqual(results.map(item => item.ok), [false, false, false]);
-  assert.deepEqual(lines, ['SC-A', 'SC-B', 'SC-C'].map(id => `FAIL ${id} title of ${id}: ScenarioError detail=unclassified image=/evidence/failures/${id}.png`));
+  assert.deepEqual(lines, ['SC-A', 'SC-B', 'SC-C'].map(id => `FAIL ${id} title of ${id}: ScenarioError detail=unclassified image=failures/${id}-1.png`));
   assertNoLeak(lines);
 
   const page = fakePage();
@@ -222,7 +274,7 @@ test('AC1 a hostile exception gets the bounded fallback and a throwing cleanup n
   const cleanup = await run([scenario('SC-D', async () => { throw new Error('original'); })], page);
   assert.equal(cleanup.failed, 2);
   assert.deepEqual(cleanup.lines, [
-    'FAIL SC-D title of SC-D: Error detail=unclassified image=/evidence/failures/SC-D.png',
+    'FAIL SC-D title of SC-D: Error detail=unclassified image=failures/SC-D-1.png',
     'CLEANUP SC-D could not restore the default viewport: ScenarioError',
   ]);
   assert.equal(cleanup.results[0].error.message, 'original');

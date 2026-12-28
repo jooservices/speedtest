@@ -55,6 +55,7 @@ if [[ ${1:-} != --preflight-only ]]; then
         echo "preflight: e2e evidence root $evidence_root"
     else
         echo "preflight: could not allocate retained e2e evidence" >&2
+        exit 1
     fi
     final_status=0
     E2E_EVIDENCE_ROOT="$evidence_root" "$check" final || final_status=$?
