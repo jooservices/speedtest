@@ -3,7 +3,8 @@
 # Layout under ROOT: releases/<id>/ immutable verified generations (id = sha256 of sorted pins);
 # release/ legacy dir (read only, imported once); state/{lock,pairs,txn,pins/<id>,in/<rid>/}.
 # pairs is the commit point; txn marks an unsettled switch. No state is accepted on journal or readyz alone.
-# An older image is started automatically only when its migrations cover the attempted image's (label speedtest.schema).
+# An older image is started only when its migrations (label speedtest.schema) cover the newer one's, or when the
+# operator attests it with --schema-verified, which is not a measurement. An unproven container is not left running.
 ROOT=${SPEEDTEST_ROOT:-/opt/speedtest}
 SLEEP=${SPEEDTEST_SLEEP:-3}
 NAME=speedtest-center
@@ -71,10 +72,20 @@ rel_img_ok() { # exact immutable ID only; a tag never matches
 rel_schema() { docker image inspect "$1" --format '{{index .Config.Labels "speedtest.schema"}}' 2>/dev/null; }
 rel_schema_covers() { # KEEP TRIED: TRIED ships no migration KEEP lacks, so it cannot have moved the schema past KEEP
 	local keep tried m
+	[ "$1" != "$2" ] || return 0
 	keep=$(rel_schema "$1") && tried=$(rel_schema "$2") || return 1
 	[[ $keep =~ $SCHEMA_RE && $tried =~ $SCHEMA_RE ]] || return 1
 	for m in $tried; do [[ " $keep " == *" $m "* ]] || return 1; done
 }
+rel_not_older() { # NEW CURRENT: NEW ships every migration version of a labelled CURRENT
+	local new cur m
+	[ -n "$2" ] || return 0
+	cur=$(rel_schema "$2") || return 1
+	[[ $cur =~ $SCHEMA_RE ]] || return 0 # unlabelled current: nothing says NEW is older
+	new=$(rel_schema "$1") || return 1
+	for m in $cur; do [[ " $new " == *" ${m%%-*}-"* ]] || return 1; done
+}
+rel_schema_gate() { [ "$SCHEMA_OK" = 1 ] || rel_schema_covers "$1" "$2"; } # OLDER NEWER
 rel_build_ok() { # IMG DIR: the image holds the center and migrate binaries that DIR's SHA256SUMS was built with
 	local got want
 	got=$(docker run --rm --network none --entrypoint sha256sum "$1" \
@@ -184,6 +195,18 @@ rel_run_verified() { # IMG GEN: run, then prove image, container ID, mount and s
 	rel_served_ok "$ROOT/releases/$2" || return 1
 	rel_running_ok "$1" "$2" "$RUN_CID" || { rel_log 'container changed while it was verified'; return 1; }
 }
+rel_halt() { # stopped, not removed, so its logs remain
+	local lst
+	docker stop "$NAME" >/dev/null 2>&1 || true
+	[ "$(docker inspect "$NAME" --format '{{.State.Running}}' 2>/dev/null)" = false ] && return 0
+	lst=$(docker ps -a --filter "name=^/${NAME}\$" --format '{{.Names}}' 2>/dev/null) && [ -z "$lst" ] && return 0
+	rel_log 'CRITICAL: the unproven container could not be stopped; stop it by hand'
+	return 1
+}
+rel_proven() { # IMG GEN [CID]: exact image, generation mount and served bytes on the running container
+	rel_gen_verify "$2" && rel_running_ok "$1" "$2" "${3:-}" && rel_served_ok "$ROOT/releases/$2" \
+		&& rel_running_ok "$1" "$2" "${3:-}"
+}
 rel_restore() { # IMG GEN (empty IMG = nothing ran before): put the pair back and prove it
 	if [ -z "$1" ]; then # initial install: absence must be proven by an exact, successful, empty listing
 		local lst
@@ -195,7 +218,7 @@ rel_restore() { # IMG GEN (empty IMG = nothing ran before): put the pair back an
 	fi
 	rel_img_ok "$1" || { rel_log "restore image missing by exact ID: $1"; return 1; }
 	rel_gen_verify "$2" || return 1
-	rel_run_verified "$1" "$2"
+	rel_run_verified "$1" "$2" || { rel_halt; return 1; }
 }
 rel_cur_proven() { # CUR_* is what is really running and serving
 	rel_img_ok "$CUR_IMG" && rel_gen_verify "$CUR_GEN" || return 1
@@ -289,24 +312,30 @@ rel_txn_read() {
 	[ -n "$T_TO_IMG" ] || rel_die 'txn lacks to'
 }
 rel_settle_committed() { # pairs already names the attempted pair: prove it on the real container, else rebuild it
-	if rel_gen_verify "$T_TO_GEN" && rel_running_ok "$T_TO_IMG" "$T_TO_GEN" "$T_CID" \
-		&& rel_served_ok "$ROOT/releases/$T_TO_GEN" && rel_running_ok "$T_TO_IMG" "$T_TO_GEN" "$T_CID"; then
+	if rel_proven "$T_TO_IMG" "$T_TO_GEN" "$T_CID"; then
 		rel_log 'committed pair proven on the running container'
 		return 0
 	fi
 	rel_log 'running container does not prove the committed pair; rebuilding it'
 	rel_restore "$T_TO_IMG" "$T_TO_GEN" || { rel_log 'RECOVERY FAILED; txn kept, rerun recover'; return 1; }
 }
+rel_hold() { # OTHER_IMG OTHER_GEN: keep the journal; only a proven attempted or other pair stays running
+	rel_log 'HELD: schema compatibility is not proven, so the older image is not started; txn kept'
+	rel_log 'follow migrations/README.md, then run: prod.sh recover --schema-verified'
+	rel_proven "$T_TO_IMG" "$T_TO_GEN" "$T_CID" && return 0
+	[ -n "$1" ] && rel_proven "$1" "$2" && return 0
+	rel_halt
+}
 rel_settle_forward() { # no proven pair to go back to (rollback from a broken current): finish the rollback
+	rel_schema_gate "$T_TO_IMG" "$CUR_IMG" || { rel_hold "$CUR_IMG" "$CUR_GEN"; return 1; }
 	rel_log 'finishing the rollback to the verified previous pair'
 	rel_restore "$T_TO_IMG" "$T_TO_GEN" || { rel_log 'RECOVERY FAILED; txn kept, rerun recover'; return 1; }
 	rel_put "$ROOT/state/pairs" "current $T_TO_IMG $T_TO_GEN
 previous none"
 }
 rel_settle_back() { # HAVE_PAIRS: restore "from", but never start an image the schema may have moved past
-	if [ -n "$T_FROM_IMG" ] && [ "$SCHEMA_OK" = 0 ] && ! rel_schema_covers "$T_FROM_IMG" "$T_TO_IMG"; then
-		rel_log 'HELD: schema compatibility is not proven, so the previous image is not started; txn kept'
-		rel_log 'follow migrations/README.md, then run: prod.sh recover --schema-verified'
+	if [ -n "$T_FROM_IMG" ] && ! rel_schema_gate "$T_FROM_IMG" "$T_TO_IMG"; then
+		rel_hold "$T_FROM_IMG" "$T_FROM_GEN"
 		return 1
 	fi
 	rel_log 'restoring the previous pair'
@@ -372,11 +401,18 @@ rel_activate() { # IMG
 	gen=$(rel_stage "$inbox/release.tar" "$inbox/pins") || return 1
 	rel_build_ok "$1" "$ROOT/releases/$gen" || { rel_log 'image and agent bundle are not the same build'; return 1; }
 	rel_bootstrap || return 1
+	rel_not_older "$1" "$CUR_IMG" \
+		|| { rel_log 'schema compatibility is not proven: the image lacks migrations of the current one; nothing changed'; return 1; }
 	rel_switch "$1" "$gen" strict
 }
 rel_rollback() {
 	rel_read_pairs || { rel_log 'no recorded pairs; nothing to roll back to'; return 1; }
 	[ -n "$PREV_IMG" ] || { rel_log 'no previous pair recorded'; return 1; }
+	if ! rel_schema_gate "$PREV_IMG" "$CUR_IMG"; then
+		rel_log 'schema compatibility is not proven, so rollback changed nothing'
+		rel_log 'follow migrations/README.md, then run: prod.sh rollback --schema-verified'
+		return 1
+	fi
 	rel_switch "$PREV_IMG" "$PREV_GEN" any
 }
 rel_recover() { # after settling: the current pair must be what actually runs and serves
@@ -407,6 +443,7 @@ release_main() { # CMD PORT AMD64_PATH ARM64_PATH UNIT_PATH RID [IMAGE_ID]
 	case $cmd in
 	activate) [ -n "${7:-}" ] || rel_die 'activate needs an image ID'; rel_activate "$7" ;;
 	rollback) rel_rollback ;;
+	rollback-schema-verified) SCHEMA_OK=1; rel_rollback ;; # set after settling: it attests this rollback only
 	recover | recover-schema-verified) rel_recover ;;
 	*) rel_die "unknown command: $cmd" ;;
 	esac

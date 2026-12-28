@@ -3,9 +3,10 @@
 #
 #   prod.sh deploy     build (make release), ship image + agent generation, activate as one matched pair
 #   prod.sh rollback   switch back to the previous matched (image ID, generation) pair
+#   prod.sh rollback --schema-verified | recover --schema-verified
+#                      start an older image whose schema compatibility is not proven: you attest that you verified
+#                      it; nothing is measured
 #   prod.sh recover    settle an interrupted activation (durable transaction resolution)
-#   prod.sh recover --schema-verified
-#                      same, after you verified that the previous image can run on the current database schema
 #   prod.sh status     container state, recorded pairs/txn and the last container log lines
 #   prod.sh logs       follow the container logs
 #
@@ -148,7 +149,7 @@ cmd_deploy() {
 	put "$work/pins" "$STATE/in/$rid/pins"
 	run_helper activate "$want_id" || { echo "activation failed" >&2; pending_hint; exit 1; }
 }
-cmd_pairop() { # rollback | recover | recover-schema-verified
+cmd_pairop() { # rollback | recover, each optionally -schema-verified
 	need_local ssh sha256sum
 	preflight_remote
 	init_work
@@ -167,12 +168,12 @@ docker logs --tail 15 "$n" 2>&1 | cut -c1-220
 EOF
 }
 
-usage="usage: $0 deploy|rollback|recover [--schema-verified]|status|logs"
-[ "$#" -le 1 ] || [ "$*" = 'recover --schema-verified' ] || die "$usage"
+usage="usage: $0 deploy|rollback [--schema-verified]|recover [--schema-verified]|status|logs"
+[ "$#" -le 1 ] || [[ $* =~ ^(rollback|recover)\ --schema-verified$ ]] || die "$usage"
 check_conf
 case "${1:-status}" in
 deploy) cmd_deploy ;;
-rollback) cmd_pairop rollback ;;
+rollback) cmd_pairop "rollback${2:+-schema-verified}" ;;
 recover) cmd_pairop "recover${2:+-schema-verified}" ;;
 status) cmd_status ;;
 logs) remote "sudo -n docker logs -f --tail 100 $NAME" ;;
