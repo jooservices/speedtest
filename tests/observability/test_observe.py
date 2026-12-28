@@ -1,4 +1,5 @@
 """observe.sh probe: separate public and internal probe containers (JOOST-245 review 3), run against a fake docker."""
+import base64
 import importlib.util
 import json
 import os
@@ -13,6 +14,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "observability" / "observe.sh"
 FAKE_DOCKER = """#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+# Ownership reads (observe.sh require_owned_or_absent): the container is "present" only when the test says so.
+[ "$1" = ps ] && case "$*" in *"{{.Names}}"*) [ -n "${FAKE_PRESENT:-}" ] && echo "$FAKE_PRESENT" ;; esac
+[ "$1" = inspect ] && printf '%s\\n' "${FAKE_INSPECT:-}"
 exit 0
 """
 
@@ -32,7 +36,8 @@ class ObserveProbeTests(unittest.TestCase):
         e.update({"PATH": f"{self.dir}:{e['PATH']}", "FAKE_DOCKER_LOG": str(self.log), "OBSERVE_PROBE_KEY_FILE": str(self.key)}, **env)
         r = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=30, cwd=ROOT)
         calls = self.log.read_text().splitlines() if self.log.exists() else []
-        return r, calls
+        self.reads = [c for c in calls if c.startswith("inspect ") or "{{.Names}}" in c]
+        return r, [c for c in calls if c not in self.reads]
 
     def test_default_keeps_the_existing_container_name(self):
         r, calls = self.run_observe("probe")
@@ -266,6 +271,44 @@ class ObserveProbeTests(unittest.TestCase):
         self.assertEqual(json.loads(last), {"target": "https://speedtest.example.test", "readyz": 200, "outcome": "ready",
                                             "first_byte_ms": 12, "total_ms": 34, "cert_days": -1})
 
+    LEGACY = '|["/bin/sh"]|["/probe.sh","-loop"]|/srv/speedtest/deploy/observability/probe.sh>/probe.sh>false;'
+    CANARY = "user:hunter2@raw.example/secret-path"
+
+    def test_a_foreign_or_vector_container_in_a_reserved_slot_survives_probe_and_probe_down(self):
+        foreign = {"vector": '|["/usr/local/bin/vector"]|["--config","/etc/vector/vector.yaml"]|/x/vector.yaml>/etc/vector/vector.yaml>false;',
+                   "labelled but another command": "speedtest-probe-public" + '|["/usr/local/bin/vector"]|["--config"]|',
+                   "wrong mount rw": '|["/bin/sh"]|["/probe.sh","-loop"]|/srv/deploy/observability/probe.sh>/probe.sh>true;',
+                   "extra mount": self.LEGACY + "/etc>/etc>false;",
+                   "another owner label": "someone-else" + self.LEGACY,
+                   "unreadable": ""}
+        for name in ("speedtest-probe", "speedtest-probe-public", "speedtest-probe-internal"):
+            for label, inspect in foreign.items():
+                for cmd in ("probe", "probe-down"):
+                    self.log.unlink(missing_ok=True)
+                    r, calls = self.run_observe(cmd, PROBE_CONTAINER=name, FAKE_PRESENT=name, FAKE_INSPECT=inspect + self.CANARY)
+                    ctx = (name, label, cmd)
+                    self.assertNotEqual(r.returncode, 0, ctx)
+                    self.assertEqual(calls, [], ctx)  # no `rm`, no `run`
+                    self.assertIn("refusing to remove", r.stderr, ctx)
+                    self.assertNotIn("hunter2", r.stdout + r.stderr)
+                    self.assertTrue(self.reads and not any(("Env" in c or "{{json .Config}}" in c) for c in self.reads), self.reads)
+
+    def test_an_owned_probe_and_the_legacy_default_probe_are_still_replaced_and_new_ones_are_marked(self):
+        for name, label in (("speedtest-probe", ""), ("speedtest-probe", "speedtest-probe"), ("speedtest-probe-public", "speedtest-probe-public"), ("speedtest-probe-internal", "speedtest-probe-internal")):
+            self.log.unlink(missing_ok=True)
+            r, calls = self.run_observe("probe", PROBE_CONTAINER=name, FAKE_PRESENT=name, FAKE_INSPECT=label + self.LEGACY)
+            self.assertEqual(r.returncode, 0, (name, label, r.stderr))
+            self.assertEqual(calls[0], f"rm -f {name}")
+            self.assertIn(f"--label io.joos.speedtest.probe={name} ", calls[1])
+            self.log.unlink()
+            r, calls = self.run_observe("probe-down", PROBE_CONTAINER=name, FAKE_PRESENT=name, FAKE_INSPECT=label + self.LEGACY)
+            self.assertEqual((r.returncode, calls), (0, [f"rm -f {name}"]), (name, label))
+        # A legacy container without a label is only the default slot's: the public/internal slots never existed before the label.
+        self.log.unlink(missing_ok=True)
+        r, calls = self.run_observe("probe-down", PROBE_CONTAINER="speedtest-probe-public", FAKE_PRESENT="speedtest-probe-public", FAKE_INSPECT=self.LEGACY)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(calls, [])
+
     def test_vector_status_and_down_cannot_target_a_probe_container(self):
         for cmd in ("status", "down", "up"):
             r, calls = self.run_observe(cmd, OBSERVE_CONTAINER="speedtest-probe-public")
@@ -419,9 +462,6 @@ class CutoverGuideAcceptanceTests(unittest.TestCase):
         self.assertIn("A sanitized `invalid` row is not accepted", step2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ProbeKeyCreationTests(unittest.TestCase):
     def setUp(self):
@@ -485,3 +525,299 @@ class ProbeKeyCreationTests(unittest.TestCase):
         self.assertEqual(self.leftovers(), ["probe-id.key"])
         with self.assertRaises(self.m.Refused):
             self.m.read_key(self.key)
+
+    def test_the_documented_one_shot_run_unsets_the_variables_the_hash_assumes_are_default(self):
+        doc = (ROOT / "docs" / "observability.md").read_text()
+        self.assertIn("env -u PROBE_TIMEOUT -u PROBE_DATA_DIR PROBE_ID=$(deploy/observability/observe.sh probe-id) sh deploy/observability/probe.sh", doc)
+        self.assertIn("two different executed configurations would share one `probe_id`", doc)
+
+    def test_a_fifo_at_the_key_path_is_refused_without_blocking(self):
+        os.mkfifo(self.key, 0o600)
+        # A child process with a hard timeout: a regression blocks in open() and must not hang the test runner.
+        code = ("import importlib.util,sys\n"
+                "s=importlib.util.spec_from_file_location('p',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
+                "try: m.read_key(sys.argv[2])\n"
+                "except m.Refused: sys.exit(3)\n")
+        try:
+            r = subprocess.run(["python3", "-I", "-c", code, str(ROOT / "deploy" / "observability" / "probe_id.py"), self.key], timeout=10, capture_output=True)
+        except subprocess.TimeoutExpired:
+            self.fail("read_key blocked on a FIFO")
+        self.assertEqual(r.returncode, 3, r.stderr)
+
+
+class CheckProbeRowsTests(unittest.TestCase):
+    """Cutover: a fresh OpenObserve row is required for EACH active (target, probe_id), not one row globally (JOOST-245)."""
+    CHECK = ROOT / "deploy" / "observability" / "check_probe_rows.py"
+    PUBLIC = ("https://speedtest.example.test", "a1b2c3d4e5f6")
+    INTERNAL = ("http://127.0.0.1:18090", "0123456789ab")
+
+    def run_check(self, hits, *expect, status=200, extra_env=None):
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, self.headers.get("Authorization"), self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps({"hits": hits}).encode())
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env_file = pathlib.Path(tmp.name, "vector.env")
+        env_file.write_text(f"OPENOBSERVE_URL=http://127.0.0.1:{srv.server_port}\nOPENOBSERVE_ORG=default\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n")
+        env_file.chmod(0o600)
+        argv = ["python3", "-I", str(self.CHECK), "--env-file", str(env_file)]
+        for target, pid in expect:
+            argv += ["--expect", f"{target}={pid}"]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"], **(extra_env or {})})
+        self.assertNotIn("pw-canary-9", r.stdout + r.stderr + " ".join(argv))
+        return r, seen
+
+    def rows(self, *pairs):
+        return [{"target": t, "probe_id": p, "n": 3} for t, p in pairs]
+
+    def test_every_active_probe_needs_its_own_fresh_row(self):
+        both = self.run_check(self.rows(self.PUBLIC, self.INTERNAL), self.PUBLIC, self.INTERNAL)[0]
+        self.assertEqual((both.returncode, both.stdout.count("ok "), "MISSING" in both.stdout), (0, 2, False), both.stderr)
+
+    def test_one_missing_probe_blocks_even_though_the_stream_has_fresh_rows(self):
+        r, seen = self.run_check(self.rows(self.PUBLIC), self.PUBLIC, self.INTERNAL)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ok https://speedtest.example.test probe_id=a1b2c3d4e5f6", r.stdout)
+        self.assertIn("MISSING http://127.0.0.1:18090 probe_id=0123456789ab", r.stdout)
+        # The same target with another probe_id (a changed configuration) or the same id on another target does not stand in for it.
+        r, _ = self.run_check(self.rows((self.INTERNAL[0], "ffffffffffff"), (self.PUBLIC[0], self.INTERNAL[1])), self.INTERNAL)
+        self.assertEqual((r.returncode, "MISSING" in r.stdout), (1, True))
+        # Bounded and read-only: one search of the probe stream, a limited window and group count, credentials only in the header.
+        path, auth, body = seen[0]
+        self.assertTrue(path.startswith("/api/default/_search"))
+        self.assertTrue(auth.startswith("Basic "))
+        q = json.loads(body)["query"]
+        self.assertIn("LIMIT 100", q["sql"])
+        self.assertEqual(q["end_time"] - q["start_time"], 5 * 60 * 1_000_000)
+
+    def test_an_unreachable_or_failing_openobserve_blocks_and_bad_input_is_refused_early(self):
+        r, _ = self.run_check([], self.PUBLIC, status=500)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("ok ", r.stdout)
+        for bad in (("https://u:p@h.example=a1b2c3d4e5f6",), ("https://h.example=A1B2C3D4E5F6",), ("https://h.example/path=a1b2c3d4e5f6",), ()):
+            argv = ["python3", "-I", str(self.CHECK), "--env-file", "/nonexistent"] + [x for b in bad for x in ("--expect", b)]
+            self.assertEqual(subprocess.run(argv, capture_output=True, text=True, timeout=30).returncode, 2, bad)
+
+    def _serve(self, handler):
+        import http.server
+        import threading
+        srv = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def _env_file(self, text):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = pathlib.Path(tmp.name, "vector.env")
+        f.write_text(text)
+        f.chmod(0o600)
+        return f
+
+    def test_a_redirect_is_refused_and_the_credential_never_reaches_the_other_origin(self):
+        import http.server
+        second = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                second.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"hits": []}')
+            do_GET = do_POST
+
+            def log_message(self, *a):
+                pass
+
+        dest = self._serve(Target)
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{dest.server_port}/api/default/_search")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        first = self._serve(Redirect)
+        env_file = self._env_file(f"OPENOBSERVE_URL=http://127.0.0.1:{first.server_port}\nOPENOBSERVE_ORG=default\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n")
+        r = subprocess.run(["python3", "-I", str(self.CHECK), "--env-file", str(env_file), "--expect", "%s=%s" % self.PUBLIC],
+                           capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"]})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(second, [])
+        out = r.stdout + r.stderr
+        for secret in ("pw-canary-9", "ingest", "Basic", base64.b64encode(b"ingest:pw-canary-9").decode()):
+            self.assertNotIn(secret, out)
+
+    def test_an_inherited_http_proxy_never_receives_the_request_or_credential(self):
+        import http.server
+        proxied = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                proxied.append((self.path, self.headers.get("Authorization")))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"hits": []}')
+            do_GET = do_POST
+
+            def log_message(self, *a):
+                pass
+
+        proxy = self._serve(Proxy)
+        origin_seen = []
+
+        class Origin(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                origin_seen.append((self.path, self.headers.get("Authorization"), self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"hits": self.server.hits}).encode())
+
+            def log_message(self, *a):
+                pass
+
+        origin = self._serve(Origin)
+        origin.hits = self.rows(self.PUBLIC)
+        env_file = self._env_file(f"OPENOBSERVE_URL=http://127.0.0.1:{origin.server_port}\nOPENOBSERVE_ORG=default\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n")
+        proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+        r = subprocess.run(["python3", "-I", str(self.CHECK), "--env-file", str(env_file), "--expect", "%s=%s" % self.PUBLIC],
+                           capture_output=True, text=True, timeout=30,
+                           env={"PATH": os.environ["PATH"], "HTTP_PROXY": proxy_url, "http_proxy": proxy_url, "NO_PROXY": "", "no_proxy": ""})
+        self.assertEqual(proxied, [])
+        self.assertEqual(len(origin_seen), 1)
+        self.assertTrue(origin_seen[0][0].startswith("/api/default/_search"))
+        self.assertEqual((r.returncode, r.stdout.count("ok "), "MISSING" in r.stdout), (0, 1, False), r.stderr)
+        out = r.stdout + r.stderr
+        for secret in ("pw-canary-9", "Basic", base64.b64encode(b"ingest:pw-canary-9").decode()):
+            self.assertNotIn(secret, out)
+
+    def test_an_unsafe_openobserve_url_is_refused_before_any_request(self):
+        for url in ("ftp://127.0.0.1:1", "http://u:p@127.0.0.1:1", "http://127.0.0.1:1/x", "http://127.0.0.1:1?a=b", "http://127.0.0.1:1#f", "http://"):
+            env_file = self._env_file(f"OPENOBSERVE_URL={url}\nOPENOBSERVE_ORG=default\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n")
+            r = subprocess.run(["python3", "-I", str(self.CHECK), "--env-file", str(env_file), "--expect", "%s=%s" % self.PUBLIC],
+                               capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"]})
+            self.assertEqual(r.returncode, 2, url)
+            self.assertNotIn("pw-canary-9", r.stdout + r.stderr)
+
+    def test_only_the_env_file_chooses_the_endpoint_and_credentials(self):
+        r, seen = self.run_check(self.rows(self.PUBLIC), self.PUBLIC, extra_env={
+            "OPENOBSERVE_URL": "http://127.0.0.1:1", "OPENOBSERVE_ORG": "ambient-org",
+            "OPENOBSERVE_USER": "ambient-user", "OPENOBSERVE_PASSWORD": "ambient-pw-canary"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path, auth, _ = seen[0]
+        self.assertTrue(path.startswith("/api/default/_search"))
+        self.assertEqual(auth, "Basic " + base64.b64encode(b"ingest:pw-canary-9").decode())
+        self.assertNotIn("ambient", r.stdout + r.stderr)
+
+    def test_more_than_a_hundred_old_probe_ids_cannot_crowd_out_an_active_pair(self):
+        r, seen = self.run_check(self.rows(self.PUBLIC), self.PUBLIC, self.INTERNAL)
+        sql = json.loads(seen[0][2])["query"]["sql"]
+        self.assertIn("LIMIT 100", sql)
+        for target, pid in (self.PUBLIC, self.INTERNAL):
+            self.assertIn(f"target = '{target}' AND probe_id = '{pid}'", sql)
+        # A fake store holding 150 old ids for the target answers only to the filtered query.
+        old = [{"target": self.PUBLIC[0], "probe_id": "%012x" % i, "n": 1} for i in range(150)]
+        flat = self.run_check(old[:100], self.PUBLIC)[0]
+        self.assertEqual(flat.returncode, 1)
+        self.assertEqual(self.run_check(self.rows(self.PUBLIC), self.PUBLIC)[0].returncode, 0)
+
+    def test_a_malformed_reply_fails_closed(self):
+        for hits in ("nope", None, {"a": 1}):
+            r, _ = self.run_check(hits, self.PUBLIC)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("ok ", r.stdout)
+        r, _ = self.run_check(["x", 3, None], self.PUBLIC)
+        self.assertEqual((r.returncode, "MISSING" in r.stdout), (1, True))
+
+    def test_the_sql_selects_only_probe_component_rows_and_a_wrong_component_never_satisfies_it(self):
+        import http.server
+        store = [
+            {"component": "other", "msg": "probe", "target": self.PUBLIC[0], "probe_id": self.PUBLIC[1]},
+            {"component": "probe", "msg": "probe", "target": self.INTERNAL[0], "probe_id": self.INTERNAL[1]},
+        ]
+
+        class Executing(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                sql = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["query"]["sql"]
+                where = sql.split(" WHERE ", 1)[1].split(" GROUP BY ", 1)[0]
+                expr = where.replace(" IS NOT NULL", " is not None").replace(" = ", " == ").replace(" AND ", " and ").replace(" OR ", " or ")
+                hits = [{"target": r["target"], "probe_id": r["probe_id"], "n": 1} for r in store if eval(expr, {"__builtins__": {}}, dict(r))]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"hits": hits}).encode())
+
+            def log_message(self, *a):
+                pass
+
+        srv = self._serve(Executing)
+        env_file = self._env_file(f"OPENOBSERVE_URL=http://127.0.0.1:{srv.server_port}\nOPENOBSERVE_ORG=default\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n")
+
+        def run(*pairs):
+            argv = ["python3", "-I", str(self.CHECK), "--env-file", str(env_file)] + [a for t, p in pairs for a in ("--expect", f"{t}={p}")]
+            return subprocess.run(argv, capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"]})
+
+        self.assertIn("component = 'probe' AND msg = 'probe'", self.CHECK.read_text())
+        wrong = run(self.PUBLIC)
+        self.assertEqual((wrong.returncode, "MISSING" in wrong.stdout), (1, True), wrong.stdout + wrong.stderr)
+        right = run(self.INTERNAL)
+        self.assertEqual((right.returncode, "ok " in right.stdout), (0, True), right.stdout + right.stderr)
+        mixed = run(self.PUBLIC, self.INTERNAL)
+        self.assertEqual(mixed.returncode, 1)
+
+    def test_a_missing_url_or_org_in_the_env_file_sends_nothing_even_with_ambient_values(self):
+        for text in ("OPENOBSERVE_ORG=default\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n",
+                     "OPENOBSERVE_URL=http://127.0.0.1:{port}\nOPENOBSERVE_USER=ingest\nOPENOBSERVE_PASSWORD=pw-canary-9\n"):
+            import http.server
+            seen = []
+
+            class Count(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    seen.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"hits": []}')
+                do_GET = do_POST
+
+                def log_message(self, *a):
+                    pass
+
+            srv = self._serve(Count)
+            env_file = self._env_file(text.replace("{port}", str(srv.server_port)))
+            ambient = {"OPENOBSERVE_URL": f"http://127.0.0.1:{srv.server_port}", "OPENOBSERVE_ORG": "ambient-org",
+                       "OPENOBSERVE_USER": "ambient-user", "OPENOBSERVE_PASSWORD": "ambient-pw-canary"}
+            r = subprocess.run(["python3", "-I", str(self.CHECK), "--env-file", str(env_file), "--expect", "%s=%s" % self.PUBLIC],
+                               capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"], **ambient})
+            self.assertEqual(r.returncode, 2, text)
+            self.assertEqual(seen, [])
+            self.assertNotIn("pw-canary-9", r.stdout + r.stderr)
+            self.assertNotIn("ambient", r.stdout + r.stderr)
+
+    def test_the_guide_requires_a_row_for_each_active_probe_before_the_per_probe_rules(self):
+        doc = (ROOT / "docs" / "observability.md").read_text()
+        step = doc[doc.index("(2b)"):doc.index("(3) Only then")]
+        for needle in ("**each** active probe", "`(target, probe_id)`", "check_probe_rows.py", "`MISSING`", "blocks the cutover", "Do not provoke a failure in production"):
+            self.assertIn(needle, step, needle)
+
+
+if __name__ == "__main__":
+    unittest.main()

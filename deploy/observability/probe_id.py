@@ -75,8 +75,9 @@ def create_key(key_file):
 
 
 def read_key(key_file):
+    # O_NONBLOCK: opening a FIFO at the key path for reading must not wait for a writer; the type is checked on the opened descriptor before any read.
     try:
-        fd = os.open(key_file, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(key_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise Refused("the probe key cannot be opened (it must be a regular file, not a link)")
     with os.fdopen(fd, "rb") as f:

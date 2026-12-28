@@ -22,6 +22,7 @@ ENV_FILE="${OBSERVE_ENV_FILE:-deploy/observability/vector.env}"
 NAME="${OBSERVE_CONTAINER:-speedtest-vector}"
 IMAGE="${VECTOR_IMAGE:-timberio/vector:0.43.1-alpine}"
 PROBE_NAMES="speedtest-probe speedtest-probe-public speedtest-probe-internal"
+PROBE_LABEL="io.joos.speedtest.probe"  # ownership marker on every probe container this script starts; its value is the container name
 # Host-local secret that keys probe_id (HMAC), created on first use by probe_id.py: mode 0600, never printed, never in the repository, never
 # mounted into or passed to a container. Only the 12-digit opaque id reaches the probe. Override with OBSERVE_PROBE_KEY_FILE (absolute, outside the repository).
 PROBE_KEY_FILE="${OBSERVE_PROBE_KEY_FILE:-}"
@@ -49,6 +50,26 @@ compute_probe_id() {
     sh "$PWD/deploy/observability/probe.sh" -config | python3 -I "$PWD/deploy/observability/probe_id.py" --key-file "$PROBE_KEY_FILE" --repo-root "$PWD") || { echo "cannot compute the probe id" >&2; exit 1; }
   case "$PROBE_ID_VALUE" in ????????????) case "$PROBE_ID_VALUE" in *[!0-9a-f]*) PROBE_ID_VALUE="" ;; esac ;; *) PROBE_ID_VALUE="" ;; esac
   [ -n "$PROBE_ID_VALUE" ] || { echo "cannot compute the probe id" >&2; exit 1; }
+}
+# require_owned_or_absent: a reserved probe slot may hold a container that is not a probe (a Vector or any other container created by hand).
+# It is replaced or removed only when it is demonstrably an owned probe: this script's own entrypoint, command and single read-only probe.sh mount,
+# and either its ownership label for this very name or (the legacy default slot only) no label at all. Only those fields are read; the
+# environment (which may hold URL credentials) and raw values are never requested or printed. Anything else refuses before `docker rm`.
+require_owned_or_absent() {
+  present=$(docker ps -a --filter "name=^${PNAME}\$" --format '{{.Names}}') || { echo "cannot inspect $PNAME: nothing was removed" >&2; exit 1; }
+  [ -n "$present" ] || return 0
+  ident=$(docker inspect --format '{{index .Config.Labels "'"$PROBE_LABEL"'"}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{range .Mounts}}{{.Source}}>{{.Destination}}>{{.RW}};{{end}}' "$PNAME" 2>/dev/null) || ident=""
+  p_label=${ident%%|*}; p_rest=${ident#*|}; p_ep=${p_rest%%|*}; p_rest=${p_rest#*|}; p_cmd=${p_rest%%|*}; p_mounts=${p_rest#*|}
+  owned=0
+  if [ "$p_ep" = '["/bin/sh"]' ] && [ "$p_cmd" = '["/probe.sh","-loop"]' ]; then
+    case "$p_mounts" in
+      */deploy/observability/probe.sh'>/probe.sh>false;')
+        case "$p_mounts" in *\;*\;*) ;; *)
+          if [ "$p_label" = "$PNAME" ] || { [ -z "$p_label" ] && [ "$PNAME" = speedtest-probe ]; }; then owned=1; fi ;;
+        esac ;;
+    esac
+  fi
+  [ "$owned" = 1 ] || { echo "refusing to remove $PNAME: it is not a probe container started by this script (nothing was removed)" >&2; exit 1; }
 }
 vector_name() {
   case "$NAME" in speedtest-probe|speedtest-probe-public|speedtest-probe-internal) echo "OBSERVE_CONTAINER must not be a probe container name" >&2; exit 2 ;; esac
@@ -78,9 +99,10 @@ up)
 probe)
   probe_name
   compute_probe_id
+  require_owned_or_absent
   docker rm -f "$PNAME" >/dev/null 2>&1 || true
   # The container runs as before (its own user) and gets no key: only the opaque id.
-  docker run -d --name "$PNAME" --restart unless-stopped --network host -e PROBE_URL="${PROBE_URL:-http://127.0.0.1:18090}" -e PROBE_INTERVAL=60 \
+  docker run -d --name "$PNAME" --restart unless-stopped --network host --label "$PROBE_LABEL=$PNAME" -e PROBE_URL="${PROBE_URL:-http://127.0.0.1:18090}" -e PROBE_INTERVAL=60 \
     -e PROBE_ID="$PROBE_ID_VALUE" \
     -v "$PWD/deploy/observability/probe.sh":/probe.sh:ro --entrypoint /bin/sh "${PROBE_IMAGE:-speedtest-staging:latest}" /probe.sh -loop
   ;;
@@ -151,7 +173,7 @@ for line in sys.stdin:
         out["invalid_fields"] = bad
     print(json.dumps(out))
 ' ;;
-probe-down) probe_name; docker rm -f "$PNAME" ;;
+probe-down) probe_name; require_owned_or_absent; docker rm -f "$PNAME" ;;
 status) vector_name; docker ps -a --filter "name=^${NAME}$" --format 'table {{.Names}}\t{{.Status}}'; docker logs --tail 8 "$NAME" 2>&1 | cut -c1-200 ;;
 down) vector_name; docker rm -f "$NAME" ;;
 *) sed -n 2,18p "$0"; exit 1 ;;

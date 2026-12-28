@@ -107,6 +107,8 @@ parse_target() {
   case "$tail" in /*) bpath=${tail%%[?#]*};; esac
   while :; do case "$bpath" in */) bpath=${bpath%/};; *) break;; esac; done
   case "$bpath" in *[!A-Za-z0-9._~%/+=,:-]*) return 0;; esac
+  # Every '%' of the base path must start a valid escape (two hex digits), as for userinfo below; a malformed one is invalid, never sent.
+  case "$bpath" in *%|*%?|*%[!0-9A-Fa-f]*|*%?[!0-9A-Fa-f]*) return 0;; esac
   # Userinfo is validated before it is stripped: at most one '@', non-empty, and only RFC 3986 userinfo characters
   # (no whitespace, quotes, brackets or a second '@'), every '%' followed by two hex digits. Anything else is invalid, never retargeted.
   case "$auth" in

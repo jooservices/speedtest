@@ -742,6 +742,18 @@ class DoubleTests(ProbeCase):
         self.assertEqual(r.args[-1], "http://127.0.0.1:1/readyz")
         self.assertNotIn("s3", r.proc.stdout + r.proc.stderr)
 
+    def test_malformed_percent_escapes_in_the_base_path_are_rejected_without_a_request(self):
+        for url in ("http://127.0.0.1:1/a%GG/b", "http://127.0.0.1:1/a%2", "http://127.0.0.1:1/a%", "http://127.0.0.1:1/%", "http://127.0.0.1:1/a%2/b", "http://127.0.0.1:1/a%G2", "http://127.0.0.1:1/a%2G"):
+            with self.subTest(url=url):
+                r = self.probe(url, curl=("200|0|0|0|0|0|", 0))
+                self.assertEqual(r.calls, 0)
+                self.assertEqual((r.record["target"], r.record["readyz"], r.record["outcome"]), ("invalid", 0, "invalid_target"))
+                self.assertNotIn("%", r.proc.stdout + r.proc.stderr)
+        r = self.probe("http://127.0.0.1:1/base%2F%aFx", curl=("200|0|0|0|0|0|", 0))
+        self.assertEqual((r.calls, r.record["target"], r.record["outcome"]), (1, "http://127.0.0.1:1", "ready"))
+        self.assertEqual(r.args[-1], "http://127.0.0.1:1/base%2F%aFx/readyz")
+        self.assertNotIn("base", r.proc.stdout)  # the raw path never becomes a label
+
     def test_percent_encoded_userinfo_is_still_accepted(self):
         r = self.probe("http://u%40x:p%20w-5@127.0.0.1:1", curl=("200|0|0|0|0|0|", 0))
         self.assertEqual((r.calls, r.record["target"], r.record["outcome"]), (1, "http://127.0.0.1:1", "ready"))
