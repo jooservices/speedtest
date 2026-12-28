@@ -23,10 +23,10 @@ after(async () => {
   await browser?.close();
 }, { timeout: 30_000 });
 
-// Opt-in only: SETTINGS_FOCUS_DELAY=await-response:<ms>|await-commit:<ms> delays the first held write of EN theme writes.
+// Opt-in only: SETTINGS_FOCUS_DELAY=await-commit:<ms> delays fulfilling the first held write of EN theme writes.
 const injected = process.env.SETTINGS_FOCUS_DELAY ?? '';
-const injectedMatch = /^(await-response|await-commit):([1-9]\d{0,4})$/.exec(injected);
-if (injected && !injectedMatch) throw new Error('SETTINGS_FOCUS_DELAY must be await-response:<ms> or await-commit:<ms>');
+const injectedMatch = /^await-commit:([1-9]\d{0,4})$/.exec(injected);
+if (injected && !injectedMatch) throw new Error('SETTINGS_FOCUS_DELAY must be await-commit:<ms>');
 
 // Phase lines go straight to stderr so that a cancelled or killed case still shows the phase it was in.
 function phaseLog(sub, language, behaviour) {
@@ -87,15 +87,9 @@ async function assertNeighbors(page, current, next, previous) {
 
 async function holdThemeResponse(fx, value, action, whilePending, afterCommit) {
   const { page, log } = fx;
-  const delay = fx.delay;
-  fx.delay = null;
+  const delayMs = fx.delayMs;
+  fx.delayMs = 0;
   const held = new AbortController();
-  const stop = AbortSignal.any([held.signal, fx.signal]);
-  const stalled = async at => {
-    if (delay?.at !== at) return false;
-    log.note('injected', ` phase=delayed-response:${value}:${at} delay=${delay.ms}ms`);
-    return sleep(delay.ms, false, { signal: stop }).catch(() => true);
-  };
   const observed = Promise.withResolvers();
   const release = Promise.withResolvers();
   const path = '**/api/settings';
@@ -106,10 +100,16 @@ async function holdThemeResponse(fx, value, action, whilePending, afterCommit) {
       return;
     }
     const response = await route.fetch();
-    if (await stalled('await-response')) return;
     observed.resolve(response.ok());
     await release.promise;
-    if (await stalled('await-commit')) return;
+    if (delayMs) {
+      log.note('injected', ` phase=delayed-response:${value}:await-commit delay=${delayMs}ms`);
+      // Past the action limit the case fails first; its cleanup aborts the timer and the write stays unfulfilled.
+      if (await sleep(delayMs, false, { signal: held.signal }).catch(() => true)) {
+        log.note('cleanup', ' resource=injected-delay cancelled');
+        return;
+      }
+    }
     await route.fulfill({ response });
   };
   await page.route(path, handler);
@@ -165,8 +165,8 @@ async function holdReload(fx, action, whileLoading) {
   }
 }
 
-// Each group gets its own sandbox context and isolated fixture server. Only the baseline language is seeded.
-async function openGroup(sub, language, labels, log) {
+// Each group gets its own sandbox context and isolated fixture server, seeded with its baseline language and theme.
+async function openGroup(sub, language, labels, savedTheme, log) {
   log.enter('setup:browser');
   const browser = await sharedBrowser();
   log.enter('setup:fixture-server');
@@ -176,6 +176,7 @@ async function openGroup(sub, language, labels, log) {
     log.note('cleanup', ' resource=fixture-server closed');
   });
   server.data.settings.language = language;
+  server.data.settings.theme = savedTheme;
   log.enter('setup:context');
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   sub.after(async () => {
@@ -196,7 +197,7 @@ async function openGroup(sub, language, labels, log) {
   const tab = name => page.locator('#view .tabs').getByRole('tab', { name, exact: true });
   const theme = name => page.locator('#view .seg').getByRole('tab', { name, exact: true });
   return {
-    page, server, log, signal: sub.signal,
+    page, server, log,
     speed: tab(labels.speed), general: tab(labels.general), locationTab: tab(labels.location), last: tab(labels.last),
     dark: theme(labels.dark), light: theme(labels.light),
     units: page.getByRole('combobox', { name: labels.units, exact: true }),
@@ -309,12 +310,10 @@ async function themeWriteGroup(fx) {
   }
 }
 
-// Group C: reload loading-state focus, stale focus key, and hash navigation. Light is reached by a real click/PUT.
+// Group C: reload loading-state focus, stale focus key, and hash navigation. The fixture starts in Light.
 async function reloadGroup(fx, labels) {
   const { page, dark, light, view, log } = fx;
   log.enter('behaviour:reload-baseline');
-  await light.click();
-  await page.waitForFunction(() => window.ST.settings().theme === 'light');
 
   // Ordinary refresh leaves the existing main view focus alone when no marked control owns focus.
   await view.focus();
@@ -394,10 +393,9 @@ function focusCase(language, run) {
     const behaviour = behaviours.get(run);
     const log = phaseLog(sub, language, behaviour);
     try {
-      const fixture = await openGroup(sub, language, labels, log);
-      if (injectedMatch && language === 'en' && behaviour === 'theme-writes') {
-        fixture.delay = { at: injectedMatch[1], ms: Number(injectedMatch[2]) };
-      }
+      const theme = behaviour === 'reload-navigation' ? 'light' : 'dark';
+      const fixture = await openGroup(sub, language, labels, theme, log);
+      if (injectedMatch && language === 'en' && behaviour === 'theme-writes') fixture.delayMs = Number(injectedMatch[1]);
       await run(fixture, labels);
       log.pass();
     } catch (error) {
