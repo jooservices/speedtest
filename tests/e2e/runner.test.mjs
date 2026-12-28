@@ -158,7 +158,7 @@ test('AC1 an image outside the recorder root or a throwing image getter cannot r
   const outside = {
     directory: '/safe/evidence',
     setScenario() {},
-    async captureFailure() { return { file: '/other/path-token/failures/SC-A-1.png' }; },
+    async captureFailure() { return { status: 'saved', file: '/other/path-token/failures/SC-A-1.png' }; },
   };
   const first = await run([scenario('SC-A', async () => { throw original; })], fakePage(), { evidence: outside });
   assert.equal(first.results[0].error, original);

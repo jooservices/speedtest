@@ -146,5 +146,34 @@ exec "$REAL_GIT" "$@"
         (self.repo / ".git" / "ai-gates").write_text("occupied")
         self.verify("normal", 1, ["quick"])
 
+    def test_JOOST_216_aggregate_run_count_refuses_new_final_until_reviewed_cleanup(self):
+        parent = self.repo / ".git" / "ai-gates"
+        for index in range(4):
+            old = parent / f"speedtest-final.prior{index}"
+            old.mkdir(parents=True)
+            (old / "manifest.jsonl").write_text("review first")
+        self.verify("normal", 1, ["quick"])
+        self.assertEqual(len(list(parent.glob("speedtest-final.*"))), 4)
+        shutil.rmtree(parent / "speedtest-final.prior0")
+        self.verify("normal", 0, ["quick", "final"])
+        self.assertEqual(len(list(parent.glob("speedtest-final.*"))), 3)
+
+    def test_JOOST_216_aggregate_bytes_refuses_new_final_without_deleting_evidence(self):
+        old = self.repo / ".git" / "ai-gates" / "speedtest-final.large"
+        old.mkdir(parents=True)
+        with (old / "image.png").open("wb") as stream:
+            stream.truncate(256 * 1024 * 1024 + 1)
+        self.verify("normal", 1, ["quick"])
+        self.assertTrue((old / "image.png").is_file())
+
+    def test_JOOST_216_aggregate_refuses_symlinked_root(self):
+        parent = self.repo / ".git" / "ai-gates"
+        parent.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (parent / "speedtest-final.link").symlink_to(outside, target_is_directory=True)
+        self.verify("normal", 1, ["quick"])
+        self.assertTrue(outside.is_dir())
+
     def test_AC3_preflight_alone_never_runs_final(self):
         self.verify("normal", 0, ["quick"], "--preflight-only")

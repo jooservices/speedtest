@@ -103,6 +103,15 @@ viewport, timestamp, relative image path, status, image and manifest byte counts
 gate failures. URL query strings and node IDs are never written. Each worker has a unique directory; files use exclusive creation. Runs
 and their evidence are kept until manually removed.
 
+The standard `scripts/verify-final.sh` keeps a failed run under the Git common directory's
+`ai-gates/speedtest-final.*` path, outside the disposable stage checkout; a passing run removes only its own root.
+Before allocating another run, it reserves the recorder's 256 MiB maximum and refuses if four failed roots already exist
+or if existing apparent bytes plus that reserve would exceed 512 MiB. It never deletes evidence automatically. To
+unblock, first record the reviewed root's manifest and masked screenshot hashes, then verify that the chosen path is a
+non-symlink directory directly under this checkout's Git common `ai-gates` directory and remove **only that exact
+reviewed root**. Keep any run still under investigation. Recheck root count and apparent bytes with `du -sb` before
+retrying; the gate itself enforces the limit. Never clear the whole `ai-gates` directory.
+
 Scenario failures are captured before runner viewport cleanup. Fixtures that change browser state capture a failing state before their
 own restore step. The original scenario error stays the scenario failure if capture fails. A failed capture or cleanup has a separate safe
 diagnostic in the manifest and fails the evidence gate. Password inputs, textareas, code blocks, one-time tokens and recovery codes,
