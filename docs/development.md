@@ -361,6 +361,7 @@ It uses synthetic Ookla-schema results over HTTP and never runs a real measureme
 - `single`: one link, four results (40, 40, 40, 180 Mbps), expects one slow alert and one recovery.
 - `reciprocal-A|B`: two links with five results each. The named link gets 40, 40, 40, 180 and a failed test, the other stays at 180.
   Expects slow, recovery and failed events on the named link only, three sent webhook deliveries and one shareable report per link.
+  Before any alert input it clears both notification quiet-hours endpoints through the settings API and reads the empty window back (API and database), so the run does not depend on the 23:00-07:00 Asia/Bangkok hold.
 - The fixture requires an explicitly configured `APP_ENV=local` or `APP_ENV=test` and five `SPEEDTEST_DB_*` connection settings
   for a dedicated loopback database. Before reset it verifies the database, login, owner and fixture marker in a read-only connection.
   A disagreement stops execution and reports the setting names without values.

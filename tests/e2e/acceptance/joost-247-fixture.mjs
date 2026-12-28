@@ -147,6 +147,17 @@ async function reciprocal(ctx, direction) {
     return webhook.on && webhook.configured;
   }, 'loopback webhook configured');
 
+  // Production holds noncritical alerts 23:00-07:00 Asia/Bangkok. Clear both ends through the authenticated settings API so the
+  // run proves delivery at any wall-clock time, then read the persisted empty window back before any alert input exists.
+  await page.evaluate(() => ST.setSettings({ notifyQuietStart: '', notifyQuietEnd: '' }));
+  const quiet = await T.api('/api/settings');
+  assert.equal(quiet.status, 200);
+  assert.equal(quiet.body.data.notifyQuietStart, '');
+  assert.equal(quiet.body.data.notifyQuietEnd, '');
+  // Read-only count: absent rows, SQL NULL, JSON null and nonempty values all fail, because dispatch falls back to a nonempty default.
+  assert.equal(query(stack.db, `SELECT count(*) FROM settings WHERE key IN ('notifyQuietStart','notifyQuietEnd') AND value = '""'::jsonb`), '2',
+    'both quiet-hours rows persisted as the empty JSON string');
+
   sql(stack.db, `UPDATE alert_rules SET value=50, for_tests=3, channels=ARRAY['webhook'], updated_at=clock_timestamp() WHERE metric='down_pct';
     UPDATE alert_rules SET for_tests=1, channels=ARRAY['webhook'], updated_at=clock_timestamp() WHERE metric='failed';
     UPDATE notification_event_settings SET channels=ARRAY['webhook'] WHERE event_key IN ('quality.download_low','quality.recovered','test.failed');
