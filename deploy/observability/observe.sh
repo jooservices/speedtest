@@ -52,22 +52,30 @@ compute_probe_id() {
   [ -n "$PROBE_ID_VALUE" ] || { echo "cannot compute the probe id" >&2; exit 1; }
 }
 # require_owned_or_absent: a reserved probe slot may hold a container that is not a probe (a Vector or any other container created by hand).
-# It is replaced or removed only when it is demonstrably an owned probe: this script's own entrypoint, command and single read-only probe.sh mount,
+# It is replaced or removed only when it is demonstrably an owned probe: this script's own entrypoint, command and read-only probe.sh mount (optionally with the image's own /var/lib/speedtest volume, which Docker adds for the Dockerfile VOLUME),
 # and either its ownership label for this very name or (the legacy default slot only) no label at all. Only those fields are read; the
 # environment (which may hold URL credentials) and raw values are never requested or printed. Anything else refuses before `docker rm`.
 require_owned_or_absent() {
   present=$(docker ps -a --filter "name=^${PNAME}\$" --format '{{.Names}}') || { echo "cannot inspect $PNAME: nothing was removed" >&2; exit 1; }
   [ -n "$present" ] || return 0
-  ident=$(docker inspect --format '{{index .Config.Labels "'"$PROBE_LABEL"'"}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{range .Mounts}}{{.Source}}>{{.Destination}}>{{.RW}};{{end}}' "$PNAME" 2>/dev/null) || ident=""
+  ident=$(docker inspect --format '{{index .Config.Labels "'"$PROBE_LABEL"'"}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{range .Mounts}}{{.Source}}>{{.Destination}}>{{.RW}}>{{.Type}};{{end}}' "$PNAME" 2>/dev/null) || ident=""
   p_label=${ident%%|*}; p_rest=${ident#*|}; p_ep=${p_rest%%|*}; p_rest=${p_rest#*|}; p_cmd=${p_rest%%|*}; p_mounts=${p_rest#*|}
   owned=0
   if [ "$p_ep" = '["/bin/sh"]' ] && [ "$p_cmd" = '["/probe.sh","-loop"]' ]; then
-    case "$p_mounts" in
-      */deploy/observability/probe.sh'>/probe.sh>false;')
-        case "$p_mounts" in *\;*\;*) ;; *)
-          if [ "$p_label" = "$PNAME" ] || { [ -z "$p_label" ] && [ "$PNAME" = speedtest-probe ]; }; then owned=1; fi ;;
-        esac ;;
+    # Exactly the read-only probe.sh bind, optionally with the writable data volume Docker adds for the image's VOLUME (either order, nothing else).
+    # Entries are split on ';' and each must match exactly: no pattern may swallow a neighbouring mount.
+    bind_ok=0; vol_ok=0
+    m1=${p_mounts%%;*}; m_rest=${p_mounts#*;}; m2=${m_rest%%;*}; m_rest=${m_rest#*;}
+    case "$m1" in
+      */deploy/observability/probe.sh'>/probe.sh>false>bind')
+        if [ -z "$m_rest" ] && [ -z "$m2" ]; then bind_ok=1
+        elif [ -z "$m_rest" ]; then case "$m2" in *'>/var/lib/speedtest>true>volume') vol_ok=1 ;; esac; fi ;;
+      *'>/var/lib/speedtest>true>volume')
+        if [ -z "$m_rest" ]; then case "$m2" in */deploy/observability/probe.sh'>/probe.sh>false>bind') vol_ok=1 ;; esac; fi ;;
     esac
+    if [ "$bind_ok" = 1 ] || [ "$vol_ok" = 1 ]; then
+      if [ "$p_label" = "$PNAME" ] || { [ -z "$p_label" ] && [ "$PNAME" = speedtest-probe ]; }; then owned=1; fi
+    fi
   fi
   [ "$owned" = 1 ] || { echo "refusing to remove $PNAME: it is not a probe container started by this script (nothing was removed)" >&2; exit 1; }
 }

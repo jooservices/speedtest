@@ -271,14 +271,14 @@ class ObserveProbeTests(unittest.TestCase):
         self.assertEqual(json.loads(last), {"target": "https://speedtest.example.test", "readyz": 200, "outcome": "ready",
                                             "first_byte_ms": 12, "total_ms": 34, "cert_days": -1})
 
-    LEGACY = '|["/bin/sh"]|["/probe.sh","-loop"]|/srv/speedtest/deploy/observability/probe.sh>/probe.sh>false;'
+    LEGACY = '|["/bin/sh"]|["/probe.sh","-loop"]|/srv/speedtest/deploy/observability/probe.sh>/probe.sh>false>bind;'
     CANARY = "user:hunter2@raw.example/secret-path"
 
     def test_a_foreign_or_vector_container_in_a_reserved_slot_survives_probe_and_probe_down(self):
-        foreign = {"vector": '|["/usr/local/bin/vector"]|["--config","/etc/vector/vector.yaml"]|/x/vector.yaml>/etc/vector/vector.yaml>false;',
+        foreign = {"vector": '|["/usr/local/bin/vector"]|["--config","/etc/vector/vector.yaml"]|/x/vector.yaml>/etc/vector/vector.yaml>false>bind;',
                    "labelled but another command": "speedtest-probe-public" + '|["/usr/local/bin/vector"]|["--config"]|',
-                   "wrong mount rw": '|["/bin/sh"]|["/probe.sh","-loop"]|/srv/deploy/observability/probe.sh>/probe.sh>true;',
-                   "extra mount": self.LEGACY + "/etc>/etc>false;",
+                   "wrong mount rw": '|["/bin/sh"]|["/probe.sh","-loop"]|/srv/deploy/observability/probe.sh>/probe.sh>true>bind;',
+                   "extra mount": self.LEGACY + "/etc>/etc>false>bind;",
                    "another owner label": "someone-else" + self.LEGACY,
                    "unreadable": ""}
         for name in ("speedtest-probe", "speedtest-probe-public", "speedtest-probe-internal"):
@@ -308,6 +308,70 @@ class ObserveProbeTests(unittest.TestCase):
         r, calls = self.run_observe("probe-down", PROBE_CONTAINER="speedtest-probe-public", FAKE_PRESENT="speedtest-probe-public", FAKE_INSPECT=self.LEGACY)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(calls, [])
+
+    DATA = "speedtest_data>/var/lib/speedtest>true>volume;"  # the data volume of the existing development default probe (Docker image VOLUME)
+
+    def test_the_legacy_default_probe_with_its_data_volume_is_replaced_in_either_mount_order(self):
+        bind = "/srv/speedtest/deploy/observability/probe.sh>/probe.sh>false>bind;"
+        for order, mounts in (("bind first", bind + self.DATA), ("volume first", self.DATA + bind)):
+            for cmd, want in (("probe", "rm -f speedtest-probe"), ("probe-down", "rm -f speedtest-probe")):
+                self.log.unlink(missing_ok=True)
+                r, calls = self.run_observe(cmd, FAKE_PRESENT="speedtest-probe", FAKE_INSPECT='|["/bin/sh"]|["/probe.sh","-loop"]|' + mounts)
+                self.assertEqual(r.returncode, 0, (order, cmd, r.stderr))
+                self.assertEqual(calls[0], want, (order, cmd))
+
+    def test_a_labelled_probe_holding_the_image_data_volume_is_replaced_and_removed_in_every_slot_and_order(self):
+        # deploy/docker/Dockerfile declares VOLUME /var/lib/speedtest, so a probe this script started carries that volume too.
+        bind = "/srv/speedtest/deploy/observability/probe.sh>/probe.sh>false>bind;"
+        ok = '|["/bin/sh"]|["/probe.sh","-loop"]|'
+        for name in ("speedtest-probe", "speedtest-probe-public", "speedtest-probe-internal"):
+            for order, mounts in (("bind first", bind + self.DATA), ("volume first", self.DATA + bind), ("bind only", bind)):
+                for cmd in ("probe", "probe-down", "probe"):  # the second probe is the restart of the container the first one created
+                    self.log.unlink(missing_ok=True)
+                    r, calls = self.run_observe(cmd, PROBE_CONTAINER=name, FAKE_PRESENT=name, FAKE_INSPECT=name + ok + mounts)
+                    self.assertEqual(r.returncode, 0, (name, order, cmd, r.stderr))
+                    self.assertEqual(calls[0], f"rm -f {name}", (name, order, cmd))
+                    self.assertNotIn("hunter2", r.stdout + r.stderr)
+
+    def test_nothing_else_with_a_data_volume_is_touched(self):
+        bind = "/srv/speedtest/deploy/observability/probe.sh>/probe.sh>false>bind;"
+        ok = '|["/bin/sh"]|["/probe.sh","-loop"]|'
+        cases = {
+            "third mount": ("speedtest-probe", ok + bind + self.DATA + "/etc>/etc>false>bind;"),
+            "third mount first": ("speedtest-probe", ok + "/etc>/etc>false>bind;" + bind + self.DATA),
+            "extra mount before the bind": ("speedtest-probe", ok + "/etc>/etc>false>bind;" + bind),
+            "extra mount before the labelled bind": ("speedtest-probe-public", "speedtest-probe-public" + ok + "/etc>/etc>false>bind;" + bind),
+            "volume read-only": ("speedtest-probe", ok + bind + "v>/var/lib/speedtest>false>volume;"),
+            "volume elsewhere": ("speedtest-probe", ok + bind + "v>/data>true>volume;"),
+            "a bind instead of a volume": ("speedtest-probe", ok + bind + "/h>/var/lib/speedtest>true>bind;"),
+            "two volumes no bind": ("speedtest-probe", ok + self.DATA + "w>/var/lib/speedtest>true>volume;"),
+            "volume only": ("speedtest-probe", ok + self.DATA),
+            "probe.sh bind is writable": ("speedtest-probe", ok + "/s/deploy/observability/probe.sh>/probe.sh>true>bind;" + self.DATA),
+            "wrong entrypoint": ("speedtest-probe", '|["/bin/bash"]|["/probe.sh","-loop"]|' + bind + self.DATA),
+            "wrong cmd": ("speedtest-probe", '|["/bin/sh"]|["/probe.sh","-once"]|' + bind + self.DATA),
+            "foreign label": ("speedtest-probe", "someone-else" + ok + bind + self.DATA),
+            "vector label": ("speedtest-probe", "vector" + ok + bind + self.DATA),
+            "labelled public with a third mount": ("speedtest-probe-public", "speedtest-probe-public" + ok + bind + self.DATA + "/etc>/etc>false>bind;"),
+            "labelled internal with a third mount first": ("speedtest-probe-internal", "speedtest-probe-internal" + ok + "/etc>/etc>false>bind;" + bind + self.DATA),
+            "labelled default with a read-only volume": ("speedtest-probe", "speedtest-probe" + ok + bind + "v>/var/lib/speedtest>false>volume;"),
+            "labelled public with a bind instead of a volume": ("speedtest-probe-public", "speedtest-probe-public" + ok + bind + "/h>/var/lib/speedtest>true>bind;"),
+            "labelled internal with the volume elsewhere": ("speedtest-probe-internal", "speedtest-probe-internal" + ok + bind + "v>/data>true>volume;"),
+            "labelled internal volume only": ("speedtest-probe-internal", "speedtest-probe-internal" + ok + self.DATA),
+            "labelled public another slot's label": ("speedtest-probe-public", "speedtest-probe-internal" + ok + bind + self.DATA),
+            "labelled public wrong cmd": ("speedtest-probe-public", "speedtest-probe-public" + '|["/bin/sh"]|["/probe.sh","-once"]|' + bind + self.DATA),
+            "labelled internal wrong entrypoint": ("speedtest-probe-internal", "speedtest-probe-internal" + '|["/bin/bash"]|["/probe.sh","-loop"]|' + bind + self.DATA),
+            "labelled vector with a volume": ("speedtest-probe-public", "speedtest-probe-public" + '|["/usr/local/bin/vector"]|["--config"]|' + bind + self.DATA),
+            "unlabelled public slot": ("speedtest-probe-public", ok + bind + self.DATA),
+            "unlabelled internal slot": ("speedtest-probe-internal", ok + bind + self.DATA),
+        }
+        for label, (name, inspect) in cases.items():
+            for cmd in ("probe", "probe-down"):
+                self.log.unlink(missing_ok=True)
+                r, calls = self.run_observe(cmd, PROBE_CONTAINER=name, FAKE_PRESENT=name, FAKE_INSPECT=inspect + self.CANARY)
+                self.assertNotEqual(r.returncode, 0, (label, cmd))
+                self.assertEqual(calls, [], (label, cmd))
+                self.assertIn("refusing to remove", r.stderr, (label, cmd))
+                self.assertNotIn("hunter2", r.stdout + r.stderr)
 
     def test_vector_status_and_down_cannot_target_a_probe_container(self):
         for cmd in ("status", "down", "up"):
