@@ -190,6 +190,33 @@ test('AC1 a failed screenshot does not advertise an image that was never written
   ]);
 });
 
+test('AC1 a saved image keeps its reference when manifest indexing fails', async () => {
+  const evidence = {
+    directory: '/evidence',
+    setScenario() {},
+    async captureFailure() {
+      return { status: 'saved-unindexed', file: '/evidence/failures/SC-A-1.png', diagnostic: 'manifest-write-failed' };
+    },
+  };
+  const result = await run([scenario('SC-A', async () => { throw new Error('original'); })], fakePage(), { evidence });
+  assert.deepEqual(result.lines, [
+    'FAIL SC-A title of SC-A: Error detail=unclassified image=failures/SC-A-1.png',
+    'EVIDENCE SC-A capture manifest-write-failed',
+  ]);
+});
+
+test('AC1 an unverified capture status cannot advertise an image', async () => {
+  for (const status of [undefined, 'pending']) {
+    const evidence = {
+      directory: '/evidence',
+      setScenario() {},
+      async captureFailure() { return { status, file: '/evidence/failures/SC-A-1.png' }; },
+    };
+    const result = await run([scenario('SC-A', async () => { throw new Error('original'); })], fakePage(), { evidence });
+    assert.deepEqual(result.lines, ['FAIL SC-A title of SC-A: Error detail=unclassified']);
+  }
+});
+
 test('AC1 arbitrary or throwing capture diagnostics cannot leak or replace the primary failure', async () => {
   const original = new Error('original');
   const hostile = [
