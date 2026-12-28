@@ -28,7 +28,7 @@ function run(scenarios, page, extra = {}) {
       const viewport = target.viewportSize ? target.viewportSize() : target.viewport;
       captures.push({ scenario: this.scenario, viewport: viewport && { ...viewport } });
       if (extra.captureFails) return { diagnostic: 'screenshot-failed' };
-      return { file: `/evidence/failures/${this.scenario}-1.png` };
+      return { status: 'saved', file: `/evidence/failures/${this.scenario}-1.png` };
     },
   };
   const options = { ...extra };
@@ -143,7 +143,7 @@ test('AC1 a captured image reference never echoes an arbitrary evidence root pat
   const evidence = {
     directory: '/private/path-token',
     setScenario() {},
-    async captureFailure() { return { file: '/private/path-token/failures/SC-A-1.png' }; },
+    async captureFailure() { return { status: 'saved', file: '/private/path-token/failures/SC-A-1.png' }; },
   };
   const { lines, failed } = await run([
     scenario('SC-A', async () => { throw new Error('original'); }),
@@ -171,6 +171,23 @@ test('AC1 an image outside the recorder root or a throwing image getter cannot r
   const second = await run([scenario('SC-A', async () => { throw original; })], fakePage(), { evidence: hostile });
   assert.equal(second.results[0].error, original);
   assert.deepEqual(second.lines, ['FAIL SC-A title of SC-A: Error detail=unclassified']);
+});
+
+test('AC1 a failed screenshot does not advertise an image that was never written', async () => {
+  const evidence = {
+    directory: '/safe/evidence',
+    setScenario() {},
+    async captureFailure() {
+      return { status: 'failed', file: '/safe/evidence/failures/SC-A-1.png', diagnostic: 'screenshot-failed' };
+    },
+  };
+  const original = new Error('original');
+  const result = await run([scenario('SC-A', async () => { throw original; })], fakePage(), { evidence });
+  assert.equal(result.results[0].error, original);
+  assert.deepEqual(result.lines, [
+    'FAIL SC-A title of SC-A: Error detail=unclassified',
+    'EVIDENCE SC-A capture screenshot-failed',
+  ]);
 });
 
 test('AC1 arbitrary or throwing capture diagnostics cannot leak or replace the primary failure', async () => {

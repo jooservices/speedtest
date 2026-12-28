@@ -6,6 +6,8 @@ function failureImageReference(evidence, capture, scenarioId) {
   try {
     const directory = evidence?.directory;
     const file = capture?.file;
+    const status = capture?.status;
+    if (status !== 'saved' && status !== 'saved-unindexed') return null;
     if (typeof directory !== 'string' || typeof file !== 'string') return null;
     if (!/^SC-[A-Z0-9]+(?:-\d{2})?$/.test(scenarioId)) return null;
     const reference = relative(directory, file);
