@@ -21,7 +21,7 @@ Operations: 111. Without a test: 0.
 | createViewer | POST | `/api/viewers` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/viewers_test.go` |
 | removeViewer | DELETE | `/api/viewers/{id}` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/viewers_test.go` |
 | listNodes | GET | `/api/nodes` | `internal/center/auth/viewers_integration_test.go`<br>`internal/center/server/access_token_auth_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/creation_receipt_auth_test.go`<br>+5 more |
-| createNode | POST | `/api/nodes` | `internal/center/server/access_token_auth_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/audit_test.go`<br>`internal/center/server/nodes_test.go`<br>+5 more |
+| createNode | POST | `/api/nodes` | `internal/center/server/access_token_auth_test.go`<br>`internal/center/server/access_tokens_integration_test.go`<br>`internal/center/server/audit_test.go`<br>`internal/center/server/nodes_test.go`<br>+6 more |
 | getNodeCreationReceipt | GET | `/api/nodes/creation-receipt` | `internal/center/server/creation_receipt_auth_test.go`<br>`internal/center/server/ownernodes_integration_test.go` |
 | createEnrollmentToken | POST | `/api/agent/tokens` | `internal/center/server/nodes_integration_test.go`<br>`internal/center/server/nodes_test.go` |
 | enroll | POST | `/api/agent/enroll` | `cmd/center/main_integration_test.go`<br>`internal/agent/testutil/center_test.go`<br>`internal/center/server/installer_integration_test.go`<br>`internal/center/server/nodes_integration_test.go`<br>+2 more |
