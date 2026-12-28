@@ -71,7 +71,7 @@ if [[ ${1:-} != --preflight-only ]]; then
             exit 1
         fi
         (( retained_count += 1 ))
-        (( retained_bytes += prior_bytes ))
+        retained_bytes=$(( retained_bytes + prior_bytes ))
     done
     if (( retained_count >= 4 || retained_bytes + 268435456 > 536870912 )); then
         echo "preflight: retained e2e evidence budget exceeded; review and remove an exact old root before retry" >&2

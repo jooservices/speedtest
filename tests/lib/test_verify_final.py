@@ -142,6 +142,17 @@ exec "$REAL_GIT" "$@"
         self.assertTrue(evidence_root.is_relative_to(self.repo / ".git" / "ai-gates"))
         self.assertFalse(evidence_root.exists())
 
+    def test_JOOST_216_empty_retained_root_allows_the_next_final(self):
+        self.verify("normal", 6, ["quick", "final"], final=6)
+        prior = Path((self.root / "evidence-root").read_text().strip())
+        self.assertTrue(prior.is_dir())
+        self.assertEqual(list(prior.iterdir()), [])
+
+        self.verify("normal", 0, ["quick", "final"])
+        current = Path((self.root / "evidence-root").read_text().strip())
+        self.assertTrue(prior.is_dir())
+        self.assertFalse(current.exists())
+
     def test_JOOST_216_missing_retention_directory_stops_before_final(self):
         (self.repo / ".git" / "ai-gates").write_text("occupied")
         self.verify("normal", 1, ["quick"])
