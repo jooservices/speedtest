@@ -334,19 +334,9 @@ func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adju
 	if err != nil {
 		return false, err
 	}
-	limits := make(map[string]Limit, len(providers))
-	for _, provider := range providers {
-		if _, duplicate := limits[provider]; duplicate {
-			return false, fmt.Errorf("duplicate geolocation provider reservation %q", provider)
-		}
-		limit, known := b.limits[provider]
-		if !known {
-			return false, ErrUnknownProvider
-		}
-		if !limit.DatabaseClock {
-			return false, errors.New("geolocation reservation mixes database-clock and process-clock providers")
-		}
-		limits[provider] = limit
+	limits, err := b.databaseClockLimits(providers)
+	if err != nil {
+		return false, err
 	}
 	if err := joinAllowances(ctx, store, limits); err != nil {
 		return false, err
@@ -367,6 +357,25 @@ func (b *Broker) reserveDatabaseClock(ctx context.Context, purpose Purpose, adju
 		}
 		return reservations
 	})
+}
+
+// databaseClockLimits resolves each requested provider once and requires every one to use the database clock.
+func (b *Broker) databaseClockLimits(providers []string) (map[string]Limit, error) {
+	limits := make(map[string]Limit, len(providers))
+	for _, provider := range providers {
+		if _, duplicate := limits[provider]; duplicate {
+			return nil, fmt.Errorf("duplicate geolocation provider reservation %q", provider)
+		}
+		limit, known := b.limits[provider]
+		if !known {
+			return nil, ErrUnknownProvider
+		}
+		if !limit.DatabaseClock {
+			return nil, errors.New("geolocation reservation mixes database-clock and process-clock providers")
+		}
+		limits[provider] = limit
+	}
+	return limits, nil
 }
 
 // joinAllowances lowers each paced window to the shared allowance. It commits on its own,

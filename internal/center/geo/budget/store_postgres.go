@@ -190,16 +190,9 @@ func (s *PostgresStore) reserveAtDatabaseTime(ctx context.Context, providers []s
 	if err != nil {
 		return false, err
 	}
-	allowances := make(map[string]int, len(providers))
-	window := reservationDay(now, Limit{MinuteWindow: true})
-	for _, provider := range providers {
-		stored, err := readAllowance(ctx, tx, provider, window)
-		if err != nil {
-			return false, err
-		}
-		if stored != nil {
-			allowances[provider] = *stored
-		}
+	allowances, err := readAllowances(ctx, tx, providers, now)
+	if err != nil {
+		return false, err
 	}
 	reservations := build(now, allowances)
 	sort.Slice(reservations, func(i, j int) bool { return reservations[i].Provider < reservations[j].Provider })
@@ -216,6 +209,22 @@ func (s *PostgresStore) reserveAtDatabaseTime(ctx context.Context, providers []s
 		return false, fmt.Errorf("commit geolocation budget reservation: %w", err)
 	}
 	return true, nil
+}
+
+// readAllowances reads the shared minute allowances inside the caller's locked reservation transaction.
+func readAllowances(ctx context.Context, tx DB, providers []string, now time.Time) (map[string]int, error) {
+	allowances := make(map[string]int, len(providers))
+	window := reservationDay(now, Limit{MinuteWindow: true})
+	for _, provider := range providers {
+		stored, err := readAllowance(ctx, tx, provider, window)
+		if err != nil {
+			return nil, err
+		}
+		if stored != nil {
+			allowances[provider] = *stored
+		}
+	}
+	return allowances, nil
 }
 
 // blockAtDatabaseTime persists a cooldown whose start, UTC day and deadline all come from one locked database instant.
