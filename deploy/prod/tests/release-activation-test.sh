@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# Fixture-only harness: fake docker/curl, private mktemp root. Never touches a host.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+lib="$here/../lib"
+base=${TMPDIR:-/tmp}; base=${base%/}
+T=$(mktemp -d "$base/rel-test.XXXXXXXX") || exit 2
+unlock_tree() { # restore u+rwx on directories only, and only inside our own private root
+	case $1 in "$T"|"$T"/?*) ;; *) return 1 ;; esac
+	{ [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; } || return 1
+	find -P "$1" -xdev -type d ! -perm -u+rwx -exec chmod u+rwx -- {} +
+}
+wipe() { unlock_tree "$1" && rm -rf -- "$1"; }
+trap 'wipe "$T"' EXIT
+export SPEEDTEST_ROOT="$T/root" SPEEDTEST_SLEEP=0 FAKE="$T/fake" PATH="$T/bin:$PATH"
+ROOT=$SPEEDTEST_ROOT
+PLAN=125 # hand-derived; if the first green run prints another total, read every ok line before changing it
+PASS=0 FAILN=0
+t() { local d=$1; shift; if "$@"; then PASS=$((PASS + 1)); echo "ok   $d"; else FAILN=$((FAILN + 1)); echo "FAIL $d"; fi; }
+inv() { ! "$@"; } # real inverse status of the command
+
+mkdir -p "$T/bin"
+cat >"$T/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+f=$FAKE
+case $1 in
+rm) rm -f "$f/container" ;;
+tag) ;;
+run) src=''
+	for a in "$@"; do case $a in *:/var/lib/speedtest/release:ro) src=${a%%:/var/lib/speedtest/release:ro} ;; esac; done
+	n=$(( $(cat "$f/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f/n"
+	cid=$(printf '%064x' "$n")
+	printf '%s %s %s\n' "${!#}" "$src" "$cid" >"$f/container"; printf '%s\n' "$cid" ;;
+inspect) [ -z "${FAKE_INSPECT_FAIL:-}" ] || { echo "error: no such object: $2" >&2; exit 1; }
+	[ -f "$f/container" ] || { echo "error: no such object: $2" >&2; exit 1; }
+	read -r img src cid <"$f/container"
+	case $* in
+	*.Mounts*) printf '%s\n' "$src" ;;
+	*State.Running*) echo true ;;
+	*'{{.Id}}'*) printf '%s\n' "$cid" ;;
+	*) printf '%s\n' "$img" ;;
+	esac ;;
+ps) echo ps >>"$f/ps.log"
+	[ -z "${FAKE_PS_FAIL:-}" ] || { echo "error during connect: daemon unavailable" >&2; exit 1; }
+	flt='' all=''
+	for a in "$@"; do case $a in -a) all=1 ;; 'name=^/speedtest-center$') flt=1 ;; esac; done
+	[ -n "$all" ] && [ -n "$flt" ] || exit 2
+	if [ -n "${FAKE_PS_OUT+x}" ]; then printf '%s\n' "$FAKE_PS_OUT"; elif [ -f "$f/container" ]; then echo speedtest-center; fi ;;
+image) grep -qx -- "$3" "$f/images" && printf '%s\n' "$3" ;;
+esac
+EOF
+cat >"$T/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+f=$FAKE out=/dev/stdout url=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o) out=$2; shift 2 ;;
+	--max-time|--max-filesize|--proto) shift 2 ;;
+	-*) shift ;;
+	*) url=$1; shift ;;
+	esac
+done
+[ -f "$f/container" ] || exit 7
+read -r img src cid <"$f/container"
+path=${url#http://127.0.0.1:18090}
+[ "$path" = /readyz ] && exit 0
+case $path in
+/dl/amd64) n=speedtest-agent-linux-amd64 ;;
+/dl/arm64) n=speedtest-agent-linux-arm64 ;;
+/dl/unit) n=speedtest-agent.service ;;
+/download/SHA256SUMS) n=SHA256SUMS ;;
+*) exit 22 ;;
+esac
+gen=${src##*/}
+if [ "$gen" = "${FAKE_SIGNAL_GEN:-}" ] && [ -f "$f/pid" ]; then kill -"${FAKE_SIGNAL:-TERM}" "$(cat "$f/pid")"; exit 0; fi
+case " ${FAKE_BAD_GEN:-} " in *" $gen "*) printf 'tampered' >"$out"; exit 0 ;; esac
+if [ "$n" = SHA256SUMS ] && [ "$gen" = "${FAKE_BAD_SUMS_GEN:-}" ]; then printf 'tampered' >"$out"; exit 0; fi
+cat "$src/$n" >"$out"
+EOF
+chmod +x "$T/bin/docker" "$T/bin/curl"
+
+names=(release.json SHA256SUMS speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service)
+mkdist() { # NAME TAG -> $T/NAME/ (exactly the five files), $T/NAME.pins, $T/NAME.tar
+	local d=$T/$1 n
+	mkdir -p "$d"
+	printf 'amd64 %s\n' "$2" >"$d/speedtest-agent-linux-amd64"
+	printf 'arm64 %s\n' "$2" >"$d/speedtest-agent-linux-arm64"
+	printf 'unit %s\n' "$2" >"$d/speedtest-agent.service"
+	{
+		for n in speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service; do (cd "$d" && sha256sum "$n"); done
+		printf '%064d  speedtest-center-linux-amd64\n%064d  speedtest-migrate-linux-amd64\n' 1 2
+	} >"$d/SHA256SUMS"
+	python3 -I "$here/../../../scripts/release-manifest.py" "$d" 1.2.3 0123abc 2026-01-02T03:04:05Z
+	(cd "$d" && sha256sum "${names[@]}" | LC_ALL=C sort -k2 >"$T/$1.pins" && tar -cf "$T/$1.tar" "${names[@]}")
+}
+genid() { LC_ALL=C sort "$1" | sha256sum | cut -d' ' -f1; }
+IMG_A=sha256:$(printf '%064d' 0 | tr 0 a) IMG_B=sha256:$(printf '%064d' 0 | tr 0 b) IMG_C=sha256:$(printf '%064d' 0 | tr 0 c)
+CID0=$(printf '%064d' 0 | tr 0 a) CID_E=$(printf '%064d' 0 | tr 0 e)
+mkdist leg legacy; mkdist g1 one; mkdist g2 two
+LID=$(genid "$T/leg.pins"); G1=$(genid "$T/g1.pins"); G2=$(genid "$T/g2.pins")
+
+# ---- tar cut arithmetic: derived from member sizes, cross-checked against tar's own block numbers
+member_off() { # NAME K: byte offset of member K's header
+	local off=0 i=0 n sz
+	for n in "${names[@]}"; do
+		[ "$i" -lt "$2" ] || break
+		sz=$(stat -c %s "$T/$1/$n"); off=$((off + 512 + (sz + 511) / 512 * 512)); i=$((i + 1))
+	done
+	printf '%s\n' "$off"
+}
+layout_ok() { # NAME: verify each header and the zero-block terminator
+	local k=0 line b member found=false
+	while IFS= read -r line; do
+		[[ $line =~ ^block[[:space:]]+([0-9]+):[[:space:]](.*)$ ]] || return 1
+		b=${BASH_REMATCH[1]} member=${BASH_REMATCH[2]}
+		[ "$((b * 512))" -eq "$(member_off "$1" "$k")" ] || return 1
+		if [ "$member" = '** Block of NULs **' ]; then
+			found=true
+			break
+		fi
+		[ "$k" -lt "${#names[@]}" ] && [ "$member" = "${names[$k]}" ] || return 1
+		k=$((k + 1))
+	done < <(LC_ALL=C tar --block-number -tf "$T/$1.tar")
+	[ "$found" = true ] && [ "$k" -eq "${#names[@]}" ]
+}
+cut_boundary() { head -c "$(member_off "$1" "$2")" "$T/$1.tar" >"$3"; }
+cut_inside() { local off sz; off=$(member_off "$1" "$2"); sz=$(stat -c %s "$T/$1/${names[$2]}"); head -c $((off + 512 + sz / 2)) "$T/$1.tar" >"$3"; }
+cut_header() { head -c $(($(member_off "$1" "$2") + 100)) "$T/$1.tar" >"$3"; }
+at_boundary() { local s; s=$(stat -c %s "$1"); [ "$s" -eq "$(member_off "$2" "$3")" ] && [ "$s" -lt "$(stat -c %s "$T/$2.tar")" ]; }
+inside_data() { # FILE NAME K: strictly inside member K's data
+	local off sz s; off=$(member_off "$2" "$3"); sz=$(stat -c %s "$T/$2/${names[$3]}"); s=$(stat -c %s "$1")
+	[ "$s" -gt $((off + 512)) ] && [ "$s" -lt $((off + 512 + sz)) ]
+}
+inside_header() { local off s; off=$(member_off "$2" "$3"); s=$(stat -c %s "$1"); [ "$s" -gt "$off" ] && [ "$s" -lt $((off + 512)) ]; }
+
+# ---- fixture state
+wipe_root() { rm -rf -- "$FAKE"; [ ! -e "$ROOT" ] || wipe "$ROOT"; }
+put_ctr() { printf '%s %s %s\n' "$1" "$2" "$3" >"$FAKE/container"; } # IMG SRC CID
+reset() { # intact legacy directory (five files), container IMG_A running on it
+	wipe_root
+	mkdir -p "$ROOT/release" "$ROOT/state/in" "$FAKE"
+	cp "$T"/leg/* "$ROOT/release/"
+	printf '%s\n' "$IMG_A" "$IMG_B" "$IMG_C" >"$FAKE/images"
+	put_ctr "$IMG_A" "$ROOT/release" "$CID0"
+}
+ctr() { cat "$FAKE/container"; }
+ctr_field() { cut -d' ' -f"$1" "$FAKE/container"; }
+ctr_is() { # IMG GEN [CID_THAT_MUST_BE_GONE]
+	[ "$(ctr_field 1)" = "$1" ] && [ "$(ctr_field 2)" = "$ROOT/releases/$2" ] && { [ -z "${3:-}" ] || [ "$(ctr_field 3)" != "$3" ]; }
+}
+pairs_fmt() { printf 'current %s %s\nprevious %s' "$1" "$2" "$3"; } # IMG GEN "none"|"IMG GEN"
+pairs_are() { [ "$(cat "$ROOT/state/pairs" 2>/dev/null)" = "$1" ]; }
+no_txn() { [ ! -e "$ROOT/state/txn" ]; }
+pairs_unchanged_without_txn() { [ "$(cat "$ROOT/state/pairs")" = "$1" ] && no_txn; }
+snap() { (cd "$ROOT/release" && { find . -type f -exec sha256sum {} + | LC_ALL=C sort; find . ! -type f -printf '%y %p\n' | LC_ALL=C sort; }); }
+live() { { ctr 2>/dev/null || echo no-container; cat "$ROOT/state/pairs" 2>/dev/null || echo no-pairs; [ -e "$ROOT/state/txn" ] && echo txn || echo no-txn; snap; }; }
+world() { { live; find -P "$ROOT/releases" "$ROOT/state/pins" -mindepth 1 -printf '%p %m %s\n' 2>/dev/null | LC_ALL=C sort; }; }
+mk_txn() { printf 'phase switching\nfrom %s %s\nto %s %s\ncid %s\n' "$1" "$2" "$3" "$4" "$5" >"$ROOT/state/txn"; }
+act() { # TAR PINS IMG; env (FAKE_*) comes from the caller; exec keeps BASHPID so signals hit the script
+	local rid="1-$RANDOM"
+	mkdir -p "$ROOT/state/in/$rid"
+	cp "$1" "$ROOT/state/in/$rid/release.tar"
+	cp "$2" "$ROOT/state/in/$rid/pins"
+	( echo "$BASHPID" >"$FAKE/pid"; exec bash "$T/bundle.sh" activate 18090 /dl/amd64 /dl/arm64 /dl/unit "$rid" "$3" ) 2>"$T/err"
+}
+other() { # VERB
+	local rid="2-$RANDOM"
+	mkdir -p "$ROOT/state/in/$rid"
+	bash "$T/bundle.sh" "$1" 18090 /dl/amd64 /dl/arm64 /dl/unit "$rid" 2>"$T/err"
+}
+refused_untouched() { # PAT CMD...: must fail, say PAT on stderr, and leave world() identical
+	local pat=$1 before; shift
+	before=$(world)
+	if "$@"; then return 1; fi
+	grep -Eq -- "$pat" "$T/err" && [ "$before" = "$(world)" ]
+}
+legacy_refused() { # activation of g1 must refuse the legacy adoption with live state untouched
+	local before; before=$(live)
+	if act "$T/g1.tar" "$T/g1.pins" "$IMG_B"; then return 1; fi
+	grep -q 'refusing legacy adoption' "$T/err" && [ "$before" = "$(live)" ] \
+		&& [ -z "$(find "$ROOT/releases" -mindepth 1 -maxdepth 1 ! -name "$G1" -print -quit)" ]
+}
+stage_rejects() { # ARCHIVE strict|loose: stage must fail, print nothing; strict = nothing created
+	local sp out
+	sp=$(mktemp -d "$T/sp.XXXXXX") || return 1
+	if out=$(stage_agent_generation "$sp" "$1" "$T/g1.pins" 2>"$T/err"); then return 1; fi
+	[ -z "$out" ] && grep -q 'stage_agent_generation:' "$T/err" || return 1
+	if [ "$2" = strict ]; then [ -z "$(find "$sp" -mindepth 1)" ]; else [ -z "$(find "$sp" -mindepth 1 ! -path "$sp/.agent-stage.*")" ]; fi
+}
+stage_ok() { # the full archive stages and the printed dir verifies; nothing is hidden by redirection
+	local sp out
+	sp=$(mktemp -d "$T/sp.XXXXXX") || return 1
+	out=$(stage_agent_generation "$sp" "$T/g1.tar" "$T/g1.pins") || return 1
+	[ -d "$out" ] && [ "$(dirname "$out")" = "$sp" ] && verify_agent_generation "$out" "$T/g1.pins"
+}
+same_bytes() { local n; for n in "${names[@]}"; do cmp -s -- "$1/$n" "$2/$n" || return 1; done; }
+tamper() { local f=$ROOT/releases/$1/$2 m; m=$(stat -c %a "$f"); cp -p "$f" "$T/bak"; echo "$m" >"$T/bakm"; chmod u+w "$f"; printf x >>"$f"; chmod "$m" "$f"; }
+untamper() { local f=$ROOT/releases/$1/$2; chmod u+w "$f"; cat "$T/bak" >"$f"; chmod "$(cat "$T/bakm")" "$f"; }
+
+{ printf '#!/usr/bin/env bash\n'; cat "$lib/verify-agent-generation.sh" "$lib/stage-agent-generation.sh" "$lib/release-activate.sh"; } >"$T/bundle.sh"
+# shellcheck disable=SC1091
+. "$lib/verify-agent-generation.sh"
+# shellcheck disable=SC1091
+. "$lib/stage-agent-generation.sh"
+
+# ===== 1. staging directly (24)
+t "derived member offsets equal tar's block numbers" layout_ok g1
+for k in 0 1 2 3 4; do
+	cut_boundary g1 "$k" "$T/cut.tar"
+	t "stage cut $k: file ends exactly after $k whole members" at_boundary "$T/cut.tar" g1 "$k"
+	t "stage cut $k: rejected, nothing created" stage_rejects "$T/cut.tar" strict
+done
+for k in 0 1 2 3 4; do
+	cut_inside g1 "$k" "$T/cut.tar"
+	t "stage inside member $k: size is strictly inside its data" inside_data "$T/cut.tar" g1 "$k"
+	t "stage inside member $k: rejected, no staged dir accepted" stage_rejects "$T/cut.tar" loose
+done
+cut_header g1 4 "$T/cut.tar"
+t "stage header cut: size is inside member 4's header" inside_header "$T/cut.tar" g1 4
+t "stage header cut: rejected" stage_rejects "$T/cut.tar" loose
+t "stage accepts the full archive and the printed dir verifies" stage_ok
+
+# ===== 2. activation with an interrupted transfer (7)
+reset
+for k in 0 1 2 3 4; do
+	cut_boundary g1 "$k" "$T/cut.tar"
+	t "activate cut $k: refused, container/pairs/txn/releases/pins/legacy untouched" \
+		refused_untouched 'stage_agent_generation:' act "$T/cut.tar" "$T/g1.pins" "$IMG_B"
+done
+cut_inside g1 4 "$T/cut.tar"
+t "activate inside the last member: refused, nothing left behind" \
+	refused_untouched 'stage_agent_generation:' act "$T/cut.tar" "$T/g1.pins" "$IMG_B"
+cut_header g1 4 "$T/cut.tar"
+t "activate mid-header of the last member: refused, nothing left behind" \
+	refused_untouched 'stage_agent_generation:' act "$T/cut.tar" "$T/g1.pins" "$IMG_B"
+
+# ===== 3. damaged or unverifiable legacy adoption is refused before the container is touched (11)
+mut_two_files() { rm -f "$ROOT/release/SHA256SUMS" "$ROOT/release/speedtest-agent-linux-amd64" "$ROOT/release/speedtest-agent-linux-arm64"; }
+mut_no_arm64() { rm -f "$ROOT/release/speedtest-agent-linux-arm64"; }
+mut_unit() { printf x >>"$ROOT/release/speedtest-agent.service"; }
+mut_amd64() { printf x >>"$ROOT/release/speedtest-agent-linux-amd64"; }
+mut_arm64() { printf x >>"$ROOT/release/speedtest-agent-linux-arm64"; }
+mut_sums() { printf 'x\n' >>"$ROOT/release/SHA256SUMS"; }
+mut_extra() { printf x >"$ROOT/release/secret.txt"; }
+mut_symlink() { rm -f "$ROOT/release/speedtest-agent.service"; ln -s release.json "$ROOT/release/speedtest-agent.service"; }
+for m in two_files no_arm64 unit amd64 arm64 sums extra symlink; do
+	reset; "mut_$m"
+	t "legacy refused: $m" legacy_refused
+done
+reset
+served_differs() { FAKE_BAD_GEN=release legacy_refused; }
+t "legacy refused: intact dir but served bytes differ" served_differs
+reset; mkdir -p "$T/elsewhere"; put_ctr "$IMG_A" "$T/elsewhere" "$CID0"
+t "legacy refused: mount is not the legacy directory" legacy_refused
+reset; put_ctr 'speedtest-center:latest' "$ROOT/release" "$CID0"
+t "legacy refused: running image is a tag, not an exact ID" legacy_refused
+
+# ===== 4. initial migration of an intact legacy pair (12)
+reset; before=$(snap)
+t "intact legacy: first activation succeeds" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "container runs the exact candidate pair" ctr_is "$IMG_B" "$G1"
+t "container is a newly started one" test "$(ctr_field 3)" != "$CID0"
+t "pairs: current candidate, previous the imported legacy generation" pairs_are "$(pairs_fmt "$IMG_B" "$G1" "$IMG_A $LID")"
+t "imported generation holds exactly five files" test "$(find "$ROOT/releases/$LID" -mindepth 1 -maxdepth 1 -printf . | wc -c)" -eq 5
+t "imported generation verifies against its retained pins" verify_agent_generation "$ROOT/releases/$LID" "$ROOT/state/pins/$LID"
+t "imported generation bytes equal the legacy bytes" same_bytes "$ROOT/releases/$LID" "$T/leg"
+t "retained pins hash to the generation ID" test "$(LC_ALL=C sort "$ROOT/state/pins/$LID" | sha256sum | cut -d' ' -f1)" = "$LID"
+t "legacy directory untouched" test "$(snap)" = "$before"
+t "no txn after commit" no_txn
+reset; rm -f "$FAKE/container"
+t "fresh install (nothing running): activation succeeds" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "fresh install: previous is none" pairs_are "$(pairs_fmt "$IMG_B" "$G1" none)"
+
+# ===== 5. failed first activation restores and proves the imported pair (14)
+reset; before=$(snap)
+FAKE_BAD_GEN="$G1" t "bad candidate bytes: first activation fails" inv act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "imported pair restored on a new container" ctr_is "$IMG_A" "$LID" "$CID0"
+t "restored pair is recorded: current imported, previous none" pairs_are "$(pairs_fmt "$IMG_A" "$LID" none)"
+t "no txn left" no_txn
+t "legacy directory untouched" test "$(snap)" = "$before"
+t "restored generation verifies against retained pins" verify_agent_generation "$ROOT/releases/$LID" "$ROOT/state/pins/$LID"
+reset
+FAKE_BAD_GEN="$G1 $LID" t "candidate and imported pair both serve wrong bytes: activation fails" inv act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "unprovable restore keeps the txn" test -e "$ROOT/state/txn"
+t "unprovable restore does not record pairs" test ! -e "$ROOT/state/pairs"
+FAKE_BAD_GEN="$LID" t "recover refuses while served bytes are wrong (readyz alone is not enough)" inv other recover
+t "recover succeeds once the bytes are right" other recover
+t "recovered container is the imported pair" ctr_is "$IMG_A" "$LID"
+t "recovery committed the imported pair" pairs_are "$(pairs_fmt "$IMG_A" "$LID" none)"
+t "txn cleared" no_txn
+
+# ===== 6. validation failures, signals (15)
+reset
+t "base: first activation succeeds" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+pairs=$(cat "$ROOT/state/pairs"); c1=$(ctr_field 3)
+FAKE_BAD_GEN="$G2" t "bad download: activation fails" inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "bad download: previous pair restored on a new container" ctr_is "$IMG_B" "$G1" "$c1"
+t "bad download: pairs unchanged" test "$(cat "$ROOT/state/pairs")" = "$pairs"
+t "bad download: no txn" no_txn
+c1=$(ctr_field 3)
+FAKE_BAD_SUMS_GEN="$G2" t "wrong served checksum list: activation fails" inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "wrong checksum list: previous pair restored with correct served checksums" ctr_is "$IMG_B" "$G1" "$c1"
+t "wrong checksum list: pairs unchanged and txn cleared" pairs_unchanged_without_txn "$pairs"
+c1=$(ctr_field 3)
+FAKE_SIGNAL_GEN="$G2" FAKE_SIGNAL=TERM t "SIGTERM during validation: run fails" inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "SIGTERM: previous pair restored on a new container" ctr_is "$IMG_B" "$G1" "$c1"
+t "SIGTERM: pairs unchanged and no txn" pairs_unchanged_without_txn "$pairs"
+FAKE_SIGNAL_GEN=$G2 FAKE_SIGNAL=KILL act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+sleep 0.3
+t "SIGKILL left a txn and the candidate running" test -e "$ROOT/state/txn"
+t "txn recorded the candidate's container ID" grep -qx "cid $(ctr_field 3)" "$ROOT/state/txn"
+ck=$(ctr_field 3)
+t "recover settles it" other recover
+t "recover restored the previous pair on a new container" ctr_is "$IMG_B" "$G1" "$ck"
+t "recover cleared the txn" no_txn
+t "second activation succeeds" act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "pairs: current second, previous first" pairs_are "$(pairs_fmt "$IMG_C" "$G2" "$IMG_B $G1")"
+
+# ===== 7. txn committed before the interruption: the real container decides (15)
+mk_txn "$IMG_B" "$G1" "$IMG_C" "$G2" "$(ctr_field 3)"; before=$(ctr)
+t "committed, container matches: recover ok" other recover
+t "committed, container matches: same container kept" test "$(ctr)" = "$before"
+t "committed, container matches: txn cleared" no_txn
+mk_txn "$IMG_B" "$G1" "$IMG_C" "$G2" "$CID_E"; c=$(ctr_field 3)
+t "committed, container ID differs from the txn: recover ok" other recover
+t "committed, container ID differs: rebuilt as the committed pair" ctr_is "$IMG_C" "$G2" "$c"
+t "committed, container ID differs: txn cleared" no_txn
+put_ctr "$IMG_C" "$ROOT/releases/$G1" "$CID_E"; mk_txn "$IMG_B" "$G1" "$IMG_C" "$G2" "$CID_E"
+t "committed, wrong mount: recover ok" other recover
+t "committed, wrong mount: rebuilt on the committed generation" ctr_is "$IMG_C" "$G2" "$CID_E"
+t "committed, wrong mount: txn cleared" no_txn
+put_ctr "$IMG_B" "$ROOT/releases/$G2" "$CID_E"; mk_txn "$IMG_B" "$G1" "$IMG_C" "$G2" "$CID_E"
+t "committed, wrong image: recover ok" other recover
+t "committed, wrong image: rebuilt with the committed image" ctr_is "$IMG_C" "$G2" "$CID_E"
+t "committed, wrong image: txn cleared" no_txn
+mk_txn "$IMG_B" "$G1" "$IMG_C" "$G2" "$(ctr_field 3)"
+FAKE_BAD_GEN="$G2" t "committed, right container but wrong served bytes: recover fails" inv other recover
+t "committed, wrong served bytes: txn kept" test -e "$ROOT/state/txn"
+t "committed, once bytes are right: recover ok" other recover
+
+# ===== 8. rollback verifies immutable ID and full inventory; strict activate; lock (12)
+tamper "$G1" speedtest-agent-linux-amd64
+t "rollback refused: previous binary altered, world untouched" refused_untouched 'verify_agent_generation:|release: ' other rollback
+untamper "$G1" speedtest-agent-linux-amd64
+chmod u+w "$ROOT/releases/$G1"; printf x >"$ROOT/releases/$G1/extra"; chmod 0555 "$ROOT/releases/$G1"
+t "rollback refused: extra file in the previous generation" refused_untouched 'verify_agent_generation:|release: ' other rollback
+chmod u+w "$ROOT/releases/$G1"; rm -f "$ROOT/releases/$G1/extra"; chmod 0555 "$ROOT/releases/$G1"
+mv "$ROOT/state/pins/$G1" "$T/pins.bak"
+t "rollback refused: retained pins missing" refused_untouched 'no retained pins' other rollback
+mv "$T/pins.bak" "$ROOT/state/pins/$G1"
+cp -p "$ROOT/state/pins/$G1" "$T/pins.bak"; chmod u+w "$ROOT/state/pins/$G1"; echo junk >>"$ROOT/state/pins/$G1"
+t "rollback refused: retained pins no longer hash to the ID" refused_untouched 'do not match generation ID' other rollback
+cat "$T/pins.bak" >"$ROOT/state/pins/$G1"; chmod 0444 "$ROOT/state/pins/$G1"
+c=$(ctr_field 3)
+t "rollback succeeds on intact generation" other rollback
+t "rollback runs the previous pair on a new container" ctr_is "$IMG_B" "$G1" "$c"
+t "rollback pairs swapped" pairs_are "$(pairs_fmt "$IMG_B" "$G1" "$IMG_C $G2")"
+rm -f "$FAKE/container"
+t "rollback with an unproven current succeeds" other rollback
+t "unproven current is not recorded as a rollback target" pairs_are "$(pairs_fmt "$IMG_C" "$G2" none)"
+t "rolled-back container is the previous pair" ctr_is "$IMG_C" "$G2"
+strict_activate() { FAKE_BAD_GEN=$G2 refused_untouched 'not proven' act "$T/g1.tar" "$T/g1.pins" "$IMG_B"; }
+t "activate refused before any change when the current pair is not proven" strict_activate
+( exec 9>"$ROOT/state/lock"; flock 9; sleep 3 ) &
+holder=$!
+sleep 0.3
+t "parallel operation refused, world untouched" refused_untouched 'holds the lock' act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+
+# ===== 9. fresh bootstrap with real Docker's lowercase not-found: absence is proven by an exact listing (12)
+lower_diag() { local e; e=$(docker inspect speedtest-center 2>&1 >/dev/null) && return 1; [ "$e" = 'error: no such object: speedtest-center' ]; }
+err_has() { grep -q -- "$1" "$T/err"; }
+reset; rm -f "$FAKE/container"
+t "fake docker emits the lowercase not-found diagnostic" lower_diag
+t "lowercase not-found + empty exact listing: first activation succeeds" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "absence was confirmed through the container listing" test -s "$FAKE/ps.log"
+t "lowercase fresh install: container runs the candidate pair" ctr_is "$IMG_B" "$G1"
+t "lowercase fresh install: previous is none" pairs_are "$(pairs_fmt "$IMG_B" "$G1" none)"
+t "lowercase fresh install: no txn" no_txn
+reset; rm -f "$FAKE/container"
+FAKE_PS_FAIL=1 t "listing failure after failed inspect is not absence" legacy_refused
+reset; rm -f "$FAKE/container"
+FAKE_PS_OUT=garbage t "malformed listing is not absence" legacy_refused
+reset; rm -f "$FAKE/container"
+FAKE_PS_OUT=speedtest-center-old t "non-exact listed name is not absence" legacy_refused
+reset
+FAKE_INSPECT_FAIL=1 t "exact present container after failed inspect is refused untouched" legacy_refused
+t "present-but-uninspectable refusal says so" err_has 'exists but cannot be inspected'
+FAKE_INSPECT_FAIL=1 FAKE_PS_FAIL=1 t "failed inspect and failed listing on a present container is refused" legacy_refused
+
+echo "SUMMARY $PASS ok, $FAILN FAIL (plan $PLAN)"
+[ "$FAILN" -eq 0 ] && [ "$((PASS + FAILN))" -eq "$PLAN" ]

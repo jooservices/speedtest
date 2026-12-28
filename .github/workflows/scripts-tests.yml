@@ -58,7 +58,7 @@ jobs:
       # must not hide them. Cancelled runs still stop.
       - name: Installer and staging script tests
         if: ${{ !cancelled() }}
-        run: make test-install test-docker-staging
+        run: make test-install test-docker-staging test-deploy-prod-fixtures
 
       # Its own step, so the local scripts stage keeps a command that matches a CI step exactly, which
       # tests/lib/test_ci_stages.py requires, while the eight minutes of container work stay off the

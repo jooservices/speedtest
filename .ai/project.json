@@ -186,7 +186,7 @@
       "name": "scripts",
       "group": "test",
       "order": 2,
-      "cmd": "make test-install test-docker-staging",
+      "cmd": "make test-install test-docker-staging test-deploy-prod-fixtures",
       "cwd": ".",
       "when": [
         "deploy/**",

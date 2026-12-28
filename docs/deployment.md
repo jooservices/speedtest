@@ -345,7 +345,7 @@ The repository documents the following deployment layout. The table above record
 | Command center | container `speedtest-center` on the monitor VM, host network, port `18090`, `--restart unless-stopped` |
 | Settings | `/etc/speedtest/center.env` on that VM (root, mode 0600): `SPEEDTEST_DB_*`, `APP_KEY`, `SPEEDTEST_TRUSTED_PROXY_CIDRS` (the edge proxy), `SPEEDTEST_PUBLIC_URL` |
 | Database | dedicated `speedtest` database and role on the shared PostgreSQL, `sslmode=require` |
-| Agent downloads | `/opt/speedtest/release` on the VM (agent binaries, `release.json`), mounted read-only into the container |
+| Agent downloads | The verified immutable generation under `/opt/speedtest/releases/<id>` is mounted read-only into the container. It contains the two agent binaries, systemd unit, release manifest (`release.json`), and checksums. The generation matches the Center image package shipped with it. |
 | Edge | HAProxy on gatekeeper: vhost for the public host, backend `speedtest-web`, health check `/readyz`, `/metrics` answers 404; Let's Encrypt certificate renewed by certbot with the standard deploy hook |
 | Error tracking | Sentry project `speedtest`; the DSN is in `center.env` (`SPEEDTEST_SENTRY_DSN`, environment `production`) |
 | Geolocation | DB-IP Lite City and ASN databases in `/opt/speedtest/geoip` (CC BY 4.0, attribution: IP Geolocation by DB-IP). The center refreshes them with its built-in monthly updater (see docs/geolocation.md); `prod.sh` gives the container user write access to that directory |
@@ -385,18 +385,24 @@ The baseline query is `speedtest_last_result_age_seconds > 7200`. The value `-1`
 
 ### Deploy and roll back
 
-Deploy and roll back from the repository root with `deploy/prod/prod.sh deploy|rollback|status|logs`. A deploy builds the release, ships the image, applies pending migrations when the container starts and waits for `/readyz`; the previous image stays as `speedtest-center:previous`.
+Run `deploy/prod/prod.sh deploy|rollback|recover|status|logs` from the repository root.
+
+A deploy builds a release and transfers the image and the verified download generation together. The command center applies pending migrations when it starts. The activation helper checks readiness and the served downloads before recording the new image ID and generation. The first activation can import the legacy download directory at `/opt/speedtest/release` as the previous generation. If the helper refuses or fails, it restores the previous pair or leaves a transaction pending.
+
+Rollback restores the recorded previous image and download generation together. If activation was interrupted, check `status` for a pending transaction and use `recover` to settle it. These commands switch the application artifacts only. Follow the database backup and restore procedure for database recovery.
 
 Back up `APP_KEY` separately from the database dumps: without it stored integration secrets cannot be decrypted. Rotate it from the center's authorized runtime environment using [Rotate APP_KEY](operations.md#rotate-app_key).
 
 Before a deploy that migrates PostgreSQL, take and verify a database dump using the approved database connection from the [Backup and restore runbook](operations.md#backup-and-restore).
 
+On a development checkout, run `deploy/prod/tests/release-activation-test.sh` and `deploy/prod/tests/installer-cutover.sh` to exercise activation and installer cutover with fixture artifacts and mock transport.
+
 ### Operator resolution
 
 | Situation | Check | Action | Owner |
 | --- | --- | --- | --- |
-| Rollback | `/readyz` failing or server errors after a deploy ([readyz-failing](operations.md#readyz-failing)) | `deploy/prod/prod.sh rollback` starts `speedtest-center:previous` against the mounted database and agent bundle. Confirm the previous image can run against the current database schema before invoking it. If a migration requires reverting the schema, stop all center writers, follow the [migration-specific order](../migrations/README.md) and approved [Backup and restore](operations.md#backup-and-restore) procedure, and verify compatibility before starting the image. After rollback, run `status` and confirm `/readyz` returns 200. | Release operator |
+| Rollback | `/readyz` failing or server errors after a deploy ([readyz-failing](operations.md#readyz-failing)) | `deploy/prod/prod.sh rollback` restores the recorded previous image and download generation together. Confirm the previous image can run against the current database schema before invoking it. If a migration requires reverting the schema, stop all center writers, follow the [migration-specific order](../migrations/README.md) and approved [Backup and restore](operations.md#backup-and-restore) procedure, and verify compatibility before starting the image. After rollback, run `status` and confirm `/readyz` returns 200. If `status` shows a pending transaction, run `recover` to settle it. | Release operator |
 | Empty result table | `speedtest_last_result_age_seconds` is `-1` and `speedtest_results_total` is 0 | Check retention and ingestion history, then confirm nodes are enabled and scheduled via [no-results](operations.md#no-results). The `-1` sentinel falls below the 7,200-second rule threshold. | Speedtest maintainer |
 | Heartbeat fallback | Results are stale and node liveness is unknown | Compare `speedtest_nodes_offline` (5-minute heartbeat) with the built-in status (3 schedule intervals). A fresh heartbeat with stale results is a reason to inspect the schedule and the latest test outcome; a stale heartbeat follows [nodes-offline](operations.md#nodes-offline) | Speedtest maintainer, node owner |
 | Failed notification | `speedtest_notification_outbox_pending` rising or deliveries failing ([notifications-stuck](operations.md#notifications-stuck)) | Inspect the recorded delivery state, failure reason and channel settings. Recheck delivery using the runbook and an authorized receiver. | Speedtest maintainer, channel owner |
-| Missing release manifest | Missing `release.json` or a manifest entry whose artifact is missing | Confirm `release.json` and the referenced agent artifacts under `/opt/speedtest/release` through authorized read access. Run `sha256sum -c SHA256SUMS` against the complete last-known-good release bundle, not just the served subset. Recover using [docs/release.md](release.md) and an approved restore or redeployment, then verify the same mounted artifacts in read-only mode after recovery. | Release operator |
+| Missing release manifest | Missing `release.json` or a manifest entry whose artifact is missing from the served generation under `/opt/speedtest/releases/<id>` | Confirm `release.json` and the referenced agent artifacts through authorized read access. Verify checksums with `sha256sum -c SHA256SUMS` against the complete last-known-good generation, not just the served subset. Do not overwrite or modify an existing generation; it is immutable. Recover using [docs/release.md](release.md) and an approved restore or redeployment, then verify the same mounted artifacts in read-only mode after recovery. | Release operator |
