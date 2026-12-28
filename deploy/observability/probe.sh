@@ -14,6 +14,8 @@
 #   PROBE_DATA_DIR   disk to watch (default /)
 #   PROBE_TIMEOUT    whole-request timeout in positive seconds, fractions allowed (e.g. 0.5), up to 5 (default 5, larger or invalid values give 5)
 #   PROBE_INTERVAL   seconds between runs in -loop mode (default 60)
+#   PROBE_NAME       name of this probe in the identity (default probe; observe.sh passes the container name); [A-Za-z0-9._-], 1-64 chars (-config only)
+#   PROBE_ID         12 lower-case hex digits, REQUIRED outside -config (see probe_id below)
 #
 # Existing fields (meaning unchanged):
 #   target          scheme://host[:port] of the probe, (host ASCII-lowercased, otherwise exactly as requested: a-z 0-9 . _ -,
@@ -45,6 +47,12 @@
 #             time_starttransfer, time_total, truncated to whole ms), NOT per-phase durations: a phase's own duration is the
 #             difference to the previous one. null = the phase did not complete or does not apply: tls_ms is always null
 #             for http, dns_ms is null for an IPv4 literal, and all five are null when curl's write-out is malformed.
+#   probe_id  the PROBE_ID given to this process: exactly 12 lower-case hex digits, computed on the trusted host by observe.sh (deploy/observability/
+#             probe_id.py: the first 48 bits of HMAC-SHA256 under a host-local key over the config message of `probe.sh -config`). probe.sh holds no key
+#             and computes nothing; it only validates the shape. A missing or malformed PROBE_ID is refused (exit 2, no record, message on stderr):
+#             an unidentified record would join the shared `legacy` partition and conflate two probes. Deterministic per named probe and configuration.
+#   -config   prints the canonical normalized configuration (name, scheme, host, port, base path, timeout, interval, data dir; no userinfo/query/
+#             fragment) and exits. It contains the base path: only ever pipe it to the identity helper, never to a log.
 # An outcome other than ready/unready/http_other only describes what this probe observed; it does not say the center is down.
 set -u
 LC_ALL=C
@@ -84,7 +92,7 @@ finish_target() {
 
 # parse_target: sets VALID, TARGET (safe to emit), BASE, SCHEME, HOSTRAW, PORT, ISIP. Malformed authority/path => invalid, never sanitized and sent.
 parse_target() {
-  VALID=0; TARGET=invalid; SCHEME=""; HOSTRAW=""; PORT=""; BASE=""; ISIP=0
+  VALID=0; TARGET=invalid; SCHEME=""; HOSTRAW=""; PORT=""; BASE=""; ISIP=0; bpath=""
   case "$URL" in
     http://*) SCHEME=http; rest=${URL#http://};;
     https://*) SCHEME=https; rest=${URL#https://};;
@@ -301,12 +309,39 @@ EOF
   if [ "$TOTAL" != null ]; then ms=$TOTAL; fi
   free=$(df -P "$DIR" 2>/dev/null | awk 'NR==2 { gsub("%","",$5); print 100-$5 }')
   case "$free" in ""|*[!0-9]*) free=-1;; esac
-  printf '{"time":"%s","level":"INFO","msg":"probe","component":"probe","target":"%s","readyz":%s,"readyz_ms":%s,"cert_days":%s,"cert_status":"%s","disk_free_pct":%s,"outcome":"%s","stage":"%s","curl_family":"%s","dns_ms":%s,"connect_ms":%s,"tls_ms":%s,"first_byte_ms":%s,"total_ms":%s}\n' \
+  printf '{"time":"%s","level":"INFO","msg":"probe","component":"probe","target":"%s","readyz":%s,"readyz_ms":%s,"cert_days":%s,"cert_status":"%s","disk_free_pct":%s,"outcome":"%s","stage":"%s","curl_family":"%s","dns_ms":%s,"connect_ms":%s,"tls_ms":%s,"first_byte_ms":%s,"total_ms":%s,"probe_id":%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET" "$code" "$ms" "$CERT" "$CSTAT" "$free" \
-    "$OUTCOME" "$STAGE" "$FAMILY" "$DNS" "$CONN" "$TLS" "$FIRST" "$TOTAL"
+    "$OUTCOME" "$STAGE" "$FAMILY" "$DNS" "$CONN" "$TLS" "$FIRST" "$TOTAL" "$PROBE_ID"
+}
+
+# field VALUE: appends one length-prefixed field to MSG, so no two different configurations share a message.
+field() { MSG="$MSG${#1}:$1
+"; }
+
+# config_message: prints the canonical, normalized active configuration of this named probe (-config mode). It contains the base path, so it is
+# only ever written to a pipe that the host identity helper reads (deploy/observability/probe_id.py), never to a log. Nothing is hashed here.
+config_message() {
+  name="${PROBE_NAME:-probe}"
+  case "$name" in ""|*[!A-Za-z0-9._-]*|?????????????????????????????????????????????????????????????????*) echo "probe.sh: PROBE_NAME must be 1-64 characters of A-Za-z0-9._-" >&2; return 2;; esac
+  MSG=""; field speedtest-probe-id-v1; field "$name"
+  if [ "$VALID" = 1 ]; then field "$TARGET"; field "$bpath"; else field invalid; field ""; fi
+  field "$T_MS"; field "$INTERVAL"; field "$DIR"
+  printf '%s' "$MSG"
+}
+
+# require_probe_id: PROBE_ID must be exactly 12 lower-case hex digits (computed on the trusted host, never here); sets PROBE_ID to its JSON string.
+# Anything else is refused: a record without an identity would fall into the shared legacy partition and conflate two probes again.
+require_probe_id() {
+  case "${PROBE_ID:-}" in
+    ????????????) case "$PROBE_ID" in *[!0-9a-f]*) ;; *) PROBE_ID="\"$PROBE_ID\""; return 0;; esac;;
+  esac
+  echo "probe.sh: PROBE_ID must be 12 lower-case hex digits (observe.sh probe-id computes it); no record written" >&2
+  return 2
 }
 
 parse_target
+if [ "${1:-}" = "-config" ]; then config_message; exit $?; fi
+require_probe_id || exit 2
 if [ "${1:-}" = "-loop" ]; then
   while :; do probe_once; sleep "$INTERVAL"; done
 else

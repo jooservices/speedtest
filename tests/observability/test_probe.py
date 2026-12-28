@@ -22,7 +22,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "observability" / "probe.sh"
 KEYS = {
     "time", "level", "msg", "component", "target", "readyz", "readyz_ms", "cert_days", "cert_status", "disk_free_pct",
-    "outcome", "stage", "curl_family", "dns_ms", "connect_ms", "tls_ms", "first_byte_ms", "total_ms",
+    "outcome", "stage", "curl_family", "dns_ms", "connect_ms", "tls_ms", "first_byte_ms", "total_ms", "probe_id",
 }
 PHASE_KEYS = ("dns_ms", "connect_ms", "tls_ms", "first_byte_ms", "total_ms")
 CERT_STATUSES = {"not_applicable", "observed", "not_verifiable", "unavailable"}
@@ -59,7 +59,7 @@ def make_env(tmp, url, curl=None, openssl=None, timeout=None, env=None):
     bin_dir = Path(tmp, "bin")
     bin_dir.mkdir(exist_ok=True)
     e = {k: v for k, v in os.environ.items() if not k.startswith(("PROBE_", "STUB_"))}
-    e.update(PROBE_URL=url, PROBE_DATA_DIR=tmp)
+    e.update(PROBE_URL=url, PROBE_DATA_DIR=tmp, PROBE_ID="a1b2c3d4e5f6")  # the id observe.sh computes on the host; probe.sh only validates it
     args_file = Path(tmp, "curl.args")
     e["STUB_MARK"] = str(Path(tmp, "openssl.called"))
     if curl is not None:
@@ -80,6 +80,10 @@ class Run:
     def __init__(self, proc, elapsed, calls, args):
         self.proc, self.elapsed, self.calls, self.args = proc, elapsed, calls, args
         self.record = json.loads(proc.stdout)
+        # The random probe_id may contain any two hex digits (e.g. "99", "77") that the leak checks look for as secret substrings:
+        # compare the rest of the line. That the id is hex only and never derived from the URL is asserted by ProbeIdentityTests.
+        if isinstance(self.record.get("probe_id"), str):
+            proc.stdout = proc.stdout.replace(self.record["probe_id"], "ID")
 
 
 class ProbeCase(unittest.TestCase):
@@ -889,6 +893,82 @@ class LoopTests(ProbeCase):
         for rec in records:
             self.assertEqual(set(rec), KEYS)
             self.assertEqual(rec["readyz"], 200)
+
+
+class ProbeIdentityTests(ProbeCase):
+    """probe.sh holds no key: it prints the canonical configuration (-config), and refuses to run without a host-computed PROBE_ID (JOOST-245)."""
+    SECRET_URL = "https://user:hunter2@Speedtest.Example.test:8443/secret-base-path/?q=1#frag"
+
+    def stub(self):
+        return ("200|0.000100|0.000200|0.000300|0.000400|0.000500|1", 0)
+
+    def run_probe(self, url, args=(), env=None, drop_id=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            e, _ = make_env(tmp, url, curl=self.stub(), env={"PROBE_DATA_DIR": "/", **(env or {})})
+            if drop_id:
+                e.pop("PROBE_ID", None)
+            return subprocess.run(["sh", str(SCRIPT), *args], env=e, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+
+    def config(self, url, shell="sh", **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            e, _ = make_env(tmp, url, env={"PROBE_DATA_DIR": "/", **env})
+            r = subprocess.run([shell, str(SCRIPT), "-config"], env=e, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        return r.stdout
+
+    def test_the_line_carries_exactly_the_given_id_and_nothing_from_the_url(self):
+        r = self.run_probe(self.SECRET_URL, env={"PROBE_ID": "0123456789ab"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads(r.stdout)
+        self.assertEqual(rec["probe_id"], "0123456789ab")
+        for secret in ("hunter2", "secret-base-path", "user", "Speedtest"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+
+    def test_a_missing_or_malformed_id_is_refused_and_no_record_is_written(self):
+        # Old behaviour (previous revision): probe_id null -> the record joined the shared `legacy` partition. Now nothing is written.
+        for bad in ("", "A1B2C3D4E5F6", "a1b2c3d4e5f", "a1b2c3d4e5f67", "legacy", "a1b2c3d4e5f\"", "a1b2c3d4e5f6\n", "https://h/secret"):
+            r = self.run_probe(self.SECRET_URL, env={"PROBE_ID": bad})
+            self.assertEqual((r.returncode, r.stdout), (2, ""), repr(bad))
+            self.assertIn("PROBE_ID", r.stderr)
+            self.assertNotIn("secret-base-path", r.stderr)
+        r = self.run_probe(self.SECRET_URL, drop_id=True)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        r = self.run_probe(self.SECRET_URL, args=("-loop",), drop_id=True)  # the loop refuses at once instead of writing a line a minute
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+
+    def test_the_config_message_is_length_prefixed_normalized_and_identical_in_dash_and_bash(self):
+        want = "".join(f"{len(f)}:{f}\n" for f in ("speedtest-probe-id-v1", "speedtest-probe-public", "https://speedtest.example.test:8443", "/secret-base-path", "5000", "60", "/"))
+        for shell in ("dash", "bash"):
+            self.assertEqual(self.config(self.SECRET_URL, shell=shell, PROBE_NAME="speedtest-probe-public"), want, shell)
+
+    def test_equivalent_spellings_share_one_message_and_every_change_differs(self):
+        base = self.config("https://speedtest.example.test:8443/a")
+        for url in ("https://SPEEDTEST.example.test:08443/a/", "https://u:p%41@speedtest.example.test:8443/a?x=1#y", "https://speedtest.example.test:8443/a//"):
+            self.assertEqual(self.config(url), base, url)
+        changed = [self.config("https://speedtest.example.test:8443/b"), self.config("https://speedtest.example.test:8443"), self.config("https://speedtest.example.test:8443/A"),
+                   self.config("http://speedtest.example.test:8443/a"), self.config("https://speedtest.example.test:8444/a"), self.config("https://other.example.test:8443/a"),
+                   self.config("https://speedtest.example.test:8443/a", PROBE_NAME="speedtest-probe-internal"), self.config("https://speedtest.example.test:8443/a", PROBE_TIMEOUT="3"),
+                   self.config("https://speedtest.example.test:8443/a", PROBE_INTERVAL="30"), self.config("https://speedtest.example.test:8443/a", PROBE_DATA_DIR="/tmp")]
+        self.assertNotIn(base, changed)
+        self.assertEqual(len(set(changed)), len(changed))
+
+    def test_default_name_is_probe_and_an_invalid_target_has_a_stable_message(self):
+        self.assertEqual(self.config("http://127.0.0.1:18090"), self.config("http://127.0.0.1:18090", PROBE_NAME="probe"))
+        self.assertEqual(self.config("not a url"), self.config("not a url"))
+        self.assertIn("7:invalid\n", self.config("not a url"))
+
+    def test_an_unusable_name_is_refused_by_config(self):
+        for name in ("a b", "a/b", "x" * 65, "na\nme"):
+            with tempfile.TemporaryDirectory() as tmp:
+                e, _ = make_env(tmp, "http://127.0.0.1:18090", env={"PROBE_NAME": name})
+                r = subprocess.run(["sh", str(SCRIPT), "-config"], env=e, capture_output=True, text=True, timeout=15)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), repr(name))
+
+    def test_the_script_holds_no_key_logic(self):
+        text = SCRIPT.read_text()
+        for gone in ("sha256sum", "hmac", "PROBE_ID_KEY_FILE", "/dev/urandom", "xor_pad"):
+            self.assertNotIn(gone, text.replace("HMAC-SHA256 under", ""), gone)
 
 
 if __name__ == "__main__":

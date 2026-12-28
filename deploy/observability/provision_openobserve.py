@@ -123,6 +123,18 @@ SAFE_TARGET_PREDICATE = f"re_match(target, '{SAFE_TARGET_PATTERN}')"
 UNSAFE_TARGET_LABEL = "unsafe or legacy target (hidden)"
 # target column for dashboard queries: the raw value only when safe (or the literal 'invalid', a visible operator cue), otherwise one constant label (grouped and counted, never shown).
 DASHBOARD_TARGET_SQL = f"CASE WHEN target = 'invalid' OR {SAFE_TARGET_PREDICATE} THEN target ELSE '{UNSAFE_TARGET_LABEL}' END AS target"
+# probe.sh adds `probe_id`: 12 lower-case hex digits computed on the host (observe.sh -> probe_id.py) as HMAC-SHA256 under a host-local key over the
+# named probe's normalized configuration, so it is deterministic (a restart keeps the failure streak) and keyed (no path, host or credential can be
+# recovered from it). It keeps two probes on one origin (same safe `target`, different base paths) and a reconfigured probe apart.
+# probe.sh refuses to write a record without it, so NO new row can be unkeyed. Rows written before the field existed have no probe_id: they form the
+# single explicit partition LEGACY_PROBE_ID (history only, it ages out with the retention). A value that is not exactly 12 lower-case hex digits
+# (including the literal 'legacy') is excluded from the alert rows and shown as 'hidden' on the panels.
+PROBE_ID_PATTERN = "^[0-9a-f]{12}$"
+LEGACY_PROBE_ID = "legacy"
+PROBE_ID_VALID_SQL = f"(probe_id IS NULL OR re_match(probe_id, '{PROBE_ID_PATTERN}'))"
+PROBE_ID_KEY_SQL = f"COALESCE(probe_id, '{LEGACY_PROBE_ID}')"
+# Panels 10 and 13 show "target [probe_id]" in their one existing display column, so two probes on one origin never merge into one row.
+DASHBOARD_PROBE_SQL = f"CASE WHEN probe_id IS NULL THEN '{LEGACY_PROBE_ID}' WHEN re_match(probe_id, '{PROBE_ID_PATTERN}') THEN probe_id ELSE 'hidden' END AS probe_id"
 
 
 def dashboard() -> dict:
@@ -147,17 +159,17 @@ def dashboard() -> dict:
         panel(7, "Database pool", "line", [("speedtest_db_pool_acquired_connections", "speedtest_db_pool_acquired_connections"), ("speedtest_db_pool_max_connections", "speedtest_db_pool_max_connections")], 0, 21, "short"),
         panel(8, "Seconds since each background job last succeeded", "line", [("time() - speedtest_job_last_success_timestamp_seconds", "speedtest_job_last_success_timestamp_seconds")], 12, 21, "seconds"),
         panel(9, "Errors in the logs", "bar", [("SELECT histogram(_timestamp, '5 minutes') AS ts, count(*) AS errors FROM \"speedtest_logs\" WHERE level = 'ERROR' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 28, "short", columns=("ts", ["errors"])),
-        panel(10, "Probe replies by target (observed)", "table", [("SELECT target, "
+        panel(10, "Probe replies by target (observed)", "table", [("SELECT target || ' [' || probe_id || ']' AS target, "
               "SUM(CASE WHEN readyz = 200 THEN 1 ELSE 0 END) AS healthy, "
               "SUM(CASE WHEN readyz = 0 THEN 1 ELSE 0 END) AS no_reply, "
               "SUM(CASE WHEN readyz <> 0 AND readyz <> 200 THEN 1 ELSE 0 END) AS unhealthy "
-              f"FROM (SELECT {DASHBOARD_TARGET_SQL}, readyz FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t "
-              "GROUP BY target ORDER BY target", "speedtest_logs")], 12, 28, "short",
+              f"FROM (SELECT {DASHBOARD_TARGET_SQL}, {DASHBOARD_PROBE_SQL}, readyz FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t "
+              "GROUP BY target, probe_id ORDER BY target, probe_id", "speedtest_logs")], 12, 28, "short",
               "Observed HTTP 200, no-reply and non-200 counts for each target in the selected range. Missing scheduled probes require the separate paired ledger.", columns=("target", ["healthy", "no_reply", "unhealthy"])),
         panel(11, "Disk free (%) and certificate days left", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, min(disk_free_pct) AS disk_free_pct, min(CASE WHEN cert_days >= 0 THEN cert_days END) AS cert_days FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 35, "short",
               "Certificate days ignore cert_days = -1 (no certificate read, e.g. the internal HTTP probe); disk free is unchanged.", columns=("ts", ["disk_free_pct", "cert_days"])),
         panel(12, "Results accepted, duplicate and rejected per minute", "line", [("sum by (status) (rate(speedtest_results_ingested_total[5m])) * 60", "speedtest_results_ingested_total")], 12, 35, "short"),
-        panel(13, "Probe outcomes per target (observed lines)", "table", [(f"SELECT target, COALESCE(outcome, 'unknown (no outcome logged)') AS outcome, COUNT(*) AS probes FROM (SELECT {DASHBOARD_TARGET_SQL}, outcome FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t GROUP BY target, outcome ORDER BY target, outcome", "speedtest_logs")], 0, 42, "short",
+        panel(13, "Probe outcomes per target (observed lines)", "table", [(f"SELECT target || ' [' || probe_id || ']' AS target, COALESCE(outcome, 'unknown (no outcome logged)') AS outcome, COUNT(*) AS probes FROM (SELECT {DASHBOARD_TARGET_SQL}, {DASHBOARD_PROBE_SQL}, outcome FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t GROUP BY target, probe_id, outcome ORDER BY target, probe_id, outcome", "speedtest_logs")], 0, 42, "short",
               "Counts the probe log lines that were observed in the selected range, per target and outcome. Lines from before the outcome field show as unknown. "
               "Scheduled probes that logged nothing are not inferred, so a gap is invisible here; the separate 24h paired ledger is the complete record of scheduled probes.",
               columns=("target", ["outcome", "probes"])),
@@ -182,20 +194,20 @@ def sql_alert(name: str, sql: str, threshold: int, minutes: int, description: st
             "period": minutes, "description": description, "silence": silence, "event_type": event_type}
 
 
-# One line per affected target in the alert notification (OpenObserve row_template; the destination template renders them as {rows}).
-# {target} and {n} are the two columns _probe_sql selects. No quote, backslash or line break, so the rendered destination JSON stays valid.
-PROBE_ROW_TEMPLATE = "[{target} failures={n}] "
+# One line per affected probe in the alert notification (OpenObserve row_template; the destination template renders them as {rows}).
+# {target}, {probe_id} and {n} are the three columns _probe_sql selects. No quote, backslash or line break, so the rendered destination JSON stays valid.
+PROBE_ROW_TEMPLATE = "[{target} probe={probe_id} failures={n}] "
 PROBE_ROW_RULES = ("speedtest-probe-unreachable", "speedtest-readyz-failing")
 
 
 def _probe_sql(failure: str, recovery: str) -> str:
-    """One row per valid target with two or more distinct failures after its latest recovery in the engine's time window."""
-    return (f"SELECT target, COUNT(DISTINCT _timestamp) AS n FROM (SELECT target, readyz, _timestamp, "
-            f"MAX(CASE WHEN {recovery} THEN _timestamp END) OVER (PARTITION BY target) AS recovered "
+    """One row per valid (target, probe_id) with two or more distinct failures after that probe's own latest recovery in the engine's time window."""
+    return (f"SELECT target, probe_id, COUNT(DISTINCT _timestamp) AS n FROM (SELECT target, {PROBE_ID_KEY_SQL} AS probe_id, readyz, _timestamp, "
+            f"MAX(CASE WHEN {recovery} THEN _timestamp END) OVER (PARTITION BY target, {PROBE_ID_KEY_SQL}) AS recovered "
             f"FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND target IS NOT NULL AND target NOT IN ('', 'invalid') "
-            f"AND {SAFE_TARGET_PREDICATE} AND COALESCE(outcome, '') <> 'invalid_target') AS p "
+            f"AND {SAFE_TARGET_PREDICATE} AND {PROBE_ID_VALID_SQL} AND COALESCE(outcome, '') <> 'invalid_target') AS p "
             f"WHERE {failure} AND (recovered IS NULL OR _timestamp > recovered) "
-            f"GROUP BY target HAVING COUNT(DISTINCT _timestamp) >= 2")
+            f"GROUP BY target, probe_id HAVING COUNT(DISTINCT _timestamp) >= 2")
 
 
 # Scheduled configuration alert for a probe that cannot form its request (outcome invalid_target: unusable PROBE_URL, or curl exit 3).
