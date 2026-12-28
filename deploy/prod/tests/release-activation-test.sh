@@ -14,7 +14,7 @@ wipe() { unlock_tree "$1" && rm -rf -- "$1"; }
 trap 'wipe "$T"' EXIT
 export SPEEDTEST_ROOT="$T/root" SPEEDTEST_SLEEP=0 FAKE="$T/fake" PATH="$T/bin:$PATH"
 ROOT=$SPEEDTEST_ROOT
-PLAN=214 # hand-derived; if the first green run prints another total, read every ok line before changing it
+PLAN=251 # hand-derived; if the first green run prints another total, read every ok line before changing it
 PASS=0 FAILN=0
 t() { local d=$1; shift; if "$@"; then PASS=$((PASS + 1)); echo "ok   $d"; else FAILN=$((FAILN + 1)); echo "FAIL $d"; fi; }
 inv() { ! "$@"; } # real inverse status of the command
@@ -24,7 +24,8 @@ cat >"$T/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 f=$FAKE
 case $1 in
-rm) rm -f "$f/container" "$f/stopped" ;;
+rm) if [ -n "${FAKE_KILL_RM:-}" ] && [ -f "$f/pid" ]; then kill -KILL "$(cat "$f/pid")"; exit 0; fi # dies before removal
+	rm -f "$f/container" "$f/stopped" ;;
 stop) [ -z "${FAKE_STOP_FAIL:-}" ] || exit 1
 	[ ! -f "$f/container" ] || : >"$f/stopped" ;;
 tag) ;;
@@ -556,6 +557,78 @@ schema "$IMG_C" "$M2"
 t "hash: unchanged migrations plus an addition are accepted" act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
 reset; : >"$FAKE/schema.${IMG_A#sha256:}"; schema "$IMG_B" "$M1_EDITED"
 t "hash: first cutover over an unlabelled legacy image is not gated" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+
+# ===== 17. interrupted before the old container was removed: the same container ID proves nothing else ran
+interrupted_before_rm() { # IMG: activate g2 (legacy: g1) as IMG and kill the helper at the removal
+	schema "$1" "$M2"
+	FAKE_KILL_RM=1 act "$2" "$3" "$1"
+	sleep 0.3
+}
+journal_has() { grep -qx -- "$1" "$ROOT/state/txn"; }
+normal_cut() { reset; act "$T/g1.tar" "$T/g1.pins" "$IMG_B" && { interrupted_before_rm "$IMG_C" "$T/g2.tar" "$T/g2.pins"; test -e "$ROOT/state/txn"; }; }
+t "untouched: normal pair interrupted before removal" normal_cut
+orig=$(ctr_field 3) pairs=$(cat "$ROOT/state/pairs")
+t "untouched: journal holds the original container ID" journal_has "orig $orig"
+t "untouched: plain recover succeeds" other recover
+t "untouched: the same container still runs" ctr_is "$IMG_B" "$G1"
+t "untouched: it was not replaced or stopped" test "$(ctr_field 3) $(running && echo up)" = "$orig up"
+t "untouched: pairs unchanged and journal cleared" pairs_unchanged_without_txn "$pairs"
+
+reset
+interrupted_before_rm "$IMG_B" "$T/g1.tar" "$T/g1.pins"
+t "untouched legacy: interrupted first cutover left a journal" journal_has "orig $CID0"
+t "untouched legacy: plain recover succeeds" other recover
+t "untouched legacy: the original container runs on its own mount" test "$(ctr)" = "$IMG_A $ROOT/release $CID0"
+t "untouched legacy: it was not stopped" running
+t "untouched legacy: journal cleared" no_txn
+t "untouched legacy: no pair is recorded for the legacy mount" test ! -e "$ROOT/state/pairs"
+schema "$IMG_B" "$M1"
+t "untouched legacy: the next activation adopts it and succeeds" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+
+# ===== 18. anything less than the untouched proof stays held
+not_untouched() { # recover must fail and leave the older image stopped with its journal
+	if other recover; then return 1; fi
+	err_has 'schema compatibility is not proven' && [ -e "$ROOT/state/txn" ] && ! running
+}
+normal_cut >/dev/null; orig=$(ctr_field 3)
+put_ctr "$IMG_B" "$ROOT/releases/$G1" "$CID_E"
+t "held: the same image under a new ID is not the original" not_untouched
+normal_cut >/dev/null; put_ctr "$IMG_C" "$ROOT/releases/$G1" "$(ctr_field 3)"
+t "held: the original ID with another image is not the source" not_untouched
+normal_cut >/dev/null
+FAKE_BAD_GEN=$G1 t "held: the original container serving altered bytes" not_untouched
+normal_cut >/dev/null; : >"$FAKE/stopped"
+t "held: the original container not running" not_untouched
+normal_cut >/dev/null; sed -i 's/^orig .*/orig none/' "$ROOT/state/txn"
+t "held: an unreadable original ID proves nothing" not_untouched
+normal_cut >/dev/null; sed -i '/^orig /d' "$ROOT/state/txn"
+t "held: a journal without the field proves nothing" not_untouched
+t "held: the operator override still restores" other recover-schema-verified
+t "held: the previous pair runs again" ctr_is "$IMG_B" "$G1"
+normal_cut >/dev/null
+FAKE_INSPECT_FAIL=1 t "held: an uninspectable container keeps the journal" inv other recover
+t "held: journal kept" test -e "$ROOT/state/txn"
+
+reset
+t "replaced: base activation" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+schema "$IMG_C" "$M2"
+FAKE_SIGNAL_GEN=$G2 FAKE_SIGNAL=KILL act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+sleep 0.3
+FAKE_BAD_GEN=$G2 t "replaced: candidate with altered bytes is held" inv other recover
+t "replaced: it is stopped and not replaced" held "$IMG_C" "$G2"
+t "replaced: the operator override restores" other recover-schema-verified
+
+# ===== 19. a journal that is not exactly understood changes nothing
+normal_cut >/dev/null
+cp "$ROOT/state/txn" "$T/txn.good"
+bad_journal() { # SED_SCRIPT
+	sed "$1" "$T/txn.good" >"$ROOT/state/txn"
+	refused_untouched 'txn' other recover
+}
+for edit in 's/^orig .*/orig abc/' 's/^orig .*/& extra/' 's/^phase .*/phase done/' 's/^cid .*/cid/' \
+	'/^cid /d' '/^from /d' '/^phase /d' "\$a orig none" "\$a colour red" 's/^from .*/from none x/'; do
+	t "journal refused: $edit" bad_journal "$edit"
+done
 
 echo "SUMMARY $PASS ok, $FAILN FAIL (plan $PLAN)"
 [ "$FAILN" -eq 0 ] && [ "$((PASS + FAILN))" -eq "$PLAN" ]

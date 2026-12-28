@@ -10,10 +10,10 @@ SLEEP=${SPEEDTEST_SLEEP:-3}
 NAME=speedtest-center
 MEMBERS=(SHA256SUMS release.json speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service)
 SCHEMA_RE='^[0-9]+-[0-9a-f]{64}( [0-9]+-[0-9a-f]{64})*$'
-SCHEMA_OK=0 FROM_IMG='' FROM_GEN=''
+SCHEMA_OK=0 FROM_IMG='' FROM_GEN='' ORIG_CID=''
 PORT='' RID='' TXN_OPEN=0 RUN_CID='' IMP_CID='' IMP_ST='' IMP_PINS=''
 CUR_IMG='' CUR_GEN='' PREV_IMG='' PREV_GEN='' TO_IMG='' TO_GEN=''
-T_FROM_IMG='' T_FROM_GEN='' T_TO_IMG='' T_TO_GEN='' T_CID=''
+T_FROM_IMG='' T_FROM_GEN='' T_TO_IMG='' T_TO_GEN='' T_CID='' T_ORIG=''
 declare -A DL=()
 
 rel_log() { printf 'release: %s\n' "$1" >&2; }
@@ -293,22 +293,43 @@ rel_txn_put() {
 	rel_put "$ROOT/state/txn" "phase $1
 from ${FROM_IMG:-none}${FROM_IMG:+ $FROM_GEN}
 to $TO_IMG $TO_GEN
-cid ${RUN_CID:-none}"
+cid ${RUN_CID:-none}
+orig ${ORIG_CID:-none}"
 }
-rel_txn_read() {
-	local k a b extra
-	T_FROM_IMG='' T_FROM_GEN='' T_TO_IMG='' T_TO_GEN='' T_CID=''
+rel_cid_field() { [ -z "$2" ] && { [ "$1" = none ] || [[ $1 =~ ^[0-9a-f]{64}$ ]]; }; } # VALUE EXTRA
+rel_txn_field() { # KEY VALUE [SECOND]: one journal line, understood exactly or refused
+	case $1 in
+	phase) [ "$2 $3" = 'switching ' ] || rel_die 'bad txn phase' ;;
+	from)
+		[ "$2 $3" != 'none ' ] || return 0
+		rel_pair_ok "$2" "$3" || rel_die 'bad txn from'
+		T_FROM_IMG=$2 T_FROM_GEN=$3 ;;
+	to) rel_pair_ok "$2" "$3" || rel_die 'bad txn to'; T_TO_IMG=$2 T_TO_GEN=$3 ;;
+	cid) rel_cid_field "$2" "$3" || rel_die 'bad txn cid'; T_CID=${2#none} ;;
+	orig) rel_cid_field "$2" "$3" || rel_die 'bad txn orig'; T_ORIG=${2#none} ;;
+	*) rel_die 'malformed txn' ;;
+	esac
+}
+rel_txn_read() { # "orig" is absent from an older journal, which therefore never counts as untouched
+	local k a b extra seen=' '
+	T_FROM_IMG='' T_FROM_GEN='' T_TO_IMG='' T_TO_GEN='' T_CID='' T_ORIG=''
 	while read -r k a b extra; do
-		[ -z "$extra" ] || rel_die 'malformed txn'
-		case $k in
-		phase) ;;
-		from) [ "$a" = none ] || { rel_pair_ok "$a" "$b" || rel_die 'bad txn from'; T_FROM_IMG=$a T_FROM_GEN=$b; } ;;
-		to) rel_pair_ok "$a" "$b" || rel_die 'bad txn to'; T_TO_IMG=$a T_TO_GEN=$b ;;
-		cid) if [ "$a" = none ]; then T_CID=''; else [[ $a =~ ^[0-9a-f]{64}$ ]] || rel_die 'bad txn cid'; T_CID=$a; fi ;;
-		*) rel_die 'malformed txn' ;;
-		esac
+		{ [ -z "$extra" ] && [[ $seen != *" $k "* ]]; } || rel_die 'malformed txn'
+		seen+="$k "
+		rel_txn_field "$k" "$a" "$b"
 	done <"$ROOT/state/txn"
-	[ -n "$T_TO_IMG" ] || rel_die 'txn lacks to'
+	for k in phase from to cid; do [[ $seen == *" $k "* ]] || rel_die "txn lacks $k"; done
+}
+rel_same_container() { # CID IMG: that very container, running that image
+	[ "$(docker inspect "$NAME" --format '{{.Id}}' 2>/dev/null)" = "$1" ] \
+		&& [ "$(docker inspect "$NAME" --format '{{.State.Running}}' 2>/dev/null)" = true ] \
+		&& [ "$(docker inspect "$NAME" --format '{{.Image}}' 2>/dev/null)" = "$2" ]
+}
+rel_untouched() { # HAVE_PAIRS: the original container was never removed, so nothing else can have run under NAME
+	[ -n "$T_ORIG" ] && [ -n "$T_FROM_IMG" ] || return 1
+	[ "$1" = 0 ] || { [ "$CUR_IMG" = "$T_FROM_IMG" ] && [ "$CUR_GEN" = "$T_FROM_GEN" ]; } || return 1
+	rel_same_container "$T_ORIG" "$T_FROM_IMG" && rel_gen_verify "$T_FROM_GEN" \
+		&& rel_served_ok "$ROOT/releases/$T_FROM_GEN" && rel_same_container "$T_ORIG" "$T_FROM_IMG"
 }
 rel_settle_committed() { # pairs already names the attempted pair: prove it on the real container, else rebuild it
 	if rel_proven "$T_TO_IMG" "$T_TO_GEN" "$T_CID"; then
@@ -350,6 +371,8 @@ rel_settle() { # an unsettled txn is cleared only after one of the paths above p
 	rel_read_pairs && have=1
 	if [ "$have" = 1 ] && [ "$CUR_IMG" = "$T_TO_IMG" ] && [ "$CUR_GEN" = "$T_TO_GEN" ]; then
 		rel_settle_committed || return 1
+	elif rel_untouched "$have"; then # no pair is written: a legacy source keeps its own mount until it is adopted again
+		rel_log 'original container untouched: the attempted image never ran; nothing to restore'
 	elif [ "$have" = 1 ] && [ -z "$T_FROM_IMG" ]; then
 		rel_settle_forward || return 1
 	else
@@ -378,6 +401,8 @@ rel_switch() { # IMG GEN MODE(strict|any): promote only after identity and serve
 	if [ -n "$pimg" ]; then docker tag "$pimg" "speedtest-center:keep-${pimg#sha256:}" || return 1; fi
 	docker tag "$1" "speedtest-center:keep-${1#sha256:}" || return 1
 	FROM_IMG=$pimg FROM_GEN=$pgen
+	ORIG_CID=$(docker inspect "$NAME" --format '{{.Id}}' 2>/dev/null) || ORIG_CID='' # journalled before any removal
+	[[ $ORIG_CID =~ ^[0-9a-f]{64}$ ]] || ORIG_CID=''
 	rel_txn_put switching || return 1
 	TXN_OPEN=1
 	if rel_run_verified "$1" "$2" && rel_put "$ROOT/state/pairs" "current $1 $2
