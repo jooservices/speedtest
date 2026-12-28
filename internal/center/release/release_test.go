@@ -266,8 +266,9 @@ func TestMissingArtifactWarningResetsOnRecovery(t *testing.T) {
 // AC3: a complete release directory advertises the version, the URL and the hash, and logs nothing at all.
 func TestAC3CompleteDirectoryAdvertisesAndLogsNothing(t *testing.T) {
 	dir, _ := fixture(t)
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	var logs bytes.Buffer
-	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test/", Logger: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
 	a := c.Advertisement("speedtest-agent/1.0.0")
 	if a == nil || a["version"] != "2.0.0" || a["url"] != "https://center.test/download/speedtest-agent-linux-amd64" || a["sha256"] != strings.Repeat("a", 64) {
 		t.Fatalf("got %v", a)
