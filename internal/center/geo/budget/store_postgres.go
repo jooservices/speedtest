@@ -304,15 +304,33 @@ func (s *PostgresStore) blockForOneMinute(ctx context.Context, db DB, provider s
 }
 
 // releaseAtDatabaseTime ends the lease named by token and restarts the pacing interval from the database instant.
+// A peer may have lowered the shared allowance while the request was in flight, so under the provider lock the
+// interval is the longer of the spacing captured at admission and the spacing of the allowance persisted now.
+// The lock, clock, allowance and update are one transaction.
 func (s *PostgresStore) releaseAtDatabaseTime(ctx context.Context, provider, token string, interval time.Duration) error {
-	now, err := s.readDatabaseTime(ctx, s.db)
+	tx, err := s.beginLocked(ctx, []string{provider})
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(ctx, `UPDATE geo_provider_usage
+	defer func() { _ = tx.Rollback(ctx) }()
+	now, err := s.readDatabaseTime(ctx, tx)
+	if err != nil {
+		return err
+	}
+	allowance, err := readAllowance(ctx, tx, provider, reservationDay(now, Limit{MinuteWindow: true}))
+	if err != nil {
+		return err
+	}
+	if allowance != nil {
+		interval = max(interval, pacingInterval(*allowance))
+	}
+	if _, err := tx.Exec(ctx, `UPDATE geo_provider_usage
 SET next_request_at=$3::timestamptz + make_interval(secs => $4::double precision / 1000000.0), lease_token=NULL
 WHERE provider=$1 AND lease_token=$2`, provider, token, now, interval.Microseconds()); err != nil {
 		return fmt.Errorf("release geolocation provider lease: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit geolocation provider lease release: %w", err)
 	}
 	return nil
 }

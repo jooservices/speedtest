@@ -189,6 +189,75 @@ func TestAllowanceLoweredBetweenJoinAndReserveBindsTheReservationIntegration(t *
 	}
 }
 
+// A peer lowers the shared floor while a lease taken at the higher rate is in flight. The completion must restart
+// the pacing at the spacing of the floor persisted at release, not the spacing captured at admission.
+func TestReleaseAfterAllowanceLoweredDuringLeaseUsesTheLowerSpacingIntegration(t *testing.T) {
+	const provider, window = "freeipapi", "freeipapi-window"
+	const hold = 5 * time.Second
+	pool, ctx := budgetIntegrationPool(t)
+	clock := &scriptedDatabaseClock{}
+	start := time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
+	broker := func(perMinute int) *Broker {
+		t.Helper()
+		b, err := New(map[string]Limit{
+			provider: {PerMinute: perMinute, DatabaseClock: true},
+			window:   {PerMinute: perMinute, MinuteWindow: true, DatabaseClock: true},
+		}, scriptedPostgresStore(pool, clock), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	a, b := broker(60), broker(1)
+	clock.set(start)
+	leaseA, ok, err := a.Acquire(ctx, Interactive, hold, provider, window)
+	if err != nil || !ok {
+		t.Fatalf("A's admission at 60/min = (%v, %v)", ok, err)
+	}
+	// B joins at 1/min while A's request is in flight; that blocks the window for one minute.
+	clock.set(start.Add(time.Second))
+	if got, err := scriptedPostgresStore(pool, clock).joinAllowanceAtDatabaseTime(ctx, window, 1); err != nil || got != 1 {
+		t.Fatalf("B's join = (%d, %v), want 1", got, err)
+	}
+	// A completes after the one-minute drain; its captured spacing is the stale 1.01s.
+	released := start.Add(62 * time.Second)
+	clock.set(released)
+	if err := leaseA.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lowered := released.Add(60*time.Second + 10*time.Millisecond)
+	for _, at := range []time.Time{released.Add(1010 * time.Millisecond), released.Add(30 * time.Second), lowered.Add(-time.Millisecond)} {
+		clock.set(at)
+		if ok, err := b.AllowTogether(ctx, Interactive, provider, window); err != nil || ok {
+			t.Fatalf("B was admitted at +%s after A's release, inside the 1/min spacing: (%v, %v)", at.Sub(released), ok, err)
+		}
+	}
+	clock.set(lowered)
+	if ok, err := b.AllowTogether(ctx, Interactive, provider, window); err != nil || !ok {
+		t.Fatalf("B at the end of the lowered spacing = (%v, %v), want admitted", ok, err)
+	}
+	// A's lease was already ended by its release and B holds none: a repeated stale release changes nothing.
+	var before, after time.Time
+	read := func(dst *time.Time) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT next_request_at FROM geo_provider_usage WHERE provider=$1`, window).Scan(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(&before)
+	clock.set(lowered.Add(time.Second))
+	if err := leaseA.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	read(&after)
+	if !after.Equal(before) {
+		t.Fatalf("a stale release moved next_request_at from %s to %s", before, after)
+	}
+	if used, err := scriptedPostgresStore(pool, clock).usedAtDatabaseTime(ctx, provider); err != nil || used != 2 {
+		t.Fatalf("daily count = (%d, %v), want 2", used, err)
+	}
+}
+
 // A refused admission keeps the join it already committed.
 func TestRefusedAdmissionKeepsTheCommittedJoinIntegration(t *testing.T) {
 	const provider, window = "freeipapi", "freeipapi-window"

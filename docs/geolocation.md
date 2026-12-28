@@ -352,7 +352,7 @@ one value you have verified as stuck, and leave every other row and column as it
 
 1. Stop every Center that shares the ledger. Confirm that you are connected to the intended database and have a current
    backup.
-2. Read the rows and keep the output.
+2. Read the rows and keep the output. It is the baseline of the first transaction in step 4 and the audit record.
 
    ```sql
    SELECT provider, day, blocked_until, next_request_at, lease_token, minute_allowance
@@ -365,8 +365,12 @@ one value you have verified as stuck, and leave every other row and column as it
 4. Clear that value in its own transaction. The statement names the provider, the day and the exact value read in
    step 2 (`<day>`, `<blocked_until>`, `<next_request_at>`, `<lease_token>`), so it cannot touch another row, and it
    must report `UPDATE 1`; any other count means the row changed, so `ROLLBACK`. Run the step 2 `SELECT` again before
-   `COMMIT`: only the cleared columns may differ, and the other rows and `minute_allowance` must equal the step 2 output;
-   otherwise `ROLLBACK`.
+   `COMMIT` and compare it with the baseline: only the cleared columns may differ, and the other rows and
+   `minute_allowance` must equal the baseline; otherwise `ROLLBACK`. Before any `COMMIT`, the baseline of the first
+   transaction is the step 2 output. After each `COMMIT`, run the step 2 `SELECT` again and use that fresh output as the
+   baseline of the next transaction, because the committed change is now part of the correct state; comparing the next
+   transaction with the older output would show that change as a difference and cause a false `ROLLBACK`. Keep the
+   original step 2 output unchanged for the audit record.
 
    For a stuck cooldown:
 

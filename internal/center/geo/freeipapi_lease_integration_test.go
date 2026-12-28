@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // freeIPAPIHeldServer answers its first request only after release is called.
@@ -359,5 +362,163 @@ FROM geo_provider_usage`)
 				}
 			}
 		})
+	}
+}
+
+// With both values stuck on separate rows, step 4 runs twice. The comparison baseline of the second transaction is
+// the step 2 output re-read after the first COMMIT, not the original output, which no longer describes the ledger.
+// The documented sequence is checked in order, then executed as written against the real ledger.
+func TestRecoveryProcedureRebasesTheComparisonAfterEachCommitIntegration(t *testing.T) {
+	pool, ctx := freeIPAPIBudgetPool(t)
+	text, err := os.ReadFile("../../../docs/geolocation.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(text), "### Recovering a stuck FreeIPAPI block")
+	if !found {
+		t.Fatal("recovery procedure heading is missing")
+	}
+	_, afterStep4, found := strings.Cut(section, "\n4. ")
+	if !found {
+		t.Fatal("recovery procedure step 4 is missing")
+	}
+	step4, _, found := strings.Cut(afterStep4, "For a stuck cooldown")
+	if !found {
+		t.Fatal("recovery procedure step 4 is not followed by its cooldown statement")
+	}
+	step4 = strings.Join(strings.Fields(step4), " ")
+	if strings.Contains(step4, "must equal the step 2 output") {
+		t.Error("step 4 still compares the second transaction with the original step 2 output")
+	}
+	cursor := 0
+	for _, phrase := range []string{
+		"the baseline of the first transaction is the step 2 output",
+		"After each `COMMIT`, run the step 2 `SELECT` again",
+		"use that fresh output as the baseline of the next transaction",
+		"Keep the original step 2 output unchanged for the audit record",
+	} {
+		at := strings.Index(step4[cursor:], phrase)
+		if at < 0 {
+			t.Fatalf("step 4 lacks %q in this order", phrase)
+		}
+		cursor += at + len(phrase)
+	}
+
+	var statements []string
+	for _, block := range strings.Split(section, "```sql\n")[1:] {
+		statement, _, closed := strings.Cut(block, "```")
+		if !closed {
+			t.Fatal("recovery procedure SQL block is not closed")
+		}
+		statements = append(statements, statement)
+	}
+	if len(statements) != 3 {
+		t.Fatalf("found %d SQL blocks in the recovery procedure, want 3", len(statements))
+	}
+	type output [][]string
+	// read runs the documented step 2 SELECT and returns its rows as text.
+	read := func(db interface {
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+	}) output {
+		t.Helper()
+		rows, err := db.Query(ctx, statements[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var all output
+		for rows.Next() {
+			values, err := rows.Values()
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := make([]string, len(values))
+			for i, value := range values {
+				row[i] = fmt.Sprint(value)
+			}
+			all = append(all, row)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return all
+	}
+	columns := []string{"provider", "day", "blocked_until", "next_request_at", "lease_token", "minute_allowance"}
+	// differences lists "provider day column" for every cell that differs between two outputs.
+	differences := func(baseline, current output) []string {
+		t.Helper()
+		if len(baseline) != len(current) {
+			t.Fatalf("step 2 output had %d rows, now %d", len(baseline), len(current))
+		}
+		var changed []string
+		for i := range baseline {
+			for c := 2; c < len(columns); c++ {
+				if baseline[i][c] != current[i][c] {
+					changed = append(changed, baseline[i][0]+" "+baseline[i][1][:10]+" "+columns[c])
+				}
+			}
+		}
+		return changed
+	}
+	run := func(sql string, values map[string]string, baseline output, want []string) {
+		t.Helper()
+		for key, value := range values {
+			sql = strings.ReplaceAll(sql, key, value)
+		}
+		var kept []string
+		for _, line := range strings.Split(sql, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+				kept = append(kept, line)
+			}
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		body := strings.TrimSpace(strings.Join(kept, "\n"))
+		body = strings.TrimSuffix(strings.TrimPrefix(body, "BEGIN;"), "COMMIT;")
+		if tag, err := tx.Exec(ctx, body); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("recovery statement = (%v, %v), want UPDATE 1", tag, err)
+		}
+		if got := differences(baseline, read(tx)); !slices.Equal(got, want) {
+			t.Fatalf("before COMMIT the step 2 output differs from its baseline in %q, want only %q", got, want)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := pool.Exec(ctx, `INSERT INTO geo_provider_usage(provider, day, blocked_until, next_request_at, lease_token, minute_allowance) VALUES
+('freeipapi', '2026-12-26', '2300-01-01 00:00:00+00', NULL, NULL, NULL),
+('freeipapi', '2026-12-27', '2026-12-27 10:00:30+00', NULL, NULL, NULL),
+('freeipapi-window', '0001-01-01', NULL, '2300-01-01 00:00:00+00', 'stuck', 30)`); err != nil {
+		t.Fatal(err)
+	}
+	original := read(pool) // kept unchanged for the audit record
+	run(statements[1], map[string]string{"<day>": "2026-12-26", "<blocked_until>": "2300-01-01 00:00:00+00"},
+		original, []string{"freeipapi 2026-12-26 blocked_until"})
+	// Step 4 again: the fresh output is the baseline of the second transaction.
+	fresh := read(pool)
+	run(statements[2], map[string]string{"<day>": "0001-01-01", "<next_request_at>": "2300-01-01 00:00:00+00", "<lease_token>": "stuck"},
+		fresh, []string{"freeipapi-window 0001-01-01 next_request_at", "freeipapi-window 0001-01-01 lease_token"})
+	// Against the original output the second transaction would also show the first, already committed change:
+	// the stale baseline is what made a correct state look like a reason to roll back.
+	final := read(pool)
+	if got := differences(original, final); !slices.Equal(got, []string{"freeipapi 2026-12-26 blocked_until",
+		"freeipapi-window 0001-01-01 next_request_at", "freeipapi-window 0001-01-01 lease_token"}) {
+		t.Fatalf("final state differs from the original in %q", got)
+	}
+	if got := differences(fresh, final); len(got) != 2 {
+		t.Fatalf("final state differs from the fresh baseline in %q, want only the slot columns", got)
+	}
+	// The ordinary cooldown and the shared allowance never changed.
+	for _, row := range final {
+		switch {
+		case row[0] == "freeipapi" && row[1][:10] == "2026-12-27" && row[2] != original[1][2]:
+			t.Errorf("ordinary cooldown changed to %s", row[2])
+		case row[0] == "freeipapi-window" && row[5] != "30":
+			t.Errorf("shared allowance changed to %s", row[5])
+		}
 	}
 }

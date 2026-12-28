@@ -149,12 +149,21 @@ func (b *Broker) AllowTogether(ctx context.Context, p Purpose, providers ...stri
 
 func (b *Broker) reservation(provider string, limit Limit, now time.Time, purpose Purpose) Reservation {
 	interval := time.Duration(0)
-	if limit.MinuteWindow && limit.PerMinute > 0 {
-		interval = time.Minute/time.Duration(limit.PerMinute) + 10*time.Millisecond
+	if limit.MinuteWindow {
+		interval = pacingInterval(limit.PerMinute)
 	}
 	return Reservation{Provider: provider, Day: reservationDay(now, limit), Minute: now.Truncate(time.Minute), Now: now,
 		DailyLimit: b.dailyCeiling(limit.PerDay, purpose), MinuteLimit: limit.PerMinute,
 		MinuteWindow: limit.MinuteWindow, MinimumInterval: interval}
+}
+
+// pacingInterval is the spacing that keeps a window at perMinute requests per minute; zero means unpaced.
+// Reservation and lease release share it, so a lease restores the spacing admission would have applied.
+func pacingInterval(perMinute int) time.Duration {
+	if perMinute <= 0 {
+		return 0
+	}
+	return time.Minute/time.Duration(perMinute) + 10*time.Millisecond
 }
 
 // ObserveQuota persists a provider cooldown when its response exhausts the advertised window or returns 429.
