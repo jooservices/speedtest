@@ -14,7 +14,7 @@ wipe() { unlock_tree "$1" && rm -rf -- "$1"; }
 trap 'wipe "$T"' EXIT
 export SPEEDTEST_ROOT="$T/root" SPEEDTEST_SLEEP=0 FAKE="$T/fake" PATH="$T/bin:$PATH"
 ROOT=$SPEEDTEST_ROOT
-PLAN=207 # hand-derived; if the first green run prints another total, read every ok line before changing it
+PLAN=214 # hand-derived; if the first green run prints another total, read every ok line before changing it
 PASS=0 FAILN=0
 t() { local d=$1; shift; if "$@"; then PASS=$((PASS + 1)); echo "ok   $d"; else FAILN=$((FAILN + 1)); echo "FAIL $d"; fi; }
 inv() { ! "$@"; } # real inverse status of the command
@@ -415,6 +415,10 @@ for port in 0 00 09 65536 100000 -1 abc ''; do t "port '$port' rejected" inv por
 
 # ===== 11. automatic restore needs a proven schema
 running() { [ ! -f "$FAKE/stopped" ]; }
+served_by_current() { ( # GEN: the running container passes the served-bytes proof for GEN
+	# shellcheck source=/dev/null
+	. "$T/bundle.sh"; rel_conf 18090 /dl/amd64 /dl/arm64 /dl/unit && rel_served_ok "$ROOT/releases/$1"
+); }
 held() { # IMG GEN: the unproven attempted pair is stopped, not replaced; journal kept, operator told why
 	ctr_is "$1" "$2" && ! running && [ -e "$ROOT/state/txn" ] && grep -q 'schema compatibility is not proven' "$T/err"
 }
@@ -430,9 +434,6 @@ t "schema: a new activation is blocked while held" inv act "$T/g1.tar" "$T/g1.pi
 t "schema: operator-verified recover restores the previous pair" other recover-schema-verified
 t "schema: previous pair runs" ctr_is "$IMG_B" "$G1"
 t "schema: journal cleared, pairs unchanged" pairs_unchanged_without_txn "$pairs"
-schema "$IMG_C" "00001-$(printf '%064d' 7)"
-FAKE_BAD_GEN="$G2" t "schema: edited migration, activation fails" inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
-t "schema: an edited migration is not proof" held "$IMG_C" "$G2"
 reset; : >"$FAKE/schema.${IMG_A#sha256:}"
 FAKE_BAD_GEN="$G1" t "schema: previous image without the label, activation fails" inv act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
 t "schema: unlabelled previous image is held, not started" held "$IMG_B" "$G1"
@@ -526,15 +527,35 @@ t "hold: base for an untouched previous container" act "$T/g1.tar" "$T/g1.pins" 
 schema "$IMG_C" "$M2"
 FAKE_BAD_GEN=$G2 act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
 put_ctr "$IMG_B" "$ROOT/releases/$G1" "$CID_E"; mk_txn "$IMG_B" "$G1" "$IMG_C" "$G2" none
-t "hold: recover before the old container was removed fails" inv other recover
-t "hold: the proven previous container is not stopped" running
-rm -f "$FAKE/container"; FAKE_BAD_GEN=$G2 act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "hold: the older container serves its own bundle" served_by_current "$G1"
+t "hold: recover with the older image running fails" inv other recover
+t "hold: matching bytes are not schema proof; it is stopped" inv running
+t "hold: the older image and journal are kept for the operator" held "$IMG_B" "$G1"
+t "hold: attested recover starts it again" other recover-schema-verified
+t "hold: it runs" running
+FAKE_BAD_GEN=$G2 act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
 put_ctr "$IMG_C" "$ROOT/releases/$G2" "$CID_E"
 FAKE_BAD_GEN=$G2 FAKE_STOP_FAIL=1 t "hold: a failed stop is reported" inv other recover
 t "hold: the report is explicit" err_has 'could not be stopped'
 reset
 FAKE_BAD_GEN="$G1 $LID" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
 t "restore: a restore that serves wrong bytes is not left running" inv running
+
+# ===== 16. a labelled current image's migrations must be in the candidate unchanged
+M1_EDITED=00001-$(printf '%064d' 7)
+altered_refused() { # TOKENS: candidate IMG_C with TOKENS over current IMG_B: nothing live changes
+	local before; before=$(live)
+	schema "$IMG_C" "$1"
+	inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C" && err_has 'schema compatibility is not proven' && [ "$before" = "$(live)" ]
+}
+reset
+t "hash: base activation" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "hash: same version with altered content is refused" altered_refused "$M1_EDITED"
+t "hash: altered content plus an addition is refused" altered_refused "$M1_EDITED 00002-$(printf '%064d' 2)"
+schema "$IMG_C" "$M2"
+t "hash: unchanged migrations plus an addition are accepted" act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+reset; : >"$FAKE/schema.${IMG_A#sha256:}"; schema "$IMG_B" "$M1_EDITED"
+t "hash: first cutover over an unlabelled legacy image is not gated" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
 
 echo "SUMMARY $PASS ok, $FAILN FAIL (plan $PLAN)"
 [ "$FAILN" -eq 0 ] && [ "$((PASS + FAILN))" -eq "$PLAN" ]

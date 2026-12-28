@@ -77,13 +77,12 @@ rel_schema_covers() { # KEEP TRIED: TRIED ships no migration KEEP lacks, so it c
 	[[ $keep =~ $SCHEMA_RE && $tried =~ $SCHEMA_RE ]] || return 1
 	for m in $tried; do [[ " $keep " == *" $m "* ]] || return 1; done
 }
-rel_not_older() { # NEW CURRENT: NEW ships every migration version of a labelled CURRENT
-	local new cur m
+rel_keeps_current() { # NEW CURRENT: NEW holds every migration of a labelled CURRENT, unchanged
+	local cur
 	[ -n "$2" ] || return 0
 	cur=$(rel_schema "$2") || return 1
-	[[ $cur =~ $SCHEMA_RE ]] || return 0 # unlabelled current: nothing says NEW is older
-	new=$(rel_schema "$1") || return 1
-	for m in $cur; do [[ " $new " == *" ${m%%-*}-"* ]] || return 1; done
+	[[ $cur =~ $SCHEMA_RE ]] || return 0 # unlabelled current (first cutover): no label evidence to compare
+	rel_schema_covers "$1" "$2"
 }
 rel_schema_gate() { [ "$SCHEMA_OK" = 1 ] || rel_schema_covers "$1" "$2"; } # OLDER NEWER
 rel_build_ok() { # IMG DIR: the image holds the center and migrate binaries that DIR's SHA256SUMS was built with
@@ -319,11 +318,11 @@ rel_settle_committed() { # pairs already names the attempted pair: prove it on t
 	rel_log 'running container does not prove the committed pair; rebuilding it'
 	rel_restore "$T_TO_IMG" "$T_TO_GEN" || { rel_log 'RECOVERY FAILED; txn kept, rerun recover'; return 1; }
 }
-rel_hold() { # OTHER_IMG OTHER_GEN: keep the journal; only a proven attempted or other pair stays running
+rel_hold() { # [NEWER_IMG NEWER_GEN]: keep the journal; only the proven attempted pair or this newer one stays running
 	rel_log 'HELD: schema compatibility is not proven, so the older image is not started; txn kept'
 	rel_log 'follow migrations/README.md, then run: prod.sh recover --schema-verified'
 	rel_proven "$T_TO_IMG" "$T_TO_GEN" "$T_CID" && return 0
-	[ -n "$1" ] && rel_proven "$1" "$2" && return 0
+	[ "$#" -eq 2 ] && rel_proven "$1" "$2" && return 0
 	rel_halt
 }
 rel_settle_forward() { # no proven pair to go back to (rollback from a broken current): finish the rollback
@@ -335,7 +334,7 @@ previous none"
 }
 rel_settle_back() { # HAVE_PAIRS: restore "from", but never start an image the schema may have moved past
 	if [ -n "$T_FROM_IMG" ] && ! rel_schema_gate "$T_FROM_IMG" "$T_TO_IMG"; then
-		rel_hold "$T_FROM_IMG" "$T_FROM_GEN"
+		rel_hold # "from" is the older image the gate rejected: matching bytes do not make it safe to leave running
 		return 1
 	fi
 	rel_log 'restoring the previous pair'
@@ -401,8 +400,8 @@ rel_activate() { # IMG
 	gen=$(rel_stage "$inbox/release.tar" "$inbox/pins") || return 1
 	rel_build_ok "$1" "$ROOT/releases/$gen" || { rel_log 'image and agent bundle are not the same build'; return 1; }
 	rel_bootstrap || return 1
-	rel_not_older "$1" "$CUR_IMG" \
-		|| { rel_log 'schema compatibility is not proven: the image lacks migrations of the current one; nothing changed'; return 1; }
+	rel_keeps_current "$1" "$CUR_IMG" \
+		|| { rel_log 'schema compatibility is not proven: the image lacks or alters a current migration; nothing changed'; return 1; }
 	rel_switch "$1" "$gen" strict
 }
 rel_rollback() {
