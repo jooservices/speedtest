@@ -4,6 +4,8 @@
 #   prod.sh deploy     build (make release), ship image + agent generation, activate as one matched pair
 #   prod.sh rollback   switch back to the previous matched (image ID, generation) pair
 #   prod.sh recover    settle an interrupted activation (durable transaction resolution)
+#   prod.sh recover --schema-verified
+#                      same, after you verified that the previous image can run on the current database schema
 #   prod.sh status     container state, recorded pairs/txn and the last container log lines
 #   prod.sh logs       follow the container logs
 #
@@ -64,7 +66,7 @@ need_local() {
 preflight_remote() { # fail before anything is uploaded or switched
 	remote "sudo -n bash -s" <<'EOF' || die "remote preflight failed; nothing was changed"
 miss=0
-for t in bash docker python3 sha256sum tar curl flock mktemp install sort cut head rm; do
+for t in bash docker python3 sha256sum tar curl flock mktemp install sort cut head rm awk; do
 	command -v "$t" >/dev/null 2>&1 || { echo "host is missing: $t" >&2; miss=1; }
 done
 [ "$miss" = 0 ] || exit 1
@@ -96,23 +98,37 @@ run_helper() { # VERB [IMAGE_ID]
 	inbox=0 # from here the helper owns and removes the inbox
 	remote "sudo -n bash $STATE/in/$rid/bundle.sh ${args[*]}"
 }
+schema_label() { # one "<version>-<sha256>" per migration the build embeds
+	local f h out=''
+	for f in migrations/*.sql; do
+		h=$(sha256sum <"$f") || return 1
+		f=${f##*/}
+		out+="${out:+ }${f%%_*}-${h%% *}"
+	done
+	printf '%s\n' "$out"
+}
 pending_hint() { echo "the helper restored the previous pair or left a transaction pending: check '$0 status', then run '$0 recover'" >&2; }
 
 cmd_deploy() {
-	local tag want_id got_id uid m
+	local tag want_id got_id uid m ctx dist schema
 	check_version
 	tag="speedtest-center:$VERSION"
 	need_local ssh docker make python3 tar sha256sum sort
 	preflight_remote
-	make release VERSION="$REL_VERSION"
-	for m in "${MEMBERS[@]}"; do { [ -f "dist/$m" ] && [ ! -L "dist/$m" ]; } || die "dist/$m missing after make release"; done
-	(cd dist && sha256sum -c --quiet SHA256SUMS) || die "dist/SHA256SUMS does not match the build"
-	docker build -f deploy/prod/Dockerfile -t "$tag" .
+	# The image and the archive come from one private build; a concurrent build in ./dist cannot reach either.
+	init_work
+	ctx=$work/ctx dist=$work/ctx/dist
+	mkdir -p "$ctx/deploy/prod"
+	cp deploy/prod/entrypoint.sh "$ctx/deploy/prod/entrypoint.sh"
+	schema="$(schema_label)"
+	make release VERSION="$REL_VERSION" DIST="$dist"
+	for m in "${MEMBERS[@]}"; do { [ -f "$dist/$m" ] && [ ! -L "$dist/$m" ]; } || die "$m missing after make release"; done
+	(cd "$dist" && sha256sum -c --quiet SHA256SUMS) || die "SHA256SUMS does not match the build"
+	docker build -f deploy/prod/Dockerfile --label "speedtest.schema=$schema" -t "$tag" "$ctx"
 	want_id="$(docker image inspect "$tag" --format '{{.Id}}')"
 	[[ $want_id =~ $IMG_RE ]] || die "unexpected image ID: $want_id"
-	init_work
-	# Archive identity: pins come from the bytes of the archive that is shipped, not from dist/.
-	tar -C dist -cf "$work/release.tar" "${MEMBERS[@]}"
+	# Archive identity: pins come from the bytes of the archive that is shipped, not from the build directory.
+	tar -C "$dist" -cf "$work/release.tar" "${MEMBERS[@]}"
 	[ "$(tar -tf "$work/release.tar" | LC_ALL=C sort)" = "$(printf '%s\n' "${MEMBERS[@]}" | LC_ALL=C sort)" ] ||
 		die "archive members differ from the expected list"
 	mkdir "$work/x"
@@ -132,7 +148,7 @@ cmd_deploy() {
 	put "$work/pins" "$STATE/in/$rid/pins"
 	run_helper activate "$want_id" || { echo "activation failed" >&2; pending_hint; exit 1; }
 }
-cmd_pairop() { # rollback | recover
+cmd_pairop() { # rollback | recover | recover-schema-verified
 	need_local ssh sha256sum
 	preflight_remote
 	init_work
@@ -151,13 +167,14 @@ docker logs --tail 15 "$n" 2>&1 | cut -c1-220
 EOF
 }
 
-[ "$#" -le 1 ] || die "usage: $0 deploy|rollback|recover|status|logs"
+usage="usage: $0 deploy|rollback|recover [--schema-verified]|status|logs"
+[ "$#" -le 1 ] || [ "$*" = 'recover --schema-verified' ] || die "$usage"
 check_conf
 case "${1:-status}" in
 deploy) cmd_deploy ;;
 rollback) cmd_pairop rollback ;;
-recover) cmd_pairop recover ;;
+recover) cmd_pairop "recover${2:+-schema-verified}" ;;
 status) cmd_status ;;
 logs) remote "sudo -n docker logs -f --tail 100 $NAME" ;;
-*) die "usage: $0 deploy|rollback|recover|status|logs" ;;
+*) die "$usage" ;;
 esac

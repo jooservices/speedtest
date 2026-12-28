@@ -3,10 +3,13 @@
 # Layout under ROOT: releases/<id>/ immutable verified generations (id = sha256 of sorted pins);
 # release/ legacy dir (read only, imported once); state/{lock,pairs,txn,pins/<id>,in/<rid>/}.
 # pairs is the commit point; txn marks an unsettled switch. No state is accepted on journal or readyz alone.
+# An older image is started automatically only when its migrations cover the attempted image's (label speedtest.schema).
 ROOT=${SPEEDTEST_ROOT:-/opt/speedtest}
 SLEEP=${SPEEDTEST_SLEEP:-3}
 NAME=speedtest-center
 MEMBERS=(SHA256SUMS release.json speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service)
+SCHEMA_RE='^[0-9]+-[0-9a-f]{64}( [0-9]+-[0-9a-f]{64})*$'
+SCHEMA_OK=0 FROM_IMG='' FROM_GEN=''
 PORT='' RID='' TXN_OPEN=0 RUN_CID='' IMP_CID='' IMP_ST='' IMP_PINS=''
 CUR_IMG='' CUR_GEN='' PREV_IMG='' PREV_GEN='' TO_IMG='' TO_GEN=''
 T_FROM_IMG='' T_FROM_GEN='' T_TO_IMG='' T_TO_GEN='' T_CID=''
@@ -17,7 +20,7 @@ rel_die() { rel_log "$1"; exit 1; }
 rel_pair_ok() { [[ $1 =~ ^sha256:[0-9a-f]{64}$ ]] && [[ $2 =~ ^[0-9a-f]{64}$ ]]; } # IMG GEN; no legacy token
 rel_conf() { # PORT AMD64_PATH ARM64_PATH UNIT_PATH
 	local p
-	[[ $1 =~ ^[0-9]{2,5}$ ]] || return 1
+	{ [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); } || return 1
 	for p in "$2" "$3" "$4"; do [[ $p =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1; done
 	PORT=$1
 	DL[speedtest-agent-linux-amd64]=$2 DL[speedtest-agent-linux-arm64]=$3 DL[speedtest-agent.service]=$4
@@ -63,6 +66,22 @@ rel_img_ok() { # exact immutable ID only; a tag never matches
 	[[ $1 =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
 	id=$(docker image inspect "$1" --format '{{.Id}}' 2>/dev/null) || return 1
 	[ "$id" = "$1" ]
+}
+
+rel_schema() { docker image inspect "$1" --format '{{index .Config.Labels "speedtest.schema"}}' 2>/dev/null; }
+rel_schema_covers() { # KEEP TRIED: TRIED ships no migration KEEP lacks, so it cannot have moved the schema past KEEP
+	local keep tried m
+	keep=$(rel_schema "$1") && tried=$(rel_schema "$2") || return 1
+	[[ $keep =~ $SCHEMA_RE && $tried =~ $SCHEMA_RE ]] || return 1
+	for m in $tried; do [[ " $keep " == *" $m "* ]] || return 1; done
+}
+rel_build_ok() { # IMG DIR: the image holds the center and migrate binaries that DIR's SHA256SUMS was built with
+	local got want
+	got=$(docker run --rm --network none --entrypoint sha256sum "$1" \
+		/usr/local/bin/speedtest-center /usr/local/bin/speedtest-migrate) || return 1
+	want=$(awk '$2 == "speedtest-center-linux-amd64" { c = $1 } $2 == "speedtest-migrate-linux-amd64" { m = $1 }
+		END { print c "  /usr/local/bin/speedtest-center"; print m "  /usr/local/bin/speedtest-migrate" }' "$2/SHA256SUMS") || return 1
+	[ "$got" = "$want" ]
 }
 
 # ---- generation identity: retained pins, ID, full inventory
@@ -112,19 +131,18 @@ rel_stage() { # ARCHIVE PINS: prints the generation id; nothing live is touched
 
 # ---- container identity and served bytes
 rel_ready() { # liveness only; never sufficient on its own
-	local i
-	for i in $(seq 1 40); do
+	for _ in $(seq 1 40); do
 		curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$PORT/readyz" 2>/dev/null && return 0
 		sleep "$SLEEP"
 	done
 	return 1
 }
 rel_served_ok() { # DIR: the served bytes must equal DIR's files, independent of readyz
-	local dir=$1 n tmp i ok
+	local dir=$1 n tmp ok
 	rel_ready || return 1
 	for n in speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service SHA256SUMS; do
 		ok=false
-		for i in 1 2 3; do
+		for _ in 1 2 3; do
 			tmp=$(mktemp "$ROOT/state/dl.XXXXXX") || return 1
 			if curl -fsS --proto '=http' --max-time 60 --max-filesize 268435456 -o "$tmp" \
 				"http://127.0.0.1:$PORT${DL[$n]}" 2>/dev/null && cmp -s -- "$tmp" "$dir/$n"; then ok=true; fi
@@ -225,6 +243,8 @@ rel_import_inner() {
 	for f in "${MEMBERS[@]}"; do
 		cmp -s -- "$IMP_ST/$f" "$leg/$f" || { rel_log 'refusing legacy adoption: legacy directory changed during the copy'; return 1; }
 	done
+	rel_build_ok "$img" "$IMP_ST" \
+		|| { rel_log 'refusing legacy adoption: the running image and the legacy files are not the same build'; return 1; }
 	rel_served_ok "$IMP_ST" || { rel_log 'refusing legacy adoption: the running container does not serve the legacy files'; return 1; }
 	[ "$(docker inspect "$NAME" --format '{{.Id}}' 2>/dev/null)" = "$cid" ] \
 		|| { rel_log 'refusing legacy adoption: container changed during verification'; return 1; }
@@ -249,7 +269,7 @@ rel_bootstrap() { # CUR_* from pairs, else import the legacy mount (or nothing r
 # ---- transaction
 rel_txn_put() {
 	rel_put "$ROOT/state/txn" "phase $1
-from ${CUR_IMG:-none}${CUR_IMG:+ $CUR_GEN}
+from ${FROM_IMG:-none}${FROM_IMG:+ $FROM_GEN}
 to $TO_IMG $TO_GEN
 cid ${RUN_CID:-none}"
 }
@@ -268,25 +288,44 @@ rel_txn_read() {
 	done <"$ROOT/state/txn"
 	[ -n "$T_TO_IMG" ] || rel_die 'txn lacks to'
 }
-rel_settle() { # an unsettled txn: prove the committed pair on the real container, else restore and prove "from"
+rel_settle_committed() { # pairs already names the attempted pair: prove it on the real container, else rebuild it
+	if rel_gen_verify "$T_TO_GEN" && rel_running_ok "$T_TO_IMG" "$T_TO_GEN" "$T_CID" \
+		&& rel_served_ok "$ROOT/releases/$T_TO_GEN" && rel_running_ok "$T_TO_IMG" "$T_TO_GEN" "$T_CID"; then
+		rel_log 'committed pair proven on the running container'
+		return 0
+	fi
+	rel_log 'running container does not prove the committed pair; rebuilding it'
+	rel_restore "$T_TO_IMG" "$T_TO_GEN" || { rel_log 'RECOVERY FAILED; txn kept, rerun recover'; return 1; }
+}
+rel_settle_forward() { # no proven pair to go back to (rollback from a broken current): finish the rollback
+	rel_log 'finishing the rollback to the verified previous pair'
+	rel_restore "$T_TO_IMG" "$T_TO_GEN" || { rel_log 'RECOVERY FAILED; txn kept, rerun recover'; return 1; }
+	rel_put "$ROOT/state/pairs" "current $T_TO_IMG $T_TO_GEN
+previous none"
+}
+rel_settle_back() { # HAVE_PAIRS: restore "from", but never start an image the schema may have moved past
+	if [ -n "$T_FROM_IMG" ] && [ "$SCHEMA_OK" = 0 ] && ! rel_schema_covers "$T_FROM_IMG" "$T_TO_IMG"; then
+		rel_log 'HELD: schema compatibility is not proven, so the previous image is not started; txn kept'
+		rel_log 'follow migrations/README.md, then run: prod.sh recover --schema-verified'
+		return 1
+	fi
+	rel_log 'restoring the previous pair'
+	rel_restore "$T_FROM_IMG" "$T_FROM_GEN" || { rel_log 'RESTORE FAILED; txn kept, rerun recover'; return 1; }
+	if [ "$1" = 0 ] && [ -n "$T_FROM_IMG" ]; then # proven imported pair becomes the recorded current
+		rel_put "$ROOT/state/pairs" "current $T_FROM_IMG $T_FROM_GEN
+previous none"
+	fi
+}
+rel_settle() { # an unsettled txn is cleared only after one of the paths above proves a pair
 	local have=0
 	rel_txn_read
 	rel_read_pairs && have=1
 	if [ "$have" = 1 ] && [ "$CUR_IMG" = "$T_TO_IMG" ] && [ "$CUR_GEN" = "$T_TO_GEN" ]; then
-		if rel_gen_verify "$T_TO_GEN" && rel_running_ok "$T_TO_IMG" "$T_TO_GEN" "$T_CID" \
-			&& rel_served_ok "$ROOT/releases/$T_TO_GEN" && rel_running_ok "$T_TO_IMG" "$T_TO_GEN" "$T_CID"; then
-			rel_log 'committed pair proven on the running container'
-		else
-			rel_log 'running container does not prove the committed pair; rebuilding it'
-			rel_restore "$T_TO_IMG" "$T_TO_GEN" || { rel_log 'RECOVERY FAILED; txn kept, rerun recover'; return 1; }
-		fi
+		rel_settle_committed || return 1
+	elif [ "$have" = 1 ] && [ -z "$T_FROM_IMG" ]; then
+		rel_settle_forward || return 1
 	else
-		rel_log 'restoring the previous pair'
-		rel_restore "$T_FROM_IMG" "$T_FROM_GEN" || { rel_log 'RESTORE FAILED; txn kept, rerun recover'; return 1; }
-		if [ "$have" = 0 ] && [ -n "$T_FROM_IMG" ]; then # proven imported pair becomes the recorded current
-			rel_put "$ROOT/state/pairs" "current $T_FROM_IMG $T_FROM_GEN
-previous none" || return 1
-		fi
+		rel_settle_back "$have" || return 1
 	fi
 	rm -f -- "$ROOT/state/txn"
 }
@@ -310,6 +349,7 @@ rel_switch() { # IMG GEN MODE(strict|any): promote only after identity and serve
 	# Tags only protect the images from prune; every run and restore uses the exact ID.
 	if [ -n "$pimg" ]; then docker tag "$pimg" "speedtest-center:keep-${pimg#sha256:}" || return 1; fi
 	docker tag "$1" "speedtest-center:keep-${1#sha256:}" || return 1
+	FROM_IMG=$pimg FROM_GEN=$pgen
 	rel_txn_put switching || return 1
 	TXN_OPEN=1
 	if rel_run_verified "$1" "$2" && rel_put "$ROOT/state/pairs" "current $1 $2
@@ -330,6 +370,7 @@ rel_activate() { # IMG
 	{ [ -f "$inbox/release.tar" ] && [ ! -L "$inbox/release.tar" ] && [ -f "$inbox/pins" ] && [ ! -L "$inbox/pins" ]; } \
 		|| { rel_log 'inbox incomplete'; return 1; }
 	gen=$(rel_stage "$inbox/release.tar" "$inbox/pins") || return 1
+	rel_build_ok "$1" "$ROOT/releases/$gen" || { rel_log 'image and agent bundle are not the same build'; return 1; }
 	rel_bootstrap || return 1
 	rel_switch "$1" "$gen" strict
 }
@@ -361,11 +402,12 @@ release_main() { # CMD PORT AMD64_PATH ARM64_PATH UNIT_PATH RID [IMAGE_ID]
 	trap rel_on_exit EXIT
 	rel_lock || return 1
 	rel_sweep
+	[ "$cmd" != recover-schema-verified ] || SCHEMA_OK=1
 	if [ -e "$ROOT/state/txn" ]; then rel_settle || return 1; fi
 	case $cmd in
 	activate) [ -n "${7:-}" ] || rel_die 'activate needs an image ID'; rel_activate "$7" ;;
 	rollback) rel_rollback ;;
-	recover) rel_recover ;;
+	recover | recover-schema-verified) rel_recover ;;
 	*) rel_die "unknown command: $cmd" ;;
 	esac
 }

@@ -2,8 +2,8 @@ verify_agent_generation() (
   die() { printf 'verify_agent_generation: %s\n' "$1" >&2; exit 1; }
   [ "$#" -eq 2 ] || die 'usage: verify_agent_generation DIRECTORY EXPECTED_FILE_DIGESTS'
   d=$1; p=$2
-  [ -d "$d" ] && [ ! -L "$d" ] || die "not a real directory: $d"
-  [ -f "$p" ] && [ ! -L "$p" ] || die "pin list not a regular file: $p"
+  { [ -d "$d" ] && [ ! -L "$d" ]; } || die "not a real directory: $d"
+  { [ -f "$p" ] && [ ! -L "$p" ]; } || die "pin list not a regular file: $p"
   A='speedtest-agent-linux-amd64 speedtest-agent-linux-arm64 speedtest-agent.service'
   PINSET="SHA256SUMS release.json $A"
   SUMSET="$A speedtest-center-linux-amd64 speedtest-migrate-linux-amd64"
@@ -24,7 +24,7 @@ verify_agent_generation() (
   c=0
   for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
     [ -e "$e" ] || [ -L "$e" ] || continue
-    [ ! -L "$e" ] && [ -f "$e" ] || die "not a regular file: $e"
+    { [ ! -L "$e" ] && [ -f "$e" ]; } || die "not a regular file: $e"
     inset "${e##*/}" "$PINSET" || die "unexpected file: ${e##*/}"; c=$((c + 1))
   done
   [ "$c" -eq 5 ] || die "directory must hold exactly 5 files, has $c"

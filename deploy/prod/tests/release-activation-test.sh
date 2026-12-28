@@ -14,7 +14,7 @@ wipe() { unlock_tree "$1" && rm -rf -- "$1"; }
 trap 'wipe "$T"' EXIT
 export SPEEDTEST_ROOT="$T/root" SPEEDTEST_SLEEP=0 FAKE="$T/fake" PATH="$T/bin:$PATH"
 ROOT=$SPEEDTEST_ROOT
-PLAN=125 # hand-derived; if the first green run prints another total, read every ok line before changing it
+PLAN=169 # hand-derived; if the first green run prints another total, read every ok line before changing it
 PASS=0 FAILN=0
 t() { local d=$1; shift; if "$@"; then PASS=$((PASS + 1)); echo "ok   $d"; else FAILN=$((FAILN + 1)); echo "FAIL $d"; fi; }
 inv() { ! "$@"; } # real inverse status of the command
@@ -26,7 +26,13 @@ f=$FAKE
 case $1 in
 rm) rm -f "$f/container" ;;
 tag) ;;
-run) src=''
+run) if [ "$2" = --rm ]; then # binaries baked into the image; default = the pair every mkdist lists
+		img=$7
+		if [ -f "$f/bin.${img#sha256:}" ]; then cat "$f/bin.${img#sha256:}"
+		else printf '%064d  /usr/local/bin/speedtest-center\n%064d  /usr/local/bin/speedtest-migrate\n' 1 2; fi
+		exit 0
+	fi
+	src=''
 	for a in "$@"; do case $a in *:/var/lib/speedtest/release:ro) src=${a%%:/var/lib/speedtest/release:ro} ;; esac; done
 	n=$(( $(cat "$f/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f/n"
 	cid=$(printf '%064x' "$n")
@@ -46,7 +52,11 @@ ps) echo ps >>"$f/ps.log"
 	for a in "$@"; do case $a in -a) all=1 ;; 'name=^/speedtest-center$') flt=1 ;; esac; done
 	[ -n "$all" ] && [ -n "$flt" ] || exit 2
 	if [ -n "${FAKE_PS_OUT+x}" ]; then printf '%s\n' "$FAKE_PS_OUT"; elif [ -f "$f/container" ]; then echo speedtest-center; fi ;;
-image) grep -qx -- "$3" "$f/images" && printf '%s\n' "$3" ;;
+image) grep -qx -- "$3" "$f/images" || exit 1
+	case $* in
+	*Labels*) cat "$f/schema.${3#sha256:}" 2>/dev/null || echo ;;
+	*) printf '%s\n' "$3" ;;
+	esac ;;
 esac
 EOF
 cat >"$T/bin/curl" <<'EOF'
@@ -142,7 +152,11 @@ reset() { # intact legacy directory (five files), container IMG_A running on it
 	cp "$T"/leg/* "$ROOT/release/"
 	printf '%s\n' "$IMG_A" "$IMG_B" "$IMG_C" >"$FAKE/images"
 	put_ctr "$IMG_A" "$ROOT/release" "$CID0"
+	schema "$IMG_A" "$M1"; schema "$IMG_B" "$M1"; schema "$IMG_C" "$M1"
 }
+M1=00001-$(printf '%064d' 1) M2="00001-$(printf '%064d' 1) 00002-$(printf '%064d' 2)"
+schema() { printf '%s\n' "$2" >"$FAKE/schema.${1#sha256:}"; } # IMG TOKENS
+other_bin() { printf '%064d  /usr/local/bin/speedtest-center\n%064d  /usr/local/bin/speedtest-migrate\n' 9 2 >"$FAKE/bin.${1#sha256:}"; }
 ctr() { cat "$FAKE/container"; }
 ctr_field() { cut -d' ' -f"$1" "$FAKE/container"; }
 ctr_is() { # IMG GEN [CID_THAT_MUST_BE_GONE]
@@ -166,7 +180,7 @@ act() { # TAR PINS IMG; env (FAKE_*) comes from the caller; exec keeps BASHPID s
 other() { # VERB
 	local rid="2-$RANDOM"
 	mkdir -p "$ROOT/state/in/$rid"
-	bash "$T/bundle.sh" "$1" 18090 /dl/amd64 /dl/arm64 /dl/unit "$rid" 2>"$T/err"
+	( echo "$BASHPID" >"$FAKE/pid"; exec bash "$T/bundle.sh" "$1" 18090 /dl/amd64 /dl/arm64 /dl/unit "$rid" ) 2>"$T/err"
 }
 refused_untouched() { # PAT CMD...: must fail, say PAT on stderr, and leave world() identical
 	local pat=$1 before; shift
@@ -387,6 +401,66 @@ reset
 FAKE_INSPECT_FAIL=1 t "exact present container after failed inspect is refused untouched" legacy_refused
 t "present-but-uninspectable refusal says so" err_has 'exists but cannot be inspected'
 FAKE_INSPECT_FAIL=1 FAKE_PS_FAIL=1 t "failed inspect and failed listing on a present container is refused" legacy_refused
+
+# ===== 10. one port range: decimal 1..65535
+port_ok() { (
+	# shellcheck source=/dev/null
+	. "$T/bundle.sh"; rel_conf "$1" /dl/amd64 /dl/arm64 /dl/unit
+); }
+for port in 1 9 10 18090 65535; do t "port $port accepted" port_ok "$port"; done
+for port in 0 00 09 65536 100000 -1 abc ''; do t "port '$port' rejected" inv port_ok "$port"; done
+
+# ===== 11. automatic restore needs a proven schema
+held() { # IMG GEN: the attempted pair stays, the journal stays, the operator is told why
+	ctr_is "$1" "$2" && [ -e "$ROOT/state/txn" ] && grep -q 'schema compatibility is not proven' "$T/err"
+}
+reset
+t "schema: base activation" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+pairs=$(cat "$ROOT/state/pairs"); schema "$IMG_C" "$M2"
+FAKE_BAD_GEN="$G2" t "schema: candidate with a new migration fails after start" inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "schema: previous image is not started; journal kept" held "$IMG_C" "$G2"
+t "schema: pairs unchanged while held" test "$(cat "$ROOT/state/pairs")" = "$pairs"
+t "schema: plain recover keeps holding" inv other recover
+t "schema: still the attempted pair" held "$IMG_C" "$G2"
+t "schema: a new activation is blocked while held" inv act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "schema: operator-verified recover restores the previous pair" other recover-schema-verified
+t "schema: previous pair runs" ctr_is "$IMG_B" "$G1"
+t "schema: journal cleared, pairs unchanged" pairs_unchanged_without_txn "$pairs"
+schema "$IMG_C" "00001-$(printf '%064d' 7)"
+FAKE_BAD_GEN="$G2" t "schema: edited migration, activation fails" inv act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+t "schema: an edited migration is not proof" held "$IMG_C" "$G2"
+reset; : >"$FAKE/schema.${IMG_A#sha256:}"
+FAKE_BAD_GEN="$G1" t "schema: previous image without the label, activation fails" inv act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "schema: unlabelled previous image is held, not started" held "$IMG_B" "$G1"
+t "schema: nothing is recorded as current" test ! -e "$ROOT/state/pairs"
+reset
+t "schema: base for rollback" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+schema "$IMG_C" "$M2"
+t "schema: activation with a new migration succeeds" act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+FAKE_BAD_GEN="$G1" t "schema: failed rollback to fewer migrations fails" inv other rollback
+t "schema: the newer pair is restored automatically" ctr_is "$IMG_C" "$G2"
+t "schema: no journal after that restore" no_txn
+
+# ===== 12. interrupted rollback from a corrupt current pair
+reset
+t "rollback: first activation" act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "rollback: second activation" act "$T/g2.tar" "$T/g2.pins" "$IMG_C"
+tamper "$G2" speedtest-agent-linux-amd64
+FAKE_SIGNAL_GEN=$G1 FAKE_SIGNAL=KILL other rollback
+sleep 0.3
+t "rollback: killed before the pair commit" test -e "$ROOT/state/txn"
+t "rollback: recover finishes it without the corrupt pair" other recover
+t "rollback: previous pair runs" ctr_is "$IMG_B" "$G1"
+t "rollback: previous pair recorded, corrupt one dropped" pairs_are "$(pairs_fmt "$IMG_B" "$G1" none)"
+t "rollback: journal cleared" no_txn
+
+# ===== 13. image and bundle must come from one build
+reset; other_bin "$IMG_A"
+t "build: legacy image with a different center binary is refused" legacy_refused
+t "build: the refusal names the mismatch" err_has 'not the same build'
+reset; other_bin "$IMG_B"; before=$(live)
+t "build: candidate image not matching its bundle is refused" inv act "$T/g1.tar" "$T/g1.pins" "$IMG_B"
+t "build: nothing live changed" test "$before" = "$(live)"
 
 echo "SUMMARY $PASS ok, $FAILN FAIL (plan $PLAN)"
 [ "$FAILN" -eq 0 ] && [ "$((PASS + FAILN))" -eq "$PLAN" ]
