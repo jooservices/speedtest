@@ -261,11 +261,17 @@ func TestRecoveryProcedureClearsOnlyTheVerifiedStuckValueIntegration(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	section := string(text)
-	section = section[strings.Index(section, "### Recovering a stuck FreeIPAPI block"):]
+	_, section, found := strings.Cut(string(text), "### Recovering a stuck FreeIPAPI block")
+	if !found {
+		t.Fatal("recovery procedure heading is missing")
+	}
 	var statements []string
 	for _, block := range strings.Split(section, "```sql\n")[1:] {
-		statements = append(statements, block[:strings.Index(block, "```")])
+		statement, _, closed := strings.Cut(block, "```")
+		if !closed {
+			t.Fatal("recovery procedure SQL block is not closed")
+		}
+		statements = append(statements, statement)
 	}
 	if len(statements) != 3 {
 		t.Fatalf("found %d SQL blocks in the recovery procedure, want 3", len(statements))
