@@ -234,17 +234,115 @@ For a local replay with no other traffic and no counter resets, the change in
 | Piece | File | What it does |
 |---|---|---|
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
-| Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe, `status`, `down` |
+| Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe (its `probe_id` is computed on the host), `probe-id` prints that id for a one-shot run, `probe-status` (prints only the known diagnostic fields of the last probe lines as bounded JSON, never a raw log line or legacy `target`; each field is validated against what `probe.sh` emits: HTTP status 0 or 100-599, bounded non-negative integer timings, `null` kept where the probe emits it, closed `outcome`/`stage`/`curl_family`/`cert_status` enums, a 12-hex `probe_id`; a value that does not fit is not printed and its name is listed in `invalid_fields`), `probe-down`, `status`, `down` (see "Public and internal probes") |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (12 panels) and 16 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (13 panels) and 17 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
 sg docker -c "deploy/observability/observe.sh up"
-sg docker -c "deploy/observability/observe.sh probe"
+sg docker -c "deploy/observability/observe.sh probe"   # repeat per named PROBE_CONTAINER, see "Public and internal probes"
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --apply
 python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --verify
 ```
+
+### Public and internal probes
+
+`observe.sh probe` runs one probe container. `PROBE_CONTAINER` selects its name and must be one of `speedtest-probe` (the default, as
+before), `speedtest-probe-public` or `speedtest-probe-internal`; any other value, including an empty one, is refused before Docker is
+called. Each command starts, inspects or removes only that container, so both probes can run side by side:
+
+```bash
+PROBE_CONTAINER=speedtest-probe-public   PROBE_URL=https://speedtest.example.test sg docker -c "deploy/observability/observe.sh probe"
+PROBE_CONTAINER=speedtest-probe-internal PROBE_URL=http://127.0.0.1:18090         sg docker -c "deploy/observability/observe.sh probe"
+PROBE_CONTAINER=speedtest-probe-public sg docker -c "deploy/observability/observe.sh probe-status"
+PROBE_CONTAINER=speedtest-probe-public sg docker -c "deploy/observability/observe.sh probe-down"
+```
+
+`status` and `down` without the `probe-` prefix act on the Vector container only, and `OBSERVE_CONTAINER` may not be set to a probe name.
+
+### Dashboard probe panels
+
+Panel 10 counts observed HTTP 200, no-reply and non-200 responses separately for each target and `probe_id` in the selected range, so a
+healthy internal target cannot mask a failing public one. Panel 13 is the detailed per-target table: probe log lines observed in the selected range, counted per target and outcome, with
+lines from before the `outcome` field shown as `unknown (no outcome logged)`. It never infers scheduled probes that logged nothing, so
+a missing line is invisible there; the separate 24-hour paired ledger is the complete record of scheduled probes. Panel 11 draws
+certificate days only from probe lines with `cert_days >= 0` (the internal HTTP probe reports -1); disk free is unchanged.
+
+Panels 10 and 13 show a target only when it is a label the current probe emits (`scheme://host[:port]`, host = the requested name ASCII-lower-cased with `a-z 0-9 . _ -` kept exactly, or
+bracketed IPv6, port in canonical decimal) or the literal `invalid` (the operator cue for an unusable `PROBE_URL`). Any other historical value, such
+as a raw legacy `PROBE_URL` with userinfo, path or query, is grouped under `unsafe or legacy target (hidden)` and never displayed.
+
+The probe never edits a host to make it fit: an empty label (leading, trailing or double dot), a label over 63 characters or a host over 253 characters is `invalid_target` with no request, so `my_host` and `myhost`, or `a..b` and `a.b`, are never one alert target. `:00080` and `:80` are the same target and the same request.
+
+The probe rejects (`target=invalid`, `outcome=invalid_target`, no request) any `PROBE_URL` containing `@` after the authority ends at the first `/`, `?` or `#`, such as `https://user:12/x@host`: that form is ambiguous with malformed userinfo and is never retargeted. Userinfo before the first `/`, `?` or `#` is validated before it is stripped: exactly one `@`, non-empty user, and only unreserved, percent-encoded or sub-delimiter characters (whitespace, quotes, brackets or a second `@` give `invalid_target`, e.g. `http://u@@host`). Well-formed userinfo is still accepted and stripped; `@` in a path, query or fragment is rejected conservatively.
+
+### Probe identity (`probe_id`)
+
+`target` is a privacy-safe label (`scheme://host[:port]`) and deliberately omits the base path, so two probes on one origin under
+different base paths, or one named probe whose `PROBE_URL` path was changed, share the same `target`. Every probe line therefore also
+carries `probe_id`: the first 12 lower-case hex digits of an HMAC-SHA256 over the named probe's normalized active configuration
+(`PROBE_NAME`, scheme, lower-cased host, canonical port, base path without trailing slashes, `PROBE_TIMEOUT`, `PROBE_INTERVAL`,
+`PROBE_DATA_DIR`), keyed with a host-local secret. `observe.sh` computes it on the trusted host (`probe.sh -config` prints the
+canonical message into a pipe, `probe_id.py` applies Python 3's built-in `hmac`; `python3` is already required by `probe-status` and the
+provisioning script) and passes **only the 12 digits** to the container as `-e PROBE_ID=`. The container gets no key, no key mount and
+no changed `--user`; `probe.sh` computes nothing and only checks the shape. Properties:
+
+- **Deterministic.** The same named probe with the same configuration and key has the same id after every restart, so its failure streak
+  (two failures from one id) continues across a restart. `observe.sh probe-id` prints the id for the current `PROBE_URL` and
+  `PROBE_CONTAINER`, so a one-shot run is
+  `env -u PROBE_TIMEOUT -u PROBE_DATA_DIR PROBE_ID=$(deploy/observability/observe.sh probe-id) sh deploy/observability/probe.sh` with the
+  same `PROBE_URL`, and gives the same id as the container. The host's `PROBE_TIMEOUT` and `PROBE_DATA_DIR` are not passed to the
+  container, so `observe.sh` hashes the container's defaults (5 s, `/`), not the host's values. A one-shot `probe.sh` would still read
+  those two variables from the shell, so the invocation unsets them: otherwise it would run with another timeout or disk path under
+  the id of the default configuration, and two different executed configurations would share one `probe_id`.
+- **Different where it must be.** Another base path on the same origin, another container name, or any changed setting above is
+  another id; a changed probe starts a new partition and its predecessor's failures stay in the rule until they leave the alert window.
+- **Keyed, outside the repository.** The key is 32 random bytes as 64 hex digits in `$XDG_STATE_HOME/speedtest/probe-id.key` (default
+  `~/.local/state/speedtest/probe-id.key`; override with an absolute `OBSERVE_PROBE_KEY_FILE`). It is created on first use (fsynced private temporary file in the same directory, published with a no-replace link, so concurrent first
+  callers end with one key and a failed write leaves none), mode 0600, in a 0700 directory, and is refused when it is inside the repository (also through a link), is a link, is not owned by
+  the caller, is not mode 0600, does not hold exactly 64 lower-case hex digits, or sits in a directory others can write. It never appears in
+  an argument, environment, log, `probe-status` output or the line, and an unkeyed hash of the URL is never used (a guessable path could be
+  recovered by enumeration). Back it up like `vector.env`. **Rotation:** delete or replace the file and run `observe.sh probe` again;
+  every probe gets a new id (one alert streak restarts, the old ids age out of the retention).
+  **Unattended service or cron:** the default path follows `XDG_STATE_HOME`/`HOME`, so a unit or cron job that runs with a different
+  `HOME` (or none) would silently create a second key and rotate every probe id. Set an explicit stable absolute `OBSERVE_PROBE_KEY_FILE`
+  outside the source tree instead (for example `/var/lib/speedtest-observe/probe-id.key`): the directory must be owned by the user that runs
+  `observe.sh`, not group or world writable (it is created 0700 if missing), and the file is mode 0600 owned by that user. Include it in the
+  host backup like `vector.env`; losing or replacing it rotates every id as above. Keep the default per-user path for interactive use,
+  and use the same path for `probe`, `probe-id` and every named probe on the host.
+- **Fail closed.** If the key cannot be created or read, the configuration cannot be read, `python3` is missing, or no id comes out,
+  `observe.sh probe` exits 1 **before** `docker rm`, so the running probe stays and nothing falls back to a shared id.
+- **No unkeyed record.** `probe.sh` run without a valid `PROBE_ID` writes no record and exits 2 (also with `-loop`), so two direct
+  one-shot runs on one origin can no longer be conflated.
+
+The two per-probe alert rules (`speedtest-probe-unreachable`, `speedtest-readyz-failing`) partition by `(target, probe_id)`: a 200 from
+one probe never clears another probe's failures, and the dashboard panels 10 and 13 label each row `target [probe_id]`. Rows written
+before the field existed have no `probe_id`; they form the one explicit partition `legacy`, which is history only (no new row can be
+unkeyed, see above) and ages out of the retention. The random ids written by the previous revision are valid 12-hex ids: they stay separate partitions and age out
+too. A `probe_id` that is not exactly 12 lower-case hex digits, including the literal `legacy`, is left out of the alert rows and shown
+as `hidden` on the panels. OpenObserve rejects a rule on a field the stream does not have yet, so the rules and panels need at least
+one fresh probe line that carries `probe_id` before `--apply`.
+
+### Alert notification rows
+
+`speedtest-probe-unreachable` and `speedtest-readyz-failing` set the OpenObserve alert `row_template` to `[{target} probe={probe_id} failures={n}] `, one
+per affected probe, and the Telegram and webhook destination templates end with `{rows}`. Other alerts have an empty row template, so
+`{rows}` renders empty for them. Rendering was checked in unit tests and a disposable OpenObserve v1.1.2 loopback; production delivery is not verified.
+
+**Rollout order.** (1) Reinstall the sanitized current probe in **every** running probe container, one `PROBE_CONTAINER` at a time: for each of `speedtest-probe` (default), `speedtest-probe-public` and `speedtest-probe-internal` that is running, re-run `PROBE_CONTAINER=<name> PROBE_URL=<URL> observe.sh probe`, taking each `<URL>` from the trusted deployment configuration used to launch that named probe, in the order default, public, internal. Do not copy or print raw legacy probe logs or `docker inspect` output to find it: they may contain userinfo. An unqualified `observe.sh probe` replaces only `speedtest-probe`, so it never updates the public or internal container. (2) Run `PROBE_CONTAINER=<name> observe.sh probe-status` for every active named probe and do not continue until each of them prints a fresh valid observed result: `target` is a safe `scheme://host[:port]` label (neither `invalid` nor `hidden`), `outcome` is not `invalid_target`, `probe_id` is 12 lower-case hex digits, and the line has no `invalid_fields` and is not `unparsed`. A failed observation such as `connect_failed` or `dns_failure` is a valid observed result: it proves the probe is checking. A sanitized `invalid` row is not accepted: it is a stop-and-fix condition, not proof of monitoring, because that probe checks nothing. A URL that worked before can be rejected after the replacement (for example an `@` in its path), which silently loses coverage, and the `probe-target-invalid` alert is not guaranteed to be installed and routed at this point (a dashboard-only apply creates no alerts). Fix the `PROBE_URL` in the trusted deployment configuration, replace that probe again, and repeat this step; a probe still logging old lines, a `hidden` target (a legacy or unsafe label) or an `unparsed` entry blocks it too. `probe-status` requires Python 3 on the Docker host; its lines are bounded (over 4096 characters, deeply nested or malformed lines print only `unparsed`), and a value that does not fit the probe contract is never printed, only its field name in `invalid_fields`. (2b) A fresh local result is not enough: OpenObserve must also hold a fresh row for **each** active probe, matched by its own `(target, probe_id)`. Take the `target` and `probe_id` that step 2 printed for every active probe and run, once per cutover (read-only, no fault is injected, credentials come from the 0600 env file and never reach argv or the output):
+
+```bash
+python3 -I deploy/observability/check_probe_rows.py --env-file deploy/observability/vector.env \
+  --expect https://speedtest.example.test=0a1b2c3d4e5f --expect http://127.0.0.1:18090=f5e4d3c2b1a0   # add --window-minutes N (1-60, default 5) if needed
+```
+
+Replace both example IDs with the fresh `probe_id` values from step 2, and add one `--expect` for every active probe. The example IDs are fictional and should report `MISSING` against a real stream.
+
+It prints one `ok` or `MISSING` line per expected pair and exits 0 only when every pair has a row in the window. One row of another probe, or any row of the stream, never satisfies a different probe: a `MISSING` line (or a non-zero exit, including an unreachable OpenObserve) blocks the cutover, so do not apply the per-probe rules until that probe's row arrives (check Vector with `observe.sh status`, then repeat). Do not provoke a failure in production to produce a row. (3) Only then run the provisioning with `--apply` to create these alerts. The two probe alert rows exclude `invalid` and every target that is not a safe label,
+so legacy unsafe targets are hidden on the panels and left out of alert rows until the old samples age out of the log retention. The
+safe-target regex passed unit tests and an isolated OpenObserve v1.1.2 `re_match` query with safe and unsafe historical labels.
+Production alert delivery is unverified.
 
 OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
 every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
@@ -264,12 +362,13 @@ only reads.
 
 ### Alerts
 
-Sixteen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
+Seventeen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
 
 | Alert | Fires when | Runbook |
 |---|---|---|
-| speedtest-center-down | the probe gets no answer from `/readyz` twice in 3 min | center-down |
-| speedtest-readyz-failing | `/readyz` answers but not 200 twice in 5 min | readyz-failing |
+| speedtest-probe-unreachable | same target gives two unanswered probes in 3 min since its latest HTTP reply | probe-unreachable |
+| speedtest-readyz-failing | same target answers `/readyz` with two non-200 responses in 5 min since its latest HTTP 200 | readyz-failing |
+| speedtest-probe-target-invalid | the probe logged `outcome=invalid_target` (unusable `PROBE_URL`, or curl exit 3) in the last 5 min; a separate configuration alert, one qualifying log line is enough | probe-target-invalid |
 | speedtest-5xx-rate | more than 0.05 server errors per second for 5 min | server-errors |
 | speedtest-error-burst | 20 or more ERROR log lines in 5 min | server-errors |
 | speedtest-latency-p95 | p95 request latency above 1 s for 10 min | slow-requests |
@@ -284,6 +383,21 @@ Sixteen rules, each linked to a runbook entry in [operations.md](operations.md#r
 | speedtest-daily-job-stale | a loop that runs once a day (retention, geolocation backfill) has not succeeded for 26 h | background-jobs |
 | speedtest-disk-low | under 15% disk free | disk-space |
 | speedtest-certificate-expiring | certificate expires in under 14 days | certificate-expiry |
+
+**Probe outcomes and the two alert families.** Each probe line carries a bounded `outcome` (`ready`, `unready`, `http_other`, `dns_failure`,
+`dns_timeout`, `connect_failed`, `connect_timeout`, `post_connect_timeout`, `tls_failure`, `response_timeout`, `transfer_timeout`,
+`invalid_target`, `unknown`), a `stage` and a `curl_family`. `connect_failed` is every curl exit 7, a refused connection included: curl
+gives no portable OS error number, so the probe does not guess a refusal from curl's error text and there is no `connect_refused` outcome.
+Use `stage=connect` with `curl_family=connect` to find these lines.
+
+`invalid_target` means the probe could not build its request (an unusable `PROBE_URL`, logged with `target=invalid` and no request sent, or
+curl exit 3). It is kept out of the transport/HTTP outage rules (`speedtest-probe-unreachable`, `speedtest-readyz-failing`) so a
+misconfiguration is never reported as the center being down. It has its own scheduled rule, `speedtest-probe-target-invalid`: a SQL query
+that returns one row (`outcome`, `stage`, `curl_family`; never the target or a URL) per qualifying probe line in the last 5 minutes. It is
+deliberately not an aggregate, because OpenObserve v1.1.2 compares the threshold (1) with the number of rows the query returns, and it
+searches the `alerts` event type like the other probe rules. It clears by itself five minutes after the probe stops logging
+`invalid_target`. The rule is created by `--apply` under a new name; no existing rule, ID, name or threshold changes, and the
+`speedtest-center-down` to `speedtest-probe-unreachable` rename is unchanged.
 
 **Where alerts go.** OpenObserve needs a destination for every alert. Give `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (or
 `SPEEDTEST_ALERT_WEBHOOK_URL`) to the provisioning script and run it again: it creates the destination and points every rule at it. Until
