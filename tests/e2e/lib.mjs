@@ -166,23 +166,27 @@ async function submitAgentResult(stack, name, result) {
 }
 
 // The first run after enrolment may be a manual run requested by the wizard.
-export async function submitScheduledResult(stack, { name }) {
+export async function submitScheduledResult(stack, { name, down = 123.4, ip = '203.0.113.10', ts = new Date().toISOString() }) {
+  const id = randomUUID();
   await submitAgentResult(stack, name, {
-      id: randomUUID(), ts: new Date().toISOString(), status: 'ok',
-      down: 123.4, up: 56.7, ping: 3, jitter: 4.2, dLat: null, uLat: null, loss: 0.3,
-      serverId: 1, ip: '203.0.113.10', threads: 4, bytesDown: 1024, bytesUp: 512,
+      id, ts, status: 'ok',
+      down, up: 56.7, ping: 3, jitter: 4.2, dLat: null, uLat: null, loss: 0.3,
+      serverId: 1, ip, threads: 4, bytesDown: 1024, bytesUp: 512,
       duration: 2.3, error: null, manual: false, raw: {}, warnings: [],
       server: { id: 1, name: 'E2E server', city: 'Hanoi', sponsor: 'E2E ISP', host: 'e2e.example' },
   });
+  return id;
 }
 
-export async function submitFailedResult(stack, { name }) {
+export async function submitFailedResult(stack, { name, ip = null, ts = new Date().toISOString() }) {
+  const id = randomUUID();
   await submitAgentResult(stack, name, {
-    id: randomUUID(), ts: new Date().toISOString(), status: 'failed',
+    id, ts, status: 'failed',
     down: null, up: null, ping: null, jitter: null, dLat: null, uLat: null, loss: null,
-    serverId: null, ip: null, threads: 1, bytesDown: 0, bytesUp: 0,
+    serverId: null, ip, threads: 1, bytesDown: 0, bytesUp: 0,
     duration: 2.3, error: 'E2E simulated failure', manual: false, raw: {}, warnings: [],
   });
+  return id;
 }
 
 export async function sendAgentHeartbeat(stack, { name }) {
