@@ -37,6 +37,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-195: a node card joins on a typed identifier and the dashboard request fails when that identifier is missing, instead of rendering an empty card; notification rendering, the IP API and the dashboard no longer import a neighbouring package for one helper each.
 
 ### Fixed
+- JOOST-298: keep shared FreeIPAPI requests within 10 per 10 seconds by allowing one in flight across Centers, spaced from completion, with no automatic HTTP replay; pace all Centers to the lowest configured allowance (lowering it pauses FreeIPAPI for one minute), honour `Retry-After` (seconds or HTTP-date) on 429 without a 24-hour cap, reject redirects under the shared ledger and keep a cooldown that cannot be stored from reaching peers or the circuit breaker; the nightly backfill waits for the pacing slot within a limit derived from the provider timeout, counted as `pacing_wait`; needs migration 00050, which merges before the JOOST-272 index migration (to become 00051).
 - JOOST-178: synchronize notification toggles in the browser test and verify the per-node state after reload.
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
 - JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.

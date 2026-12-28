@@ -34,7 +34,7 @@ A collection failure returns 503 without a partial successful scrape.
 | `speedtest_node_last_result_age_seconds{node}` | Seconds since the node's newest result, -1 if none. | Missing results relative to the node's configured schedule. |
 | `speedtest_results_ingested_total{status}` | Individual batch items, `status=accepted\|duplicate\|rejected`. Accepted increments after commit, duplicate after replay acknowledgement; validation/conflict/storage failures count rejected. Envelope/auth/rate-limit failures have no item outcomes and are covered by HTTP counters. Earlier committed items remain counted if a later storage error aborts the batch. | Rising rejects; replay storms; ingestion stopping. |
 | `speedtest_build_info{version,go_version}` | Constant 1 with linker-stamped center version (`dev` by default) and Go runtime version. | Unexpected build rollout or stale version. |
-| `speedtest_geo_lookups_total{provider,outcome}` | Online geolocation attempts, with a finite provider allowlist and outcomes `success`, `not_found`, `error`, or `budget_exhausted`. | Provider failures, exhausted budgets, and usage trends without IP labels. |
+| `speedtest_geo_lookups_total{provider,outcome}` | Online geolocation attempts, with a finite provider allowlist and outcomes `success`, `not_found`, `error`, or `budget_exhausted`; `freeipapi` also has `pacing_wait`, an attempt the nightly backfill may retry ([pacing](geolocation.md)). | Provider failures, exhausted budgets, and usage trends without IP labels. |
 
 HTTP instrumentation is the outermost `server.NewHandler` layer; its optional
 `Options.Telemetry` is nil by default. Request ID, audit, security, logging and

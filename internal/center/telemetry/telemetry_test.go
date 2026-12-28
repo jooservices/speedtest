@@ -84,11 +84,19 @@ func TestGeoProviderUsesBoundedLabelsAndOutcomes(t *testing.T) {
 	meter.GeoProvider("ipwho", "unsupported")
 	meter.GeoProvider("unknown-provider", "success")
 	meter.GeoProvider("ripestat", "budget_exhausted")
+	meter.GeoProvider("freeipapi", "pacing_wait")
+	meter.GeoProvider("geojs", "pacing_wait")
 	families := scrape(t, meter)
 	metrics := families["speedtest_geo_lookups_total"].Metric
 	recorded := 0
 	seen := map[string]bool{}
+	pacingSeries := 0
 	for _, metric := range metrics {
+		for _, label := range metric.GetLabel() {
+			if label.GetValue() == "pacing_wait" {
+				pacingSeries++
+			}
+		}
 		if metric.GetCounter().GetValue() == 0 {
 			continue
 		}
@@ -103,7 +111,8 @@ func TestGeoProviderUsesBoundedLabelsAndOutcomes(t *testing.T) {
 			t.Fatalf("geo counter = %v", metric)
 		}
 	}
-	if recorded != 3 || !seen["ip-api:success"] || !seen["ipwho:error"] || !seen["ripestat:budget_exhausted"] {
+	if recorded != 5 || pacingSeries != 1 || !seen["ip-api:success"] || !seen["ipwho:error"] ||
+		!seen["ripestat:budget_exhausted"] || !seen["freeipapi:pacing_wait"] || !seen["geojs:error"] {
 		t.Fatalf("recorded geo outcomes = %v", seen)
 	}
 }

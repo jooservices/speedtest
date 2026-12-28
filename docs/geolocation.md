@@ -282,10 +282,115 @@ Limits change; check the page before relying on a number.
 | ip-api.com | 45 requests/minute; batch of 100 IPs per request, 15 batch requests/minute | no | **no (HTTP only)** | **no (non-commercial)** | city, region, coordinates, timezone, ISP, ASN | over the limit: HTTP 429, repeated: 1-hour ban; `X-Rl`/`X-Ttl` headers; IPs travel unencrypted |
 | ipgeolocation.io | 1,000 credits/day, no per-minute limit | free key | yes | yes (within the limit) | country, state, city, coordinates, ASN, timezone | resets 00:00 UTC; calls from a server only |
 | ipwho.is | 1,000 requests/day | no | yes | yes | country, region, city, coordinates, ASN, ISP, timezone | no bulk on the free plan |
-| freeipapi.com | 60 requests/minute | no | yes | yes | country, region, city, ASN, timezone | European servers; no bulk on free |
+| freeipapi.com | 10 requests per 10 seconds and 60 per minute ([limits](https://freeipapi.com/rate-limit), checked 2026-12-25) | no | yes | yes | country, region, city, ASN, timezone | European servers; no bulk on free |
 | GeoJS | not published on the docs page | no | yes | see its terms | country, city, coordinates, ASN, organisation | accepts several IPs in one call |
 | ipapi.co | 1,000 requests/day on a trial | trial | yes | **trial is "not meant for production"** | city, coordinates, ASN | keep off in production |
 | RIPEstat network-info | no key; fair use | no | yes | public RIPE data | prefix and ASN only | possible ASN fallback |
 
 Because of these limits the providers are used sparingly: the offline database answers first, and a free provider is asked
 only when the offline answer is missing or weak, in the order and with the budgets of the quota-aware policy (JOOST-88).
+
+Speedtest instances using the same PostgreSQL quota ledger share one FreeIPAPI request slot. Only one request is in
+flight at a time; the next one may start a little over one second after the previous one completed (longer with a lower
+configured minute limit), by the database clock. A refused attempt is not sent and counts against no quota. If a Center
+stops while holding the slot, the others wait for the provider timeout plus that interval.
+
+When only pacing refuses a request, the nightly backfill waits for the delay the ledger reports and tries again: at most
+5 times per provider lookup, and in total at most the provider timeout plus 64.015 seconds (69.015 seconds with the
+default 5-second timeout). That total is one slot held for the whole timeout, two 2-second ledger writes after it, the
+60.01-second interval at 1 per minute (another Center can impose that allowance) and a 5 ms margin. It also covers a full
+calendar minute. It assumes that the Center holding the slot has no longer provider timeout, and it does not give a
+waiting Center priority: a peer may take the reopened slot first, and then the backfill may give up. The run has no
+nightly deadline of its own; it uses the Center's context, which ends at shutdown, and cancelling it ends the wait. Other
+lookups do not wait. A cooldown, the daily quota, or a wait beyond these limits is an ordinary refusal for the backfill
+too, so not every address is certain to be looked up that night. A low rate makes the run long: at 1 per minute, 100
+addresses that all need FreeIPAPI take about 100 minutes.
+
+In `speedtest_geo_lookups_total`, exposed on the Center's [`/metrics`](observability.md), `outcome="pacing_wait"`
+counts backfill attempts that only pacing refused, including the last one if the backfill then gives up.
+`outcome="budget_exhausted"` counts the other refusals: interactive and other non-waiting calls, cooldowns, the daily
+quota, and waits beyond that total.
+
+The ledger keeps the lowest per-minute allowance that any Center has used, and every Center sharing it is paced to that
+value. A Center joins with its first FreeIPAPI attempt, even a refused one; before that attempt the others keep their
+rate. When the stored allowance drops, the Center that lowers it logs a warning and FreeIPAPI is refused on every Center
+for one minute, so requests sent at the higher rate age out. The value survives restarts and UTC day changes and never
+rises by itself. To raise it, set the new value on every Center and stop them all. Confirm that you are connected to the
+intended database and have a current backup, run the statement below, then start them:
+
+```sql
+UPDATE geo_provider_usage SET minute_allowance = NULL WHERE provider = 'freeipapi-window';
+```
+
+A FreeIPAPI cooldown lasts for the longer of `X-Ttl` (whole seconds) and, on HTTP 429, `Retry-After`, and is not capped;
+one minute when neither gives a positive delay. FreeIPAPI [names](https://freeipapi.com/rate-limit) `Retry-After` but
+states no format (checked 2026-12-28), so both standard forms are read: whole seconds or an HTTP-date. A date counts from
+the response `Date` header, or from the Center's clock when that header is missing or invalid; clock skew then changes the
+delay. A past or malformed value adds no delay. Which form FreeIPAPI really sends has not been observed.
+A value above 9223372036 seconds (about 292 years) cannot be represented: the Center then blocks FreeIPAPI for that
+maximum and logs an error. To end such a block, follow [Recovering a stuck FreeIPAPI block](#recovering-a-stuck-freeipapi-block).
+Before storing a cooldown,
+the Center extends the held slot over the same period, so a failed cooldown write still holds peers back and does not
+count against the provider's circuit breaker. A shared database outage is a limit of this protection: if the database
+accepts neither write, or the Center stops before them, only the original slot remains. It is taken for the provider
+timeout, the two 2-second ledger writes and the interval, so a slow write cannot let it lapse before the cooldown is
+stored. It expires after that, and a peer may then send before the advertised time, however long that was. An extension
+that finds the slot already taken over reports an error and extends nothing.
+
+Each FreeIPAPI request opens a new HTTP/1.1 connection, so that the HTTP library never repeats a request on its own.
+With the shared ledger, FreeIPAPI redirects are rejected as provider errors and never followed. Update every Center that shares the allowance:
+an older version ignores the slot. A request abandoned on timeout may still be on its way and arrive late, so this
+pacing does not guarantee the limit for arrivals at FreeIPAPI after a timeout. Measured on 2026-12-27 against a loopback
+server, not FreeIPAPI: 11 consecutive completed requests from two instances at 60/min arrived over 10.26-10.27 s.
+
+### Recovering a stuck FreeIPAPI block
+
+An unrepresentable cooldown can be held in two places: `blocked_until` on a `freeipapi` row, and `next_request_at`
+with `lease_token` on the `freeipapi-window` row when storing the cooldown or releasing the slot failed. Each provider
+has one row per UTC day, and other rows may carry an ordinary cooldown or the shared `minute_allowance`. Clear only the
+one value you have verified as stuck, and leave every other row and column as it is.
+
+1. Stop every Center that shares the ledger. Confirm that you are connected to the intended database and have a current
+   backup.
+2. Read the rows and keep the output. It is the baseline of the first transaction in step 4 and the audit record.
+
+   ```sql
+   SELECT provider, day, blocked_until, next_request_at, lease_token, minute_allowance
+   FROM geo_provider_usage WHERE provider IN ('freeipapi', 'freeipapi-window') ORDER BY provider, day;
+   ```
+
+3. Decide which single value is stuck. Continue only if it is implausibly far ahead and an independent source agrees,
+   for example the Center's `FreeIPAPI advertised an unrepresentable cooldown` error log or the provider's 429 answer.
+   An ordinary provider cooldown must be left to expire. If two values are stuck, repeat step 4 once for each.
+4. Clear that value in its own transaction. The statement names the provider, the day and the exact value read in
+   step 2 (`<day>`, `<blocked_until>`, `<next_request_at>`, `<lease_token>`), so it cannot touch another row, and it
+   must report `UPDATE 1`; any other count means the row changed, so `ROLLBACK`. Run the step 2 `SELECT` again before
+   `COMMIT` and compare it with the baseline: only the cleared columns may differ, and the other rows and
+   `minute_allowance` must equal the baseline; otherwise `ROLLBACK`. Before any `COMMIT`, the baseline of the first
+   transaction is the step 2 output. After each `COMMIT`, run the step 2 `SELECT` again and use that fresh output as the
+   baseline of the next transaction, because the committed change is now part of the correct state; comparing the next
+   transaction with the older output would show that change as a difference and cause a false `ROLLBACK`. Keep the
+   original step 2 output unchanged for the audit record.
+
+   For a stuck cooldown:
+
+   ```sql
+   BEGIN;
+   UPDATE geo_provider_usage SET blocked_until = NULL
+   WHERE provider = 'freeipapi' AND day = '<day>'::date AND blocked_until = '<blocked_until>'::timestamptz;
+   -- UPDATE 1, then run the SELECT above, then COMMIT or ROLLBACK
+   COMMIT;
+   ```
+
+   For a stuck slot (`next_request_at` and `lease_token` are one lease and are cleared together):
+
+   ```sql
+   BEGIN;
+   UPDATE geo_provider_usage SET next_request_at = NULL, lease_token = NULL
+   WHERE provider = 'freeipapi-window' AND day = '<day>'::date
+     AND next_request_at = '<next_request_at>'::timestamptz AND lease_token IS NOT DISTINCT FROM '<lease_token>';
+   -- UPDATE 1, then run the SELECT above, then COMMIT or ROLLBACK
+   COMMIT;
+   ```
+
+5. Start the Centers.
