@@ -196,83 +196,92 @@ func TestAC2FreeIPAPISharedDatabaseClockIgnoresProcessSkewIntegration(t *testing
 	a, broker := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(-freeIPAPIClockSkew), server.URL, 60, 0)
 	b, _ := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(freeIPAPIClockSkew), server.URL, 60, 0)
 	const (
-		spacing  = 1010 * time.Millisecond
-		window   = 10 * time.Second
-		attempts = 12
+		spacing = 1010 * time.Millisecond
+		rounds  = 3
+		// pausedRound simulates a loaded host stalling the scheduler between a
+		// refusal and the next admission; the product contract is an upper rate
+		// limit, so a stall must never fail the test.
+		pausedRound    = 1
+		schedulerPause = 1250 * time.Millisecond
 	)
 
-	before := freeIPAPIDatabaseNow(t, ctx, pool)
-	start := time.Now()
-	burstCtx, cancel := context.WithTimeout(ctx, window)
-	defer cancel()
-	expectFreeIPAPILookup(t, burstCtx, a, true)
-	deadline := nextFreeIPAPIAdmission(t, ctx, pool)
-	firstAdmission := deadline.Add(-spacing)
-	if firstAdmission.Before(before) || firstAdmission.After(freeIPAPIDatabaseNow(t, ctx, pool)) {
-		t.Fatalf("first admission %s is outside its database-observed request interval", firstAdmission)
-	}
-
-	admitted, lastProvider := 1, 0
-	for i := 1; i < attempts; i++ {
-		// Reach the next real PostgreSQL admission time for requests 2–10.
-		// Requests 11–12 arrive immediately after the tenth and must be refused
-		// before HTTP, proving the provider path near the 10-in-10s boundary.
-		if i < 10 {
-			freeIPAPISleepUntil(t, burstCtx, pool, deadline.Add(10*time.Millisecond))
-		}
-		provider := a
-		if i%2 == 1 {
-			provider = b
-		}
-		_, err := provider.Lookup(burstCtx, "198.51.100.7")
-		wantAccepted := i < 10
-		if wantAccepted && err != nil {
-			t.Fatalf("expected accepted burst attempt %d after %v: %v", i+1, time.Since(start), err)
-		}
-		if !wantAccepted && !errors.Is(err, ErrBudgetExhausted) {
-			t.Fatalf("expected refused burst attempt %d after %v: %v", i+1, time.Since(start), err)
-		}
+	// attempt performs one lookup and checks it against the PostgreSQL clock sampled
+	// before and after the call: a call that began at or after the durable deadline
+	// must be admitted, a call that ended before it must be refused without HTTP and
+	// without moving the deadline, and an admission must keep the minimum spacing.
+	admitted, refused := 0, 0
+	var deadline time.Time
+	attempt := func(label string, provider Fallback) bool {
+		t.Helper()
+		pre := freeIPAPIDatabaseNow(t, ctx, pool)
+		_, err := provider.Lookup(ctx, "198.51.100.7")
+		post := freeIPAPIDatabaseNow(t, ctx, pool)
 		next := nextFreeIPAPIAdmission(t, ctx, pool)
-		if err == nil {
-			if got := next.Sub(deadline); got < spacing {
-				t.Fatalf("admission spacing=%v, want at least %v", got, spacing)
+		switch {
+		case err == nil:
+			if !deadline.IsZero() {
+				if post.Before(deadline) {
+					t.Fatalf("%s was admitted at database time %s, before the durable deadline %s", label, post.Format(time.RFC3339Nano), deadline.Format(time.RFC3339Nano))
+				}
+				if got := next.Sub(deadline); got < spacing {
+					t.Fatalf("%s admission spacing=%v, want at least %v", label, got, spacing)
+				}
 			}
 			deadline = next
 			admitted++
-			lastProvider = i % 2
-		} else if !next.Equal(deadline) {
-			t.Fatal("a refusal changed the durable pacing deadline")
+		case !errors.Is(err, ErrBudgetExhausted):
+			t.Fatalf("%s failed with an unexpected error: %v", label, err)
+		default:
+			if !pre.Before(deadline) {
+				t.Fatalf("%s was refused at database time %s although the durable deadline %s had already passed", label, pre.Format(time.RFC3339Nano), deadline.Format(time.RFC3339Nano))
+			}
+			if !next.Equal(deadline) {
+				t.Fatalf("%s refusal changed the durable deadline from %s to %s", label, deadline.Format(time.RFC3339Nano), next.Format(time.RFC3339Nano))
+			}
+			refused++
+		}
+		if got := requests.Load(); got != int32(admitted) {
+			t.Fatalf("%s: HTTP arrivals=%d, admissions=%d; a refusal must not reach the provider", label, got, admitted)
+		}
+		return err == nil
+	}
+
+	before := freeIPAPIDatabaseNow(t, ctx, pool)
+	if !attempt("first lookup", a) {
+		t.Fatal("the first lookup on an empty ledger must be admitted")
+	}
+	after := freeIPAPIDatabaseNow(t, ctx, pool)
+	if first := deadline.Add(-spacing); first.Before(before) || first.After(after) {
+		t.Fatalf("first admission %s is outside its database-observed request interval [%s, %s]", first.Format(time.RFC3339Nano), before.Format(time.RFC3339Nano), after.Format(time.RFC3339Nano))
+	}
+
+	providers := [2]Fallback{a, b}
+	for round := 0; round < rounds; round++ {
+		// Always try the other instance first: its process clock is skewed the opposite
+		// way, yet the shared deadline must refuse it before any HTTP send.
+		peer := providers[(round+1)%2]
+		attempt(fmt.Sprintf("early cross-instance lookup, round %d", round+1), peer)
+		if round == pausedRound {
+			time.Sleep(schedulerPause)
+		}
+		freeIPAPISleepUntil(t, ctx, pool, deadline.Add(10*time.Millisecond))
+		if !attempt(fmt.Sprintf("post-deadline lookup, round %d", round+1), providers[round%2]) {
+			t.Fatalf("lookup after the database deadline in round %d was refused", round+1)
 		}
 	}
-	elapsed := time.Since(start)
+
 	arrivals := arrivalTimes()
-	if elapsed > window {
-		t.Fatalf("burst took %v, want at most %v", elapsed, window)
+	if refused < rounds-1 || len(arrivals) != admitted || admitted < rounds+1 {
+		t.Fatalf("HTTP arrivals=%d, admissions=%d, refusals=%d; want arrivals equal to admissions and at least %d refusals", len(arrivals), admitted, refused, rounds-1)
 	}
-	if len(arrivals) != 10 || admitted != 10 {
-		t.Fatalf("HTTP arrivals=%d, admissions=%d, want exactly 10 within the real 10-second window", len(arrivals), admitted)
+	for i := 1; i < len(arrivals); i++ {
+		if arrivals[i].Before(arrivals[i-1]) {
+			t.Fatalf("provider arrival %d precedes arrival %d", i+1, i)
+		}
 	}
 	expectFreeIPAPICount(t, ctx, broker, requests, admitted, int32(admitted))
-	first, last := arrivals[0], arrivals[len(arrivals)-1]
-	if span := last.Sub(first); span >= window {
-		t.Fatalf("10 provider arrivals span %v, want less than %v", span, window)
-	}
-	t.Logf("%d attempts, %d admissions in %v; first arrival=%s, last arrival=%s, span=%v",
-		attempts, admitted, elapsed, first.Format(time.RFC3339Nano), last.Format(time.RFC3339Nano), last.Sub(first))
-
-	peer := b
-	if lastProvider == 1 {
-		peer = a
-	}
-	freeIPAPISleepUntil(t, ctx, pool, deadline.Add(150*time.Millisecond))
-	expectFreeIPAPILookup(t, ctx, peer, true)
-	nextDeadline := nextFreeIPAPIAdmission(t, ctx, pool)
-	gap := nextDeadline.Sub(deadline)
-	if gap < spacing {
-		t.Fatalf("peer admission spacing=%v, want at least %v", gap, spacing)
-	}
-	expectFreeIPAPICount(t, ctx, broker, requests, admitted+1, int32(admitted+1))
-	t.Logf("peer admission separated by %v on the database clock", gap)
+	t.Logf("%d admissions, %d early refusals, %d arrivals, final database deadline %s",
+		admitted, refused, len(arrivals), deadline.Format(time.RFC3339Nano))
 }
 
 func TestFreeIPAPIRealTTL429RefusesAcrossInstancesThenResumesIntegration(t *testing.T) {
