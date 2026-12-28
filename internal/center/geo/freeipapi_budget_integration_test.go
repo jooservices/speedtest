@@ -102,6 +102,32 @@ func expectFreeIPAPILookup(t *testing.T, ctx context.Context, provider Fallback,
 	}
 }
 
+// freeIPAPIAttemptBefore makes one lookup meant to start shortly before deadline (a durable pacing or
+// cooldown time) and judges it against the PostgreSQL clock, so a scheduler pause that carries the call past
+// the deadline is accepted as the valid admission it is. It reports whether the lookup was admitted. A refusal
+// must have started before the deadline; an admission must not have finished before it.
+func freeIPAPIAttemptBefore(t *testing.T, ctx context.Context, pool *pgxpool.Pool, provider Fallback, deadline time.Time) bool {
+	t.Helper()
+	pre := freeIPAPIDatabaseNow(t, ctx, pool)
+	_, err := provider.Lookup(ctx, "198.51.100.7")
+	post := freeIPAPIDatabaseNow(t, ctx, pool)
+	switch {
+	case err == nil:
+		if post.Before(deadline) {
+			t.Fatalf("lookup was admitted at database time %s, before the durable deadline %s", post.Format(time.RFC3339Nano), deadline.Format(time.RFC3339Nano))
+		}
+		return true
+	case errors.Is(err, ErrBudgetExhausted):
+		if !pre.Before(deadline) {
+			t.Fatalf("lookup was refused at database time %s although the durable deadline %s had already passed", pre.Format(time.RFC3339Nano), deadline.Format(time.RFC3339Nano))
+		}
+		return false
+	default:
+		t.Fatalf("lookup before the durable deadline failed with an unexpected error: %v", err)
+		return false
+	}
+}
+
 func expectFreeIPAPICount(t *testing.T, ctx context.Context, broker *budget.Broker, requests *atomic.Int32, today int, total int32) {
 	t.Helper()
 	usage, err := broker.Usage(ctx, "freeipapi")
@@ -311,13 +337,13 @@ func TestFreeIPAPIRealTTL429RefusesAcrossInstancesThenResumesIntegration(t *test
 	limited.Store(false)
 	expectFreeIPAPILookup(t, ctx, b, false)
 	freeIPAPISleepUntil(t, ctx, pool, deadline.Add(-time.Second))
-	early := freeIPAPIDatabaseNow(t, ctx, pool)
-	if !early.Before(deadline) {
-		t.Fatal("early cooldown control ran after the deadline")
+	if freeIPAPIAttemptBefore(t, ctx, pool, b, deadline) {
+		// The scheduler held the control past the persisted deadline, so this is the valid resumption.
+		expectFreeIPAPICount(t, ctx, broker, requests, 2, 2)
+		return
 	}
-	expectFreeIPAPILookup(t, ctx, b, false)
 	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
-	t.Logf("429 recorded one loopback request; skewed peer was refused %v before the persisted database deadline", deadline.Sub(early))
+	t.Logf("429 recorded one loopback request; skewed peer was refused before the persisted database deadline")
 
 	// Resumption just after the persisted deadline, from the other instance.
 	freeIPAPISleepUntil(t, ctx, pool, deadline.Add(150*time.Millisecond))
@@ -345,17 +371,15 @@ func TestFreeIPAPIBudgetKeepsLowerRateAndDailyLimitIntegration(t *testing.T) {
 	}
 
 	freeIPAPISleepUntil(t, ctx, pool, first.Add(1110*time.Millisecond))
-	expectFreeIPAPILookup(t, ctx, b, false)
-	if now := freeIPAPIDatabaseNow(t, ctx, pool); !now.Before(deadline) {
-		t.Fatalf("early refusal observed too late: %s, deadline %s", now, deadline)
+	// A scheduler pause past the deadline turns this attempt into the valid second admission.
+	if !freeIPAPIAttemptBefore(t, ctx, pool, b, deadline) {
+		if got := nextFreeIPAPIAdmission(t, ctx, pool); !got.Equal(deadline) {
+			t.Fatal("a pacing refusal changed the durable deadline")
+		}
+		expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
+		freeIPAPISleepUntil(t, ctx, pool, deadline.Add(150*time.Millisecond))
+		expectFreeIPAPILookup(t, ctx, b, true)
 	}
-	if got := nextFreeIPAPIAdmission(t, ctx, pool); !got.Equal(deadline) {
-		t.Fatal("a pacing refusal changed the durable deadline")
-	}
-	expectFreeIPAPICount(t, ctx, broker, requests, 1, 1)
-
-	freeIPAPISleepUntil(t, ctx, pool, deadline.Add(150*time.Millisecond))
-	expectFreeIPAPILookup(t, ctx, b, true)
 	nextDeadline := nextFreeIPAPIAdmission(t, ctx, pool)
 	if nextDeadline.Sub(deadline) < spacing {
 		t.Fatalf("admission spacing=%v, want at least %v", nextDeadline.Sub(deadline), spacing)

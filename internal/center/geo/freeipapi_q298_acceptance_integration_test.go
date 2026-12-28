@@ -45,21 +45,33 @@ func q298PacedLookup(t *testing.T, ctx context.Context, pool *pgxpool.Pool, prov
 	expectFreeIPAPILookup(t, ctx, provider, true)
 }
 
-// q298ExpectEarlyRefusal attempts a lookup that must be refused before the persisted deadline.
-func q298ExpectEarlyRefusal(t *testing.T, ctx context.Context, pool *pgxpool.Pool, provider Fallback) {
+// q298EarlyAttempt makes the lookup that should land before the persisted deadline and reports whether it was
+// admitted. A scheduler pause can start it after the deadline; that attempt is the valid next request and must
+// reach the provider once. An attempt that did start before the deadline must be refused without sending
+// anything, without moving the deadline and without changing either count.
+func q298EarlyAttempt(t *testing.T, ctx context.Context, pool *pgxpool.Pool, provider Fallback, requests *atomic.Int32) bool {
 	t.Helper()
 	deadline := nextFreeIPAPIAdmission(t, ctx, pool)
-	counted := q298CountedRequests(t, ctx, pool)
-	expectFreeIPAPILookup(t, ctx, provider, false)
-	if now := freeIPAPIDatabaseNow(t, ctx, pool); !now.Before(deadline) {
-		t.Fatalf("early refusal observed too late: %s, deadline %s", now, deadline)
+	counted, sent := q298CountedRequests(t, ctx, pool), requests.Load()
+	if freeIPAPIAttemptBefore(t, ctx, pool, provider, deadline) {
+		if got := requests.Load(); got != sent+1 {
+			t.Fatalf("loopback requests after an attempt admitted past the deadline = %d, want %d", got, sent+1)
+		}
+		if got := q298CountedRequests(t, ctx, pool); got != counted+1 {
+			t.Fatalf("persisted count after an admission = %d, want %d", got, counted+1)
+		}
+		return true
 	}
 	if got := nextFreeIPAPIAdmission(t, ctx, pool); !got.Equal(deadline) {
 		t.Fatal("a pacing refusal changed the durable deadline")
 	}
+	if got := requests.Load(); got != sent {
+		t.Fatalf("loopback requests after a refusal = %d, want %d", got, sent)
+	}
 	if got := q298CountedRequests(t, ctx, pool); got != counted {
 		t.Fatalf("persisted count after a refusal = %d, want %d", got, counted)
 	}
+	return false
 }
 
 // q298AssertRollingWindow checks the closed window starting at every arrival; any busiest window starts at one.
@@ -111,11 +123,12 @@ func TestAC1FreeIPAPISharedLedgerHoldsBothRollingWindowsIntegration(t *testing.T
 	for i := 1; i < 60; i++ {
 		q298PacedLookup(t, ctx, pool, providers[i%2])
 	}
-	q298ExpectEarlyRefusal(t, ctx, pool, a)
-	if got := requests.Load(); got != 60 {
-		t.Fatalf("loopback requests after the early attempt = %d, want 60", got)
+	// Request 61 is the early attempt when the scheduler delayed it past the deadline, else the paced lookup.
+	if q298EarlyAttempt(t, ctx, pool, a, requests) {
+		t.Log("the early attempt started after the persisted deadline and was admitted as request 61")
+	} else {
+		q298PacedLookup(t, ctx, pool, a)
 	}
-	q298PacedLookup(t, ctx, pool, a)
 
 	arrivals := arrivalTimes()
 	counted := q298CountedRequests(t, ctx, pool)

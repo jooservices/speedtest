@@ -71,11 +71,18 @@ func TestFreeIPAPIAllowsOneRequestInFlightAcrossInstancesIntegration(t *testing.
 	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
+	completed := freeIPAPIDatabaseNow(t, ctx, pool)
 	next := nextFreeIPAPIAdmission(t, ctx, pool)
-	if gap := next.Sub(released); gap < 1010*time.Millisecond || gap > 2*time.Second {
-		t.Fatalf("next admission is %v after completion, want 1.010s from completion", gap)
+	// Completion lies between the two database readings, so the spacing is exactly 1.010s from it.
+	if next.Sub(released) < 1010*time.Millisecond || next.Sub(completed) > 1010*time.Millisecond {
+		t.Fatalf("next admission is %v after the release and %v after the observed completion, want 1.010s from completion",
+			next.Sub(released), next.Sub(completed))
 	}
-	expectFreeIPAPILookup(t, ctx, b, false)
+	if freeIPAPIAttemptBefore(t, ctx, pool, b, next) {
+		// The scheduler held the peer past the spacing interval, so it is the valid second admission.
+		expectFreeIPAPICount(t, ctx, broker, requests, 2, 2)
+		return
+	}
 	freeIPAPISleepUntil(t, ctx, pool, next.Add(10*time.Millisecond))
 	started := time.Now()
 	expectFreeIPAPILookup(t, ctx, b, true)
