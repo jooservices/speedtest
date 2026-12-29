@@ -1,4 +1,5 @@
 import { alertRuleSteps } from '../steps/alert-rules.mjs';
+import { alertAcknowledgementSteps, withLateAlertActivity } from '../steps/alert-selection.mjs';
 
 export function alertsSuite(T) {
   const { page, assert } = T;
@@ -84,26 +85,32 @@ export function alertsSuite(T) {
       const { stage } = await import('../diagnostics.mjs');
       await T.open('#/alerts', 'Alerts');
       await T.tab(/Activity/);
-      const before = Number(T.db('select count(*) from alert_events where not acked'));
-      const openCount = async () => (await T.api('/api/alerts/events?state=all&size=100')).body.data.filter(event => !event.acked).length;
-      assert.ok(before >= 2);
+      const activity = alertAcknowledgementSteps(T);
+      const before = activity.read();
+      assert.ok([...before.values()].filter(acked => acked === 'false').length >= 2);
       const firstOpenAlert = page.getByRole('button', { name: 'Acknowledge', exact: true }).first();
       const alertTitle = await firstOpenAlert.locator('xpath=..').locator('b').innerText();
-      await stage('acknowledge-one', () => firstOpenAlert.click());
+      const [acknowledged] = await stage('acknowledge-one', () => Promise.all([activity.waitForWrite(), firstOpenAlert.click()]));
+      assert.equal(acknowledged.status(), 200);
+      const id = (await acknowledged.json()).data.id.toLowerCase();
+      assert.equal(before.get(id), 'false');
       await stage('wait-for-acknowledgement', () => T.toast('Alert acknowledged').waitFor());
-      await stage('verify-acknowledgement-stored', () => T.eventually(async () => await openCount() === before - 1, 'the alert acknowledgement is stored'));
+      await activity.verify('verify-acknowledgement-stored', before, new Map([[id, 'true']]));
       await T.choose(T.selectWith('Acknowledged or not'), '');
       await T.settled();
       const alertRow = page.locator('.list-row').filter({ hasText: alertTitle }).first();
-      await T.press('Reopen', alertRow);
-      await T.eventually(async () => await openCount() === before, 'Reopen puts the alert back');
+      const beforeReopen = activity.read();
+      assert.equal(beforeReopen.get(id), 'true');
+      const [reopened] = await stage('reopen-one', () => Promise.all([activity.waitForWrite(), T.press('Reopen', alertRow)]));
+      assert.equal(reopened.status(), 200);
+      assert.equal((await reopened.json()).data.id.toLowerCase(), id);
+      await activity.verify('verify-reopen-stored', beforeReopen, new Map([[id, 'false']]));
       await alertRow.getByRole('button', { name: 'Acknowledge', exact: true }).waitFor();
       await T.choose(T.selectWith('Any importance'), 'crit');
       await T.expectNoLoadError();
       await T.choose(T.selectWith('Any importance'), 'all');
-      const scoped = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.find(event => event.title === alertTitle);
+      const scoped = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.find(event => event.id.toLowerCase() === id);
       assert.ok(scoped, 'the reopened alert is unacknowledged again');
-      const ackState = () => new Map(T.db("select coalesce(string_agg(id::text || '=' || acked::text, ',' order by id), '') from alert_events").split(',').filter(Boolean).map(pair => pair.split('=')));
       // Preview and selection have their own routes; Activity never calls the legacy acknowledge-everything route.
       const legacy = [], watchLegacy = request => { if (new URL(request.url()).pathname === '/api/alerts/acknowledgements') legacy.push(request.method()); };
       page.on('request', watchLegacy);
@@ -129,8 +136,7 @@ export function alertsSuite(T) {
         await stage('verify-preview-dialog', () => T.see(preview.ids.length === 1 ? '1 unacknowledged alert matches these filters and will be acknowledged.' : `${preview.ids.length} unacknowledged alerts match these filters and will be acknowledged.`, confirm));
         return { preview, confirm };
       };
-      const confirmScope = async (severity, { preview, confirm }) => {
-        const previous = ackState();
+      const confirmScope = async (severity, { preview, confirm }, previous) => {
         const [response] = await stage('wait-for-selection', () => Promise.all([acknowledgements('confirm'), T.press(`Acknowledge ${preview.ids.length}`, confirm)]));
         const sent = response.request().postDataJSON();
         assert.deepEqual(sent.ids, preview.ids);
@@ -140,32 +146,39 @@ export function alertsSuite(T) {
         assert.ok(response.request().headers()['idempotency-key'], 'the selection carries an idempotency key');
         assert.equal((await response.json()).data.acknowledged, preview.ids.length);
         await stage('wait-for-confirm-toast', () => T.toast(preview.ids.length === 1 ? '1 alert acknowledged' : `${preview.ids.length} alerts acknowledged`).waitFor());
-        const ids = new Set(preview.ids.map(id => id.toLowerCase()));
-        for (const id of ids) assert.equal(previous.get(id), 'false');
-        const expected = [...previous].map(([id, acked]) => [id, ids.has(id) ? 'true' : acked]);
-        await stage('verify-selection-scope', () => T.eventually(async () => JSON.stringify([...ackState()]) === JSON.stringify(expected), 'only the previewed alerts are acknowledged'));
+        const changes = new Map(preview.ids.map(id => [id.toLowerCase(), 'true']));
+        for (const id of changes.keys()) assert.equal(previous.get(id), 'false');
+        await activity.verify('verify-selection-scope', previous, changes);
       };
       await T.choose(T.selectWith('Acknowledged or not'), 'true');
       await T.choose(T.selectWith('Any importance'), scoped.severity);
       await T.expectNoLoadError();
       const outside = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.filter(event => event.severity !== scoped.severity);
       assert.ok(outside.length >= 1, 'the fixture keeps unacknowledged alerts outside the scoped importance');
-      const unchanged = ackState();
+      const unchanged = activity.read();
       const cancelled = await previewScope(scoped.severity);
-      assert.ok(cancelled.preview.ids.map(id => id.toLowerCase()).includes(scoped.id.toLowerCase()));
-      await stage('cancel-preview', async () => {
-        await T.press('Cancel', cancelled.confirm);
-        await cancelled.confirm.waitFor({ state: 'hidden' });
+      assert.ok(cancelled.preview.ids.map(id => id.toLowerCase()).includes(id));
+      await withLateAlertActivity(T, cancelled.preview.asOf, async () => {
+        await stage('cancel-preview', async () => {
+          await T.press('Cancel', cancelled.confirm);
+          await cancelled.confirm.waitFor({ state: 'hidden' });
+        });
+        await T.settled();
+        await activity.verify('verify-cancel-scope', unchanged);
       });
-      await T.settled();
-      assert.deepEqual([...ackState()], [...unchanged]);
-      await confirmScope(scoped.severity, await previewScope(scoped.severity));
+      const filtered = await previewScope(scoped.severity);
+      await confirmScope(scoped.severity, filtered, activity.read());
       page.off('request', watchLegacy);
       assert.deepEqual(legacy, [], 'Activity never calls the legacy acknowledgement route');
       await T.choose(T.selectWith('Any importance'), 'all');
       await T.settled();
-      await confirmScope(undefined, await previewScope(undefined));
-      await stage('verify-final-state', async () => assert.equal(T.db('select count(*) from alert_events where not acked'), '0'));
+      const unfiltered = await previewScope(undefined);
+      const previous = activity.read();
+      const covered = new Map([...filtered.preview.ids, ...unfiltered.preview.ids].map(id => [id.toLowerCase(), 'true']));
+      await withLateAlertActivity(T, unfiltered.preview.asOf, async () => {
+        await confirmScope(undefined, unfiltered, previous);
+        await activity.verify('verify-final-state', covered, covered);
+      });
     },
   };
 }

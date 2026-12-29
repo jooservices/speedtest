@@ -1,21 +1,30 @@
 // Safe, bounded diagnostics for a failed browser scenario. Live data (assertion actual/expected, URLs, headers, response
 // bodies, identifiers, filesystem paths, raw Playwright messages) never reaches the log. Only these fixed pieces do:
-// an accepted exception kind, a reviewed checkpoint code, the project file and line of the first assertion site, and an
-// exact, reviewed fixed message.
+// an accepted exception kind, a reviewed checkpoint code, the project file and line of the first assertion site,
+// an exact, reviewed fixed message, and the fixed alert acknowledgement counters.
+
+const ALERT_ACK_CHECKPOINTS = [
+  'verify-acknowledgement-stored',
+  'verify-reopen-stored',
+  'verify-cancel-scope',
+  'verify-selection-scope',
+  'verify-final-state',
+];
 
 // Reviewed stage names. Adding one is a code change that has to be reviewed.
 export const CHECKPOINTS = Object.freeze([
   'acknowledge-one',
   'wait-for-acknowledgement',
-  'verify-acknowledgement-stored',
+  'reopen-one',
+  ...ALERT_ACK_CHECKPOINTS,
   'wait-for-preview',
   'verify-preview-scope',
   'verify-preview-dialog',
   'cancel-preview',
   'wait-for-selection',
   'wait-for-confirm-toast',
-  'verify-selection-scope',
-  'verify-final-state',
+  'verify-late-activity-open',
+  'verify-late-activity-unchanged',
   'sign-in-invalid',
   'sign-in-valid',
   'wait-for-dashboard',
@@ -46,6 +55,12 @@ export const SAFE_MESSAGES = new Set([
 
 // Keyed by the thrown object itself, so a mark lives and dies with one failure and no run can see another run's state.
 const marks = new WeakMap();
+const alertAckFailures = new WeakMap();
+const ALERT_ACK_COUNTERS = [
+  'selectedExpectedAcked', 'selectedActualAcked', 'selectedMismatches',
+  'nonselectedExpectedAcked', 'nonselectedActualAcked', 'nonselectedMismatches',
+  'added', 'removed', 'readErrors',
+];
 
 const isObject = value => (typeof value === 'object' && value !== null) || typeof value === 'function';
 const safely = (read, fallback) => { try { return read(); } catch { return fallback; } };
@@ -91,12 +106,26 @@ function reviewedMessage(error, kind) {
   return SAFE_MESSAGES.has(text) ? text : undefined;
 }
 
+// Copy only known counter names and cap their width; neither an exception nor the snapshot is formatted here.
+export function markAlertAckFailure(error, counters) {
+  if (!isObject(error)) return;
+  const fields = ALERT_ACK_COUNTERS.flatMap(key => {
+    const value = safely(() => counters[key], undefined);
+    return Number.isSafeInteger(value) && value >= 0 ? [`${key}=${Math.min(value, 999999)}`] : [];
+  });
+  if (fields.length) alertAckFailures.set(error, fields.join(' '));
+}
+
 // One bounded line fragment for a failed scenario. It never throws, whatever the thrown value is.
 export function describeFailure(error) {
   const kind = kindOf(error);
   const parts = [kind];
   const code = checkpointOf(error);
   if (code) parts.push(`stage=${code}`);
+  if (ALERT_ACK_CHECKPOINTS.includes(code)) {
+    const scope = alertAckFailures.get(error);
+    if (scope) parts.push(scope);
+  }
   const site = siteOf(error);
   if (site) parts.push(`site=${site}`);
   const reason = reviewedMessage(error, kind);
