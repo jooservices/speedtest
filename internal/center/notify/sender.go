@@ -196,8 +196,9 @@ func negotiateSTARTTLS(client *smtp.Client, host string) (bool, error) {
 	}
 	if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
 		state, started := client.TLSConnectionState()
-		// Once the relay accepts the upgrade, an EOF during the unfinished handshake is a TLS failure.
-		if started && !state.HandshakeComplete && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		// Once the relay accepts the upgrade, any unfinished handshake is a TLS failure.
+		// The transport may report EOF or a reset for the same failed protocol step.
+		if started && !state.HandshakeComplete {
 			return false, errTLS
 		}
 		return state.HandshakeComplete, sessionStage(err, errTLS)
