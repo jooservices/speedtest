@@ -63,7 +63,13 @@ func extraProviders(cfg ProviderConfig, providers []Fallback) ([]Fallback, error
 		providers = append(providers, p)
 	}
 	if cfg.FreeIPAPIEnabled {
-		p, err := newJSONProvider("freeipapi", cfg.FreeIPAPIURL, cfg.FreeIPAPIRequestsPerMinute, "", cfg, parseFreeIPAPI, freeIPAPIEndpoint)
+		localRate := freeIPAPIMinuteLimit(cfg.FreeIPAPIRequestsPerMinute)
+		if cfg.Budget != nil {
+			// The shared ledger already paces every Center. A second, shorter local
+			// interval can refuse its own request before the database window opens.
+			localRate = 0
+		}
+		p, err := newJSONProvider("freeipapi", cfg.FreeIPAPIURL, localRate, "", cfg, parseFreeIPAPI, freeIPAPIEndpoint)
 		if err != nil {
 			return nil, err
 		}

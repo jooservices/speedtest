@@ -143,6 +143,8 @@ func authRoutes(auth *serverAuth) http.Handler { return http.HandlerFunc(auth.se
 // platformAreas builds the agent API, the installer script and the health, metrics and readiness endpoints.
 func platformAreas(o Options, auth *serverAuth, readiness http.Handler) routeTable {
 	var t routeTable
+	t.add("node-creation-receipt", newCreationReceiptHandler(o.NodeCredentials, o.AgentRateLimit, auth),
+		onPath(func(p string) bool { return p == creationReceiptPath }))
 	t.add("agent", newAPIHandler(o.NodeCredentials, o.AgentRateLimit, auth, o.AgentAPI), onPath(func(p string) bool { return p == "/api" || strings.HasPrefix(p, "/api/") }))
 	if o.Install != nil {
 		t.add("install", o.Install, onPath(func(p string) bool { return p == "/install.sh" || strings.HasPrefix(p, "/download/") }))

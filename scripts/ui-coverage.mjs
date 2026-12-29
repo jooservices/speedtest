@@ -14,7 +14,8 @@ const sourceRoot = 'ui/assets/js';
 const excluded = new Map([
   ['ui/assets/js/i18n-vi.js', 'a generated dictionary: every entry is covered by the i18n guard, which compares it with the scanned keys'],
 ]);
-const inputs = ['.tmp/coverage/e2e.json', '.tmp/coverage/smoke.json', '.tmp/coverage/wizard.json', '.tmp/coverage/unit.json'];
+const inputs = ['.tmp/coverage/e2e.json', '.tmp/coverage/smoke.json', '.tmp/coverage/wizard.json',
+  '.tmp/coverage/pre-enrollment-resume.json', '.tmp/coverage/unit.json'];
 
 // A run whose inputs are absent has measured nothing, and a gate that passes on nothing is worse than no
 // gate: it reports success for a suite that never ran.

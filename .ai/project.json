@@ -331,7 +331,7 @@
         "cmd/**",
         "tests/**"
       ],
-      "parallel": "",
+      "parallel": "heavy",
       "expectedSeconds": 600,
       "requiresServices": [
         "postgres"

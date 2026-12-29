@@ -20,6 +20,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-207: run the full tagged integration suite in its own pull-request and develop/master push job using the same `make test-integration` target as the local project profile, with a verified PostgreSQL ownership marker.
 
 ### Changed
+- JOOST-300: run each Settings keyboard focus behavior per language as its own browser test and report its phase timing when it fails or is cancelled.
 - JOOST-227: group Settings browser tests by feature and check the local webhook receiver before running them.
 - JOOST-278: show the five Statistics alert timings for each filter group with the revision and run attempt, preserving threshold failures.
 - JOOST-211: `make lint-repo`, run by `make lint` and by the CI lint job, lints the default build and the `integration` build with the same configuration, then runs fixture checks proving that tagged tests get `funlen`, that only `gocyclo` is relaxed for integration flows and that docs/quality.md matches the configuration. Two unchecked errors and a formatting defect in integration-tagged tests are fixed; no product change.
@@ -37,6 +38,7 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-195: a node card joins on a typed identifier and the dashboard request fails when that identifier is missing, instead of rendering an empty card; notification rendering, the IP API and the dashboard no longer import a neighbouring package for one helper each.
 
 ### Fixed
+- JOOST-298: keep shared FreeIPAPI requests within 10 per 10 seconds by allowing one in flight across Centers, spaced from completion, with no automatic HTTP replay; pace all Centers to the lowest configured allowance (lowering it pauses FreeIPAPI for one minute), honour `Retry-After` (seconds or HTTP-date) on 429 without a 24-hour cap, reject redirects under the shared ledger and keep a cooldown that cannot be stored from reaching peers or the circuit breaker; the nightly backfill waits for the pacing slot within a limit derived from the provider timeout, counted as `pacing_wait`; needs migration 00050, which merges before the JOOST-272 index migration (to become 00051).
 - JOOST-178: synchronize notification toggles in the browser test and verify the per-node state after reload.
 - JOOST-271: preserve focus on the same Settings tab or theme option when its page redraws.
 - JOOST-273: identify the failing HTTP operation, elapsed time and safe error category in the notification integration test without exposing request data.
@@ -48,7 +50,9 @@ All notable changes to Speedtest are recorded here. The format follows
 - JOOST-220: use the selected time window for bandwidth totals on Dashboard and Statistics, preserve the separate UTC calendar figures, and ignore superseded usage replies.
 - JOOST-260: the sidebar keeps the full active node count inside its background when the translation wraps onto two lines.
 - JOOST-221: phone layouts give rule descriptions the full row width above the controls. The Alerts editor explains missed heartbeats and IP changes in English and Vietnamese, accepts new IP-change rules and safely edits both original and current defaults. Rejected switches show the saved state and an explanation.
+- JOOST-218: record safe delivery failure stages, retry timing, receipt transitions and abandonment in the center logs without exposing recipients, credentials or provider responses.
 - JOOST-259: agent credential tests now verify the intended file permissions even when a restrictive umask makes new files private.
+- JOOST-280: require a matching request method and route in the API test matrix so comments and rejected response fixtures cannot hide gaps.
 - JOOST-287: CI status lookups now retry transient failures a bounded number of times, and deployment is refused unless the full set of required checks is verified as complete and green.
 - JOOST-224: run the paced 1,000-result ingestion check once in the serial performance stage so a timeout in that measurement cannot count as a caught mutation. Keep the 10-second request deadline and the 61-second and 5% CPU limits. IP history now reads the stored result and both adjacent samples in one query, saving two database reads per result with an address.
 - JOOST-285: report each error, message and recovered panic on its own Sentry scope, so concurrent requests and jobs no longer send events with another capture's tags or without their own fingerprint.

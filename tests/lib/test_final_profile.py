@@ -16,6 +16,14 @@ def stages():
 
 
 class FinalProfileTests(unittest.TestCase):
+    def test_AC1_four_heavy_final_stages_share_one_batch(self):
+        by_name = stages()
+        heavy = ("integration", "ui-coverage", "mutation", "sonar")
+        self.assertEqual({name: by_name[name]["parallel"] for name in heavy}, dict.fromkeys(heavy, "heavy"))
+        for name in ("integration", "ui-coverage", "mutation"):
+            self.assertEqual(by_name[name]["requiresServices"], ["postgres"])
+            self.assertIn("geo-fixtures", by_name[name]["isolatedSetup"])
+
     def test_AC1_e2e_is_covered_by_ui_coverage_and_ui_coverage_runs_in_final(self):
         by_name = stages()
         self.assertEqual(by_name["e2e"].get("coveredBy"), "ui-coverage")

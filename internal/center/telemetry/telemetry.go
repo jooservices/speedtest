@@ -57,6 +57,8 @@ func New(version string) *Telemetry {
 			t.geo.WithLabelValues(provider, outcome)
 		}
 	}
+	// Only FreeIPAPI has a shared pacing slot that a caller waits for.
+	t.geo.WithLabelValues("freeipapi", "pacing_wait")
 	return t
 }
 
@@ -69,6 +71,10 @@ func (t *Telemetry) GeoProvider(provider, outcome string) {
 	}
 	switch outcome {
 	case "success", "not_found", "error", "budget_exhausted":
+	case "pacing_wait":
+		if provider != "freeipapi" {
+			outcome = "error"
+		}
 	default:
 		outcome = "error"
 	}

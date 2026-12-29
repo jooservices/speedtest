@@ -301,8 +301,10 @@ var tagRoutes = map[string]string{
 // operationRoutes are the operations served by a route other than their tag's: node creation and credential rotation by
 // the agent API's handler (see routes.go), the node server catalogue by the servers route, and the audit log by the audit route.
 var operationRoutes = map[string]string{
+	"GET /api/nodes/creation-receipt":      "node-creation-receipt",
 	"POST /api/nodes":                      "agent",
 	"POST /api/nodes/{id}/credential":      "agent",
+	"POST /api/nodes/{id}/install-token":   "agent",
 	"DELETE /api/nodes/{id}/credential":    "agent",
 	"GET /api/nodes/{id}/servers":          "servers",
 	"POST /api/nodes/{id}/servers":         "servers",

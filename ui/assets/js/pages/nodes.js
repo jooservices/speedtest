@@ -113,12 +113,91 @@
   function validIp(v) { return /^(\d{1,3}\.){3}\d{1,3}$/.test(v) && v.split('.').every(function (p) { return +p <= 255; }); }
   function validHost(v) { return validIp(v) || /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v); }
 
+  function shellArgument(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
+  }
+
+  // Same syntax as the SSH form's install command.
+  function installCommand(token, name) {
+    var center = ST.settings().centerUrl || location.origin;
+    return 'curl -fsSL -- ' + shellArgument(center + '/install.sh') + ' | sudo sh -s -- \\\n  --token '
+      + shellArgument(token) + ' \\\n  --name ' + shellArgument(name);
+  }
+
   function openWizard() {
-    var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '' };
+    var d = { name: '', label: '', down: '', up: '', method: 'ssh', host: '', port: '22', user: '', auth: 'password', secret: '', sudoSecret: '', iface: '', createKey: null, createSig: null };
     var step = 0, body = h('div'), steps = h('div', { class: 'steps', 'aria-hidden': 'true' }, [0, 1, 2, 3].map(function () { return h('span'); }));
     var errBox = h('div');
     var timers = [], layer;
     var token = ST.settings().enrollToken, real = !ST.demo, enrolled = null;
+    var startedAt = Date.now(), resumedCommand = '', resumedWait = false;
+    var pending = real && ST.session.pendingNodeSetup(), resuming = false;
+    var recovering = real && ST.session.nodeSetup();
+    function rememberSetup(commandID, notification, activating) {
+      if (!real) return;
+      if (notification === undefined) {
+        var saved = ST.session.nodeSetup();
+        notification = saved && saved.nodeId === created.id ? saved.notification : null;
+      }
+      var setup = { nodeId: created.id, commandId: commandID, startedAt: startedAt };
+      if (notification) setup.notification = { channel: notification.channel, id: notification.id };
+      if (activating) setup.activating = true;
+      ST.session.saveNodeSetup(setup);
+    }
+    function adoptSetup(setup, fromReceipt) {
+      created = { id: setup.nodeId };
+      startedAt = setup.startedAt;
+      resumedCommand = setup.commandId;
+      resumedWait = !setup.commandId && !setup.notification;
+      if (fromReceipt) rememberSetup(setup.commandId, setup.notification || null);
+      step = 3; render();
+    }
+    function discardPendingSetup() {
+      if (pending) ST.session.clearPendingNodeSetup(pending);
+      pending = ST.session.pendingNodeSetup();
+      render();
+    }
+    function resumeSetup(event) {
+      if (resuming) return;
+      if (!pending) {
+        if (recovering) adoptSetup(recovering, false);
+        return;
+      }
+      var attempt = pending, ownerID = ST.session.user()?.id;
+      var button = event.currentTarget;
+      resuming = true; button.disabled = true; error(null);
+      ST.api.creationReceipt(attempt.fingerprint).then(function (reply) {
+        if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+        resuming = false; button.disabled = false;
+        var id = reply.data?.nodeId;
+        if (!id) {
+          error(tr('The command center returned an invalid response. Please retry.'));
+          return;
+        }
+        if (!ST.session.clearPendingNodeSetup(attempt)) { render(); return; }
+        pending = null;
+        var saved = ST.session.nodeSetup();
+        if (saved && saved.nodeId === id) adoptSetup(saved, false);
+        else adoptSetup({ nodeId: id, commandId: '', startedAt: attempt.startedAt }, true);
+      }, function (failure) {
+        if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+        resuming = false; button.disabled = false;
+        error(failure.status === 404 ? tr('No record of the previous setup was found. It may still be finishing, or its record may have expired, so a node may already exist. Look again, check the node list, and discard only if you accept starting over.') : failure.message);
+      });
+    }
+    function forgetSavedSetup(nodeID) {
+      var saved = ST.session.nodeSetup();
+      if (saved && saved.nodeId === nodeID) ST.session.saveNodeSetup(null);
+      if (recovering && recovering.nodeId === nodeID) recovering = null;
+    }
+    function clearMissingNode() {
+      forgetSavedSetup(created.id);
+      created = null; enrolled = null; resumedCommand = ''; resumedWait = false;
+      d.createSig = null; d.createKey = null;
+      token = ST.settings().enrollToken;
+      startedAt = Date.now();
+      step = 0; render(); error(tr('Node not found'));
+    }
 
     function setSteps() { Array.prototype.forEach.call(steps.children, function (s, i) { s.className = i <= step ? 'done' : ''; }); }
     function error(msg) { U.clear(errBox); if (msg) errBox.appendChild(U.callout(msg, 'crit', 'alert')); }
@@ -129,6 +208,8 @@
       var down = U.input(d.down, function (v) { d.down = v; }, { type: 'number', min: 1, placeholder: '1000', inputmode: 'decimal', 'aria-label': tr('Expected download') });
       var up = U.input(d.up, function (v) { d.up = v; }, { type: 'number', min: 1, placeholder: '1000', inputmode: 'decimal', 'aria-label': tr('Expected upload') });
       return h('div', { class: 'stack' },
+        recovering || pending ? U.btn(tr('Resume existing setup'), { onClick: resumeSetup }) : null,
+        pending ? U.btn(tr('Discard previous setup'), { onClick: discardPendingSetup }) : null,
         U.field(tr('Node name'), name, tr('A short name you will recognise.')),
         U.field(tr('What does it measure?'), label, tr('Optional. For example the provider and plan, or “All connections”.')),
         h('div', { class: 'field-row' }, U.field(tr('Expected download'), U.suffix(down, 'Mbps')), U.field(tr('Expected upload'), U.suffix(up, 'Mbps'))),
@@ -157,7 +238,10 @@
           sshForm.appendChild(d.auth === 'password' ? U.field(tr('Password'), U.input(d.secret, function (v) { d.secret = v; }, { type: 'password', autocomplete: 'new-password', 'aria-label': tr('Password') }), tr('Used once for the installation and never stored.'))
             : U.field(tr('Private key'), h('textarea', { class: 'input', rows: 4, placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----', 'aria-label': tr('Private key'), onInput: function (e) { d.secret = e.target.value; } }), tr('Used once for the installation and never stored.')));
         } else {
-          var cmd = 'curl -fsSL ' + (ST.settings().centerUrl || location.origin) + '/install.sh | sudo sh -s -- \\\n  --token ' + token + ' \\\n  --name "' + (d.name || 'node') + '"';
+          var center = ST.settings().centerUrl || location.origin;
+          var name = created ? created.name : d.name.trim() || 'node';
+          var cmd = 'curl -fsSL -- ' + shellArgument(center + '/install.sh') + ' | sudo sh -s -- \\\n  --token '
+            + shellArgument(token) + ' \\\n  --name ' + shellArgument(name);
           sshForm.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
           sshForm.appendChild(U.code(cmd));
           sshForm.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
@@ -249,22 +333,314 @@
     function firstResult(res) {
       return res && res.status !== 'failed' ? tr('First result: {down} down, {up} up, {ping} ping.', { down: F.speed(res.down), up: F.speed(res.up), ping: F.ms(res.ping) }) : null;
     }
-    var firstRun = null;
+    function resultMessage(result) {
+      return firstResult(result) || (result.error
+        ? tr('The first test did not finish: {error}. You can run it again from the node page.', { error: result.error })
+        : tr('The first test did not finish. You can run it again from the node page.'));
+    }
+    // Optional test notification after the first valid result. Only the channel key and delivery UUID are saved,
+    // so a lost response can be re-read later; a resend happens only on a click after the read returns 404.
+    function notifyView(commandID, pending) {
+      var CHANNELS = ['email', 'telegram', 'slack', 'webhook'];
+      var notify = ST.settings().notify || {};
+      var keys = CHANNELS.filter(function (k) { return notify[k] && notify[k].on; });
+      if (!pending && !keys.length) return null;
+      var section = h('div', { class: 'stack', 'aria-live': 'polite' });
+      var controller = null;
+      function abortRun() { if (controller) controller.abort(); controller = null; }
+      timers.push(abortRun);
+      function live(signal) { return section.isConnected && !signal.aborted; }
+      // Settings channel names; literal keys so the static translation check can see them.
+      function channelName(k) {
+        switch (k) {
+          case 'email': return tr('Email');
+          case 'telegram': return tr('Telegram');
+          case 'slack': return tr('Slack');
+          case 'webhook': return tr('Webhook');
+          default: return k; // unknown channel: show the raw key
+        }
+      }
+      function finish() { abortRun(); ST.session.saveNodeSetup(null); section.remove(); }
+      function view(text, extra) {
+        U.clear(section);
+        section.appendChild(h('p', { class: 'text-2' }, text));
+        (extra || []).forEach(function (el) { section.appendChild(el); });
+        section.appendChild(U.btn(tr('Done'), { onClick: finish }));
+      }
+      function picker(message, withSettings) {
+        U.clear(section);
+        if (message) section.appendChild(U.callout(message, 'crit', 'alert'));
+        if (withSettings) section.appendChild(settingsBtn());
+        section.appendChild(h('p', { class: 'hint' }, tr('Optional: send a test notification.')));
+        keys.forEach(function (k) {
+          section.appendChild(U.btn(tr('Send test via {name}', { name: channelName(k) }), {
+            onClick: function () { send(k, ST.api.key()); }
+          }));
+        });
+        section.appendChild(U.btn(tr('Skip'), { onClick: finish }));
+      }
+      function settingsBtn() {
+        return U.btn(tr('Settings'), { onClick: function () { finish(); layer.close(); location.hash = '#/settings'; } });
+      }
+      function refreshBtn(channel, id) { return U.btn(tr('Refresh'), { onClick: function () { read(channel, id); } }); }
+      function uncertain(channel, id) { view(tr('Test outcome uncertain. Check Delivery history before retrying.'), [refreshBtn(channel, id)]); }
+      function outcome(channel, id, d) {
+        var n = { name: channelName(channel) };
+        if (d.status === 'sent') view(channel === 'email' ? tr('Test email accepted by the mail server. Delivery to the inbox is not confirmed.') : tr('Test message sent to {name}', n));
+        else if (d.status === 'submitted') view(tr('Test submitted to service. Check Delivery history for the final result.'), [refreshBtn(channel, id)]);
+        else if (d.status === 'uncertain') uncertain(channel, id);
+        else if (d.status === 'pending' && d.attemptFailed) view(tr('The last attempt to {name} did not go through, but the center may retry it. This is not a final failure. Check Settings or Delivery history.', n), [settingsBtn(), refreshBtn(channel, id)]);
+        else if (d.status === 'pending') view(tr('Test is still pending. Check Delivery history.'), [refreshBtn(channel, id)]);
+        else view(d.error ? tr('The test to {name} did not go through: {error}', { name: n.name, error: d.error }) : tr('The test to {name} did not go through.', n), [settingsBtn()]);
+      }
+      function follow(channel, id, signal) {
+        view(tr('Test is still pending. Check Delivery history.'));
+        return ST.followNotificationTest(id, signal).then(function (d) {
+          if (live(signal)) outcome(channel, id, d);
+        }, function (failure) {
+          if (!live(signal)) return;
+          if (failure && failure.status === 404) {
+            view(tr('The test to {name} did not go through.', { name: channelName(channel) }), [
+              U.btn(tr('Retry test via {name}', { name: channelName(channel) }), { onClick: function () { send(channel, id); } })
+            ]);
+          } else uncertain(channel, id);
+        });
+      }
+      function read(channel, id) { // read-only GET: never resubmits
+        abortRun(); controller = new AbortController();
+        follow(channel, id, controller.signal);
+      }
+      function send(channel, id) { // explicit click only; UUID is saved before the request can lose its response
+        abortRun(); controller = new AbortController();
+        var signal = controller.signal;
+        rememberSetup(commandID, { channel: channel, id: id });
+        view(tr('Test is still pending. Check Delivery history.'));
+        ST.queueTestNotification(channel, id, signal).then(function (reply) {
+          if (!live(signal)) return;
+          if (!reply || reply !== id) { // known success but unexpected ID: no resend for the expected UUID, no second POST
+            ST.session.saveNodeSetup(null);
+            view(tr('Test outcome uncertain. Check Delivery history before retrying.'));
+            return;
+          }
+          return follow(channel, id, signal);
+        }, function (failure) {
+          if (!live(signal)) return;
+          var status = failure && failure.status;
+          if (!status || status >= 500) { uncertain(channel, id); return; } // lost response: re-read the expected UUID only
+          ST.session.saveNodeSetup(null); // server rejected it (incl. invalid channel); nothing was queued
+          if (status === 422) picker(tr('{name} is not set up yet. Turn it on and fill in its details first.', { name: channelName(channel) }), true);
+          else picker(tr('The test to {name} did not go through.', { name: channelName(channel) }));
+        });
+      }
+      if (pending) Promise.resolve().then(function () { if (section.isConnected) read(pending.channel, pending.id); });
+      else picker();
+      return section;
+    }
+    function activationView() {
+      var panel = h('div', { class: 'stack' });
+      var heading = h('h2');
+      var content = h('div', { class: 'stack', 'aria-live': 'polite' });
+      panel.appendChild(heading); panel.appendChild(content);
+      var waitUntil = Date.now() + 60000, nextCheck, uncertain = false;
+      // Memory/DOM only. The box lives on `panel`, not `content`, so refresh() polling doesn't wipe the command.
+      var reissue = { gen: 0, key: null, busy: false, controller: null, box: null, note: null, output: null, button: null };
+      timers.push(function () { if (reissue.controller) reissue.controller.abort(); });
+      function dropReissue() {
+        reissue.gen++;
+        if (reissue.controller) reissue.controller.abort();
+        if (reissue.box) reissue.box.remove();
+        reissue.key = null; reissue.busy = false; reissue.controller = null; reissue.box = null;
+        reissue.note = reissue.output = reissue.button = null;
+      }
+      function showReissue() {
+        if (reissue.box) return;
+        reissue.note = h('div', { role: 'alert', 'aria-live': 'assertive', 'aria-atomic': 'true' });
+        reissue.output = h('div', { class: 'stack' });
+        reissue.button = U.btn(tr('Get a new install command'), { onClick: requestInstallToken });
+        reissue.box = h('div', { class: 'stack' }, reissue.note, reissue.output, reissue.button);
+        panel.appendChild(reissue.box);
+      }
+      function requestInstallToken() {
+        if (reissue.busy || !reissue.box || !panel.isConnected) return;
+        var gen = reissue.gen;
+        if (!reissue.key) reissue.key = ST.api.key(); // kept across retryable failures
+        reissue.busy = true; reissue.button.disabled = true;
+        reissue.controller = new AbortController();
+        U.clear(reissue.note);
+        U.clear(reissue.output); // the server may revoke the old command even if this response is lost
+        ST.api.request('/api/v1/nodes/' + encodeURIComponent(created.id) + '/install-token',
+          { method: 'POST', idempotencyKey: reissue.key, signal: reissue.controller.signal })
+          .then(function (reply) {
+            var data = reply && reply.data;
+            if (!data || !data.token || String(data.nodeId) !== String(created.id)) throw new Error('Unexpected install-token reply');
+            return data;
+          })
+          .then(function (data) {
+            if (gen !== reissue.gen || !panel.isConnected) return;
+            reissue.busy = false; reissue.controller = null; reissue.button.disabled = false;
+            reissue.key = null; // a later deliberate click is a new request
+            created.name = data.name || created.name;
+            U.clear(reissue.output);
+            reissue.output.appendChild(h('p', null, tr('Open a terminal on the machine and paste this single command. The node appears here by itself when it finishes.')));
+            reissue.output.appendChild(U.code(installCommand(data.token, created.name)));
+            reissue.output.appendChild(h('span', { class: 'hint' }, tr('The command contains a one-time enrolment key. Do not share it.')));
+            waitUntil = Math.max(waitUntil, Date.now() + 300000); // keep polling so enrollment removes the command
+            refresh();
+          }, function (failure) {
+            if (gen !== reissue.gen || !panel.isConnected) return;
+            reissue.busy = false; reissue.controller = null; reissue.button.disabled = false;
+            var status = failure && failure.status;
+            // code 0, 5xx, or a 201 whose body could not be parsed: the server may have issued a token, so retry with the same key
+            if (!status || status >= 500 || status === 201) {
+              reissue.note.appendChild(U.callout(tr('The request did not complete. Try again; it reuses the same request, so no extra command is issued.'), 'crit', 'alert'));
+              return;
+            }
+            reissue.key = null;
+            U.clear(reissue.output); // anything shown earlier is no longer trustworthy
+            if (status === 409) {
+              reissue.note.appendChild(U.callout(tr('This node is already enrolled or an SSH install is running, so no new command was issued. Check again in a moment.'), 'crit', 'alert'));
+              refresh(); // if it has enrolled, refresh() drops this box
+            } else {
+              reissue.note.appendChild(U.callout(tr('Could not get a new install command.'), 'crit', 'alert'));
+            }
+          });
+      }
+      function refresh() {
+        clearTimeout(nextCheck);
+        if (Date.now() >= waitUntil) waitUntil = Date.now() + 60000;
+        U.clear(content); error(null);
+        content.appendChild(h('p', null, tr('Checking the node and its installed engines…')));
+        ST.api.request('/api/nodes/' + encodeURIComponent(created.id)).then(function (reply) {
+          if (!panel.isConnected) return;
+          var node = reply.data;
+          if (node.lastSeen || node.enabled) dropReissue();
+          created.name = node.name || created.name;
+          heading.textContent = node.lastSeen ? tr('{name} is online', { name: created.name }) : '';
+          var saved = ST.session.nodeSetup();
+          var activating = !!(resumedCommand && saved && saved.nodeId === created.id && saved.activating);
+          // Enablement not visible yet: the PUT may still commit later, so keep the UUID and let the owner read again or retry with it.
+          uncertain = !!(resumedCommand && activating && !node.enabled);
+          if (resumedCommand && !uncertain) {
+            // Enablement was confirmed after a lost reply or reload: replay the run with the same UUID (idempotent).
+            showRun(resumedCommand, activating);
+            return;
+          }
+          if (node.enabled) {
+            forgetSavedSetup(created.id);
+            U.clear(content);
+            content.appendChild(h('p', null, tr('Speed tests are already enabled. Open the node to see its results.')));
+            return;
+          }
+          var engines = ST.fleetEngines.filter(function (entry) { return (node.engines || []).indexOf(entry.value) !== -1; });
+          if (!node.lastSeen || !engines.length) {
+            showRetry(tr('The node is paused. Check again after the agent reports an installed test engine.'));
+            if (resumedWait && !node.lastSeen) showReissue();
+            if (Date.now() + 3000 < waitUntil) {
+              nextCheck = setTimeout(refresh, 3000);
+              timers.push(nextCheck);
+            }
+            return;
+          }
+          ST.reviewNodeSchedule(created.id).then(function (schedule) {
+            if (panel.isConnected) showChoice(engines, schedule, uncertain);
+          }, showFailure);
+        }, function (failure) {
+          if (!panel.isConnected) return;
+          if (failure.status === 404) clearMissingNode();
+          else showFailure();
+        });
+      }
+      function showRetry(message) {
+        U.clear(content);
+        content.appendChild(h('p', null, message));
+        content.appendChild(U.btn(tr('Refresh'), { onClick: refresh }));
+      }
+      function showFailure() {
+        if (panel.isConnected) showRetry(tr('Check the node and its schedules before trying again.'));
+      }
+      function showRun(commandID, queue) {
+        U.clear(content);
+        rememberSetup(commandID, undefined, queue);
+        var controller = new AbortController();
+        timers.push(function () { controller.abort(); });
+        var status = h('p', null, tr('Checking the first speed test…'));
+        content.appendChild(status);
+        function queued() { // the center confirmed the run: a reload must not replay it (a lost reply keeps the flag)
+          var saved = ST.session.nodeSetup();
+          if (saved && saved.nodeId === created.id) rememberSetup(commandID);
+        }
+        var ready = queue ? ST.queueTest(created.id, commandID).then(function (command) {
+          commandID = command.id;
+          queued();
+          return commandID;
+        }) : Promise.resolve(commandID);
+        ready.catch(function () { return commandID; }).then(function (id) {
+          if (!panel.isConnected) return;
+          return ST.followTest(created.id, id, function (progress) { queued(); status.textContent = progress.phase; }, controller.signal);
+        }).then(function (result) {
+          if (!result || !panel.isConnected) return;
+          status.textContent = resultMessage(result);
+          if (firstResult(result)) {
+            var saved = ST.session.nodeSetup();
+            var pending = saved && saved.nodeId === created.id ? saved.notification : null;
+            var notifySection = notifyView(commandID, pending);
+            if (notifySection) content.appendChild(notifySection);
+            else ST.session.saveNodeSetup(null);
+          }
+        }, function (failure) {
+          if (!panel.isConnected) return;
+          status.textContent = tr('Check the node page for updates on the first test.');
+          if (failure.status === 404) {
+            content.appendChild(U.btn(tr('Retry the first test'), { onClick: function () { showRun(commandID, true); } }));
+          } else {
+            content.appendChild(U.btn(tr('Refresh'), { onClick: function () { showRun(commandID, false); } }));
+          }
+        });
+      }
+      function showChoice(engines, schedule, wasUncertain) {
+        U.clear(content);
+        var chosen = engines.length === 1 ? engines[0].value : '';
+        var choices = [{ value: '', label: tr('Choose a test engine') }].concat(engines);
+        var picker = U.select(choices, chosen, function (value) { chosen = value; consent.checked = false; sync(); });
+        var consent = h('input', { type: 'checkbox', 'aria-describedby': 'setup-traffic-hint', onChange: sync });
+        var hint = h('p', { class: 'hint', id: 'setup-traffic-hint' },
+          tr('The first test and scheduled tests use network data.'),
+          ' ', tr('The current interval is {count} minutes.', { count: schedule.config.interval }));
+        var activate = U.btn(tr('Enable tests and run the first test'), { variant: 'primary', onClick: activateNode });
+        function sync() { activate.disabled = !chosen || !consent.checked; }
+        function activateNode() {
+          if (!chosen || !consent.checked || activate.disabled) return;
+          activate.disabled = true; picker.disabled = true; consent.disabled = true;
+          var commandID = wasUncertain ? resumedCommand : ST.api.key(); // a retry reuses the saved UUID: either write queues at most one run
+          resumedCommand = commandID; // same-dialog Refresh must see the pending run before any reload
+          rememberSetup(commandID, undefined, true); // saved before the PUT so a lost reply or reload still replays this exact run
+          var requested = { engine: chosen, interval: schedule.config.interval, offset: schedule.config.offset || 0, enabled: true };
+          ST.saveSchedule(created.id, { engines: [requested], activate: true }, schedule.reviewed).then(function () {
+            if (!panel.isConnected) return;
+            showRun(commandID, true);
+          }, showFailure);
+        }
+        if (wasUncertain) {
+          content.appendChild(U.callout(tr('Enabling tests was not confirmed. Refresh to read the current state, or enable again; the first test will run only once.'), 'warn', 'alert'));
+          content.appendChild(U.btn(tr('Refresh'), { onClick: refresh }));
+        }
+        content.appendChild(h('p', null, tr('The node stays paused until you enable tests.')));
+        content.appendChild(U.field(tr('Test engine'), picker));
+        content.appendChild(h('label', { class: 'row' }, consent, h('span', null, tr('Allow speed tests from this node'))));
+        content.appendChild(hint);
+        content.appendChild(activate);
+        sync();
+      }
+      refresh();
+      return panel;
+    }
     function s3() {
+      if (real) return activationView();
       var res = ST.latest(created.id);
-      var line = h('p', { class: 'text-2', 'aria-live': 'polite' });
-      if (real && !res) {
-        // The node is up; run its first test right away so the owner sees a real result before closing the window.
-        line.textContent = tr('Running the first speed test…');
-        if (!firstRun) firstRun = ST.runTest(created.id);
-        firstRun.then(function (result) {
-          line.textContent = firstResult(result) || (result.error ? tr('The first test did not finish: {error}. You can run it again from the node page.', { error: result.error }) : tr('The first test did not finish. You can run it again from the node page.'));
-        }, function () { line.textContent = tr('The node is connected. Its first scheduled test will run shortly.'); });
-      } else line.textContent = firstResult(res) || tr('The node is connected. Its first scheduled test will run shortly.');
       return h('div', { class: 'stack', style: 'text-align:center;padding:6px 0' },
         h('div', { class: 'ev-ico good', style: 'width:48px;height:48px;margin:0 auto;border-radius:14px' }, U.icon('check', 26)),
         h('h2', null, tr('{name} is online', { name: created.name })),
-        line,
+        h('p', { class: 'text-2' }, res ? resultMessage(res) : tr('The first test is pending.')),
         h('p', { class: 'hint' }, tr('It will now test every {count} minutes. You can change that under Schedules.', { count: (ST.node(created.id) || created).interval })));
     }
 
@@ -282,19 +658,49 @@
       }
       return null;
     }
+    function holdForPending() {
+      if (!ST.session.pendingNodeSetup()) return false;
+      render();
+      error(tr('The previous setup is not resolved yet. Look it up again or discard it before creating another node.'));
+      return true;
+    }
     // In real mode the node is created on the center as soon as it is described: that is what issues its one-time enrolment key.
-    function createNode(button) {
+    async function createNode(button) {
+      if (holdForPending()) return;
       button.disabled = true; error(null);
-      ST.addNode({ name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up }).then(function (data) {
+      var payload = { name: d.name.trim(), label: d.label.trim(), expectedDown: +d.down, expectedUp: +d.up, enabled: false }, sig = JSON.stringify(payload);
+      // Same description, same key: a retry after a lost reply replays the one created node instead of making another. Memory only, never persisted.
+      if (d.createSig !== sig) { d.createSig = sig; d.createKey = ST.api && typeof ST.api.key === 'function' ? ST.api.key() : null; }
+      var key = d.createKey, ownerID = ST.session.user()?.id;
+      var fingerprint = await ST.api.creationFingerprint(key).catch(function () { return null; });
+      if (!body.isConnected || ST.session.user()?.id !== ownerID) return;
+      if (holdForPending()) return;
+      var attempt = fingerprint ? { fingerprint: fingerprint, startedAt: startedAt } : null;
+      if (attempt) {
+        pending = attempt;
+        ST.session.savePendingNodeSetup(attempt);
+      }
+      ST.addNode(payload, key || undefined).then(function (data) {
+        if (ST.session.user()?.id !== ownerID) return;
         enrolled = data; created = data.node; token = data.token;
-        step++; render();
+        if (!attempt || ST.session.clearPendingNodeSetup(attempt)) {
+          pending = null;
+          rememberSetup('');
+        }
+        if (body.isConnected) { step++; render(); }
       }, function (failure) {
-        button.disabled = false;
-        error(failure.status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
+        if (ST.session.user()?.id !== ownerID) return;
+        var status = failure.status;
+        if (attempt && status >= 400 && status < 500 && status !== 408 && status !== 429 && ST.session.clearPendingNodeSetup(attempt)) pending = null;
+        if (body.isConnected) {
+          if (ST.session.pendingNodeSetup()) render(); else button.disabled = false;
+          error(status === 409 ? tr('A node with this name already exists. Choose another name.') : failure.message);
+        }
       });
     }
     var back, next;
     function render() {
+      if (real) pending = ST.session.pendingNodeSetup();
       U.clear(body); setSteps(); error(null);
       body.appendChild(steps);
       var titles = [tr('Describe the node'), tr('Connect to the machine'), tr('Setting things up'), tr('Done')];
@@ -332,12 +738,13 @@
             : U.btn(tr('Check the machine'), { variant: 'primary', onClick: function (event) { var e = validate(); if (e) { error(e); return; } checkMachine(event.currentTarget); } })];
       }
       if (step === 3) return [U.btn(tr('Add another'), { onClick: function () { layer.close(); setTimeout(openWizard, 50); } }), U.btn(tr('Open node'), { variant: 'primary', onClick: function () { layer.close(); location.hash = '#/nodes/' + created.id; } })];
-      return [step > 0 ? U.btn(tr('Back'), { onClick: function () { step--; render(); } }) : U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }),
-        U.btn(step === 1 ? (d.method === 'ssh' ? tr('Install') : tr('I ran the command')) : tr('Continue'), { variant: 'primary', onClick: function (event) {
-          var e = validate(); if (e) { error(e); return; }
-          if (real && step === 0 && !enrolled) { createNode(event.currentTarget); return; }
-          step++; render();
-        } })];
+      var primary = U.btn(step === 1 ? (d.method === 'ssh' ? tr('Install') : tr('I ran the command')) : tr('Continue'), { variant: 'primary', onClick: function (event) {
+        var e = validate(); if (e) { error(e); return; }
+        if (real && step === 0 && !enrolled) { createNode(event.currentTarget); return; }
+        step++; render();
+      } });
+      primary.disabled = Boolean(real && step === 0 && !enrolled && pending);
+      return [step > 0 ? U.btn(tr('Back'), { onClick: function () { step--; render(); } }) : U.btn(tr('Cancel'), { onClick: function () { layer.close(); } }), primary];
     }
     layer = U.modal({ title: tr('Add a node'), body: body, sticky: true, onClose: function () { timers.forEach(function (t) { if (typeof t === 'function') t(); else clearTimeout(t); }); }, actions: function () { return footer(); } });
     render();

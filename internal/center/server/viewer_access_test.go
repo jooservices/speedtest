@@ -135,6 +135,7 @@ func TestSessionGatesSeparateReadsOpenToViewersFromOwnerOnlyReads(t *testing.T) 
 var ownerOnlyReads = []string{
 	"GET /api/viewers", "GET /api/access-tokens", "GET /api/audit",
 	"GET /api/installations/{id}", "GET /api/installations/{id}/events",
+	"GET /api/nodes/creation-receipt",
 }
 
 // accountOperations change only the signed-in account itself (sign-in, sign-out, password, two-factor), so a viewer may call

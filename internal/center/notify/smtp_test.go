@@ -2,6 +2,7 @@ package notify
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -188,6 +189,7 @@ func TestAC1AC2SMTPAcknowledgement(t *testing.T) {
 				t.Fatal("unexpected attempt count or time")
 			}
 			checkSMTPOutcome(t, o, now, tc.accepted == 1)
+			checkSMTPLog(t, delivery, o, tc.accepted == 1)
 		})
 	}
 }
@@ -226,26 +228,38 @@ func TestAC2SMTPCancelAndDeadline(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, ErrSend) {
-			t.Fatal("canceled SMTP greeting must fail")
-		}
+		checkSMTPFailure(t, err, "smtp_greeting")
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not close the SMTP connection")
 	}
 	// The canceled connection is closed, so a new deadline cannot be set.
-	if err := sender.Send(t.Context(), "email", "recipient@example.invalid", "", "test"); !errors.Is(err, ErrSend) {
-		t.Fatal("closed SMTP connection must fail")
-	}
+	err := sender.Send(t.Context(), "email", "recipient@example.invalid", "", "test")
+	checkSMTPFailure(t, err, "smtp_connect")
 }
 
 func TestAC2SMTPBodyWriteFailure(t *testing.T) {
 	client, done := newSMTPPipe(t, "write")
 	// Exceed the SMTP writer buffer so a disconnect after 354 fails during Write.
 	err := (pipeSMTP{client}).Send(t.Context(), "email", "recipient@example.invalid", "", strings.Repeat("marker", 2048))
-	if !errors.Is(err, ErrSend) {
-		t.Fatal("interrupted body write must fail")
-	}
+	checkSMTPFailure(t, err, "smtp_body")
 	if relay := <-done; relay.sessions != 1 || relay.body != "" || relay.accepted != 0 {
 		t.Fatal("unexpected SMTP body or acceptance")
 	}
+}
+
+func checkSMTPLog(t *testing.T, d Delivery, o settleOutcome, accepted bool) {
+	t.Helper()
+	var logs bytes.Buffer
+	worker := Store{Logger: deliveryLogger(&logs)}
+	worker.logDelivery(t.Context(), d, o, true)
+	if accepted {
+		if logs.Len() != 0 {
+			t.Error("accepted SMTP delivery generated a warning")
+		}
+		return
+	}
+	checkDeliveryLog(t, &logs, map[string]any{
+		"level": "WARN", "channel": "email", "error": "smtp_body", "attempt": float64(1),
+		"status": "pending", "next_attempt_at": o.next.Format(time.RFC3339),
+	})
 }
