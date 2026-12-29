@@ -242,8 +242,7 @@ For a local replay with no other traffic and no counter resets, the change in
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
 sg docker -c "deploy/observability/observe.sh up"
 sg docker -c "deploy/observability/observe.sh probe"   # repeat per named PROBE_CONTAINER, see "Public and internal probes"
-python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --apply
-python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --verify
+python3 deploy/observability/provision_openobserve.py --env-file deploy/observability/vector.env --apply --dashboard-only
 ```
 
 ### Public and internal probes
@@ -404,6 +403,16 @@ snapshot and journal to confirm each current alert ID and body. Restore updated 
 their original IDs. Remove new alerts only when the journal confirms their creation and the
 current record matches the planned definition. Resolve any unacknowledged write by inspection
 before editing live state. Verify the restored inventory against the scoped backup.
+
+Legacy alert `--apply` requires `OPENOBSERVE_ENVIRONMENT=development`, `staging` or
+`test` to be explicitly set. An absent, unknown or production value stops before any
+dashboard, destination or alert write. Production uses `--production-alerts --apply`;
+the separate `--dashboard-only` flow remains available for its dashboard. For a
+staging alert installation, use its own environment file and an explicit marker:
+
+```bash
+OPENOBSERVE_ENVIRONMENT=staging python3 deploy/observability/provision_openobserve.py --env-file "$staging_alert_env" --apply
+```
 
 ### Alerts
 

@@ -733,8 +733,10 @@ def main() -> int:
         from provision_openobserve_production import run
 
         return run(args, cfg)
-    if args.apply and not args.dashboard_only and os.environ.get("OPENOBSERVE_ENVIRONMENT") == "production":
-        sys.exit("production alert changes require --production-alerts --apply.")
+    if args.apply and not args.dashboard_only and os.environ.get("OPENOBSERVE_ENVIRONMENT") not in {
+        "development", "staging", "test"
+    }:
+        sys.exit("legacy alert --apply requires an explicit non-production environment; production alerts require --production-alerts --apply.")
     if not args.apply and not args.verify:
         return _dry_run(cfg)
     c = _client(cfg, args.verify)
