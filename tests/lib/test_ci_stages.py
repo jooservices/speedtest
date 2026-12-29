@@ -67,12 +67,16 @@ class CiStageTests(unittest.TestCase):
         wrapped = "python3 scripts/integration-report.py " + command
         self.assertTrue(any(line.strip() == wrapped for line in recipe.splitlines()),
                         "the integration report wrapper must front the exact Go command")
+        self.assertEqual(stage["parallel"], "heavy")
+
+    def test_AC4_final_and_ci_run_statistics_latency_and_agent_ingestion(self):
+        stages = json.loads(PROFILE.read_text(encoding="utf-8"))["stages"]
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         # The measurement the integration command skips must be run by something, in its own serial
         # stage, and both sides must read its name from one variable so they cannot drift apart.
         perf = next(s for s in stages if s["name"] == "perf-latency")
         self.assertEqual(perf["cmd"], "make test-perf-latency")
         self.assertEqual(perf["parallel"], "", "a measurement in milliseconds may not share the machine")
-        self.assertEqual(stage["parallel"], "heavy")
         self.assertIn("PERF_TEST := TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset|TestAgentIngestionLoad1000PerMinuteIntegration\n", makefile)
         self.assertIn("PERF_PATTERN := ^($(PERF_TEST))$$", makefile)
         perf_recipe = makefile.split("test-perf-latency:\n", 1)[1].split("\n\n", 1)[0]
