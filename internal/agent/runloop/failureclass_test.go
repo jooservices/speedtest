@@ -63,7 +63,7 @@ func TestAC2AC4FailureClassAndPinnedRetry(t *testing.T) {
 // The pinned deadline used to become an execution error, preventing fallback.
 func TestAC3DeadlineRetriesAndReportsFinalFailure(t *testing.T) {
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + `
+	script := "#!/bin/sh\n[ \"$*\" = --version ] && exit 1\necho \"$*\" >> " + shellQuote(argsLog) + `
 case "$*" in
  *'--server-id 54321'*) echo 'context deadline exceeded' >&2;;
  *) echo 'HTTP 429' >&2;;

@@ -119,15 +119,21 @@ FROM results WHERE engine='ookla' AND engine_isp='Carrier A' ORDER BY ts,id LIMI
 	}
 	var reported []string
 	runGroup := func(t *testing.T, group string, q Query) {
-		logStatisticsPlans(t, pool, ctx, q, totalSamples)
-		measureStatisticsQueries(t, store, eventsStore, ctx, q, nodeIDs[0], nodeCount, totalSamples, end, func(query string, samples []time.Duration) {
-			t.Helper()
-			line, err := latencyReportLine(group, query, samples, totalSamples, os.Getenv)
-			if err != nil {
-				t.Fatalf("PERF_GROUP %s: %v", group, err)
-			}
-			t.Log(line)
-			reported = append(reported, group)
+		if !t.Run("AC1 capture seeded query plans", func(t *testing.T) {
+			logStatisticsPlans(t, pool, ctx, q, totalSamples)
+		}) {
+			return
+		}
+		t.Run("AC2 check unchanged query latency", func(t *testing.T) {
+			measureStatisticsQueries(t, store, eventsStore, ctx, q, nodeIDs[0], nodeCount, totalSamples, end, func(query string, samples []time.Duration) {
+				t.Helper()
+				line, err := latencyReportLine(group, query, samples, totalSamples, os.Getenv)
+				if err != nil {
+					t.Fatalf("PERF_GROUP %s: %v", group, err)
+				}
+				t.Log(line)
+				reported = append(reported, group)
+			})
 		})
 	}
 	t.Run(latencyReportGroups[0], func(t *testing.T) { runGroup(t, latencyReportGroups[0], baseQuery) })

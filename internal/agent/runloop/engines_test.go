@@ -138,7 +138,7 @@ func TestAC4PinnedServerCLIReportedTimeoutRetriesAutomatically(t *testing.T) {
 		t.Fatal(err)
 	}
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) echo 'Operation timed out' >&2; exit 1;;\n*) cat " + shellQuote(fixture) + ";;\nesac\n"
+	script := "#!/bin/sh\n[ \"$*\" = --version ] && exit 1\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) echo 'Operation timed out' >&2; exit 1;;\n*) cat " + shellQuote(fixture) + ";;\nesac\n"
 	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
 	defer closeCenter()
 	out, err := runWithServerFallbackForEngine(t.Context(), runner, 54321, 250*time.Millisecond, false)
@@ -181,7 +181,7 @@ func testPinnedServerEngineTimeoutRetriesWithBoundedAutomaticRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) printf '%s\\n' " + shellQuote(string(fixture)) + ";;\nesac\n"
+	script := "#!/bin/sh\n[ \"$*\" = --version ] && exit 1\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) exec sleep 1;;\n*) printf '%s\\n' " + shellQuote(string(fixture)) + ";;\nesac\n"
 	measurement, err := engine.NewOokla(engine.Config{Binary: writeFallbackEngine(t, script), Timeout: 25 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -256,7 +256,7 @@ func TestAC4PinnedServerTimeoutDoesNotRetryCallerDeadline(t *testing.T) {
 
 func TestAC4AutomaticRetryHasItsOwnDeadline(t *testing.T) {
 	argsLog := filepath.Join(t.TempDir(), "args.log")
-	script := "#!/bin/sh\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) echo 'server unavailable' >&2; exit 1;;\n*) exec sleep 1;;\nesac\n"
+	script := "#!/bin/sh\n[ \"$*\" = --version ] && exit 1\necho \"$*\" >> " + shellQuote(argsLog) + "\ncase \"$*\" in\n*'--server-id 54321'*) echo 'server unavailable' >&2; exit 1;;\n*) exec sleep 1;;\nesac\n"
 	runner, closeCenter := newOoklaFallbackRunner(t, writeFallbackEngine(t, script), time.Second)
 	defer closeCenter()
 	started := time.Now()

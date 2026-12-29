@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 // and a validated CLI version. It never holds error text, output, arguments or result fields.
 type Diagnostic struct {
 	Stage, ExitFamily, CLIVersion string
+	VersionFromExecutable         bool
 }
 
 const (
@@ -42,8 +44,14 @@ var processClasses = map[ErrorClass]bool{
 
 // Diagnose summarizes a Run result and error. An error that is not a RunError
 // (for example from upstream path resolution) stays unknown instead of being guessed.
-func Diagnose(r Result, err error) Diagnostic {
+func Diagnose(ctx context.Context, r Result, err error) Diagnostic {
 	d := Diagnostic{Stage: diagUnknown, ExitFamily: diagUnknown, CLIVersion: cliVersion(r.Raw)}
+	if d.CLIVersion == diagUnknown {
+		if version := r.versionProbe.wait(ctx); version != "" {
+			d.CLIVersion = version
+			d.VersionFromExecutable = true
+		}
+	}
 	if err == nil {
 		d.Stage, d.ExitFamily = "complete", "ok"
 		return d
@@ -106,7 +114,14 @@ func cliVersion(raw json.RawMessage) string {
 	return diagUnknown
 }
 
+// validVersion is the raw-output gate: dotted numeric and never IPv4-shaped.
 func validVersion(v string) bool {
+	return validDotted(v) && !ipv4Like(strings.Split(v, "."))
+}
+
+// validDotted checks length and 2-4 numeric components only. Only trusted local
+// provenance may rely on it alone; raw output must go through validVersion.
+func validDotted(v string) bool {
 	if len(v) > maxVersionLen {
 		return false
 	}
@@ -119,7 +134,7 @@ func validVersion(v string) bool {
 			return false
 		}
 	}
-	return !ipv4Like(parts)
+	return true
 }
 
 // ipv4Like reports a dotted quad of octet-sized numbers, which is ambiguous with
