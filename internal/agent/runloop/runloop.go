@@ -386,7 +386,7 @@ func (l *Loop) measureEngineLocked(ctx context.Context, id string, cfg measureme
 		return err
 	}
 	out, runErr := runWithServerFallbackForEngine(ctx, runner, cfg.server, engine.DefaultTimeout, engineName == "librespeed")
-	diag, runErr := finishMeasurementRun(&out, runErr)
+	diag, runErr := finishMeasurementRun(ctx, &out, runErr)
 	res, err := report.FromEngine(out.Measurement, report.Options{IP: out.PublicIP, Threads: cfg.threads, Manual: id != ""})
 	if err != nil {
 		l.fail(errors.New("measurement could not be represented by reporting contract"))

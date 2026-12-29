@@ -24,7 +24,7 @@ const replayDiagnosticMessage = "measurement diagnostic"
 // replayDiagnosticKeys is the complete set of fields a diagnostic record may carry.
 var replayDiagnosticKeys = map[string]bool{
 	"time": true, "level": true, "msg": true, "id": true, "stage": true,
-	"exitFamily": true, "cliVersion": true, "retryCount": true, "firstFailureClass": true,
+	"exitFamily": true, "cliVersion": true, "cliVersionSource": true, "retryCount": true, "firstFailureClass": true,
 }
 
 // replayLogs is a goroutine-safe JSON log sink backed by a bytes.Buffer.
@@ -316,7 +316,7 @@ func runFallbackPath(t *testing.T, pathFail []bool, steps ...replayStep) fallbac
 	script := &replayEngine{steps: steps}
 	runner := &fallbackPathRunner{script: script, pathFail: pathFail}
 	out, err := runWithServerFallbackForEngine(t.Context(), runner, 4242, time.Second, false)
-	diag, finalErr := finishMeasurementRun(&out, err)
+	diag, finalErr := finishMeasurementRun(t.Context(), &out, err)
 	if (finalErr == nil) != (err == nil) {
 		t.Fatal("diagnostic normalization changed the run outcome")
 	}

@@ -1,6 +1,7 @@
 package runloop
 
 import (
+	"context"
 	"errors"
 
 	"github.com/jooservices/speedtest/internal/agent/engine"
@@ -19,8 +20,8 @@ const (
 
 // finishMeasurementRun applies the existing result error normalization and
 // returns the safe diagnostic describing the final attempt.
-func finishMeasurementRun(out *netpath.RunResult, runErr error) (engine.Diagnostic, error) {
-	diag := diagnoseMeasurementRun(out.Measurement, runErr)
+func finishMeasurementRun(ctx context.Context, out *netpath.RunResult, runErr error) (engine.Diagnostic, error) {
+	diag := diagnoseMeasurementRun(ctx, out.Measurement, runErr)
 	if runErr != nil && out.Measurement.Error == "" {
 		out.Measurement.Error = "speedtest: network path unavailable"
 	}
@@ -34,8 +35,8 @@ func finishMeasurementRun(out *netpath.RunResult, runErr error) (engine.Diagnost
 // diagnoseMeasurementRun labels network path failures only when the error carries
 // the typed netpath.PathError and no engine error was mirrored. Any other
 // untyped failure keeps the unknown diagnostic from engine.Diagnose.
-func diagnoseMeasurementRun(m engine.Result, err error) engine.Diagnostic {
-	diag := engine.Diagnose(m, err)
+func diagnoseMeasurementRun(ctx context.Context, m engine.Result, err error) engine.Diagnostic {
+	diag := engine.Diagnose(ctx, m, err)
 	if m.Error == "" && isNetworkPathError(err) {
 		diag.Stage, diag.ExitFamily = diagStageNetworkPath, diagFamilyPathUnavailable
 	}
@@ -54,7 +55,8 @@ func isNetworkPathError(err error) bool {
 }
 
 func publicIPUnavailableDiagnostic(diag engine.Diagnostic) engine.Diagnostic {
-	return engine.Diagnostic{Stage: diagStagePublicIP, ExitFamily: diagFamilyPublicIPUnavailable, CLIVersion: diag.CLIVersion}
+	diag.Stage, diag.ExitFamily = diagStagePublicIP, diagFamilyPublicIPUnavailable
+	return diag
 }
 
 // firstAttemptClass returns the bounded engine class of a failed attempt.
@@ -91,6 +93,9 @@ func measurementDiagnosticAttrs(resultID string, first engine.ErrorClass, diag e
 		"exitFamily", diag.ExitFamily,
 		"cliVersion", diag.CLIVersion,
 		"retryCount", retries,
+	}
+	if diag.VersionFromExecutable {
+		attrs = append(attrs, "cliVersionSource", "local_executable")
 	}
 	if retries > 0 {
 		attrs = append(attrs, "firstFailureClass", string(first))
