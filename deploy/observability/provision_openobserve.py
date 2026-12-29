@@ -4,6 +4,8 @@
   provision_openobserve.py                dry run: print what would be created
   provision_openobserve.py --apply        create or update everything
   provision_openobserve.py --verify       compare the defined alerts with the installation
+  provision_openobserve.py --production-alerts [--verify | --apply]
+                                           scoped production alert plan, verification or reconciliation
 
 Settings (environment, or --env-file with KEY=VALUE lines such as deploy/observability/vector.env):
   OPENOBSERVE_URL        default http://127.0.0.1:15080
@@ -59,13 +61,15 @@ class Client:
     def __init__(self, url: str, org: str, user: str, password: str):
         self.url, self.org = url.rstrip("/"), org
         self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+        self.open_request = None
 
     def call(self, method: str, path: str, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method,
                                      headers={"Authorization": self.auth, "Accept": "application/json", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as res:
+            open_request = self.open_request or urllib.request.urlopen
+            with open_request(req, timeout=20) as res:
                 raw = res.read()
         except urllib.error.HTTPError as error:
             status = error.code
@@ -629,6 +633,20 @@ def _client(cfg: dict, verify: bool) -> "Client":
     return Client(cfg["url"], cfg["org"], user, password)
 
 
+def verify_org(c: "Client") -> None:
+    """Require the authenticated API to bind this ID uniquely to the Speedtest display name."""
+    response = _read(c, "/api/organizations")
+    rows = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(rows, list) or not all(
+            isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+            and isinstance(row.get("identifier"), str) and row["identifier"] for row in rows):
+        sys.exit("OpenObserve Speedtest organization could not be verified.")
+    matches = [(row["name"], row["identifier"]) for row in rows
+               if row["name"].casefold() == "speedtest" or row["identifier"] == c.org]
+    if matches != [("speedtest", c.org)]:
+        sys.exit("OpenObserve Speedtest organization could not be verified.")
+
+
 def _destination(c: "Client", name: str, url: str, text: str) -> bool:
     """Reconcile the template and the destination called name; False when either failed."""
     return bool(ensure(c, "templates", name, {"name": name, "body": text, "type": "http", "title": ""})
@@ -684,6 +702,11 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--verify", action="store_true", help="compare the defined alerts with the installation and exit non-zero when they differ")
     ap.add_argument("--env-file")
     ap.add_argument("--dashboard-only", action="store_true", help="skip destinations and alerts (production alerts run in Prometheus/Alertmanager)")
+    ap.add_argument("--production-alerts", action="store_true", help="plan or reconcile alerts in the dedicated production organization")
+    ap.add_argument("--backup", help="new owner-only alert backup and recovery journal for production --apply")
+    ap.add_argument("--center-revision", help="approved Center build from the protected ingestion proof")
+    ap.add_argument("--center-instance", help="approved Center process from the protected ingestion proof")
+    ap.add_argument("--expect", action="append", default=[], help="one safe target=probe_id pair per active production probe")
     return ap.parse_args()
 
 
@@ -693,6 +716,16 @@ def main() -> int:
     cfg = _settings()
     if args.verify and (args.apply or args.dashboard_only):
         sys.exit("--verify only reads the installation; do not combine it with --apply or --dashboard-only.")
+    if args.production_alerts:
+        if args.dashboard_only or (args.backup and not args.apply):
+            sys.exit("--production-alerts requires alert-only options; --backup is for --apply.")
+        from provision_openobserve_production import run
+
+        return run(args, cfg)
+    if args.backup or args.center_revision or args.center_instance or args.expect:
+        sys.exit("production options require --production-alerts.")
+    if args.apply and not args.dashboard_only and os.environ.get("OPENOBSERVE_ENVIRONMENT") == "production":
+        sys.exit("production alert changes require --production-alerts --apply.")
     if not args.apply and not args.verify:
         return _dry_run(cfg)
     c = _client(cfg, args.verify)

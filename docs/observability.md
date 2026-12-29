@@ -360,6 +360,49 @@ every rule that is missing, disabled, pointed at a destination that does not exi
 non-zero when any of those is true, and zero when every defined rule is present, enabled and routed to a destination that exists. It
 only reads.
 
+### Production alert provisioning
+
+Use the internal SSH administration path to the production OpenObserve loopback listener and
+an owner-only env file with its explicit loopback URL, dedicated Speedtest organization
+identifier, `OPENOBSERVE_ENVIRONMENT=production`, OpenObserve credentials and the one
+approved HTTPS webhook or Telegram route. Install and validate the intended destination and
+template separately before using this command. Confirm the production organization receives
+production telemetry exclusively. These rules evaluate the entire stream in their organization.
+Preflight rejects staging or untagged data in the streams over the largest rule window.
+
+Before applying, verify the protected ingestion rollout (JOOST-312), the scheduled SQL
+evaluator proof (JOOST-301) and the authorized configuration backup and restore rehearsal
+(JOOST-190). Use the Center build and process identifiers from the ingestion proof and the
+safe target and probe ID of every active probe. Repeat `--expect` for each pair.
+
+```bash
+python3 deploy/observability/provision_openobserve.py --env-file "$alert_env" \
+  --production-alerts --center-revision "$approved_revision" --center-instance "$center_instance" \
+  --expect "$public_probe_pair" --expect "$internal_probe_pair"
+```
+
+The plan reads each installed rule and the approved route, validates the input streams and
+their fresh production observations, and reports missing, drifted, and matching rules.
+An invalid input or ambiguous inventory exits nonzero. After reviewing the plan and receiving
+rollout authorization, rerun it with `--apply --backup "$new_private_backup"`. The installer
+reads back the alert-only snapshot before its first write. It updates drifted alerts by ID,
+renames the legacy transport rule in place when present and creates missing alerts. It verifies
+the final rules and their route and prints the write count. Confirm that an identical repeat
+apply prints `alert writes: 0`.
+
+Use `--production-alerts --verify` with the same env file to read back exact alert definitions
+and routes without needing current producer measurements. A missing or drifted rule exits
+nonzero. Retain the reviewed revision, rule IDs and API inventory, and record the controlled
+alert receipt with the intended receiver before closing the rollout.
+
+Run one authorized reconciliation at a time. If a write fails, the command attempts scoped
+recovery and returns a failure even when the previous configuration was recovered. If recovery
+is incomplete or the command is interrupted, stop further applies. Use the private backup
+snapshot and journal to confirm each current alert ID and body. Restore updated alerts under
+their original IDs. Remove new alerts only when the journal confirms their creation and the
+current record matches the planned definition. Resolve any unacknowledged write by inspection
+before editing live state. Verify the restored inventory against the scoped backup.
+
 ### Alerts
 
 Seventeen rules, each linked to a runbook entry in [operations.md](operations.md#runbook):
