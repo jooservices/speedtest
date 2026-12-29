@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -47,11 +48,10 @@ func recordVersionFixtureCall(path string, versionOnly bool) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
 	call := "--measure"
 	if versionOnly {
 		call = "--version"
 	}
 	_, err = fmt.Fprintln(file, call)
-	return err
+	return errors.Join(err, file.Close())
 }

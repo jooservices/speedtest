@@ -104,7 +104,7 @@ func (v *versionState) lookup(file *os.File, identity fs.FileInfo) versionProbe 
 }
 
 func (v *versionState) runFlight(f *versionFlight) {
-	defer f.executable.Close()
+	defer func() { _ = f.executable.Close() }()
 	version := runVersionProbe(f.executable, v.timeout)
 	unchanged := unchangedExecutable(f.executable, f.identity)
 	if unchanged {

@@ -141,7 +141,7 @@ func (e *Ookla) runMeasurement(ctx context.Context, cmd *exec.Cmd) (Result, erro
 		err := cmd.Wait()
 		return ooklaMeasurementResult(ctx, err, stdout, stderr)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	probe := e.ver.lookup(file, identity)
 	err := cmd.Wait()
 	result, runErr := ooklaMeasurementResult(ctx, err, stdout, stderr)

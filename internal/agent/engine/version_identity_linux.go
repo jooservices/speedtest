@@ -37,7 +37,7 @@ func observedExecutable(pid int, expected fs.FileInfo) *os.File {
 		return nil
 	}
 	if !unchangedExecutable(file, expected) {
-		file.Close()
+		_ = file.Close()
 		return nil
 	}
 	return file

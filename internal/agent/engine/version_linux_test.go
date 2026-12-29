@@ -224,7 +224,7 @@ func TestObservedExecutableRejectsRestoredAlias(t *testing.T) {
 	startFixtureProcess(t, cmd)
 	replaceFixtureAlias(t, alias, a)
 	if observed := observedExecutable(cmd.Process.Pid, expected); observed != nil {
-		observed.Close()
+		_ = observed.Close()
 		t.Fatal("attributed B's measurement to configured executable A")
 	}
 	if err := cmd.Wait(); err != nil {
@@ -247,7 +247,7 @@ func TestObservedExecutableRejectsRestoredDirectory(t *testing.T) {
 	moveFixturePath(t, live, standby)
 	moveFixturePath(t, saved, live)
 	if observed := observedExecutable(cmd.Process.Pid, expected); observed != nil {
-		observed.Close()
+		_ = observed.Close()
 		t.Fatal("attributed B's measurement to configured executable A after its directory was restored")
 	}
 	if err := cmd.Wait(); err != nil {
@@ -270,7 +270,7 @@ func TestProbeUsesObservedFileAfterAliasReplacement(t *testing.T) {
 	if observed == nil {
 		t.Fatal("could not observe the started executable")
 	}
-	defer observed.Close()
+	defer func() { _ = observed.Close() }()
 	replaceFixtureAlias(t, alias, b)
 	if got := runner.ver.lookup(observed, expected).wait(t.Context()); got != "1.2.0.84" {
 		t.Fatalf("actual executable's version = %q, want 1.2.0.84", got)
@@ -291,7 +291,7 @@ func TestObservedExecutableMayExitBeforeInspection(t *testing.T) {
 		t.Fatal(err)
 	}
 	if file := observedExecutable(cmd.Process.Pid, expected); file != nil {
-		file.Close()
+		_ = file.Close()
 		t.Fatal("accepted a process that had already exited and been reaped")
 	}
 }
