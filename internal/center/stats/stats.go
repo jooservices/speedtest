@@ -275,11 +275,7 @@ func (s *Store) loadSummary(ctx context.Context, q Query, query string, withFlee
 		}
 		summary.derive(expectedDown, expectedUp)
 		if withFleet {
-			if period == "current" {
-				overview.Current = FleetMetrics{Ping: fleetPing, IPChanges: fleetIPs}
-			} else {
-				overview.Previous = FleetMetrics{Ping: fleetPing, IPChanges: fleetIPs}
-			}
+			overview.setFleetMetrics(period, fleetPing, fleetIPs)
 		}
 
 		idx, found := byID[id]
@@ -299,6 +295,15 @@ func (s *Store) loadSummary(ctx context.Context, q Query, query string, withFlee
 	}
 	overview.Items = items
 	return overview, nil
+}
+
+func (o *Overview) setFleetMetrics(period string, ping *float64, ipChanges int) {
+	metrics := FleetMetrics{Ping: ping, IPChanges: ipChanges}
+	if period == "current" {
+		o.Current = metrics
+	} else {
+		o.Previous = metrics
+	}
 }
 
 // derive fills the percentiles, success rate, percentages of the expected speed and the stability from the raw aggregates.
