@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import time
 from datetime import UTC, datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -21,9 +23,18 @@ CENTER_INSTANCE = re.compile(r"[0-9a-f]{32}")
 WINDOW_US = 5 * 60 * 1_000_000
 MAX_ALERTS = 1000
 BUILD_STREAM = "speedtest_build_info"
+CENTER_FILTER = "service = 'center' AND environment = 'production'"
 # The DB pool expression reads a second metric in addition to its primary stream.
 QUERY_STREAMS = {"speedtest_db_pool_max_connections"}
 PROBE_FIELDS = ("target", "probe_id", "readyz", "outcome", "stage", "curl_family", "disk_free_pct", "cert_days", "level")
+# Classifications emitted by probe.sh. Include its explicit unknown values.
+PROBE_LABELS = {
+    "outcome": ("ready", "unready", "http_other", "dns_failure", "dns_timeout", "connect_failed",
+                "connect_timeout", "post_connect_timeout", "tls_failure", "response_timeout", "transfer_timeout",
+                "invalid_target", "unknown"),
+    "stage": ("dns", "connect", "post_connect", "tls", "first_byte", "response", "unknown"),
+    "curl_family": ("none", "url", "dns", "connect", "tls", "timeout", "transfer", "other"),
+}
 REQUIRED = {"stream_type", "stream_name", "is_real_time", "enabled", "destinations", "query_condition", "trigger_condition"}
 # v1.1.2 persists these options outside the manifest fields. Nondefault values change the alert's behavior.
 ALERT_OPTIONS = {"row_template_type": "String", "tz_offset": 0, "pending_period_sec": 0,
@@ -46,7 +57,7 @@ def openobserve_call(client, method, path, body=None):
         return client.call(method, path, body)
     except SystemExit as error:
         raise PreflightError(str(error)) from None
-    except (ValueError, RecursionError):
+    except (HTTPException, ValueError, RecursionError):
         raise PreflightError(f"OpenObserve {method} failed ({manifest._resource(path)})") from None
 
 
@@ -132,10 +143,14 @@ def check_streams(client):
     return required["metrics"]
 
 
-def latest(client, kind, sql, end, service):
-    query = {"sql": sql, "start_time": end - WINDOW_US, "end_time": end, "from": 0, "size": 1}
+def search(client, kind, sql, start, end):
+    query = {"sql": sql, "start_time": start, "end_time": end, "from": 0, "size": 1}
     body = openobserve_call(client, "POST", f"/api/{client.org}/_search?type={kind}", {"query": query})
-    hits = search_hits(body)
+    return search_hits(body)
+
+
+def latest(client, kind, sql, end, service):
+    hits = search(client, kind, sql, end - WINDOW_US, end)
     if hits is None or len(hits) != 1:
         return {}
     sample = hits[0]
@@ -147,27 +162,39 @@ def latest(client, kind, sql, end, service):
 
 
 def search_hits(body):
-    if not isinstance(body, dict) or body.get("is_partial", False) is not False:
+    if not isinstance(body, dict) or body.get("is_partial") is not False:
+        return None
+    if "error" in body or "error_detail" in body:
         return None
     hits = body.get("hits")
     if not isinstance(hits, list) or not all(isinstance(hit, dict) for hit in hits):
         return None
-    total = body.get("total", len(hits))
+    total = body.get("total")
     return hits if type(total) is int and total == len(hits) else None
 
 
 def check_metrics(client, metrics, end, revision, instance):
-    fields = "_timestamp, service, environment, build_revision, center_instance"
-    where = "service = 'center' AND environment = 'production'"
-    source = f"build_revision = '{revision}' AND center_instance = '{instance}'"
-    sql = f'SELECT {fields} FROM "{BUILD_STREAM}" WHERE {where} AND {source} ORDER BY _timestamp DESC LIMIT 1'
-    build = latest(client, "metrics", sql, end, "center")
-    require(build.get("build_revision") == revision and build.get("center_instance") == instance,
-            "no fresh production Center metric for the approved build and process")
+    check_center_source(client, end, revision, instance)
     for stream in sorted(metrics - {BUILD_STREAM}):
-        sql = (f'SELECT _timestamp, service, environment FROM "{stream}" WHERE {where} '
+        sql = (f'SELECT _timestamp, service, environment FROM "{stream}" WHERE {CENTER_FILTER} '
                "ORDER BY _timestamp DESC LIMIT 1")
         require(latest(client, "metrics", sql, end, "center"), "no fresh production metric sample: " + stream)
+
+
+def check_center_source(client, end, revision, instance):
+    # Read across all production Center series first. Filtering by the approved identity would hide a newer build.
+    fields = "_timestamp, service, environment, build_revision, center_instance"
+    sql = f'SELECT {fields} FROM "{BUILD_STREAM}" WHERE {CENTER_FILTER} ORDER BY _timestamp DESC LIMIT 1'
+    build = latest(client, "metrics", sql, end, "center")
+    require((build.get("build_revision"), build.get("center_instance")) == (revision, instance),
+            "no fresh production Center metric for the approved build and process")
+    # OpenObserve can order tied timestamps arbitrarily. A competing series at that time is ambiguous.
+    stamp = build["_timestamp"]
+    sql = (f'SELECT _timestamp FROM "{BUILD_STREAM}" WHERE {CENTER_FILTER} AND _timestamp >= {stamp} '
+           f"AND (build_revision IS NULL OR build_revision <> '{revision}' OR center_instance IS NULL "
+           f"OR center_instance <> '{instance}') LIMIT 1")
+    require(search(client, "metrics", sql, stamp, end) == [],
+            "competing or unreadable production Center sources at the latest build timestamp")
 
 
 def check_isolation(client, metrics, end):
@@ -177,9 +204,7 @@ def check_isolation(client, metrics, end):
         for stream in sorted(streams):
             sql = (f'SELECT _timestamp FROM "{stream}" '
                    "WHERE environment IS NULL OR environment <> 'production' LIMIT 1")
-            query = {"sql": sql, "start_time": start, "end_time": end, "from": 0, "size": 1}
-            reply = openobserve_call(client, "POST", f"/api/{client.org}/_search?type={kind}", {"query": query})
-            require(search_hits(reply) == [],
+            require(search(client, kind, sql, start, end) == [],
                     "non-production input or incomplete isolation readback: " + stream)
 
 
@@ -195,11 +220,17 @@ def check_probes(client, probes, end):
 
 
 def valid_probe(row):
-    classified = all(isinstance(row.get(key), str) and row[key] for key in ("outcome", "stage", "curl_family"))
-    numeric = all(type(row.get(key)) in (int, float) for key in ("disk_free_pct", "cert_days"))
+    level = row.get("level")
+    return (row.get("component") == "probe" and isinstance(level, str) and bool(level.strip())
+            and all(row.get(key) in labels for key, labels in PROBE_LABELS.items())
+            and valid_probe_observations(row))
+
+
+def valid_probe_observations(row):
     status = row.get("readyz")
-    return (row.get("component") == "probe" and type(status) is int and (status == 0 or status in range(100, 600))
-            and classified and numeric and isinstance(row.get("level"), str))
+    observations = (row.get("disk_free_pct"), row.get("cert_days"))
+    return (type(status) is int and (status == 0 or status in range(100, 600))
+            and all(type(value) is int or (type(value) is float and math.isfinite(value)) for value in observations))
 
 
 def check_inputs(client, args):

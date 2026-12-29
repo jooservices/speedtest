@@ -41,10 +41,15 @@ class Installation:
         self.streams = {rule["stream"] for rule in MODEL["ALERTS"]} | {DEPENDENCY, "speedtest_build_info"}
         self.search_overrides = {}
         self.mixed_stream = None
+        self.isolation_override = None
+        self.probe_fields = {}
+        self.competing_build = None
+        self.tied_build = False
         self.fail_write = None
         self.bad_status = None
         self.after_write = None
         self.lost_ack = None
+        self.truncated_ack = None
         self.mode = "empty"
         self.serial = 0
 
@@ -82,17 +87,24 @@ class Installation:
         sql = query["sql"]
         stream = sql.split('"')[1]
         if "environment IS NULL" in sql:
+            if self.isolation_override is not None:
+                return self.isolation_override
             return {"hits": [{"_timestamp": query["end_time"] - 1}], "total": 1} if self.mixed_stream == stream else {
-                "hits": [], "total": 0,
+                "hits": [], "total": 0, "is_partial": False,
             }
+        if "build_revision IS NULL" in sql:
+            hits = [{"_timestamp": query["start_time"]}] if self.tied_build else []
+            return {"hits": hits, "total": len(hits), "is_partial": False}
         hit = {"_timestamp": query["end_time"] - 1, "environment": "production", "service": "center"}
         if stream == "speedtest_logs":
             hit.update({"service": "probe", "component": "probe", "target": TARGET, "probe_id": PROBE_ID,
                         "readyz": 200, "disk_free_pct": 40, "cert_days": -1, "outcome": "ready",
                         "stage": "response", "curl_family": "none", "level": "INFO"})
+            hit.update(self.probe_fields)
         elif stream == "speedtest_build_info":
-            hit.update({"build_revision": REVISION, "center_instance": INSTANCE})
-        return self.search_overrides.get(stream, {"hits": [hit], "total": 1})
+            pair = self.competing_build if self.competing_build and "build_revision = " not in sql else (REVISION, INSTANCE)
+            hit.update({"build_revision": pair[0], "center_instance": pair[1]})
+        return self.search_overrides.get(stream, {"hits": [hit], "total": 1, "is_partial": False})
 
     def mutate(self, method, path, body):
         self.writes.append((method, path))
@@ -143,8 +155,12 @@ def server(installation):
                 status, response = installation.mutate(self.command, self.path, body)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            encoded = json.dumps(response).encode()
+            truncated = (self.command in {"POST", "PUT"} and self.path.startswith(ALERTS)
+                         and installation.truncated_ack == len(installation.writes))
+            self.send_header("Content-Length", str(len(encoded) + int(truncated)))
             self.end_headers()
-            self.wfile.write(json.dumps(response).encode())
+            self.wfile.write(encoded)
 
         do_GET = do_POST = do_PUT = do_DELETE = respond
 
@@ -224,6 +240,7 @@ class ProductionAlertsTest(unittest.TestCase):
             "hits": [{"_timestamp": time.time_ns() // 1000, "build_revision": "d" * 40, "center_instance": INSTANCE,
                       "environment": "production", "service": "center"}],
             "total": 1,
+            "is_partial": False,
         }
         result = self.with_inputs(installation, "--apply")
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -237,6 +254,43 @@ class ProductionAlertsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("non-production input", result.stderr)
         self.assertEqual(installation.writes, [])
+
+    def test_empty_error_envelope_cannot_clear_production_isolation(self):
+        for response in ({"hits": [], "error": "fixture-secret-from-server"},
+                         {"hits": [], "total": 0, "is_partial": False, "error": "diagnostic"},
+                         {"hits": [], "total": 0}, {"hits": [], "is_partial": False}):
+            with self.subTest(response=response):
+                installation = Installation()
+                installation.isolation_override = response
+                result = self.with_inputs(installation)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("incomplete isolation readback", result.stderr)
+                self.assertNotIn("fixture-secret", result.stderr)
+
+    def test_freshest_center_build_must_be_the_approved_source(self):
+        installation = Installation()
+        installation.competing_build = ("d" * 40, "e" * 32)
+        result = self.with_inputs(installation)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("approved build and process", result.stderr)
+        self.assertEqual(installation.writes, [])
+
+    def test_competing_center_source_at_approved_timestamp_is_ambiguous(self):
+        installation = Installation()
+        installation.tied_build = True
+        result = self.with_inputs(installation)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("competing or unreadable production Center sources", result.stderr)
+
+    def test_probe_labels_and_observation_values_must_be_valid(self):
+        for bad in ({"outcome": " "}, {"stage": " "}, {"curl_family": " "}, {"level": ""},
+                    {"disk_free_pct": float("nan")}, {"cert_days": float("inf")}):
+            with self.subTest(probe_fields=bad):
+                installation = Installation()
+                installation.probe_fields = bad
+                result = self.with_inputs(installation)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("fresh classified record", result.stderr)
 
     def test_runtime_workflows_outside_manifest_are_rejected(self):
         installation = Installation()
@@ -373,6 +427,21 @@ class ProductionAlertsTest(unittest.TestCase):
             self.assertEqual(installation.alerts, original)
             events = [json.loads(line) for line in backup.read_text().splitlines()[1:]]
             self.assertEqual(sum(event["action"] == "restored" for event in events), 3)
+
+    def test_truncated_update_ack_rolls_back_the_committed_change(self):
+        installation = Installation()
+        installation.put_fixture(MODEL["ALERTS"][0], name="speedtest-center-down", enabled=False)
+        before = copy.deepcopy(installation.alerts)
+        installation.truncated_ack = 1
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "backup.jsonl"
+            result = self.with_inputs(installation, "--apply", "--backup", str(backup))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("attempted changes recovered", result.stderr)
+            self.assertEqual([method for method, _ in installation.writes], ["PUT", "PUT"])
+            self.assertEqual(installation.alerts, before)
+            self.assertIn("restored", backup.read_text())
 
     def test_lost_create_ack_does_not_delete_an_unconfirmed_id(self):
         installation = Installation()

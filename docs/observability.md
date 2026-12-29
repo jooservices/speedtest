@@ -373,7 +373,9 @@ Preflight rejects staging or untagged data in the streams over the largest rule 
 Before applying, verify the protected ingestion rollout (JOOST-312), the scheduled SQL
 evaluator proof (JOOST-301) and the authorized configuration backup and restore rehearsal
 (JOOST-190). Use the Center build and process identifiers from the ingestion proof and the
-safe target and probe ID of every active probe. Repeat `--expect` for each pair.
+safe target and probe ID of every active probe. The newest Center build observation must
+identify that exact build and process, with no competing source at the same timestamp.
+Repeat `--expect` for each probe pair.
 
 ```bash
 python3 deploy/observability/provision_openobserve.py --env-file "$alert_env" \
