@@ -35,7 +35,7 @@ case "$*" in
         fi
         if [[ $CASE == dirty-after ]]; then touch changed; fi ;;
     "run lint --all"|"run test-matrix --all") exit "$FALLBACK" ;;
-    final) exit "$FINAL" ;;
+    final) printf '%s\n' "${E2E_EVIDENCE_ROOT:-}" > "$WORKSPACES_ROOT/evidence-root"; exit "$FINAL" ;;
     *) exit 91 ;;
 esac
 """
@@ -128,6 +128,63 @@ exec "$REAL_GIT" "$@"
     def test_AC3_clean_candidate_runs_final_once_and_propagates_failure(self):
         self.verify("normal", 0, ["quick", "final"])
         self.verify("normal", 6, ["quick", "final"], final=6)
+
+    def test_JOOST_216_failed_final_retains_its_external_evidence_root(self):
+        self.verify("normal", 6, ["quick", "final"], final=6)
+        evidence_root = Path((self.root / "evidence-root").read_text().strip())
+        self.assertTrue(evidence_root.is_absolute())
+        self.assertTrue(evidence_root.is_relative_to(self.repo / ".git" / "ai-gates"))
+        self.assertTrue(evidence_root.is_dir())
+
+    def test_JOOST_216_successful_final_removes_its_owned_evidence_root(self):
+        self.verify("normal", 0, ["quick", "final"])
+        evidence_root = Path((self.root / "evidence-root").read_text().strip())
+        self.assertTrue(evidence_root.is_relative_to(self.repo / ".git" / "ai-gates"))
+        self.assertFalse(evidence_root.exists())
+
+    def test_JOOST_216_empty_retained_root_allows_the_next_final(self):
+        self.verify("normal", 6, ["quick", "final"], final=6)
+        prior = Path((self.root / "evidence-root").read_text().strip())
+        self.assertTrue(prior.is_dir())
+        self.assertEqual(list(prior.iterdir()), [])
+
+        self.verify("normal", 0, ["quick", "final"])
+        current = Path((self.root / "evidence-root").read_text().strip())
+        self.assertTrue(prior.is_dir())
+        self.assertFalse(current.exists())
+
+    def test_JOOST_216_missing_retention_directory_stops_before_final(self):
+        (self.repo / ".git" / "ai-gates").write_text("occupied")
+        self.verify("normal", 1, ["quick"])
+
+    def test_JOOST_216_aggregate_run_count_refuses_new_final_until_reviewed_cleanup(self):
+        parent = self.repo / ".git" / "ai-gates"
+        for index in range(4):
+            old = parent / f"speedtest-final.prior{index}"
+            old.mkdir(parents=True)
+            (old / "manifest.jsonl").write_text("review first")
+        self.verify("normal", 1, ["quick"])
+        self.assertEqual(len(list(parent.glob("speedtest-final.*"))), 4)
+        shutil.rmtree(parent / "speedtest-final.prior0")
+        self.verify("normal", 0, ["quick", "final"])
+        self.assertEqual(len(list(parent.glob("speedtest-final.*"))), 3)
+
+    def test_JOOST_216_aggregate_bytes_refuses_new_final_without_deleting_evidence(self):
+        old = self.repo / ".git" / "ai-gates" / "speedtest-final.large"
+        old.mkdir(parents=True)
+        with (old / "image.png").open("wb") as stream:
+            stream.truncate(256 * 1024 * 1024 + 1)
+        self.verify("normal", 1, ["quick"])
+        self.assertTrue((old / "image.png").is_file())
+
+    def test_JOOST_216_aggregate_refuses_symlinked_root(self):
+        parent = self.repo / ".git" / "ai-gates"
+        parent.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (parent / "speedtest-final.link").symlink_to(outside, target_is_directory=True)
+        self.verify("normal", 1, ["quick"])
+        self.assertTrue(outside.is_dir())
 
     def test_AC3_preflight_alone_never_runs_final(self):
         self.verify("normal", 0, ["quick"], "--preflight-only")

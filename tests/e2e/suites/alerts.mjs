@@ -81,6 +81,7 @@ export function alertsSuite(T) {
 
     // Acknowledge one, acknowledge all, switch between open and all, filter by importance.
     async activityAcknowledge() {
+      const { stage } = await import('../diagnostics.mjs');
       await T.open('#/alerts', 'Alerts');
       await T.tab(/Activity/);
       const before = Number(T.db('select count(*) from alert_events where not acked'));
@@ -88,9 +89,9 @@ export function alertsSuite(T) {
       assert.ok(before >= 2);
       const firstOpenAlert = page.getByRole('button', { name: 'Acknowledge', exact: true }).first();
       const alertTitle = await firstOpenAlert.locator('xpath=..').locator('b').innerText();
-      await firstOpenAlert.click();
-      await T.toast('Alert acknowledged').waitFor();
-      await T.eventually(async () => await openCount() === before - 1, 'the alert acknowledgement is stored');
+      await stage('acknowledge-one', () => firstOpenAlert.click());
+      await stage('wait-for-acknowledgement', () => T.toast('Alert acknowledged').waitFor());
+      await stage('verify-acknowledgement-stored', () => T.eventually(async () => await openCount() === before - 1, 'the alert acknowledgement is stored'));
       await T.choose(T.selectWith('Acknowledged or not'), '');
       await T.settled();
       const alertRow = page.locator('.list-row').filter({ hasText: alertTitle }).first();
@@ -118,19 +119,19 @@ export function alertsSuite(T) {
         return body.data.map(event => event.id.toLowerCase()).sort();
       };
       const previewScope = async severity => {
-        const [response] = await Promise.all([acknowledgements('preview'), T.press('Acknowledge all')]);
+        const [response] = await stage('wait-for-preview', () => Promise.all([acknowledgements('preview'), T.press('Acknowledge all')]));
         const preview = (await response.json()).data;
         assert.equal(response.request().headers()['idempotency-key'], undefined, 'a preview carries no idempotency key');
         assert.equal(preview.truncated, false);
         assert.equal(preview.total, preview.ids.length);
-        assert.deepEqual(preview.ids.map(id => id.toLowerCase()).sort(), await matching(severity, preview.asOf));
+        await stage('verify-preview-scope', async () => assert.deepEqual(preview.ids.map(id => id.toLowerCase()).sort(), await matching(severity, preview.asOf)));
         const confirm = T.dialog('Acknowledge matching alerts?');
-        await T.see(preview.ids.length === 1 ? '1 unacknowledged alert matches these filters and will be acknowledged.' : `${preview.ids.length} unacknowledged alerts match these filters and will be acknowledged.`, confirm);
+        await stage('verify-preview-dialog', () => T.see(preview.ids.length === 1 ? '1 unacknowledged alert matches these filters and will be acknowledged.' : `${preview.ids.length} unacknowledged alerts match these filters and will be acknowledged.`, confirm));
         return { preview, confirm };
       };
       const confirmScope = async (severity, { preview, confirm }) => {
         const previous = ackState();
-        const [response] = await Promise.all([acknowledgements('confirm'), T.press(`Acknowledge ${preview.ids.length}`, confirm)]);
+        const [response] = await stage('wait-for-selection', () => Promise.all([acknowledgements('confirm'), T.press(`Acknowledge ${preview.ids.length}`, confirm)]));
         const sent = response.request().postDataJSON();
         assert.deepEqual(sent.ids, preview.ids);
         assert.equal(sent.asOf, preview.asOf);
@@ -138,11 +139,11 @@ export function alertsSuite(T) {
         assert.equal(response.status(), 202);
         assert.ok(response.request().headers()['idempotency-key'], 'the selection carries an idempotency key');
         assert.equal((await response.json()).data.acknowledged, preview.ids.length);
-        await T.toast(preview.ids.length === 1 ? '1 alert acknowledged' : `${preview.ids.length} alerts acknowledged`).waitFor();
+        await stage('wait-for-confirm-toast', () => T.toast(preview.ids.length === 1 ? '1 alert acknowledged' : `${preview.ids.length} alerts acknowledged`).waitFor());
         const ids = new Set(preview.ids.map(id => id.toLowerCase()));
         for (const id of ids) assert.equal(previous.get(id), 'false');
         const expected = [...previous].map(([id, acked]) => [id, ids.has(id) ? 'true' : acked]);
-        await T.eventually(async () => JSON.stringify([...ackState()]) === JSON.stringify(expected), 'only the previewed alerts are acknowledged');
+        await stage('verify-selection-scope', () => T.eventually(async () => JSON.stringify([...ackState()]) === JSON.stringify(expected), 'only the previewed alerts are acknowledged'));
       };
       await T.choose(T.selectWith('Acknowledged or not'), 'true');
       await T.choose(T.selectWith('Any importance'), scoped.severity);
@@ -152,8 +153,10 @@ export function alertsSuite(T) {
       const unchanged = ackState();
       const cancelled = await previewScope(scoped.severity);
       assert.ok(cancelled.preview.ids.map(id => id.toLowerCase()).includes(scoped.id.toLowerCase()));
-      await T.press('Cancel', cancelled.confirm);
-      await cancelled.confirm.waitFor({ state: 'hidden' });
+      await stage('cancel-preview', async () => {
+        await T.press('Cancel', cancelled.confirm);
+        await cancelled.confirm.waitFor({ state: 'hidden' });
+      });
       await T.settled();
       assert.deepEqual([...ackState()], [...unchanged]);
       await confirmScope(scoped.severity, await previewScope(scoped.severity));
@@ -162,7 +165,7 @@ export function alertsSuite(T) {
       await T.choose(T.selectWith('Any importance'), 'all');
       await T.settled();
       await confirmScope(undefined, await previewScope(undefined));
-      assert.equal(T.db('select count(*) from alert_events where not acked'), '0');
+      await stage('verify-final-state', async () => assert.equal(T.db('select count(*) from alert_events where not acked'), '0'));
     },
   };
 }

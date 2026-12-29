@@ -78,6 +78,9 @@ The SSH install wizard (host-key confirmation, live progress, failure) is covere
 
 Set `E2E_ONLY=SC-NODE-03,stats` (scenario IDs, areas or words of a title, comma separated) to run some scenarios (sign-in always runs first) and `E2E_TRACE=1` to print every write the browser makes. A filtered run records only the recognized pages it visits and marks its evidence `partial`.
 
+For the JOOST-216 seeded order check, run `E2E_SHUFFLE_SEED=1 make ui-coverage` on a guarded worktree. An odd seed swaps the adjacent Results/Statistics and IP groups. An even seed leaves the groups in their usual order. Both modes keep the sign-in and node setup before the groups, keep later changes in order and log the seed and all scenario IDs. Use the default unseeded command for the regular gate.
+
+
 ### Replaying a stale primary dashboard snapshot
 
 From a guarded E2E worktree, run `E2E_ONLY=SC-DASH-07 E2E_DASH_STALE_PRIMARY=1 node tests/e2e/main.mjs`.
@@ -99,6 +102,23 @@ files remain in the worktree. The manifest records the source commit, run and wo
 viewport, timestamp, relative image path, status, image and manifest byte counts, coverage, missing page types, added capture time and
 gate failures. URL query strings and node IDs are never written. Each worker has a unique directory; files use exclusive creation. Runs
 and their evidence are kept until manually removed.
+
+The standard `scripts/verify-final.sh` keeps a failed run under the Git common directory's
+`ai-gates/speedtest-final.*` path, outside the disposable stage checkout; a passing run removes only its own root.
+Before allocating another run, it reserves the recorder's 256 MiB maximum and refuses if four failed roots already exist
+or if existing apparent bytes plus that reserve would exceed 512 MiB. It never deletes evidence automatically.
+A final run that fails before the recorder writes can leave an empty root, which still counts toward the four-root limit.
+
+1. Identify the exact path from the run's `preflight: final failed; e2e evidence kept at` log line. If an interrupted
+   run has no failure line, use its `preflight: e2e evidence root` allocation line. In either case, confirm that the
+   run and its processes have ended and its investigation is complete. Use
+   `git rev-parse --path-format=absolute --git-common-dir` to verify that the path is a non-symlink
+   `speedtest-final.*` directory directly under this checkout's Git common `ai-gates` directory, which must also
+   be a non-symlink.
+2. Record the exact path and the hashes of the manifest and masked screenshots that exist. For each missing artifact
+   type, record that the manifest or masked screenshots are absent. If the directory is empty, record that as well.
+3. Remove **only that exact reviewed root**. Keep any run still under investigation. Recheck root count and apparent
+   bytes with `du -sb` before retrying. Never clear the whole `ai-gates` directory.
 
 Scenario failures are captured before runner viewport cleanup. Fixtures that change browser state capture a failing state before their
 own restore step. The original scenario error stays the scenario failure if capture fails. A failed capture or cleanup has a separate safe

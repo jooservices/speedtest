@@ -1,3 +1,39 @@
+import { relative } from 'node:path';
+import { describeFailure, kindOf } from './diagnostics.mjs';
+
+// The evidence root may be supplied by the caller. Report only a recorder-owned relative image key.
+function failureImageReference(evidence, capture, scenarioId) {
+  try {
+    const directory = evidence?.directory;
+    const file = capture?.file;
+    const status = capture?.status;
+    if (status !== 'saved' && status !== 'saved-unindexed') return null;
+    if (typeof directory !== 'string' || typeof file !== 'string') return null;
+    if (!/^SC-[A-Z0-9]+(?:-\d{2})?$/.test(scenarioId)) return null;
+    const reference = relative(directory, file);
+    const prefix = `failures/${scenarioId}-`;
+    return reference.startsWith(prefix) && /^[1-9]\d*\.png$/.test(reference.slice(prefix.length)) ? reference : null;
+  } catch {
+    return null;
+  }
+}
+
+const CAPTURE_DIAGNOSTICS = new Set([
+  'capture-timeout', 'page-closed', 'page-state-unavailable', 'page-not-in-inventory',
+  'image-size-limit', 'run-size-limit', 'image-write-failed', 'screenshot-failed',
+  'manifest-write-failed', 'recorder-failed',
+]);
+
+function captureDiagnostic(capture) {
+  try {
+    const value = capture?.diagnostic;
+    if (!value) return null;
+    return typeof value === 'string' && CAPTURE_DIAGNOSTICS.has(value) ? value : 'capture-diagnostic-unavailable';
+  } catch {
+    return 'capture-diagnostic-unavailable';
+  }
+}
+
 // The documented default viewport: the browser context is created with it and every scenario boundary restores it.
 export const DEFAULT_VIEWPORT = { width: 1440, height: 900 };
 
@@ -23,7 +59,7 @@ export async function runScenarios({ scenarios, page, problems, evidence, select
       await resetBoundary(page);
     } catch (error) {
       failed++;
-      log(`INFRASTRUCTURE the viewport could not be reset before ${scenario.id}: ${error?.name || 'Error'}`);
+      log(`INFRASTRUCTURE the viewport could not be reset before ${scenario.id}: ${kindOf(error)}`);
       for (const skipped of queue.slice(index)) log(`UNEXECUTED ${skipped.id} ${skipped.title}`);
       return { results, failed, unexecuted: queue.slice(index).map(item => item.id) };
     }
@@ -39,16 +75,19 @@ export async function runScenarios({ scenarios, page, problems, evidence, select
       let capture;
       try { capture = await evidence?.captureFailure(page); }
       catch { capture = { diagnostic: 'recorder-failed' }; }
-      const errorType = /^(Error|[A-Za-z]+Error)$/.test(error?.name || '') ? error.name : 'ScenarioError';
-      log(`FAIL ${scenario.id} ${scenario.title}: ${errorType}${capture?.file ? ` image=${capture.file}` : ''}`);
-      if (capture?.diagnostic) log(`EVIDENCE ${scenario.id} capture ${capture.diagnostic}`);
+      // Never throws and never echoes live data: accepted kind, reviewed checkpoint, project assertion site, fixed message.
+      const described = describeFailure(error);
+      const image = failureImageReference(evidence, capture, scenario.id);
+      log(`FAIL ${scenario.id} ${scenario.title}: ${described}${image ? ` image=${image}` : ''}`);
+      const diagnostic = captureDiagnostic(capture);
+      if (diagnostic) log(`EVIDENCE ${scenario.id} capture ${diagnostic}`);
       results.push({ ...scenario, ok: false, error });
     } finally {
       try {
         await page.setViewportSize(DEFAULT_VIEWPORT);
       } catch (error) {
         failed++;
-        log(`CLEANUP ${scenario.id} could not restore the default viewport: ${error?.name || 'Error'}`);
+        log(`CLEANUP ${scenario.id} could not restore the default viewport: ${kindOf(error)}`);
       }
     }
   }
