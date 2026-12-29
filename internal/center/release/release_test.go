@@ -203,6 +203,35 @@ func TestAC1MissingServedArtifactWarnsOnceNamingTheFile(t *testing.T) {
 	}
 }
 
+func TestMissingArtifactWarningSurvivesInvalidMetadata(t *testing.T) {
+	dir, m := fixture(t)
+	if err := os.Remove(filepath.Join(dir, "speedtest-agent-linux-amd64")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test", Logger: slog.New(slog.NewTextHandler(&logs, nil)), now: func() time.Time { return now }}
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+
+	now = start.Add(time.Minute)
+	publish(t, dir, manifest{})
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	now = start.Add(2 * time.Minute)
+	publish(t, dir, m)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	const missing = "missing release artifact speedtest-agent-linux-amd64"
+	if strings.Count(logs.String(), missing) != 1 || strings.Count(logs.String(), "invalid release metadata") != 1 {
+		t.Fatalf("want one missing-file warning and one metadata warning: %s", &logs)
+	}
+
+	now = start.Add(5 * time.Minute)
+	_ = c.Advertisement("speedtest-agent/1.0.0")
+	if strings.Count(logs.String(), missing) != 2 || !strings.Contains(logs.String(), "unreadable_seconds=300") {
+		t.Fatalf("want a reminder five minutes after the original warning: %s", &logs)
+	}
+}
+
 func TestMissingArtifactWarningIdentifiesChangedFile(t *testing.T) {
 	dir, _ := fixture(t)
 	amd64 := filepath.Join(dir, "speedtest-agent-linux-amd64")

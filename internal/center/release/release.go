@@ -146,14 +146,14 @@ func (c *Catalog) refresh(now time.Time) {
 		logger = logger.With("manifest_version", artifact.version)
 	}
 	var missing missingArtifactError
-	var incident missingIncident
+	// Only a named missing artifact can replace the last missing-artifact warning.
 	if artifact != nil && errors.As(artifact.error, &missing) {
-		incident = missingIncident{version: artifact.version, name: string(missing)}
+		incident := missingIncident{version: artifact.version, name: string(missing)}
+		if incident == c.warned && now.Sub(c.warnedAt) < 5*time.Minute {
+			return
+		}
+		c.warned, c.warnedAt = incident, now
 	}
-	if incident != (missingIncident{}) && incident == c.warned && now.Sub(c.warnedAt) < 5*time.Minute {
-		return
-	}
-	c.warned, c.warnedAt = incident, now
 	logger.Warn("agent release manifest unavailable", "error", err,
 		"unreadable_seconds", int64(now.Sub(c.failedSince)/time.Second))
 }
