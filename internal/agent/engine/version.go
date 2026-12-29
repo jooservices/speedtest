@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -115,16 +116,30 @@ func (v executableVersion) verifiedValue() string {
 // runs, whose outcome (including an unidentified one) is then cached. The shared probe has
 // its own deadline. Each caller can stop waiting independently. The version command receives
 // only --version.
-func (e *Ookla) startVersionProbe(ctx context.Context, path string) versionProbe {
-	v := e.ver
-	if v == nil || ctx.Err() != nil {
+func (e *Ookla) startVersionProbe(ctx context.Context, cmd *exec.Cmd) versionProbe {
+	if e.ver == nil || cmd.Err != nil || ctx.Err() != nil {
+		return versionProbe{}
+	}
+	path, err := resolvedExecutablePath(cmd.Path)
+	if err != nil {
 		return versionProbe{}
 	}
 	fi, err := os.Stat(path)
 	if err != nil || !fi.Mode().IsRegular() || !sameChangeTime(fi, fi) {
 		return versionProbe{}
 	}
-	return v.lookup(path, fi)
+	// Both commands must use this target even if the configured alias is retargeted.
+	cmd.Path = path
+	return e.ver.lookup(path, fi)
+}
+
+func resolvedExecutablePath(path string) (string, error) {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	// An absolute path also prevents the probe from performing a second PATH lookup.
+	return filepath.Abs(target)
 }
 
 func (v *versionState) lookup(path string, fi fs.FileInfo) versionProbe {

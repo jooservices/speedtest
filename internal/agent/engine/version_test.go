@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -217,7 +218,7 @@ func TestDiagnosePrefersReportedVersion(t *testing.T) {
 
 func TestZeroValueOoklaHasNoVersion(t *testing.T) {
 	ctx := context.Background()
-	if got := (&Ookla{}).startVersionProbe(ctx, "").wait(ctx); got.value != "" {
+	if got := (&Ookla{}).startVersionProbe(ctx, &exec.Cmd{}).wait(ctx); got.value != "" {
 		t.Fatalf("zero-value engine returned version %q", got.value)
 	}
 }
@@ -233,8 +234,8 @@ func TestAC2SharedVersionProbeSurvivesInitialCancellation(t *testing.T) {
 	firstContext, cancelFirst := context.WithCancel(t.Context())
 	defer cancelFirst()
 
-	first := e.startVersionProbe(firstContext, binary)
-	second := e.startVersionProbe(t.Context(), binary)
+	first := e.startVersionProbe(firstContext, exec.CommandContext(firstContext, binary))
+	second := e.startVersionProbe(t.Context(), exec.CommandContext(t.Context(), binary))
 	if first.flight == nil || first.flight != second.flight {
 		t.Fatal("callers did not share the same running probe")
 	}
@@ -257,6 +258,53 @@ func TestAC2SharedVersionProbeSurvivesInitialCancellation(t *testing.T) {
 	}
 	if got := countCalls(callLog(t, calls), "--version"); got != 1 {
 		t.Fatalf("shared process started %d times, want one", got)
+	}
+}
+
+func TestOoklaUsesOneResolvedExecutableAcrossAliasReplacement(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	aCalls, bCalls := filepath.Join(dir, "a.calls"), filepath.Join(dir, "b.calls")
+	installTool(t, a, aCalls, "echo '"+observedBanner+"'")
+	installTool(t, b, bCalls, "echo 'Speedtest by Ookla 2.2.0.84 (abc123)'")
+	alias := filepath.Join(dir, "speedtest")
+	setExecutableAlias(t, alias, a)
+	runner := newEngine(t, Config{Binary: alias, Args: []string{"--measure"}})
+	runner.ver.hold = 5 * time.Second
+
+	cmd := exec.CommandContext(t.Context(), alias, "--measure")
+	probe := runner.startVersionProbe(t.Context(), cmd)
+	setExecutableAlias(t, alias, b)
+	result, err := runOoklaMeasurement(t.Context(), cmd)
+	result.versionProbe = probe
+	if diag := Diagnose(t.Context(), result, err); diag.Stage != "complete" || diag.CLIVersion != "1.2.0.84" {
+		t.Fatalf("prepared run diagnostic = %+v, want A", diag)
+	}
+	setExecutableAlias(t, alias, a)
+	if _, diag := runDiag(runner); diag.CLIVersion != "1.2.0.84" {
+		t.Fatalf("restored alias diagnostic = %+v, want A", diag)
+	}
+	if len(callLog(t, bCalls)) != 0 || countCalls(callLog(t, aCalls), "--version") != 1 {
+		t.Fatal("retargeting the alias changed an already prepared command or its cached probe")
+	}
+
+	setExecutableAlias(t, alias, b)
+	if _, diag := runDiag(runner); diag.CLIVersion != "2.2.0.84" {
+		t.Fatalf("next run diagnostic = %+v, want B", diag)
+	}
+	if calls := callLog(t, bCalls); len(calls) != 2 || countCalls(calls, "--version") != 1 {
+		t.Fatalf("replacement executable calls = %v, want one probe and one measurement", calls)
+	}
+}
+
+func setExecutableAlias(t *testing.T, alias, target string) {
+	t.Helper()
+	staged := alias + ".next"
+	if err := os.Symlink(target, staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(staged, alias); err != nil {
+		t.Fatal(err)
 	}
 }
 

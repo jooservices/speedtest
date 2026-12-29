@@ -198,8 +198,9 @@ upload is pending. LibreSpeed results and results not spooled get no message.
 - `cliVersion` uses a valid top-level version in the report when present. Otherwise the
   agent may use a verified local Ookla `--version` banner, marked by
   `cliVersionSource: local_executable`. The bounded probe is cached per executable
-  identity and runs beside the measurement. The terminal diagnostic can wait briefly
-  for the probe after the retry decision. A missing, delayed or unverified
+  identity and runs beside the measurement. Both commands use the executable
+  resolved for that run even when its configured symlink changes. The terminal
+  diagnostic can wait briefly for the probe after the retry decision. A missing, delayed or unverified
   version remains `unknown`. The probe does not start a measurement.
 - `retryCount` counts the automatic fallback measurement after a pinned server
   fails with server unavailable, no route or timeout. Server list lookups never

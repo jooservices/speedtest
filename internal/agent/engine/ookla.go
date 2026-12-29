@@ -123,10 +123,7 @@ func (e *Ookla) Run(ctx context.Context, opts Options) (Result, error) {
 		args = append(args, "--ip", opts.SourceIP)
 	}
 	cmd := exec.CommandContext(ctx, e.config.Binary, args...)
-	var probe versionProbe
-	if cmd.Err == nil {
-		probe = e.startVersionProbe(ctx, cmd.Path)
-	}
+	probe := e.startVersionProbe(ctx, cmd)
 	result, err := runOoklaMeasurement(ctx, cmd)
 	if cmd.ProcessState != nil {
 		result.versionProbe = probe
