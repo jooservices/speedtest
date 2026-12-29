@@ -239,7 +239,8 @@ test('AC2 the failure image is saved before runner viewport cleanup and the orig
   assert.equal(failure.scenario, 'SC-TEST-01');
   assert.deepEqual(failure.viewport, { width: 390, height: 844 });
   assert.equal(lines.some(line => line.includes('forced scenario failure')), false);
-  assert.equal(lines.some(line => line.includes(failure.file)), true);
+  assert.equal(lines[0], `FAIL SC-TEST-01 forced failure: Error detail=unclassified image=${failure.file}`);
+  assert.equal(lines[0].includes(root), false);
   assert.equal(evidenceResult.ok, true);
 });
 

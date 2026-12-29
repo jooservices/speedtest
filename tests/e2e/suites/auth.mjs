@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { OWNER } from '../steps/core.mjs';
+import { stage } from '../diagnostics.mjs';
 
 // RFC 6238 code (SHA-1, 6 digits, 30 s) from the base32 key shown in Settings.
 function authenticatorCode(secret, at = Date.now()) {
@@ -24,13 +25,15 @@ export function authSuite(T) {
       assert.equal(await page.locator('.sidebar').isVisible(), false, 'the menu must be hidden before sign-in');
       await T.press('Sign in');
       await T.see('Enter your email and password.');
-      await T.signIn(OWNER.email, 'not the password');
-      await T.see('The email or password is not right');
-      T.expectRefusal(401);
-      assert.equal(await page.getByLabel('Password').inputValue(), '', 'a failed attempt clears the password');
-      await T.signIn();
-      await T.heading('Dashboard').waitFor({ timeout: 15000 });
-      await page.getByRole('link', { name: 'Nodes' }).first().waitFor();
+      await stage('sign-in-invalid', async () => {
+        await T.signIn(OWNER.email, 'not the password');
+        await T.see('The email or password is not right');
+        T.expectRefusal(401);
+        assert.equal(await page.getByLabel('Password').inputValue(), '', 'a failed attempt clears the password');
+      });
+      await stage('sign-in-valid', () => T.signIn());
+      await stage('wait-for-dashboard', () => T.heading('Dashboard').waitFor({ timeout: 15000 }));
+      await stage('wait-for-navigation', () => page.getByRole('link', { name: 'Nodes' }).first().waitFor());
     },
 
     async signOutEndsSession() {

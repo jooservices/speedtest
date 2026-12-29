@@ -1,3 +1,5 @@
+import { stage } from '../diagnostics.mjs';
+
 const UPLOAD_NODE_ID = '82000000-0000-4000-8000-000000000091';
 const UPLOAD_IP = '203.0.113.91';
 const SPARSE_IP = '203.0.113.92';
@@ -117,13 +119,16 @@ async function runManual(T, name, message) {
   await T.press('Run test');
   const dialog = T.dialog('Running speed test');
   await dialog.waitFor();
+  const outcome = dialog.getByText(message);
   try {
-    await dialog.getByText(message).waitFor({ timeout: 90000 });
+    await outcome.waitFor({ timeout: 90000 });
   } catch (error) {
     const recent = T.db(`SELECT status||':'||COALESCE(error,'') FROM agent_commands c JOIN nodes n ON n.id=c.node_id WHERE n.name='${name}' ORDER BY c.created_at DESC LIMIT 1`);
     throw new Error(`manual run ${attempt} expected ${message}; latest command: ${recent}; ${error.message}`);
   }
+  const outcomeText = await outcome.innerText();
   await T.press('Close', dialog.locator('.modal-foot'));
+  return outcomeText;
 }
 
 async function restartAgentAndWait(T, agent, name, scenario = 'rate_limited') {
@@ -158,22 +163,27 @@ export async function verifyRateLimitedAgent(T, agent, name, receiver) {
     assert.equal(T.db(`SELECT detail||'|'||(payload->>'failure_reason') FROM alert_events WHERE trigger_result_id='${limitedID}' AND event_key='test.manual_finished'`), 'Rate limited|Rate limited', 'the owner history explains the rate limit in detail and payload');
     const alerts = Number(T.db(`SELECT count(*) FROM alert_events e JOIN nodes n ON n.id=e.node_id JOIN alert_rules r ON r.id=e.rule_id WHERE n.name='${name}' AND r.metric='failed'`));
     assert.equal(alerts, alertsBefore, 'rate-limited ingestion does not trigger a new failure alert');
-    await restartAgentAndWait(T, agent, name);
-    await runManual(T, name, /Failed: Test deferred: ookla provider rate-limit backoff is active until/);
+    // The restored backoff must still block a healthy provider. Switch the fake
+    // before the deadline so an hourly scheduled run cannot renew the backoff.
+    await restartAgentAndWait(T, agent, name, 'success');
+    const deferredMessage = /Failed: Test deferred: ookla provider rate-limit backoff is active until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) UTC/;
+    const deferred = await runManual(T, name, deferredMessage);
+    const reportedDeadline = deferred.match(deferredMessage)?.[1];
+    const deadline = Date.parse(reportedDeadline);
+    assert.ok(Number.isFinite(deadline), 'the deferred response includes a provider deadline');
     assert.equal(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.failure_class='rate_limited' AND r.manual`), '1', 'restart preserves the deadline and prevents a second engine attempt');
-    await runManual(T, name, /Failed: Test deferred: ookla provider rate-limit backoff is active until/);
+    const repeated = await runManual(T, name, deferredMessage);
+    assert.equal(repeated.match(deferredMessage)?.[1], reportedDeadline, 'repeated manual requests keep the original deadline');
     assert.equal(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.failure_class='rate_limited' AND r.manual`), '1', 'repeated manual requests remain deferred without another rate-limit result');
     const successfulManuals = Number(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.status='ok' AND r.manual`));
-    // The deadline is 90 s +/- 20% jitter after the first rate-limited result (72-108 s); the steps above take up to about 60 s on a busy
-    // machine, so wait until the latest possible deadline has passed. (The old 30 s window was shorter than the steps on a loaded machine.)
-    await new Promise(resolve => setTimeout(resolve, 62_000));
+    // The agent reports whole seconds. Wait through the displayed deadline's second.
+    await T.eventually(() => Date.now() >= deadline + 1000, 'the reported provider backoff deadline has elapsed', 95_000);
     assert.equal(T.db(manualEventsSql), '1', 'exactly one finished-test event exists for the rate-limited result');
     assert.equal(T.db(`SELECT coalesce(string_agg(d.channel||':'||d.status,','),'none') FROM notification_deliveries d JOIN alert_events e ON e.id=d.event_id WHERE e.trigger_result_id='${limitedID}' AND e.event_key='test.manual_finished'`), 'webhook:pending', 'the disabled webhook keeps exactly one pending manual delivery and sends nothing');
     assert.equal(receiver.bodies.length, receivedBefore, 'the local webhook receiver gets no attempts while the webhook is disabled');
     await setWebhookEnabled(T, true);
     webhookDisabled = false;
     assert.equal(T.db(`SELECT array_to_string(channels,',') FROM notification_event_settings WHERE event_key='test.manual_finished'`), 'webhook', 'the selected manual channel is kept');
-    await agent.restart({ scenario: 'success' });
     await runManual(T, name, /Mbps ↓|Gbps ↓|kbps ↓/);
     assert.equal(Number(T.db(`SELECT count(*) FROM results r JOIN nodes n ON n.id=r.node_id WHERE n.name='${name}' AND r.status='ok' AND r.manual`)), successfulManuals + 1, 'the real agent resumes successful measurements after the deadline');
   } catch (error) {
@@ -213,8 +223,10 @@ export function nodesSuite(T, ctx) {
     await server.waitFor();
     await server.getByRole('button', { name: 'Pin' }).click();
     await T.toast('Ookla server selection saved').waitFor();
-    await T.press('Use automatic selection');
-    await T.toast('Ookla server selection saved').waitFor();
+    await stage('save-automatic-server-selection', async () => {
+      await T.press('Use automatic selection');
+      await T.toast('Ookla server selection saved').waitFor();
+    });
     await server.getByRole('button', { name: 'Pin' }).click();
     await T.toast('Ookla server selection saved').waitFor();
     // The same toast text was shown by the save before, so the toast alone does not prove this save finished: wait for the stored value.
