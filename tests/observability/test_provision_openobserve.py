@@ -899,7 +899,7 @@ class DryRunTests(unittest.TestCase):
 _GENERATED = object()
 _ENV_KEYS = (
     "OPENOBSERVE_URL", "OPENOBSERVE_ORG", "OPENOBSERVE_USER", "OPENOBSERVE_PASSWORD",
-    "SPEEDTEST_ALERT_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+    "SPEEDTEST_ALERT_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENOBSERVE_ENVIRONMENT",
 )
 _REAL_DESTINATION = "speedtest-telegram"
 _UNROUTED = "speedtest-unrouted"
@@ -1335,6 +1335,7 @@ class InstallationTests(unittest.TestCase):
         for key in _ENV_KEYS:
             os.environ.pop(key, None)
         os.environ["OPENOBSERVE_URL"] = self.fake.url
+        os.environ["OPENOBSERVE_ENVIRONMENT"] = "staging"
         os.environ["OPENOBSERVE_ORG"] = "default"
         if user is not None:
             os.environ["OPENOBSERVE_USER"] = user
@@ -1416,6 +1417,25 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(self.fake.templates, [])
         posted = [path for method, path, _ in self.fake.requests if method == "POST"]
         self.assertEqual(posted, ["/api/default/dashboards"])
+
+    def test_legacy_alert_apply_requires_explicit_nonproduction_environment(self):
+        for environment in (None, "", "production", "typo"):
+            with self.subTest(environment=environment):
+                self.env()
+                if environment is None:
+                    os.environ.pop("OPENOBSERVE_ENVIRONMENT")
+                else:
+                    os.environ["OPENOBSERVE_ENVIRONMENT"] = environment
+                with self.assertRaises(SystemExit) as caught:
+                    self.cli("--apply")
+                self.assertIn("non-production environment", str(caught.exception.code))
+                self.assertEqual(self.fake.requests, [])
+
+        self.env(OPENOBSERVE_ENVIRONMENT="production")
+        code, _ = self.cli("--apply", "--dashboard-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.fake.alerts, [])
+        self.assertEqual(self.fake.destinations, [])
 
     def test_apply_requires_credentials(self):
         self.env(user="oo-user", password="")
