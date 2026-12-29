@@ -26,7 +26,7 @@ func TestAC1MissingNodeIdentifierFailsTheSnapshot(t *testing.T) {
 
 func assertAbsentNodeIdentifierFails(t *testing.T) {
 	t.Helper()
-	store, _, _ := newStore(&fakeStats{}, &fakeDB{})
+	store, _, _ := newStore(&fakeStats{})
 	store.Nodes = &fakeNodes{views: []NodeView{{Node: map[string]any{"name": "no-id"}}}}
 	snap, err := store.Snapshot(t.Context(), window())
 	if err == nil || len(snap.Nodes) != 0 || !errors.Is(err, ErrMissingNodeID) {
@@ -40,7 +40,7 @@ func assertTypedNodeIdentifierJoins(t *testing.T) {
 		summaries: []stats.SummaryComparison{{NodeID: "n000", Current: summary(fp(90), fp(80), 9, 10)}},
 		series:    []stats.Series{{NodeID: strPtr("n000"), Points: []stats.Point{{TS: time.Unix(0, 0).UTC(), Value: fp(1), Count: 1}}}},
 	}
-	store, _, _ := newStore(f, &fakeDB{})
+	store, _, _ := newStore(f)
 	store.Nodes = &fakeNodes{views: []NodeView{{ID: "n000", Node: map[string]any{"name": "no-map-key"}}}}
 	snap, err := store.Snapshot(t.Context(), window())
 	if err != nil || len(snap.Nodes) != 1 || snap.Nodes[0].Node["id"] != nil || snap.Nodes[0].Summary.Count != 10 || len(snap.Nodes[0].Sparkline) != 1 {
@@ -85,13 +85,15 @@ func TestAC3DashboardSnapshotJSONMatchesRecordedFixture(t *testing.T) {
 func recordedDashboardSnapshot(t *testing.T) Snapshot {
 	t.Helper()
 	f := &fakeStats{
+		current:  stats.FleetMetrics{Ping: fp(12.5), IPChanges: 3},
+		previous: stats.FleetMetrics{Ping: fp(12.5), IPChanges: 3},
 		summaries: []stats.SummaryComparison{
 			{NodeID: "n000", Current: summary(fp(90), fp(80), 9, 10), Previous: summary(fp(50), nil, 1, 4)},
 			{NodeID: "n001", Current: summary(fp(70), nil, 3, 10), Previous: summary(nil, nil, 0, 0)},
 		},
 		series: []stats.Series{{NodeID: strPtr("n000"), Points: []stats.Point{{TS: time.Unix(0, 0).UTC(), Value: fp(1), Count: 1}}}},
 	}
-	store, _, al := newStore(f, &fakeDB{row: fakeRow{ping: fp(12.5), ips: 3}})
+	store, _, al := newStore(f)
 	al.events, al.total = []alerts.Event{{ID: "e1"}}, 17
 	snap, err := store.Snapshot(t.Context(), window())
 	if err != nil {

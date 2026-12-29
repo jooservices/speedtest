@@ -447,3 +447,127 @@ func TestInstallerTokenRotationAndRevocationIntegration(t *testing.T) {
 		t.Fatalf("historical token consumed=%t revoked=%t err=%v", consumed, revoked, err)
 	}
 }
+
+func TestReissuePendingInstallTokenIntegration(t *testing.T) {
+	pool, ctx := openIntegrationPool(t)
+	dbtest.Reset(t, pool)
+	t.Cleanup(func() { dbtest.Reset(t, pool) })
+	dbtest.MigrateUp(t, pool)
+	service := NewService(pool, bytes.Repeat([]byte{0x6c}, 32))
+	const principal = "owner:test"
+
+	createNode := func(name string, enabled bool) string {
+		t.Helper()
+		created, replay, err := service.CreateNode(ctx, Input{Name: name, ExpectedDown: 100, ExpectedUp: 50, Enabled: enabled, Threads: 4}, principal, "create-"+name)
+		if err != nil || replay {
+			t.Fatal("CreateNode failed", name, replay, err)
+		}
+		var response struct {
+			Node struct {
+				ID string `json:"id"`
+			} `json:"node"`
+		}
+		if err := json.Unmarshal(created, &response); err != nil || response.Node.ID == "" {
+			t.Fatal("CreateNode response decode failed", name, err)
+		}
+		return response.Node.ID
+	}
+	enrollmentRows := func(nodeID string) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM node_credentials WHERE node_id = $1 AND kind = 'enrollment'`, nodeID).Scan(&n); err != nil {
+			t.Fatal("count enrollment rows", err)
+		}
+		return n
+	}
+	expectRefused := func(label, nodeID, key string) {
+		t.Helper()
+		before := enrollmentRows(nodeID)
+		token, _, err := service.ReissuePendingInstallToken(ctx, nodeID, principal, key)
+		if !errors.Is(err, ErrConflict) {
+			t.Fatal(label, "expected ErrConflict, got", err)
+		}
+		if token != "" {
+			t.Fatal(label, "refused reissue returned a non-empty secret")
+		}
+		if after := enrollmentRows(nodeID); after != before {
+			t.Fatal(label, "refused reissue changed enrollment rows", before, after)
+		}
+	}
+
+	// Paused, never-enrolled node: reissue appends exactly one enrollment row.
+	pausedName := "reissue-paused"
+	pausedID := createNode(pausedName, false)
+	baseline := enrollmentRows(pausedID)
+
+	superseded, name, err := service.ReissuePendingInstallToken(ctx, pausedID, principal, "reissue-key-a")
+	if err != nil || superseded == "" || name != pausedName {
+		t.Fatal("first reissue failed", name, err)
+	}
+	if got := enrollmentRows(pausedID); got != baseline+1 {
+		t.Fatal("first reissue enrollment rows", baseline, got)
+	}
+
+	// Same idempotency key replays the same secret without appending a row.
+	replayed, replayName, err := service.ReissuePendingInstallToken(ctx, pausedID, principal, "reissue-key-a")
+	if err != nil || replayName != pausedName {
+		t.Fatal("idempotent replay failed", replayName, err)
+	}
+	if replayed != superseded {
+		t.Fatal("idempotent replay returned a different token")
+	}
+	if got := enrollmentRows(pausedID); got != baseline+1 {
+		t.Fatal("idempotent replay appended enrollment rows", baseline+1, got)
+	}
+
+	// A new idempotency key issues a fresh secret that supersedes the previous one.
+	fresh, _, err := service.ReissuePendingInstallToken(ctx, pausedID, principal, "reissue-key-b")
+	if err != nil || fresh == "" {
+		t.Fatal("fresh reissue failed", err)
+	}
+	if fresh == superseded {
+		t.Fatal("fresh reissue returned the superseded token")
+	}
+	if got := enrollmentRows(pausedID); got != baseline+2 {
+		t.Fatal("fresh reissue enrollment rows", baseline+2, got)
+	}
+
+	if _, err := service.Enroll(ctx, superseded, pausedName, "host", "test"); !errors.Is(err, ErrInvalidToken) {
+		t.Fatal("superseded token was not rejected", err)
+	}
+	if _, err := service.Enroll(ctx, fresh, pausedName, "host", "test"); err != nil {
+		t.Fatal("fresh token enrollment failed", err)
+	}
+	if _, err := service.Enroll(ctx, fresh, pausedName, "host", "test"); !errors.Is(err, ErrInvalidToken) {
+		t.Fatal("fresh token accepted a second time", err)
+	}
+
+	// Now-enrolled node and enabled-but-unregistered node are refused.
+	expectRefused("enrolled node", pausedID, "reissue-key-c")
+	enabledID := createNode("reissue-enabled", true)
+	expectRefused("enabled unregistered node", enabledID, "reissue-key-d")
+
+	// Active SSH installer job blocks reissue; completing the job unblocks it.
+	jobNodeName := "reissue-ssh-job"
+	jobNodeID := createNode(jobNodeName, false)
+	const jobID = "00000000-0000-4000-8000-0000000000a1"
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO installer_jobs (id, node_id, principal, status, step) VALUES ($1, $2, $3, 'running', 'ssh')`,
+		jobID, jobNodeID, principal); err != nil {
+		t.Fatal("insert running installer job", err)
+	}
+	expectRefused("concurrent SSH installer job", jobNodeID, "reissue-key-e")
+
+	if _, err := pool.Exec(ctx,
+		`UPDATE installer_jobs SET status = 'succeeded', updated_at = now() WHERE id = $1`, jobID); err != nil {
+		t.Fatal("complete installer job", err)
+	}
+	before := enrollmentRows(jobNodeID)
+	afterJob, afterJobName, err := service.ReissuePendingInstallToken(ctx, jobNodeID, principal, "reissue-key-f")
+	if err != nil || afterJob == "" || afterJobName != jobNodeName {
+		t.Fatal("reissue after installer job completion failed", afterJobName, err)
+	}
+	if got := enrollmentRows(jobNodeID); got != before+1 {
+		t.Fatal("reissue after job enrollment rows", before+1, got)
+	}
+}

@@ -67,6 +67,54 @@ func (s *Service) idempotent(ctx context.Context, principal, operation, key stri
 	return s.createReplay(ctx, tx, principal, operation, keyHash, requestSum, create)
 }
 
+// CreationReceipt returns the surviving node ID for a creation attempt owned by principal.
+func (s *Service) CreationReceipt(ctx context.Context, principal, keyHash string) (string, error) {
+	if principal == "" || len(keyHash) != sha256.Size*2 {
+		return "", ErrInvalidInput
+	}
+	if digest, err := hex.DecodeString(keyHash); err != nil || hex.EncodeToString(digest) != keyHash {
+		return "", ErrInvalidInput
+	}
+	if len(s.appKey) != 32 {
+		return "", ErrCryptoKeyUnset
+	}
+	const operation = "create-node"
+	var ciphertext []byte
+	err := s.db.QueryRow(ctx, `SELECT response_ciphertext FROM api_idempotency
+		WHERE principal=$1 AND operation=$2 AND key_hash=$3 AND expires_at>now()`,
+		principal, operation, keyHash).Scan(&ciphertext)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	value, err := s.decryptReplay(ciphertext, principal, operation, keyHash)
+	if err != nil {
+		return "", err
+	}
+	return s.creationReceiptNode(ctx, value)
+}
+
+func (s *Service) creationReceiptNode(ctx context.Context, value []byte) (string, error) {
+	var receipt struct {
+		Node struct {
+			ID string `json:"id"`
+		} `json:"node"`
+	}
+	if err := json.Unmarshal(value, &receipt); err != nil || !validUUID(receipt.Node.ID) {
+		return "", errors.New("stored creation receipt is invalid")
+	}
+	var exists bool
+	if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM nodes WHERE id=$1)`, receipt.Node.ID).Scan(&exists); err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", ErrNotFound
+	}
+	return receipt.Node.ID, nil
+}
+
 func (s *Service) encryptReplay(plain []byte, principal, operation, keyHash string) ([]byte, error) {
 	block, err := aes.NewCipher(s.appKey)
 	if err != nil {

@@ -4,6 +4,7 @@ package stats
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ func TestEveryAggregationSeparatesEngines(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, engine := range []string{"ookla", "librespeed"} {
-		if _, err := pool.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,threads,engine,ip,server) VALUES (gen_random_uuid(),$1,$2,'ok',$3,10,5,4,$4,'203.0.113.71','{"name":"Fixture"}')`, node, from.Add(time.Hour), 100*(i+1), engine); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,threads,engine,ip,server) VALUES (gen_random_uuid(),$1,$2,'ok',$3,10,$4,4,$5,'203.0.113.71','{"name":"Fixture"}')`, node, from.Add(time.Hour), 100*(i+1), 10+80*i, engine); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -41,6 +42,14 @@ func TestEveryAggregationSeparatesEngines(t *testing.T) {
 		summary, err := store.Summary(ctx, q)
 		if err != nil || len(summary) != 1 || summary[0].Current.Down.Mean == nil || *summary[0].Current.Down.Mean != want || summary[0].Current.Count != wantCount || summary[0].Current.RateLimited != wantLimited {
 			t.Fatalf("summary %q: %+v %v", name, summary, err)
+		}
+		overview, err := store.SummaryOverview(ctx, q)
+		wantPing := 10.0
+		if name == "librespeed" {
+			wantPing = 90
+		}
+		if err != nil || overview.Current.Ping == nil || *overview.Current.Ping != wantPing || len(overview.Items) != 1 || overview.Items[0].Current.Count != wantCount {
+			t.Fatalf("fleet ping mixed engines for %q: %+v %v", name, overview, err)
 		}
 		series, err := store.Series(ctx, q, false, 1)
 		if err != nil || len(series) != 1 || series[0].Points[0].Value == nil || *series[0].Points[0].Value != want || series[0].Points[0].Count != 1 {
@@ -216,7 +225,7 @@ VALUES ($1,$2,$3,$4,$5,$5,$5,$6,$7::jsonb,$8,4,$9,'Carrier A',$10)`, id, node, t
 func seedISPResult(t *testing.T, pool *pgxpool.Pool, ctx context.Context, node, id string, ts time.Time, ip, engine, isp string, down float64) {
 	t.Helper()
 	_, err := pool.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,server_id,server,ip,threads,engine,engine_isp)
-VALUES ($1,$2,$3,'ok',$4,20,5,1,'{"name":"Fixture"}'::jsonb,$5,4,$6,NULLIF($7,''))`, id, node, ts, down, ip, engine, isp)
+VALUES ($1,$2,$3,'ok',$4,20,$8,1,'{"name":"Fixture"}'::jsonb,$5,4,$6,NULLIF($7,''))`, id, node, ts, down, ip, engine, isp, down/10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,6 +233,10 @@ VALUES ($1,$2,$3,'ok',$4,20,5,1,'{"name":"Fixture"}'::jsonb,$5,4,$6,NULLIF($7,''
 
 func verifyFilteredAggregates(t *testing.T, store *Store, q Query, node string, want float64) {
 	t.Helper()
+	overview, err := store.SummaryOverview(t.Context(), q)
+	if err != nil || overview.Current.Ping == nil || *overview.Current.Ping != want/10 {
+		t.Fatalf("fleet ping escaped ISP/engine scope: %+v err=%v", overview, err)
+	}
 	summary, err := store.Summary(t.Context(), q)
 	if err != nil || len(summary) != 1 || summary[0].Current.Count != 1 || summary[0].Current.Down.Mean == nil || *summary[0].Current.Down.Mean != want {
 		t.Fatalf("ISP summary = %+v err=%v", summary, err)
@@ -266,4 +279,39 @@ func hasOneHeatSample(heat Heatmap, want float64) bool {
 		}
 	}
 	return total == 1
+}
+
+func TestOverviewFleetPingFollowsEachNodePrimaryEngineAndSelectedSubset(t *testing.T) {
+	pool, ctx, store := openStatsIntegrationStore(t)
+	const ookla, libre = "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000a2"
+	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	for id, engine := range map[string]string{ookla: "ookla", libre: "librespeed"} {
+		if _, err := pool.Exec(ctx, `INSERT INTO nodes(id,name,expected_down_mbps,expected_up_mbps,primary_engine) VALUES ($1,$2,1000,100,$3)`, id, "primary-"+engine, engine); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO ip_addresses(ip) VALUES ('203.0.113.72')`); err != nil {
+		t.Fatal(err)
+	}
+	// Ping is down/10: the default engine selects ookla 10 ms on the first node and librespeed 30 ms on the second.
+	for i, r := range []struct {
+		node, engine string
+		down         float64
+	}{{ookla, "ookla", 100}, {ookla, "librespeed", 1000}, {libre, "ookla", 500}, {libre, "librespeed", 300}} {
+		seedISPResult(t, pool, ctx, r.node, fmt.Sprintf("00000000-0000-4000-8000-%012x", 0xb1+i), from.Add(time.Hour), "203.0.113.72", r.engine, "", r.down)
+	}
+	query := Query{From: from, To: from.Add(24 * time.Hour), PreviousFrom: from.Add(-24 * time.Hour), PreviousTo: from}
+	for name, want := range map[string]struct {
+		nodes []string
+		ping  float64
+	}{"all nodes": {nil, 20}, "first node only": {[]string{ookla}, 10}, "second node only": {[]string{libre}, 30}} {
+		q := query
+		if want.nodes != nil {
+			q.NodeIDs, q.NodesSet = want.nodes, true
+		}
+		overview, err := store.SummaryOverview(ctx, q)
+		if err != nil || overview.Current.Ping == nil || *overview.Current.Ping != want.ping {
+			t.Fatalf("%s fleet ping = %+v, want %v, err=%v", name, overview, want.ping, err)
+		}
+	}
 }

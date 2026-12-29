@@ -150,11 +150,19 @@ FROM results WHERE engine='ookla' AND engine_isp='Carrier A' ORDER BY ts,id LIMI
 func logStatisticsPlans(t *testing.T, pool *pgxpool.Pool, ctx context.Context, q Query, totalSamples int) {
 	t.Helper()
 	summarySQLText, summaryArgs := scopedQuery(q, summarySQL(), q.NodeIDs, q.From, q.To, q.PreviousFrom, q.PreviousTo)
-	logStatisticsPlan(t, pool, ctx, "summary", summarySQLText, summaryArgs, totalSamples)
-	logStatisticsPlan(t, pool, ctx, "events", eventsSQL, []any{q.NodeIDs, q.From, q.To, q.Engine, q.ISP}, totalSamples)
+	logStatisticsPlan(t, pool, ctx, "summary", summarySQLText, summaryArgs, totalSamples, false)
+	overviewSQLText, overviewArgs := scopedQuery(q, overviewSQL(q), q.NodeIDs, q.From, q.To, q.PreviousFrom, q.PreviousTo)
+	logStatisticsPlan(t, pool, ctx, "overview", overviewSQLText, overviewArgs, totalSamples, q.overviewInlinesSelectedNodes())
+	if q.Engine == "" && q.ISP == "" {
+		// The real dashboard scope: every node (NULL IDs), default engine, no ISP, adjacent seven-day windows.
+		dashboard := Query{From: q.To.Add(-7 * 24 * time.Hour), To: q.To, PreviousFrom: q.To.Add(-14 * 24 * time.Hour), PreviousTo: q.To.Add(-7 * 24 * time.Hour)}
+		dashboardSQL, dashboardArgs := scopedQuery(dashboard, overviewSQL(dashboard), dashboard.nodeIDs(), dashboard.From, dashboard.To, dashboard.PreviousFrom, dashboard.PreviousTo)
+		logStatisticsPlan(t, pool, ctx, "overview-dashboard", dashboardSQL, dashboardArgs, totalSamples, dashboard.overviewInlinesSelectedNodes())
+	}
+	logStatisticsPlan(t, pool, ctx, "events", eventsSQL, []any{q.NodeIDs, q.From, q.To, q.Engine, q.ISP}, totalSamples, false)
 }
 
-func logStatisticsPlan(t *testing.T, pool *pgxpool.Pool, ctx context.Context, name, sql string, args []any, totalSamples int) {
+func logStatisticsPlan(t *testing.T, pool *pgxpool.Pool, ctx context.Context, name, sql string, args []any, totalSamples int, requireInlinedNodes bool) {
 	t.Helper()
 	var raw []byte
 	if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+sql, args...).Scan(&raw); err != nil {
@@ -172,8 +180,69 @@ func logStatisticsPlan(t *testing.T, pool *pgxpool.Pool, ctx context.Context, na
 	if name == "summary" && !containsRelation(scans, "results") {
 		t.Fatalf("summary EXPLAIN did not scan results: %v", scans)
 	}
+	if strings.HasPrefix(name, "overview") {
+		assertFleetPlanBounded(t, plans[0].Plan, requireInlinedNodes)
+	}
 	t.Logf("EXPLAIN %s (ANALYZE, BUFFERS) on %d results: %.2f ms; hits=%d reads=%d; scans=%v",
 		name, totalSamples, plans[0].ExecutionTime, plans[0].Plan.SharedHitBlocks, plans[0].Plan.SharedReadBlocks, scans)
+}
+
+// Fleet aggregates are a two-period computation, independent of the number of
+// node/result rows in the outer summary. A regression once made PostgreSQL
+// execute the fleet ping subquery once per joined result (4,800 times on a
+// 50-node fixture). Assert the actual plan shape, not a machine-dependent cost.
+func assertFleetPlanBounded(t *testing.T, root planDetail, requireInlinedNodes bool) {
+	t.Helper()
+	var fleetScans []planDetail
+	var fleetProducers []planDetail
+	var visit func(planDetail)
+	visit = func(plan planDetail) {
+		if plan.NodeType == "CTE Scan" && plan.CTEName == "fleet" {
+			fleetScans = append(fleetScans, plan)
+		}
+		if requireInlinedNodes && plan.NodeType == "CTE Scan" && plan.CTEName == "selected_nodes" {
+			t.Fatalf("selected_nodes must be inlined, not materialized: %+v", plan)
+		}
+		if plan.SubplanName == "CTE fleet" {
+			fleetProducers = append(fleetProducers, plan)
+		}
+		for _, child := range plan.Plans {
+			visit(child)
+		}
+	}
+	visit(root)
+	if len(fleetScans) != 1 || fleetScans[0].ActualLoops != 1 || fleetScans[0].ActualRows != 2 {
+		t.Fatalf("fleet plan must be materialized once for two periods; scans=%+v", fleetScans)
+	}
+	if len(fleetProducers) != 1 {
+		t.Fatalf("expected one materialized fleet producer, got %d", len(fleetProducers))
+	}
+	var scansResults func(planDetail) bool
+	scansResults = func(plan planDetail) bool {
+		if plan.RelationName == "results" {
+			return true
+		}
+		for _, child := range plan.Plans {
+			if scansResults(child) {
+				return true
+			}
+		}
+		return false
+	}
+	var pingAggregates []planDetail
+	var findPing func(planDetail)
+	findPing = func(plan planDetail) {
+		if plan.NodeType == "Aggregate" && scansResults(plan) {
+			pingAggregates = append(pingAggregates, plan)
+		}
+		for _, child := range plan.Plans {
+			findPing(child)
+		}
+	}
+	findPing(fleetProducers[0])
+	if len(pingAggregates) != 1 || pingAggregates[0].ActualLoops > 2 {
+		t.Fatalf("fleet ping aggregate must execute at most once per period, got %+v", pingAggregates)
+	}
 }
 
 func checkStatisticsLatency(t *testing.T, name string, totalSamples int, run func() error, report func([]time.Duration)) {
@@ -361,6 +430,8 @@ func (rows failingStatsRows) Err() error {
 
 type planDetail struct {
 	NodeType         string       `json:"Node Type"`
+	CTEName          string       `json:"CTE Name"`
+	SubplanName      string       `json:"Subplan Name"`
 	RelationName     string       `json:"Relation Name"`
 	IndexName        string       `json:"Index Name"`
 	ActualTime       float64      `json:"Actual Total Time"`

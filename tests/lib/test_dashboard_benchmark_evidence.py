@@ -92,8 +92,10 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
 
     def test_AC3_current_target_comparison_matches_runtime_blobs(self):
         current = self.data["currentComparison"]
-        self.assertEqual(current["baseline"], "8ad4452c800ca28217e7194772bb8714d02e6a63")
-        self.assertEqual(current["measuredCandidate"], "799825b16c07af115963b4fa6e56210dfc9ab9ce")
+        self.assertEqual(current["baseline"], "d9bccc9400866652cd31cb6fe1802e36bc47230a")
+        self.assertEqual(current["measuredCandidate"], "ddfbe3a7e3451e00c4b24a93d647a13e07580919")
+        self.assertEqual(current["host"], "vm-dev-workspaces-ex")
+        self.assertEqual(self.data["archivedCurrentComparisons"][-1]["measuredCandidate"], "799825b16c07af115963b4fa6e56210dfc9ab9ce")
         self.assertEqual(current["order"], ["A", "B", "B", "A", "A", "B"])
         self.assertEqual(Path(current["rawReceiptFile"]).name, current["rawReceiptFile"])
         raw = (EVIDENCE.parent / current["rawReceiptFile"]).read_bytes()
@@ -106,6 +108,7 @@ class DashboardBenchmarkEvidenceTest(unittest.TestCase):
         self.assertRegex(current["benchmarkSha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(len(current["trials"]), 6)
         for trial in current["trials"]:
+            self.assertEqual(trial["host"], current["host"])
             self.assertEqual(trial["sha"], current["baseline"] if trial["arm"] == "A" else current["measuredCandidate"])
             self.assertEqual(trial["seededResults"], self.settings["results"])
             self.assertEqual(trial["secondsConfigured"], self.settings["seconds"])

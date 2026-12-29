@@ -24,6 +24,7 @@ type fakeOwnerNodes struct {
 	patch                                                       map[string]json.RawMessage
 	ifMatch                                                     string
 	deleted                                                     string
+	runRequestID                                                string
 	queuedType, queuedVersion                                   string
 }
 
@@ -45,6 +46,14 @@ func (f *fakeOwnerNodes) Delete(_ context.Context, id, ifMatch string) error {
 func (f *fakeOwnerNodes) QueueCommand(_ context.Context, id, typ, version string) (map[string]any, error) {
 	f.queuedType, f.queuedVersion = typ, version
 	return map[string]any{"id": commandID, "nodeId": id, "type": typ, "status": "pending"}, f.queueErr
+}
+func (f *fakeOwnerNodes) QueueRun(ctx context.Context, id, commandID string) (map[string]any, error) {
+	f.runRequestID = commandID
+	command, err := f.QueueCommand(ctx, id, "run_now", "")
+	if commandID != "" {
+		command["id"] = commandID
+	}
+	return command, err
 }
 func (f *fakeOwnerNodes) Command(_ context.Context, id, cid string) (map[string]any, error) {
 	return map[string]any{"id": cid, "nodeId": id, "status": "running"}, f.commandErr
@@ -224,6 +233,15 @@ func TestOwnerNodesCommands(t *testing.T) {
 	rec := do(h, http.MethodPost, "/api/nodes/"+nodeID+"/run", "", ownerWriteWith(nil))
 	if rec.Code != http.StatusAccepted || store.queuedType != "run_now" || rec.Header().Get("Location") != "/api/nodes/"+nodeID+"/commands/"+commandID {
 		t.Fatalf("run = %d type %q location %q", rec.Code, store.queuedType, rec.Header().Get("Location"))
+	}
+	requestID := "00000000-0000-4000-8000-000000000250"
+	rec = do(h, http.MethodPost, "/api/nodes/"+nodeID+"/run", "", ownerWriteWith(map[string]string{"Idempotency-Key": requestID}))
+	if rec.Code != http.StatusAccepted || store.runRequestID != requestID || !strings.HasSuffix(rec.Header().Get("Location"), "/"+requestID) {
+		t.Fatalf("recoverable run = %d command %q", rec.Code, store.runRequestID)
+	}
+	rec = do(h, http.MethodPost, "/api/nodes/"+nodeID+"/run", "", ownerWriteWith(map[string]string{"Idempotency-Key": "legacy-key-250"}))
+	if rec.Code != http.StatusAccepted || store.runRequestID != "" || !strings.HasSuffix(rec.Header().Get("Location"), "/"+commandID) {
+		t.Fatalf("legacy run = %d command %q", rec.Code, store.runRequestID)
 	}
 	rec = do(h, http.MethodPost, "/api/nodes/"+nodeID+"/commands", `{"type":"update_agent","version":"1.2.3"}`, ownerWriteWith(nil))
 	if rec.Code != http.StatusAccepted || store.queuedType != "update_agent" || store.queuedVersion != "1.2.3" {

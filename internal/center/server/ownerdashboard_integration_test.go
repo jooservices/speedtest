@@ -41,7 +41,7 @@ func dashboardTestHandler(t *testing.T) (http.Handler, string, func(string, ...a
 	}
 	owner := &ownerapi.Store{DB: pool}
 	statsStore := &stats.Store{DB: pool}
-	handler := NewHandler(Options{Auth: authService, OwnerDashboard: &dashboard.Store{DB: pool, Nodes: owner, Stats: statsStore, Results: owner,
+	handler := NewHandler(Options{Auth: authService, OwnerDashboard: &dashboard.Store{Nodes: owner, Stats: statsStore, Results: owner,
 		Alerts: &alerts.Store{DB: pool, AppKey: make([]byte, 32)}}})
 	session, _ := loginIntegrationOwner(t, handler)
 	exec := func(sql string, args ...any) {

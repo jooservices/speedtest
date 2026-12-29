@@ -160,3 +160,54 @@ func TestCacheKeysSeparateEngines(t *testing.T) {
 		t.Fatal("engine filters share a cache key")
 	}
 }
+
+func TestCacheKeysKeepExplicitWindowsExact(t *testing.T) {
+	c := &Cached{TTL: 5 * time.Second}
+	to := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	a := stats.Query{From: to.Add(-time.Hour), To: to, PreviousFrom: to.Add(-2 * time.Hour), PreviousTo: to.Add(-time.Hour)}
+	b := a
+	b.To = b.To.Add(time.Second) // Same 5-second bucket, distinct explicit result set.
+	if c.key(a) == c.key(b) {
+		t.Fatal("distinct explicit windows share cached dashboard snapshot")
+	}
+	b = a
+	b.Relative = true
+	if c.key(a) == c.key(b) {
+		t.Fatal("relative and explicit windows share cached dashboard snapshot")
+	}
+}
+
+func TestCachedSharesRelativeWindowsWithinOneTTLStep(t *testing.T) {
+	to := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	a := stats.Query{From: to.Add(-time.Hour), To: to, PreviousFrom: to.Add(-2 * time.Hour), PreviousTo: to.Add(-time.Hour), Relative: true}
+	b := a
+	b.From = b.From.Add(time.Second)
+	b.To = b.To.Add(time.Second)
+	b.PreviousFrom = b.PreviousFrom.Add(time.Second)
+	b.PreviousTo = b.PreviousTo.Add(time.Second)
+	source := &countingSource{}
+	cache := &Cached{Source: source, TTL: 5 * time.Second, Now: func() time.Time { return to }}
+	for _, q := range []stats.Query{a, b} {
+		if _, err := cache.Snapshot(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if source.calls.Load() != 1 {
+		t.Fatalf("same-step relative windows computed %d times", source.calls.Load())
+	}
+}
+
+func TestCachedBoundsCompletedExplicitWindows(t *testing.T) {
+	to := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	source := &countingSource{}
+	cache := &Cached{Source: source, TTL: 5 * time.Second, Now: func() time.Time { return to }}
+	for i := range 80 {
+		end := to.Add(time.Duration(i) * time.Millisecond)
+		if _, err := cache.Snapshot(t.Context(), stats.Query{From: end.Add(-time.Hour), To: end}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(cache.entries); got > 64 {
+		t.Fatalf("explicit windows retained %d completed snapshots, want <=64", got)
+	}
+}

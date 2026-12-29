@@ -15,6 +15,16 @@ import (
 
 var flightBase = time.Date(2026, 12, 24, 10, 0, 1, 0, time.UTC)
 
+// do keeps the historical cache behavior fixtures concise while production
+// uses doOverview directly. This adapter exists only in tests.
+func (f *summaryFlights) do(ctx context.Context, ttl time.Duration, clock func() time.Time, q Query, compute func(context.Context, Query) ([]SummaryComparison, error)) ([]SummaryComparison, error) {
+	overview, err := f.doOverview(ctx, ttl, clock, q, func(ctx context.Context, q Query) (Overview, error) {
+		items, err := compute(ctx, q)
+		return Overview{Items: items}, err
+	})
+	return overview.Items, err
+}
+
 func fixedClock() time.Time { return flightBase }
 
 func relativeQuery(to time.Time, d time.Duration) Query {
@@ -163,6 +173,24 @@ func TestSummaryFlightsIsolateNestedPointersAndPercentiles(t *testing.T) {
 	}
 	if second[0].Current.Down.Mean == first[0].Current.Down.Mean || &second[0].Current.Down.percentiles[0] == &first[0].Current.Down.percentiles[0] {
 		t.Fatal("callers share nested storage")
+	}
+}
+
+func TestSummaryFlightsIsolateFleetMetrics(t *testing.T) {
+	var flights summaryFlights
+	q := relativeQuery(flightBase, time.Hour)
+	compute := func(context.Context, Query) (Overview, error) {
+		return Overview{Items: []SummaryComparison{}, Current: FleetMetrics{Ping: number(10), IPChanges: 1}, Previous: FleetMetrics{Ping: number(20), IPChanges: 2}}, nil
+	}
+	first, err := flights.doOverview(context.Background(), 5*time.Second, fixedClock, q, compute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*first.Current.Ping = -1
+	*first.Previous.Ping = -1
+	second, err := flights.doOverview(context.Background(), 5*time.Second, fixedClock, q, compute)
+	if err != nil || second.Items == nil || *second.Current.Ping != 10 || *second.Previous.Ping != 20 || second.Current.IPChanges != 1 || second.Previous.IPChanges != 2 {
+		t.Fatalf("cached fleet metrics share caller storage: %+v err=%v", second, err)
 	}
 }
 
@@ -403,5 +431,195 @@ func TestSummaryRelativeFailureKeepsErrorAndIsNotCached(t *testing.T) {
 	s.summaries.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("entries = %d, want failed flights dropped", left)
+	}
+}
+
+func seedCompletedOverview(f *summaryFlights, ttl time.Duration, now time.Time, q Query, items []SummaryComparison) {
+	key := summaryKey(CanonicalRelativeWindow(q, ttl), ttl)
+	done := make(chan struct{})
+	close(done)
+	f.mu.Lock()
+	if f.entries == nil {
+		f.entries = map[string]*summaryFlight{}
+	}
+	f.entries[key] = &summaryFlight{
+		done:     done,
+		overview: Overview{Items: cloneSummaries(items), Current: FleetMetrics{Ping: number(12), IPChanges: 1}},
+		expires:  now.Add(ttl),
+	}
+	f.mu.Unlock()
+}
+
+func TestSummaryReusesCompletedOverviewWithoutExtendingTTL(t *testing.T) {
+	now := flightBase
+	clock := func() time.Time { return now }
+	ttl := 5 * time.Second
+	db := &flightDB{}
+	s := &Store{DB: db, SummaryTTL: ttl, Now: clock}
+
+	qOverview := relativeQuery(flightBase.Add(100*time.Millisecond), 7*24*time.Hour)
+	qSummary := relativeQuery(flightBase.Add(3900*time.Millisecond), 7*24*time.Hour)
+	want := []SummaryComparison{{NodeID: "n1", Current: flightNode(1), Previous: flightNode(10)}}
+	seedCompletedOverview(&s.overviews, ttl, now, qOverview, want)
+
+	// Advance inside Overview TTL; Summary must reuse Overview without hitting DB.
+	now = now.Add(4 * time.Second)
+	got, err := s.Summary(context.Background(), qSummary)
+	if err != nil {
+		t.Fatalf("Summary fallback err = %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Summary fallback got %+v, want %+v", got, want)
+	}
+	if n := db.calls.Load(); n != 0 {
+		t.Fatalf("db calls = %d, want 0 on Overview fallback hit", n)
+	}
+
+	// Mutating the returned slice and nested pointers must not affect cached Overview.
+	scribble(&got[0].Current)
+	scribble(&got[0].Previous)
+	got[0].NodeID = "mutated"
+	again, err := s.Summary(context.Background(), qSummary)
+	if err != nil || !reflect.DeepEqual(again, want) {
+		t.Fatalf("fallback mutated cached Overview: %+v err=%v", again, err)
+	}
+
+	// Reused result must NOT populate s.summaries or start a new Summary TTL.
+	s.summaries.mu.Lock()
+	summaryEntries := len(s.summaries.entries)
+	s.summaries.mu.Unlock()
+	if summaryEntries != 0 {
+		t.Fatalf("summaries entries = %d, want 0 (fallback must not insert into Summary cache)", summaryEntries)
+	}
+
+	// At exact Overview expiry boundary, fallback must miss, clean up stale Overview, and hit DB.
+	now = flightBase.Add(ttl)
+	if _, err := s.Summary(context.Background(), qSummary); err == nil {
+		t.Fatal("expected db error after Overview expiry")
+	}
+	if n := db.calls.Load(); n != 1 {
+		t.Fatalf("db calls = %d, want 1 at Overview expiry boundary", n)
+	}
+	s.overviews.mu.Lock()
+	overviewEntries := len(s.overviews.entries)
+	s.overviews.mu.Unlock()
+	if overviewEntries != 0 {
+		t.Fatalf("overviews entries = %d, want 0 after stale cleanup", overviewEntries)
+	}
+}
+
+func TestSummaryFallbackSkipsUnreadyOverviewEntries(t *testing.T) {
+	now := flightBase
+	clock := func() time.Time { return now }
+	ttl := 5 * time.Second
+	q := relativeQuery(flightBase, 7*24*time.Hour)
+	key := summaryKey(CanonicalRelativeWindow(q, ttl), ttl)
+	closedDone := func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+
+	cases := []struct {
+		name  string
+		entry *summaryFlight
+	}{
+		{"cold overview", nil},
+		{"in-flight overview", &summaryFlight{done: make(chan struct{}), cancel: func() {}}},
+		{"open done with published expiry and value", &summaryFlight{
+			done:     make(chan struct{}),
+			cancel:   func() {},
+			overview: Overview{Items: []SummaryComparison{{NodeID: "unpublished"}}},
+			expires:  now.Add(ttl),
+		}},
+		{"failed overview", &summaryFlight{done: closedDone(), err: errors.New("overview failed"), expires: now.Add(ttl)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &flightDB{}
+			s := &Store{DB: db, SummaryTTL: ttl, Now: clock}
+			if tc.entry != nil {
+				s.overviews.entries = map[string]*summaryFlight{key: tc.entry}
+			}
+			if _, err := s.Summary(context.Background(), q); err == nil {
+				t.Fatalf("%s: expected db error without waiting or reusing entry", tc.name)
+			}
+			if n := db.calls.Load(); n != 1 {
+				t.Fatalf("%s: db calls = %d, want 1", tc.name, n)
+			}
+		})
+	}
+}
+
+func TestSummaryOverviewFallbackIsOneWay(t *testing.T) {
+	now := flightBase
+	clock := func() time.Time { return now }
+	ttl := 5 * time.Second
+	base := relativeQuery(flightBase, 7*24*time.Hour)
+
+	// One-way: warm Summary cache must NEVER satisfy SummaryOverview.
+	sOneWay := &Store{DB: &flightDB{}, SummaryTTL: ttl, Now: clock}
+	seedCompletedOverview(&sOneWay.summaries, ttl, now, base, []SummaryComparison{{NodeID: "from-summary"}})
+	if _, err := sOneWay.SummaryOverview(context.Background(), base); err == nil {
+		t.Fatal("expected db error: SummaryOverview must never reuse Summary cache")
+	}
+	if n := sOneWay.DB.(*flightDB).calls.Load(); n != 1 {
+		t.Fatalf("SummaryOverview db calls = %d, want 1", n)
+	}
+
+	// Normal Summary cache hit takes precedence over Overview cache.
+	sHit := &Store{DB: &flightDB{}, SummaryTTL: ttl, Now: clock}
+	seedCompletedOverview(&sHit.summaries, ttl, now, base, []SummaryComparison{{NodeID: "from-summary"}})
+	seedCompletedOverview(&sHit.overviews, ttl, now, base, []SummaryComparison{{NodeID: "from-overview"}})
+	got, err := sHit.Summary(context.Background(), base)
+	if err != nil || len(got) != 1 || got[0].NodeID != "from-summary" {
+		t.Fatalf("Summary hit = %+v err=%v, want from-summary", got, err)
+	}
+
+	// Cancelled context on Summary miss does not return a fallback hit.
+	sCancel := &Store{DB: &flightDB{}, SummaryTTL: ttl, Now: clock}
+	seedCompletedOverview(&sCancel.overviews, ttl, now, base, []SummaryComparison{{NodeID: "from-overview"}})
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sCancel.Summary(cctx, base); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Summary fallback err = %v, want context.Canceled", err)
+	}
+}
+
+func TestSummaryOverviewFallbackIsScopeGated(t *testing.T) {
+	now := flightBase
+	clock := func() time.Time { return now }
+	ttl := 5 * time.Second
+	base := relativeQuery(flightBase, 7*24*time.Hour)
+
+	// Key differences and non-default scopes must bypass Overview fallback.
+	variants := []struct {
+		name string
+		q    Query
+	}{
+		{"engine filter", func() Query { q := base; q.Engine = "ookla"; return q }()},
+		{"isp filter", func() Query { q := base; q.ISP = "Example ISP"; return q }()},
+		{"isp id filter", func() Query { q := base; q.ISPsSet, q.ISPIDs = true, []string{"i1"}; return q }()},
+		{"selected nodes", func() Query { q := base; q.NodesSet, q.NodeIDs = true, []string{"n1"}; return q }()},
+		{"different window length", relativeQuery(flightBase, 6*24*time.Hour)},
+		{"different ttl step", relativeQuery(flightBase.Add(ttl), 7*24*time.Hour)},
+		{"explicit window", func() Query { q := base; q.Relative = false; return q }()},
+	}
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &flightDB{}
+			s := &Store{DB: db, SummaryTTL: ttl, Now: clock}
+			seedCompletedOverview(&s.overviews, ttl, now, base, []SummaryComparison{{NodeID: "from-overview"}})
+			// Also seed the exact variant key in overviews for scoped variants to prove scope gating.
+			if tc.q.Relative && !tc.q.overviewInlinesSelectedNodes() {
+				seedCompletedOverview(&s.overviews, ttl, now, tc.q, []SummaryComparison{{NodeID: "scoped-overview"}})
+			}
+			if _, err := s.Summary(context.Background(), tc.q); err == nil {
+				t.Fatalf("%s: expected db error (must bypass Overview fallback)", tc.name)
+			}
+			if n := db.calls.Load(); n != 1 {
+				t.Fatalf("%s: db calls = %d, want 1", tc.name, n)
+			}
+		})
 	}
 }

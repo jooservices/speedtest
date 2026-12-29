@@ -64,10 +64,25 @@ func (c *Cached) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) 
 	if e == nil {
 		e = &entry{done: make(chan struct{})}
 		c.entries[key] = e
-		if len(c.entries) > 64 { // windows are few; drop stale ones rather than grow
+		if len(c.entries) > 64 {
 			for k, v := range c.entries {
 				if k != key && !v.expires.IsZero() && now.After(v.expires) {
 					delete(c.entries, k)
+				}
+			}
+			// Exact explicit bounds can create many keys within one TTL. Keep
+			// in-flight work, but bound completed snapshots to 64 entries.
+			for k, v := range c.entries {
+				if len(c.entries) <= 64 {
+					break
+				}
+				if k == key || v.expires.IsZero() {
+					continue
+				}
+				select {
+				case <-v.done:
+					delete(c.entries, k)
+				default:
 				}
 			}
 		}
@@ -98,8 +113,9 @@ func (c *Cached) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) 
 }
 
 func (c *Cached) key(q stats.Query) string {
-	step := c.TTL
-	r := func(t time.Time) int64 { return t.Truncate(step).UnixNano() }
-	return fmt.Sprintf("%s|%v|%d|%d|%d|%d|%s|%s|%s", strings.Join(q.NodeIDs, ","), q.NodesSet,
-		r(q.From), r(q.To), r(q.PreviousFrom), r(q.PreviousTo), q.Timezone, q.Bucket, q.Engine)
+	// Relative bounds were already canonicalized. Explicit bounds must stay exact:
+	// two user-selected windows inside one TTL step can contain different rows.
+	return fmt.Sprintf("%s|%v|%s|%v|%v|%d|%d|%d|%d|%s|%s|%s|%s", strings.Join(q.NodeIDs, ","), q.NodesSet,
+		strings.Join(q.ISPIDs, ","), q.ISPsSet, q.Relative,
+		q.From.UnixNano(), q.To.UnixNano(), q.PreviousFrom.UnixNano(), q.PreviousTo.UnixNano(), q.Timezone, q.Bucket, q.Engine, q.ISP)
 }

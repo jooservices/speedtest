@@ -3,7 +3,10 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,7 +41,8 @@ func TestOwnerNodesHTTPFlowIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewHandler(Options{Auth: authService, NodeCredentials: nodes.NewService(pool, appKey), OwnerNodes: &ownerapi.Store{DB: pool}})
+	credentialService := nodes.NewService(pool, appKey)
+	handler := NewHandler(Options{Auth: authService, NodeCredentials: credentialService, OwnerNodes: &ownerapi.Store{DB: pool}})
 	session, csrf := loginIntegrationOwner(t, handler)
 
 	call := func(method, path, body string, write bool, headers map[string]string) *httptest.ResponseRecorder {
@@ -61,7 +65,39 @@ func TestOwnerNodesHTTPFlowIntegration(t *testing.T) {
 		t.Fatalf("create = %d %s", created.Code, created.Body.String())
 	}
 	id := responseString(t, created.Body.Bytes(), "data", "node", "id")
+	digest := sha256.Sum256([]byte("flow-create-1"))
+	receiptHeaders := map[string]string{"X-Node-Creation-Receipt": hex.EncodeToString(digest[:])}
+	t.Run("AC1 creation receipt identifies only the committed attempt", func(t *testing.T) {
+		lookup := call(http.MethodGet, "/api/v1/nodes/creation-receipt", "", false, receiptHeaders)
+		if lookup.Code != http.StatusOK || lookup.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("creation receipt status = %d", lookup.Code)
+		}
+		var body struct {
+			Data map[string]string `json:"data"`
+		}
+		if err := json.Unmarshal(lookup.Body.Bytes(), &body); err != nil || len(body.Data) != 1 || body.Data["nodeId"] != id {
+			t.Fatalf("creation receipt response did not contain only the matching node ID: %v", err)
+		}
+		if _, err := credentialService.CreationReceipt(ctx, "another-owner", receiptHeaders["X-Node-Creation-Receipt"]); !errors.Is(err, nodes.ErrNotFound) {
+			t.Fatalf("foreign principal read = %v, want not found", err)
+		}
+		request := httptest.NewRequest(http.MethodGet, "http://center.test/api/v1/nodes/creation-receipt", nil)
+		request.Header.Set("X-Node-Creation-Receipt", receiptHeaders["X-Node-Creation-Receipt"])
+		anonymous := httptest.NewRecorder()
+		handler.ServeHTTP(anonymous, request)
+		if anonymous.Code != http.StatusUnauthorized {
+			t.Fatalf("anonymous receipt read = %d, want 401", anonymous.Code)
+		}
+	})
 	call(http.MethodPost, "/api/nodes", `{"name":"edge-0","expectedDown":500,"expectedUp":500}`, true, map[string]string{"Idempotency-Key": "flow-create-0"})
+	expiredDigest := sha256.Sum256([]byte("flow-create-0"))
+	expiredRef := hex.EncodeToString(expiredDigest[:])
+	if _, err := pool.Exec(ctx, `UPDATE api_idempotency SET expires_at=now() WHERE operation='create-node' AND key_hash=$1`, expiredRef); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(http.MethodGet, "/api/nodes/creation-receipt", "", false, map[string]string{"X-Node-Creation-Receipt": expiredRef}); rec.Code != http.StatusNotFound || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expired receipt status = %d, want uncached 404", rec.Code)
+	}
 
 	list := call(http.MethodGet, "/api/nodes?size=1", "", false, nil)
 	if list.Code != http.StatusOK {
@@ -139,6 +175,9 @@ func TestOwnerNodesHTTPFlowIntegration(t *testing.T) {
 	}
 	if rec := call(http.MethodDelete, "/api/nodes/"+id+"?confirm=true", "", true, map[string]string{"If-Match": current}); rec.Code != http.StatusNotFound {
 		t.Fatalf("repeated delete = %d, want 404", rec.Code)
+	}
+	if rec := call(http.MethodGet, "/api/v1/nodes/creation-receipt", "", false, receiptHeaders); rec.Code != http.StatusNotFound {
+		t.Fatalf("receipt for deleted node = %d, want 404", rec.Code)
 	}
 	t.Log("PASS: owner node API over HTTP: session reads, CSRF writes, pagination, ETag preconditions, commands and deletion")
 }

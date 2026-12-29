@@ -104,6 +104,18 @@ and the `notification_delivery_transitions` table keyed by outcome, with
 `failed` and `uncertain` seeded at 0. Rows already submitted get the migration
 time as `submitted_at`, which is a lower bound. Its down migration drops the
 column and the table, so the counters restart from 0 after a rollback.
+`00050_geo_provider_lease.sql` adds the nullable token of the one in-flight request
+of a paced geolocation provider and the lowest per-minute allowance used on the
+shared ledger. Its down migration drops those two columns; every center that
+expects them must be stopped first, because reservations for all providers use
+the same statement. `00051_results_history_order.sql` builds the descending
+history index concurrently for pagination, then drops it concurrently on rollback.
+An upgrade retry rebuilds an invalid index left by an interrupted build and
+reuses a valid index left by an interrupted journal write. A conflicting object
+under either migration index name stops the upgrade before index changes.
+Rollback rejects a conflicting object at the canonical name, and a retry also
+succeeds if the index is already gone.
+Its upgrade follows the released geolocation lease migration at version 50.
 SQL files are embedded by
 `migrations.Files`; the migration binary needs no source directory at runtime.
 Goose records applied versions in `goose_db_version`. Add a new numbered file

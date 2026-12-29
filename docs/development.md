@@ -348,3 +348,36 @@ Run it with `go test -count=1 -tags integration ./internal/center/stats -run
 TestStatisticsQueriesMeetLatencyTargetOnOneYearDataset -count=1 -v` using only a
 configured disposable database with `APP_ENV=test`. This test-only change does
 not introduce a user flow or change the API.
+
+### JOOST-247 controlled Speedtest fixture
+
+Acceptance test for the slow, recovery and failed-test alerts, loopback webhook receipts and shareable evidence.
+It uses synthetic Ookla-schema results over HTTP and never runs a real measurement or sends mail.
+
+    node tests/e2e/acceptance/joost-247-fixture.mjs single [output-dir]
+    node tests/e2e/acceptance/joost-247-fixture.mjs reciprocal-A <new-output-dir>
+    node tests/e2e/acceptance/joost-247-fixture.mjs reciprocal-B <new-output-dir>
+
+- `single`: one link, four results (40, 40, 40, 180 Mbps), expects one slow alert and one recovery.
+- `reciprocal-A|B`: two links with five results each. The named link gets 40, 40, 40, 180 and a failed test, the other stays at 180.
+  Expects slow, recovery and failed events on the named link only, three sent webhook deliveries and one shareable report per link.
+  Before any alert input it clears both notification quiet-hours endpoints through the settings API and reads the empty window back (API and database), so the run does not depend on the 23:00-07:00 Asia/Bangkok hold.
+- The fixture requires an explicitly configured `APP_ENV=local` or `APP_ENV=test` and five `SPEEDTEST_DB_*` connection settings
+  for a dedicated loopback database. Before reset it verifies the database, login, owner and fixture marker in a read-only connection.
+  A disagreement stops execution and reports the setting names without values.
+- The output directory must be new or empty. Reciprocal runs write `ledger.json`, `receipts.json` (actual webhook bodies), `counts.json`
+  (owner-scoped counts) and `shareable-link-A.csv` / `shareable-link-B.csv` (redacted reports). Every file is checked for tokens and the
+  database password before it is written, and the reports are also checked for private fixture markers.
+
+**Dedicated fixture database**
+
+Create a separate disposable database and set its owner to the fixture login. As owner, apply the fixture marker only to that database:
+
+    COMMENT ON DATABASE speedtest_fixture_247 IS 'speedtest-fixture:joost-247:v1';
+
+Use its name in `SPEEDTEST_DB_NAME`. The fixture resets the entire `public` schema, so preserve native integration and other data in different databases.
+An inherited `PGHOSTADDR`, `PGSERVICE`, `PGSERVICEFILE` or `E2E_BROWSER_ORIGIN` in process settings or `.env` causes a refusal before connection.
+
+**Completion marker**
+
+A successful run writes `COMPLETE.json` into the output directory as its last step. Consumers must use an output directory only if `COMPLETE.json` is present. A directory without it comes from a failed or interrupted run and must not be used. Rerun into a new, empty directory.

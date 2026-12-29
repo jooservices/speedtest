@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -906,4 +907,377 @@ func TestProviderBodyLimitAndRedirectIsolation(t *testing.T) {
 			t.Fatal("provider token was forwarded to another host")
 		}
 	})
+}
+
+func TestFreeIPAPIWithoutABrokerFollowsASafeRedirect(t *testing.T) {
+	var followed atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/redirected" {
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+			return
+		}
+		followed.Add(1)
+		_, _ = fmt.Fprint(w, `{"ipAddress":"198.51.100.7","countryCode":"US"}`)
+	}))
+	t.Cleanup(server.Close)
+	provider, err := newJSONProvider("freeipapi", server.URL, 0, "", defaultProviderConfig(), parseFreeIPAPI, freeIPAPIEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location, err := provider.Lookup(context.Background(), "198.51.100.7")
+	if err != nil || location.Country != "US" || followed.Load() != 1 {
+		t.Fatalf("lookup without a broker: country=%q error=%v followed=%d", location.Country, err, followed.Load())
+	}
+}
+
+var errLookupHarnessDown = errors.New("provider down")
+
+type lookupHarness struct {
+	core     *providerCore
+	outcomes []string
+}
+
+func newLookupHarness(threshold int) *lookupHarness {
+	h := &lookupHarness{}
+	h.core = &providerCore{
+		name:    "freeipapi",
+		timeout: time.Second,
+		limiter: newRateLimiter(0),
+		breaker: newCircuitBreaker(threshold, time.Hour),
+		observe: func(_, outcome string) { h.outcomes = append(h.outcomes, outcome) },
+	}
+	return h
+}
+
+func (h *lookupHarness) lookup(ctx context.Context, failed bool, err error) (Location, error) {
+	return h.core.lookup(ctx, func(context.Context) (Location, bool, error) {
+		return Location{}, failed, err
+	})
+}
+
+func (h *lookupHarness) state() (int, bool, time.Time) {
+	b := h.core.breaker
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.failures, b.probe, b.openUntil
+}
+
+// setHalfOpen puts the breaker in an explicit half-open state: the open window
+// ended in the past and no probe is in flight.
+func (h *lookupHarness) setHalfOpen(failures int) {
+	b := h.core.breaker
+	b.mu.Lock()
+	b.failures = failures
+	b.openUntil = time.Now().Add(-time.Minute)
+	b.probe = false
+	b.mu.Unlock()
+}
+
+func (h *lookupHarness) requireHalfOpenIntact(t *testing.T, failures int) {
+	t.Helper()
+	got, probe, openUntil := h.state()
+	if got != failures || probe || openUntil.IsZero() || !openUntil.Before(time.Now()) {
+		t.Fatalf("half-open state changed: failures=%d probe=%v openUntil=%v", got, probe, openUntil)
+	}
+	if allowed, isProbe := h.core.breaker.Allow(); !allowed || !isProbe {
+		t.Fatalf("probe slot was not released: allowed=%v probe=%v", allowed, isProbe)
+	}
+}
+
+func TestProviderLookupQuotaRefusalsKeepBreakerClosed(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failed=%v", failed), func(t *testing.T) {
+			h := newLookupHarness(2)
+			for i := 0; i < 5; i++ {
+				if _, err := h.lookup(context.Background(), failed, ErrBudgetExhausted); !errors.Is(err, ErrBudgetExhausted) {
+					t.Fatalf("refusal %d = %v", i, err)
+				}
+			}
+			if got, _, openUntil := h.state(); got != 0 || !openUntil.IsZero() {
+				t.Fatalf("refusals changed breaker: failures=%d openUntil=%v", got, openUntil)
+			}
+			got, err := h.core.lookup(context.Background(), func(context.Context) (Location, bool, error) {
+				return Location{Country: "US"}, false, nil
+			})
+			if err != nil || got.Country != "US" {
+				t.Fatalf("lookup with quota available = %+v, %v", got, err)
+			}
+			want := strings.Repeat("budget_exhausted,", 5) + "success"
+			if joined := strings.Join(h.outcomes, ","); joined != want {
+				t.Fatalf("outcomes = %q, want %q", joined, want)
+			}
+		})
+	}
+}
+
+func TestProviderLookupQuotaRefusalPreservesFailureCount(t *testing.T) {
+	for _, failed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failed=%v", failed), func(t *testing.T) {
+			h := newLookupHarness(2)
+			if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+				t.Fatalf("first failure = %v", err)
+			}
+			if _, err := h.lookup(context.Background(), failed, ErrBudgetExhausted); !errors.Is(err, ErrBudgetExhausted) {
+				t.Fatalf("refusal = %v", err)
+			}
+			if got, _, _ := h.state(); got != 1 {
+				t.Fatalf("failure count after refusal = %d, want 1", got)
+			}
+			if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+				t.Fatalf("second genuine failure = %v", err)
+			}
+			if _, _, openUntil := h.state(); openUntil.IsZero() {
+				t.Fatal("breaker did not open at the genuine failure threshold")
+			}
+		})
+	}
+}
+
+func TestProviderLookupQuotaRefusalAbandonsHalfOpenProbe(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	if _, err := h.lookup(context.Background(), true, ErrBudgetExhausted); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("refused probe = %v", err)
+	}
+	if h.outcomes[len(h.outcomes)-1] != "budget_exhausted" {
+		t.Fatalf("outcomes = %v", h.outcomes)
+	}
+	h.requireHalfOpenIntact(t, 2)
+}
+
+func TestProviderLookupQuotaRefusalYieldsToCancellation(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := h.core.lookup(ctx, func(context.Context) (Location, bool, error) {
+		cancel()
+		return Location{}, true, ErrBudgetExhausted
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation did not take precedence: %v", err)
+	}
+	h.requireHalfOpenIntact(t, 2)
+}
+
+func TestProviderLookupQuotaGenuineFailuresOpenBreaker(t *testing.T) {
+	h := newLookupHarness(2)
+	for i := 0; i < 2; i++ {
+		if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+			t.Fatalf("failure %d = %v", i, err)
+		}
+	}
+	calls := 0
+	_, err := h.core.lookup(context.Background(), func(context.Context) (Location, bool, error) {
+		calls++
+		return Location{}, false, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "circuit breaker is open") || calls != 0 {
+		t.Fatalf("open breaker = %v, calls=%d", err, calls)
+	}
+}
+
+func TestProviderLookupQuotaGenuineProbeFailureReopensBreaker(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	if _, err := h.lookup(context.Background(), true, errLookupHarnessDown); !errors.Is(err, errLookupHarnessDown) {
+		t.Fatalf("probe failure = %v", err)
+	}
+	if _, probe, openUntil := h.state(); probe || !openUntil.After(time.Now()) {
+		t.Fatalf("breaker not reopened: probe=%v openUntil=%v", probe, openUntil)
+	}
+}
+
+func TestProviderLookupQuotaTimeoutCountsAsFailure(t *testing.T) {
+	h := newLookupHarness(1)
+	h.core.timeout = -time.Second // request context is already expired; no waiting
+	if _, err := h.lookup(context.Background(), false, nil); err != nil {
+		t.Fatalf("lookup = %v", err)
+	}
+	if _, _, openUntil := h.state(); openUntil.IsZero() {
+		t.Fatal("provider timeout was not counted as a failure")
+	}
+}
+
+// The durable shared reservation owns FreeIPAPI pacing when present. Running
+// the old one-second local limiter alongside its 1.010-second database interval
+// made an otherwise idle Center refuse its own next request.
+func TestFreeIPAPISharedBudgetAvoidsDoublePacing(t *testing.T) {
+	for _, rate := range []int{60, 30} {
+		cfg := defaultProviderConfig()
+		cfg.IPWhoEnabled, cfg.RIPEStatEnabled = false, false
+		cfg.FreeIPAPIRequestsPerMinute = rate
+		broker, err := NewBudgetBroker(cfg, newProviderBudgetStore())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name   string
+			broker *budget.Broker
+			want   time.Duration
+		}{
+			{name: "shared ledger", broker: broker, want: 0},
+			{name: "local fallback", want: time.Minute / time.Duration(rate)},
+		} {
+			t.Run(fmt.Sprintf("%d/min/%s", rate, tc.name), func(t *testing.T) {
+				cfg.Budget = tc.broker
+				providers, err := extraProviders(cfg, nil)
+				if err != nil || len(providers) != 1 {
+					t.Fatalf("FreeIPAPI providers = %d, %v", len(providers), err)
+				}
+				provider, ok := providers[0].(*jsonProvider)
+				if !ok {
+					t.Fatalf("FreeIPAPI provider type = %T", providers[0])
+				}
+				if provider.core.limiter.interval != tc.want {
+					t.Fatalf("local interval = %v, want %v when shared budget is %t", provider.core.limiter.interval, tc.want, tc.broker != nil)
+				}
+			})
+		}
+	}
+}
+
+func TestAC3LocalQuotaStoreFailureDoesNotOpenProviderCircuit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, `{"ip":"8.8.8.8","country_code":"US"}`)
+	}))
+	defer server.Close()
+
+	store := newProviderBudgetStore()
+	store.err = errors.New("simulated local PostgreSQL reservation failure")
+	broker, err := budget.New(map[string]budget.Limit{"ipinfo-lite": {PerDay: 10}}, store, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := providerTestConfig()
+	cfg.IPInfoURL, cfg.IPInfoRequestsPerMinute, cfg.Budget = server.URL+"/lite", 0, broker
+	provider, err := NewIPInfoLiteProvider(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.core.breaker = newCircuitBreaker(2, time.Hour)
+	provider.core.limiter = newRateLimiter(0)
+	for i := 0; i < 2; i++ {
+		if _, err := provider.Lookup(context.Background(), "8.8.8.8"); err == nil {
+			t.Fatalf("local quota-store failure %d unexpectedly succeeded", i)
+		}
+	}
+	beforeRecoveryCalls := calls.Load()
+	provider.core.breaker.mu.Lock()
+	failures, openUntil := provider.core.breaker.failures, provider.core.breaker.openUntil
+	provider.core.breaker.mu.Unlock()
+	store.err = nil
+	_, recoveryErr := provider.Lookup(context.Background(), "8.8.8.8")
+	if beforeRecoveryCalls != 0 || failures != 0 || !openUntil.IsZero() || recoveryErr != nil || calls.Load() != 1 {
+		t.Fatalf("local quota-store failure affected provider circuit: HTTP before=%d after=%d, failures=%d, open=%t, recovery=%v", beforeRecoveryCalls, calls.Load(), failures, !openUntil.IsZero(), recoveryErr)
+	}
+}
+
+func TestAC3LocalQuotaStoreFailureReleasesHalfOpenProbe(t *testing.T) {
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	if _, err := h.lookup(context.Background(), true, errQuotaStoreUnavailable); !errors.Is(err, errQuotaStoreUnavailable) {
+		t.Fatalf("local quota-store failure = %v", err)
+	}
+	if failures, probe, openUntil := h.state(); failures != 2 || probe || !openUntil.Before(time.Now()) {
+		t.Fatalf("local failure changed half-open state: failures=%d probe=%v openUntil=%v", failures, probe, openUntil)
+	}
+	if _, err := h.lookup(context.Background(), false, nil); err != nil {
+		t.Fatalf("available quota could not recover the released probe: %v", err)
+	}
+}
+
+func TestProviderLookupCooldownWriteFailureIsLocalForFreeIPAPIOnly(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		failures int
+	}{{"freeipapi", 1}, {"ipwho", 2}} {
+		h := newLookupHarness(2)
+		h.core.name = tc.provider
+		h.core.breaker.failures = 1
+		if _, err := h.lookup(context.Background(), true, errCooldownNotPersisted); !errors.Is(err, errCooldownNotPersisted) {
+			t.Fatalf("%s: error=%v", tc.provider, err)
+		}
+		if failures, _, _ := h.state(); failures != tc.failures {
+			t.Fatalf("%s: breaker failures=%d, want %d", tc.provider, failures, tc.failures)
+		}
+	}
+	h := newLookupHarness(2)
+	h.setHalfOpen(2)
+	_, _ = h.lookup(context.Background(), true, errCooldownNotPersisted)
+	h.requireHalfOpenIntact(t, 2)
+}
+
+func TestFreeIPAPIQuotaUsesTheLongerAdvertisedDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		status           int
+		ttlHeader, retry string
+		want             time.Duration
+	}{
+		{"retry-after only", 429, "", "65", 65 * time.Second},
+		{"retry-after longer", 429, "5", "65", 65 * time.Second},
+		{"x-ttl longer", 429, "90", "65", 90 * time.Second},
+		{"missing", 429, "", "", 0},
+		{"not a number", 429, "", "soon", 0},
+		{"negative", 429, "5", "-65", 5 * time.Second},
+		{"zero", 429, "", "0", 0},
+		{"not a 429", 200, "", "65", 0},
+		{"retry-after over a day", 429, "", "172800", 48 * time.Hour},
+		{"x-ttl over a day", 200, "172800", "", 48 * time.Hour},
+		{"largest representable", 429, "", "9223372036", 9223372036 * time.Second},
+		{"first unrepresentable", 429, "", "9223372037", time.Duration(math.MaxInt64)},
+		{"retry-after beyond a duration", 429, "5", "9223372036854775807", time.Duration(math.MaxInt64)},
+		{"retry-after beyond an integer", 429, "", "99999999999999999999", time.Duration(math.MaxInt64)},
+		{"x-ttl beyond a duration", 200, "9223372036854775807", "", time.Duration(math.MaxInt64)},
+		{"x-ttl beyond an integer", 429, "99999999999999999999", "65", time.Duration(math.MaxInt64)},
+		{"overflowing garbage", 429, "", "99999999999999999999x", 0},
+	} {
+		header := http.Header{}
+		header.Set("X-Ttl", tc.ttlHeader)
+		header.Set("Retry-After", tc.retry)
+		if _, ttl := freeIPAPIQuota(&http.Response{StatusCode: tc.status, Header: header}, time.Time{}); ttl != tc.want {
+			t.Errorf("%s: ttl=%v, want %v", tc.name, ttl, tc.want)
+		}
+		if _, ttl := quotaHeaders(header); tc.ttlHeader == "" && ttl != 0 {
+			t.Errorf("%s: the shared parser read Retry-After: %v", tc.name, ttl)
+		}
+	}
+}
+
+func TestFreeIPAPIQuotaReadsARetryAfterDate(t *testing.T) {
+	now := time.Date(2026, time.December, 28, 12, 0, 0, 0, time.UTC)
+	const served = "Mon, 28 Dec 2026 09:00:00 GMT"
+	const later = "Mon, 28 Dec 2026 12:05:00 GMT"
+	for _, tc := range []struct {
+		name                   string
+		status                 int
+		date, ttlHeader, retry string
+		want                   time.Duration
+	}{
+		{"counts from the response Date", 429, served, "", "Mon, 28 Dec 2026 09:02:00 GMT", 2 * time.Minute},
+		{"without Date counts from now", 429, "", "", later, 5 * time.Minute},
+		{"invalid Date counts from now", 429, "yesterday", "", later, 5 * time.Minute},
+		{"over a day", 429, served, "", "Wed, 30 Dec 2026 09:00:00 GMT", 48 * time.Hour},
+		{"rfc 850", 429, served, "", "Monday, 28-Dec-26 09:02:00 GMT", 2 * time.Minute},
+		{"asctime", 429, served, "", "Mon Dec 28 09:02:00 2026", 2 * time.Minute},
+		{"x-ttl longer", 429, served, "300", "Mon, 28 Dec 2026 09:02:00 GMT", 5 * time.Minute},
+		{"date longer than x-ttl", 429, served, "5", "Mon, 28 Dec 2026 09:02:00 GMT", 2 * time.Minute},
+		{"past date", 429, served, "", "Mon, 28 Dec 2026 08:00:00 GMT", 0},
+		{"past date keeps x-ttl", 429, "", "5", served, 5 * time.Second},
+		{"malformed", 429, served, "", "Mon, 28 Dec 2026", 0},
+		{"beyond a duration", 429, served, "", "Fri, 31 Dec 9999 23:59:59 GMT", time.Duration(math.MaxInt64)},
+		{"not a 429", 200, served, "", later, 0},
+	} {
+		header := http.Header{}
+		header.Set("Date", tc.date)
+		header.Set("X-Ttl", tc.ttlHeader)
+		header.Set("Retry-After", tc.retry)
+		_, ttl := freeIPAPIQuota(&http.Response{StatusCode: tc.status, Header: header}, now)
+		if ttl != tc.want {
+			t.Errorf("%s: ttl=%v, want %v", tc.name, ttl, tc.want)
+		}
+	}
 }

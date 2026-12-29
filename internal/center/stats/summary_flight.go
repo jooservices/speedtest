@@ -22,46 +22,111 @@ type summaryFlights struct {
 }
 
 type summaryFlight struct {
-	done    chan struct{}
-	items   []SummaryComparison
-	err     error
-	waiters int
-	cancel  context.CancelFunc
-	expires time.Time
+	done     chan struct{}
+	overview Overview
+	err      error
+	waiters  int
+	cancel   context.CancelFunc
+	expires  time.Time
 }
 
-type summaryCompute func(context.Context, Query) ([]SummaryComparison, error)
+type overviewCompute func(context.Context, Query) (Overview, error)
 
-func (f *summaryFlights) do(ctx context.Context, ttl time.Duration, clock func() time.Time, q Query, compute summaryCompute) ([]SummaryComparison, error) {
+func (f *summaryFlights) doOverview(ctx context.Context, ttl time.Duration, clock func() time.Time, q Query, compute overviewCompute) (Overview, error) {
+	return f.doOverviewWithFallback(ctx, ttl, clock, q, nil, compute)
+}
+
+func (f *summaryFlights) doOverviewWithFallback(ctx context.Context, ttl time.Duration, clock func() time.Time, q Query, fallback *summaryFlights, compute overviewCompute) (Overview, error) {
 	now := clock()
 	key := summaryKey(q, ttl)
+	if items, ok, err := f.fallbackItems(ctx, key, now, fallback); err != nil {
+		return Overview{}, err
+	} else if ok {
+		return Overview{Items: items}, nil
+	}
 	e := f.join(ctx, key, now, ttl, q, compute)
 
 	select {
 	case <-e.done:
 		if e.err != nil {
-			return nil, e.err
+			return Overview{}, e.err
 		}
-		return cloneSummaries(e.items), nil
+		return cloneOverview(e.overview), nil
 	case <-ctx.Done():
-		f.mu.Lock()
-		e.waiters--
-		select {
-		case <-e.done:
-		default:
-			if e.waiters == 0 {
-				e.cancel()
-				if f.entries[key] == e {
-					delete(f.entries, key)
-				}
-			}
-		}
-		f.mu.Unlock()
-		return nil, ctx.Err()
+		f.leave(key, e)
+		return Overview{}, ctx.Err()
 	}
 }
 
-func (f *summaryFlights) join(ctx context.Context, key string, now time.Time, ttl time.Duration, q Query, compute summaryCompute) *summaryFlight {
+func (f *summaryFlights) fallbackItems(ctx context.Context, key string, now time.Time, fallback *summaryFlights) ([]SummaryComparison, bool, error) {
+	if fallback == nil || f.hasEntry(key, now) {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	items, ok := fallback.lookupCompletedItems(key, now)
+	return items, ok, nil
+}
+
+func (f *summaryFlights) leave(key string, e *summaryFlight) {
+	f.mu.Lock()
+	e.waiters--
+	select {
+	case <-e.done:
+	default:
+		if e.waiters == 0 {
+			e.cancel()
+			if f.entries[key] == e {
+				delete(f.entries, key)
+			}
+		}
+	}
+	f.mu.Unlock()
+}
+
+func (f *summaryFlights) hasEntry(key string, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.entries[key]
+	if e == nil {
+		return false
+	}
+	if !e.expires.IsZero() && !now.Before(e.expires) {
+		delete(f.entries, key)
+		return false
+	}
+	return true
+}
+
+func (f *summaryFlights) lookupCompletedItems(key string, now time.Time) ([]SummaryComparison, bool) {
+	f.mu.Lock()
+	e := f.entries[key]
+	if e == nil {
+		f.mu.Unlock()
+		return nil, false
+	}
+	if !e.expires.IsZero() && !now.Before(e.expires) {
+		delete(f.entries, key)
+		f.mu.Unlock()
+		return nil, false
+	}
+	select {
+	case <-e.done:
+	default:
+		f.mu.Unlock()
+		return nil, false
+	}
+	if e.expires.IsZero() || e.err != nil {
+		f.mu.Unlock()
+		return nil, false
+	}
+	items := e.overview.Items
+	f.mu.Unlock()
+	return cloneSummaries(items), true
+}
+
+func (f *summaryFlights) join(ctx context.Context, key string, now time.Time, ttl time.Duration, q Query, compute overviewCompute) *summaryFlight {
 	f.mu.Lock()
 	if f.entries == nil {
 		f.entries = map[string]*summaryFlight{}
@@ -83,10 +148,10 @@ func (f *summaryFlights) join(ctx context.Context, key string, now time.Time, tt
 	return e
 }
 
-func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, q Query, expires time.Time, compute summaryCompute) {
-	items, err := compute(ctx, q)
+func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, q Query, expires time.Time, compute overviewCompute) {
+	overview, err := compute(ctx, q)
 	f.mu.Lock()
-	e.items, e.err = items, err
+	e.overview, e.err = overview, err
 	if err != nil {
 		if f.entries[key] == e {
 			delete(f.entries, key)
@@ -97,6 +162,12 @@ func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, 
 	f.mu.Unlock()
 	e.cancel()
 	close(e.done)
+}
+
+func cloneOverview(in Overview) Overview {
+	return Overview{Items: cloneSummaries(in.Items),
+		Current:  FleetMetrics{Ping: cloneFloat(in.Current.Ping), IPChanges: in.Current.IPChanges},
+		Previous: FleetMetrics{Ping: cloneFloat(in.Previous.Ping), IPChanges: in.Previous.IPChanges}}
 }
 
 func (f *summaryFlights) pruneLocked(keep string, now time.Time) {
