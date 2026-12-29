@@ -54,8 +54,11 @@ func ConfigFromEnv() (Config, error) {
 	return c, nil
 }
 
-// Ookla is immutable after construction and safe for concurrent Run calls.
-type Ookla struct{ config Config }
+// Ookla is safe for concurrent Run calls. Its configuration is immutable.
+type Ookla struct {
+	config Config
+	ver    *versionState
+}
 
 var _ Engine = (*Ookla)(nil)
 
@@ -74,7 +77,7 @@ func NewOokla(c Config) (*Ookla, error) {
 		c.Args = []string{"--accept-license", "--accept-gdpr", "-f", "json"}
 	}
 	c.Args = append([]string{}, c.Args...)
-	return &Ookla{config: c}, nil
+	return &Ookla{config: c, ver: newVersionState()}, nil
 }
 
 // capture drains output while bounding retained memory, even for a noisy process.
@@ -120,17 +123,29 @@ func (e *Ookla) Run(ctx context.Context, opts Options) (Result, error) {
 		args = append(args, "--ip", opts.SourceIP)
 	}
 	cmd := exec.CommandContext(ctx, e.config.Binary, args...)
+	var probe versionProbe
+	if cmd.Err == nil {
+		probe = e.startVersionProbe(ctx, cmd.Path)
+	}
+	result, err := runOoklaMeasurement(ctx, cmd)
+	if cmd.ProcessState != nil {
+		result.versionProbe = probe
+	}
+	return result, err
+}
+
+func runOoklaMeasurement(ctx context.Context, cmd *exec.Cmd) (Result, error) {
 	// Inherited pipes from a wrapper's descendants must not delay cancellation indefinitely.
 	cmd.WaitDelay = 100 * time.Millisecond
 	var stdout, stderr capture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
-	if ctx.Err() != nil {
+	if measurementErr := ctx.Err(); measurementErr != nil {
 		class := Canceled
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(measurementErr, context.DeadlineExceeded) {
 			class = Timeout
 		}
-		return failed(Result{}, class, ctx.Err())
+		return failed(Result{}, class, measurementErr)
 	}
 	if err != nil {
 		class := classify(string(stdout.data) + "\n" + string(stderr.data))
