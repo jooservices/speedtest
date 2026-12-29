@@ -115,6 +115,28 @@ def panel(n: int, title: str, kind: str, queries: list[tuple[str, str]], x: int,
     }
 
 
+# The only target labels probe.sh emits today: scheme://host[:port], host = ASCII lower-case DNS name/IPv4 exactly as requested (a-z 0-9 . _ -, <= 253 chars, no colon) or
+# a bracketed lower-case IPv6, port = digits only. A colon is allowed only inside brackets or before a numeric port, so a raw legacy
+# PROBE_URL with userinfo ("https://user:secret"), path, query, quote or newline is not a safe label. The literal "invalid" is handled apart. One pattern, shared by the alert SQL and dashboard panels 10 and 13.
+SAFE_TARGET_PATTERN = r"^https?://([a-z0-9._-]{1,253}|\[[0-9a-f:.]{2,45}\])(:[0-9]{1,5})?$"
+SAFE_TARGET_PREDICATE = f"re_match(target, '{SAFE_TARGET_PATTERN}')"
+UNSAFE_TARGET_LABEL = "unsafe or legacy target (hidden)"
+# target column for dashboard queries: the raw value only when safe (or the literal 'invalid', a visible operator cue), otherwise one constant label (grouped and counted, never shown).
+DASHBOARD_TARGET_SQL = f"CASE WHEN target = 'invalid' OR {SAFE_TARGET_PREDICATE} THEN target ELSE '{UNSAFE_TARGET_LABEL}' END AS target"
+# probe.sh adds `probe_id`: 12 lower-case hex digits computed on the host (observe.sh -> probe_id.py) as HMAC-SHA256 under a host-local key over the
+# named probe's normalized configuration, so it is deterministic (a restart keeps the failure streak) and keyed (no path, host or credential can be
+# recovered from it). It keeps two probes on one origin (same safe `target`, different base paths) and a reconfigured probe apart.
+# probe.sh refuses to write a record without it, so NO new row can be unkeyed. Rows written before the field existed have no probe_id: they form the
+# single explicit partition LEGACY_PROBE_ID (history only, it ages out with the retention). A value that is not exactly 12 lower-case hex digits
+# (including the literal 'legacy') is excluded from the alert rows and shown as 'hidden' on the panels.
+PROBE_ID_PATTERN = "^[0-9a-f]{12}$"
+LEGACY_PROBE_ID = "legacy"
+PROBE_ID_VALID_SQL = f"(probe_id IS NULL OR re_match(probe_id, '{PROBE_ID_PATTERN}'))"
+PROBE_ID_KEY_SQL = f"COALESCE(probe_id, '{LEGACY_PROBE_ID}')"
+# Panels 10 and 13 show "target [probe_id]" in their one existing display column, so two probes on one origin never merge into one row.
+DASHBOARD_PROBE_SQL = f"CASE WHEN probe_id IS NULL THEN '{LEGACY_PROBE_ID}' WHEN re_match(probe_id, '{PROBE_ID_PATTERN}') THEN probe_id ELSE 'hidden' END AS probe_id"
+
+
 def dashboard() -> dict:
     panels = [
         panel(1, "Requests per second by status class", "line", [("sum by (status_class) (rate(http_requests_total[5m]))", "http_requests_total")], 0, 0, "short",
@@ -137,10 +159,20 @@ def dashboard() -> dict:
         panel(7, "Database pool", "line", [("speedtest_db_pool_acquired_connections", "speedtest_db_pool_acquired_connections"), ("speedtest_db_pool_max_connections", "speedtest_db_pool_max_connections")], 0, 21, "short"),
         panel(8, "Seconds since each background job last succeeded", "line", [("time() - speedtest_job_last_success_timestamp_seconds", "speedtest_job_last_success_timestamp_seconds")], 12, 21, "seconds"),
         panel(9, "Errors in the logs", "bar", [("SELECT histogram(_timestamp, '5 minutes') AS ts, count(*) AS errors FROM \"speedtest_logs\" WHERE level = 'ERROR' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 28, "short", columns=("ts", ["errors"])),
-        panel(10, "Uptime probe: /readyz status", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, max(readyz) AS readyz FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 12, 28, "short",
-              "200 is healthy, 0 is no answer.", columns=("ts", ["readyz"])),
-        panel(11, "Disk free (%) and certificate days left", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, min(disk_free_pct) AS disk_free_pct, min(cert_days) AS cert_days FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 35, "short", columns=("ts", ["disk_free_pct", "cert_days"])),
+        panel(10, "Probe replies by target (observed)", "table", [("SELECT target || ' [' || probe_id || ']' AS target, "
+              "SUM(CASE WHEN readyz = 200 THEN 1 ELSE 0 END) AS healthy, "
+              "SUM(CASE WHEN readyz = 0 THEN 1 ELSE 0 END) AS no_reply, "
+              "SUM(CASE WHEN readyz <> 0 AND readyz <> 200 THEN 1 ELSE 0 END) AS unhealthy "
+              f"FROM (SELECT {DASHBOARD_TARGET_SQL}, {DASHBOARD_PROBE_SQL}, readyz FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t "
+              "GROUP BY target, probe_id ORDER BY target, probe_id", "speedtest_logs")], 12, 28, "short",
+              "Observed HTTP 200, no-reply and non-200 counts for each target in the selected range. Missing scheduled probes require the separate paired ledger.", columns=("target", ["healthy", "no_reply", "unhealthy"])),
+        panel(11, "Disk free (%) and certificate days left", "line", [("SELECT histogram(_timestamp, '5 minutes') AS ts, min(disk_free_pct) AS disk_free_pct, min(CASE WHEN cert_days >= 0 THEN cert_days END) AS cert_days FROM \"speedtest_logs\" WHERE component = 'probe' GROUP BY ts ORDER BY ts", "speedtest_logs")], 0, 35, "short",
+              "Certificate days ignore cert_days = -1 (no certificate read, e.g. the internal HTTP probe); disk free is unchanged.", columns=("ts", ["disk_free_pct", "cert_days"])),
         panel(12, "Results accepted, duplicate and rejected per minute", "line", [("sum by (status) (rate(speedtest_results_ingested_total[5m])) * 60", "speedtest_results_ingested_total")], 12, 35, "short"),
+        panel(13, "Probe outcomes per target (observed lines)", "table", [(f"SELECT target || ' [' || probe_id || ']' AS target, COALESCE(outcome, 'unknown (no outcome logged)') AS outcome, COUNT(*) AS probes FROM (SELECT {DASHBOARD_TARGET_SQL}, {DASHBOARD_PROBE_SQL}, outcome FROM \"speedtest_logs\" WHERE component = 'probe' AND target IS NOT NULL) AS t GROUP BY target, probe_id, outcome ORDER BY target, probe_id, outcome", "speedtest_logs")], 0, 42, "short",
+              "Counts the probe log lines that were observed in the selected range, per target and outcome. Lines from before the outcome field show as unknown. "
+              "Scheduled probes that logged nothing are not inferred, so a gap is invisible here; the separate 24h paired ledger is the complete record of scheduled probes.",
+              columns=("target", ["outcome", "probes"])),
     ]
     return {"version": 5, "title": DASHBOARD_TITLE, "description": "Health of the Speedtest center: traffic, errors, latency, stale nodes, notifications, database pool and jobs.",
             "role": "", "owner": "", "tabs": [{"tabId": "default", "name": "Overview", "panels": panels}],
@@ -157,14 +189,43 @@ def promql_alert(name: str, metric: str, query: str, operator: str, threshold: f
             "period": minutes, "description": description, "silence": silence}
 
 
-def sql_alert(name: str, sql: str, threshold: int, minutes: int, description: str, silence: int = 30) -> dict:
+def sql_alert(name: str, sql: str, threshold: int, minutes: int, description: str, silence: int = 30, event_type: str = "ui") -> dict:
     return {"name": name, "stream": LOG_STREAM, "stream_type": "logs", "kind": "sql", "sql": sql, "operator": ">=", "threshold": threshold,
-            "period": minutes, "description": description, "silence": silence}
+            "period": minutes, "description": description, "silence": silence, "event_type": event_type}
+
+
+# One line per affected probe in the alert notification (OpenObserve row_template; the destination template renders them as {rows}).
+# {target}, {probe_id} and {n} are the three columns _probe_sql selects. No quote, backslash or line break, so the rendered destination JSON stays valid.
+PROBE_ROW_TEMPLATE = "[{target} probe={probe_id} failures={n}] "
+PROBE_ROW_RULES = ("speedtest-probe-unreachable", "speedtest-readyz-failing")
+
+
+def _probe_sql(failure: str, recovery: str) -> str:
+    """One row per valid (target, probe_id) with two or more distinct failures after that probe's own latest recovery in the engine's time window."""
+    return (f"SELECT target, probe_id, COUNT(DISTINCT _timestamp) AS n FROM (SELECT target, {PROBE_ID_KEY_SQL} AS probe_id, readyz, _timestamp, "
+            f"MAX(CASE WHEN {recovery} THEN _timestamp END) OVER (PARTITION BY target, {PROBE_ID_KEY_SQL}) AS recovered "
+            f"FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND target IS NOT NULL AND target NOT IN ('', 'invalid') "
+            f"AND {SAFE_TARGET_PREDICATE} AND {PROBE_ID_VALID_SQL} AND COALESCE(outcome, '') <> 'invalid_target') AS p "
+            f"WHERE {failure} AND (recovered IS NULL OR _timestamp > recovered) "
+            f"GROUP BY target, probe_id HAVING COUNT(DISTINCT _timestamp) >= 2")
+
+
+# Scheduled configuration alert for a probe that cannot form its request (outcome invalid_target: unusable PROBE_URL, or curl exit 3).
+# OpenObserve v1.1.2 compares the trigger threshold with the number of rows the query returns, so the query is deliberately
+# NOT an aggregate: each qualifying probe line is one row and one row is enough (the fault is deterministic, not an outage).
+# Only bounded enum fields are selected: never target, never a URL. Fixed name; it is the only rule that reads this outcome.
+INVALID_TARGET_SQL = (f"SELECT outcome, stage, curl_family FROM \"{LOG_STREAM}\" "
+                      f"WHERE component = 'probe' AND outcome = 'invalid_target'")
+
+
+# New alert name -> the stored name it replaces; that alert is renamed in place under the same id.
+LEGACY_NAMES = {"speedtest-probe-unreachable": "speedtest-center-down"}
 
 
 ALERTS = [
-    sql_alert("speedtest-center-down", f"SELECT count(*) AS n FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND readyz = 0", 2, 3, "The uptime probe gets no answer from the center twice in 3 minutes: the center is down or unreachable. Runbook: docs/operations.md#center-down", 10),
-    sql_alert("speedtest-readyz-failing", f"SELECT count(*) AS n FROM \"{LOG_STREAM}\" WHERE component = 'probe' AND readyz > 0 AND readyz <> 200", 2, 5, "The center answers but /readyz is not 200 (usually the database): twice in 5 minutes. Runbook: docs/operations.md#readyz-failing"),
+    sql_alert("speedtest-probe-unreachable", _probe_sql("readyz = 0", "readyz > 0"), 1, 3, "Two probe attempts received no HTTP response from the same target within 3 minutes. Check the probe path and internal readiness. Runbook: docs/operations.md#probe-unreachable", 10, "alerts"),
+    sql_alert("speedtest-readyz-failing", _probe_sql("readyz > 0 AND readyz <> 200", "readyz = 200"), 1, 5, "A target returned two non-200 readiness responses within 5 minutes since its last HTTP 200. Runbook: docs/operations.md#readyz-failing", event_type="alerts"),
+    sql_alert("speedtest-probe-target-invalid", INVALID_TARGET_SQL, 1, 5, "The uptime probe cannot build its request from PROBE_URL, so it checks nothing. Fix the probe configuration. Runbook: docs/operations.md#probe-target-invalid", 60, "alerts"),
     promql_alert("speedtest-5xx-rate", "http_requests_total", "sum(rate(http_requests_total{status_class=\"5xx\"}[5m]))", ">", 0.05, 5, "The center answers server errors. Runbook: docs/operations.md#server-errors"),
     promql_alert("speedtest-latency-p95", "http_request_duration_seconds_bucket", "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))", ">", 1.0, 10, "p95 request latency above one second. Runbook: docs/operations.md#slow-requests"),
     promql_alert("speedtest-no-results", "speedtest_last_result_age_seconds", "speedtest_last_result_age_seconds", ">", 7200, 5, "No result arrived for two hours (twice the default interval). Runbook: docs/operations.md#no-results"),
@@ -183,14 +244,14 @@ ALERTS = [
 
 
 def alert_body(a: dict, destinations: list[str]) -> dict:
-    cond = {"type": a["kind"], "conditions": None, "search_event_type": "ui", "multi_time_range": []}
+    cond = {"type": a["kind"], "conditions": None, "search_event_type": a.get("event_type", "ui"), "multi_time_range": []}
     if a["kind"] == "sql":
         cond["sql"] = a["sql"]
     else:
         cond["promql"] = a["promql"]
         cond["promql_condition"] = {"column": "value", "operator": a["operator"], "value": a["threshold"]}
     return {"name": a["name"], "stream_type": a["stream_type"], "stream_name": a["stream"], "is_real_time": False, "enabled": True,
-            "description": a["description"], "destinations": destinations, "context_attributes": {}, "row_template": "", "query_condition": cond,
+            "description": a["description"], "destinations": destinations, "context_attributes": {}, "row_template": PROBE_ROW_TEMPLATE if a["name"] in PROBE_ROW_RULES else "", "query_condition": cond,
             "trigger_condition": {"period": a["period"], "operator": a["operator"], "threshold": int(a["threshold"]) if a["kind"] == "sql" else 1,
                                   "frequency": 1, "cron": "", "frequency_type": "minutes", "silence": a["silence"]}}
 
@@ -400,9 +461,9 @@ def reconcile_alert(c: "Client", a: dict, row: dict | None, destinations: list[s
         return "skipped: the alert list gave no id to update"
     have = _read(c, f"/api/v2/{c.org}/alerts/{alert_id}")
     stored = _stored_alert(body, have) if isinstance(have, dict) and "error" not in have else None
-    if not isinstance(stored, dict) or stored.get("name") != a["name"]:
+    if not isinstance(stored, dict) or stored.get("name") != row.get("name", a["name"]):
         return "kept: the alert could not be read or did not carry its name, so it was not changed"
-    if _matches(body, stored):
+    if stored.get("name") == a["name"] and _matches(body, stored):
         return "unchanged"
     c.call("PUT", f"/api/v2/{c.org}/alerts/{alert_id}", body)
     return "updated"
@@ -443,14 +504,17 @@ def reconcile_alerts(c: "Client", destinations: list[str]) -> bool:
         return False
     pending, ok = [], True
     for a in ALERTS:
-        if a["name"] in twice:
+        legacy = LEGACY_NAMES.get(a["name"], "")
+        if a["name"] in twice or legacy in twice:
             result = "kept: the alert list holds this name more than once, so nothing was changed or deleted"
+        elif legacy in current and a["name"] in current:
+            result = "kept: both the legacy and the new alert name exist, so nothing was changed or deleted"
         elif a["stream"] not in streams[a["stream_type"]]:
             # OpenObserve only accepts an alert on a stream that exists; it appears with the first data point.
             pending.append(a["name"])
             continue
         else:
-            result = reconcile_alert(c, a, current.get(a["name"]), destinations)
+            result = reconcile_alert(c, a, current.get(a["name"]) or current.get(legacy), destinations)
         print("alert", a["name"], result)
         ok &= not result.startswith(("kept:", "skipped:"))
     if pending:
@@ -477,6 +541,10 @@ def verify_installation(c: "Client") -> int:
     problems = 0
     for alert in ALERTS:
         problems += _report_rule(alert["name"], found.get(alert["name"]), known)
+    for legacy in LEGACY_NAMES.values():
+        if legacy in found:
+            print(f"alert {legacy}: legacy name still present")
+            problems += 1
     if problems:
         return 1
     print(f"alerts match ({len(ALERTS)})")
@@ -571,10 +639,10 @@ def _wanted_destinations(cfg: dict) -> list[tuple[str, str, str]]:
     """Telegram or a webhook when supplied, as (name, url, template body)."""
     wanted = []
     if cfg["webhook"]:
-        wanted.append(("speedtest-webhook", cfg["webhook"], json.dumps({"text": "Speedtest alert {alert_name}: {alert_description}"})))
+        wanted.append(("speedtest-webhook", cfg["webhook"], json.dumps({"text": "Speedtest alert {alert_name}: {alert_description} {rows}"})))
     if cfg["bot"] and cfg["chat"]:
         wanted.append(("speedtest-telegram", f"https://api.telegram.org/bot{cfg['bot']}/sendMessage",
-                       json.dumps({"chat_id": cfg["chat"], "text": "Speedtest alert {alert_name}\n{alert_description}"})))
+                       json.dumps({"chat_id": cfg["chat"], "text": "Speedtest alert {alert_name}\n{alert_description}\n{rows}"})))
     return wanted
 
 

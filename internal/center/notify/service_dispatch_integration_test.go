@@ -3,6 +3,7 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -129,7 +130,7 @@ func TestSharedTelegramExplicitRejectionRemainsRecoverable(t *testing.T) {
 	var grantRestored atomic.Bool
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !grantRestored.Load() {
-			w.WriteHeader(http.StatusForbidden)
+			http.Error(w, "marker", http.StatusForbidden)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
@@ -138,8 +139,9 @@ func TestSharedTelegramExplicitRejectionRemainsRecoverable(t *testing.T) {
 	defer remote.Close()
 	now := time.Now().UTC()
 	view := settings.Settings{Notify: settings.NotificationSettings{Telegram: settings.ChannelConfig{On: true}}}
-	worker := &Store{DB: p, Settings: preferenceStub{view: view}, Sender: forbiddenDirectSender{t},
-		Service: &ServiceClient{URL: remote.URL, Key: "producer-key", DestinationID: "10000000-0000-4000-8000-000000000001"}, Now: func() time.Time { return now }}
+	var logs bytes.Buffer
+	worker := &Store{DB: p, Logger: deliveryLogger(&logs), Settings: preferenceStub{view: view}, Sender: forbiddenDirectSender{t},
+		Service: &ServiceClient{URL: remote.URL, Key: "marker", DestinationID: "10000000-0000-4000-8000-000000000001"}, Now: func() time.Time { return now }}
 	d, err := worker.Test(ctx, "telegram")
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +159,10 @@ func TestSharedTelegramExplicitRejectionRemainsRecoverable(t *testing.T) {
 	if err != nil || got.Status != "pending" || got.Error == nil || !strings.Contains(*got.Error, "HTTP 403") {
 		t.Fatalf("known rejection must stay recoverable with safe reason: %+v %v", got, err)
 	}
+	if ok, err := worker.Dispatch(ctx); ok || err != nil {
+		t.Fatal("rejected submission was retried before its due time", err)
+	}
+	checkDeliveryLog(t, &logs, map[string]any{"level": "WARN", "msg": "notification delivery attempt failed", "error": "submission_rejected", "attempt": float64(1), "channel": "telegram", "status": "pending"})
 	grantRestored.Store(true)
 	now = now.Add(time.Hour)
 	if ok, err := worker.Dispatch(ctx); !ok || err != nil {
@@ -338,8 +344,9 @@ func TestAC2AC3SharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 	}))
 	defer remote.Close()
 	now := time.Now().UTC()
+	var logs bytes.Buffer
 	makeWorker := func() *Store {
-		return &Store{DB: p, Settings: prefs, Sender: forbiddenDirectSender{t}, Service: &ServiceClient{URL: remote.URL, Key: "test-producer-key", DestinationID: destination}, Now: func() time.Time { return now }}
+		return &Store{DB: p, Logger: deliveryLogger(&logs), Settings: prefs, Sender: forbiddenDirectSender{t}, Service: &ServiceClient{URL: remote.URL, Key: "test-producer-key", DestinationID: destination}, Now: func() time.Time { return now }}
 	}
 	worker := makeWorker()
 	delivery, err := worker.Test(ctx, "telegram")
@@ -362,6 +369,7 @@ func TestAC2AC3SharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 	if got, _ := worker.Delivery(ctx, delivery.ID); got.Status != "pending" {
 		t.Fatalf("lost reply status=%s", got.Status)
 	}
+	checkDeliveryLog(t, &logs, map[string]any{"level": "WARN", "error": "service_unavailable", "attempt": float64(1), "status": "pending"})
 	now = now.Add(2 * time.Minute)
 	worker = makeWorker() // Simulate a restarted worker with only durable database state.
 	worker.Service.Key = "different-producer-key"
@@ -373,6 +381,7 @@ func TestAC2AC3SharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 		t.Errorf("changed producer key caused a second POST")
 	}
 	mu.Unlock()
+	checkDeliveryLog(t, &logs, map[string]any{"level": "WARN", "msg": "notification delivery held", "error": "identity_changed", "attempt": float64(1)})
 	now = now.Add(time.Hour)
 	worker.Service.Key = "test-producer-key"
 	worker.Service.DestinationID = "10000000-0000-4000-8000-000000000099" // New config must not change this row's payload.
@@ -392,6 +401,7 @@ func TestAC2AC3SharedTelegramServiceLostReplyAndRestart(t *testing.T) {
 	if got, _ := worker.Delivery(ctx, delivery.ID); got.Status != "submitted" {
 		t.Fatalf("processing status=%s", got.Status)
 	}
+	checkDeliveryLog(t, &logs, map[string]any{"level": "INFO", "msg": "notification delivery submitted", "status": "submitted", "attempt": float64(2)})
 	now = now.Add(time.Minute)
 	if ok, err := worker.Dispatch(ctx); !ok || err != nil {
 		t.Fatalf("delivered receipt poll: %t %v", ok, err)

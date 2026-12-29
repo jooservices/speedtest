@@ -3,7 +3,7 @@
 import { chromium } from 'playwright';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { startStack, startAgent, fetchAgentConfig, submitScheduledResult, submitFailedResult, sendAgentHeartbeat, stopAll, query, root } from './lib.mjs';
 import { coreSteps } from './steps/core.mjs';
@@ -27,12 +27,21 @@ import { recordContract } from './contract.mjs';
 import { trackCoverage } from '../lib/v8cov.mjs';
 import { DEFAULT_VIEWPORT, runScenarios } from './runner.mjs';
 import { createEvidence } from './evidence.mjs';
+import { orderScenarios, resolveShuffleSeed } from './scenario-order.mjs';
 
 const only = process.env.E2E_ONLY;
+let shuffleSeed = null;
+try { shuffleSeed = resolveShuffleSeed(process.env); }
+catch (error) { console.error(`E2E shuffle configuration rejected: ${error.message}`); process.exit(2); }
 let browser;
 let interrupted = false;
+const evidenceRoot = process.env.E2E_EVIDENCE_ROOT || join(root, '.tmp', 'e2e', 'evidence');
+if (!isAbsolute(evidenceRoot)) {
+  console.error('E2E evidence root must be an absolute path');
+  process.exit(2);
+}
 const evidence = await createEvidence({
-  root: join(root, '.tmp', 'e2e', 'evidence'),
+  root: evidenceRoot,
   sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   partial: Boolean(only),
 });
@@ -75,18 +84,31 @@ const T = coreSteps(ctx);
 const S = { engines: enginesSuite(T, ctx), auth: authSuite(T, ctx), dashboard: dashboardSuite(T, ctx), nodes: nodesSuite(T, ctx), results: resultsSuite(T, ctx), statistics: statisticsSuite(T, ctx),
   network: networkSuite(T, ctx), isps: ispsSuite(T), schedules: schedulesSuite(T, ctx), alerts: alertsSuite(T, ctx), settings: settingsSuite(T, ctx), viewers: viewersSuite(T), quality: qualitySuite(T, ctx), i18n: i18nSuite(T) };
 T.evidence = evidence;
-const scenarios = buildScenarios({ T, S });
+const manifest = buildScenarios({ T, S });
+let scenarios = manifest;
+let orderError = null;
+if (shuffleSeed !== null) {
+  try {
+    const ordered = orderScenarios(manifest, shuffleSeed);
+    scenarios = ordered.scenarios;
+    console.log(`e2e shuffle: seed=${ordered.seed} variant=${ordered.variant} groups=${ordered.groupOrder.join(' > ')}`);
+    console.log(`e2e shuffle order: ${ordered.order.join(' ')}`);
+  } catch (error) {
+    orderError = error;
+    console.error(`e2e shuffle order rejected: ${error.message}`);
+  }
+}
 if (process.env.E2E_TRACE) page.on('response', r => {
   if (r.url().includes('/api/') && r.request().method() !== 'GET') console.log('  ', r.request().method(), new URL(r.url()).pathname, r.status());
 });
 // E2E_ONLY filters by scenario id, area or words of the title (comma separated); sign-in always runs first.
 const wanted = only ? only.split(',').map(x => x.trim().toLowerCase()) : null;
 const selected = sc => !wanted || sc.id === 'SC-AUTH-01' || wanted.some(w => sc.id.toLowerCase() === w || sc.area === w || sc.title.toLowerCase().includes(w));
-const { results, failed: scenarioFailures } = interrupted
+const { results, failed: scenarioFailures } = interrupted || orderError
   ? { results: [], failed: 0 }
   : await runScenarios({ scenarios, page, problems, evidence, selected });
 if (interrupted && !results.length) console.error('E2E interrupted before scenario execution');
-let failed = scenarioFailures;
+let failed = scenarioFailures + (orderError ? 1 : 0);
 console.log(`scenarios: ${results.filter(r => r.ok).length}/${results.length} passed`);
 try { await coverage.finish('e2e'); }
 catch { failed++; console.error('TEARDOWN coverage failed'); }

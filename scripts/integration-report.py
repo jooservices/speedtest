@@ -17,6 +17,7 @@ import sys
 SUMMARY_LIMIT = 8192
 MAX_LINE = 1 << 20
 MAX_DETAILS = 300
+MAX_TEST_REASONS_PER_PACKAGE = 2
 MAX_NAME = 160
 HEADER = "=== integration report ==="
 FOOTER = "=== end integration report ==="
@@ -38,6 +39,20 @@ PHASES = ("seed", "readiness", "bootstrap", "default-rejection", "configured-sig
           "shutdown-timeout", "shutdown-error", "output-check", "cleanup")
 PHASE_LINE = re.compile(r" {4}staging_seed_integration_test\.go:[0-9]{1,6}: integration-phase failed=("
                         + "|".join(map(re.escape, PHASES)) + r")\n")
+
+# Exact Go lines map to fixed category names. Event text is never reported.
+KILLED_LINE = "signal: killed\n"
+TIMEOUT_LINE = re.compile(
+    r"panic: test timed out after (?:[0-9]{1,19}(?:\.[0-9]{1,9})?(?:ms|µs|ns)"
+    r"|(?:[0-9]{1,19}h)?(?:[0-9]{1,19}m)?[0-9]{1,19}(?:\.[0-9]{1,9})?s)\n"
+)
+
+# Second scope: only this exact package and root test emit an ipwatch marker.
+IPWATCH_PACKAGE = "github.com/jooservices/speedtest/internal/center/ipwatch"
+IPWATCH_TEST = "TestAC1NeverSeenAddressLockIsNotHeldDuringLookupIntegration"
+IPWATCH_PHASES = ("open-transaction", "node-lock-unavailable", "waiter-missing")
+IPWATCH_LINE = re.compile(r" {4}outside_tx_integration_test\.go:[0-9]{1,6}: ipwatch-phase failed=("
+                        + "|".join(map(re.escape, IPWATCH_PHASES)) + r")\n")
 
 
 def sanitize(name):
@@ -61,6 +76,15 @@ def root_test(test):
 
 def label(package, test):
     return package_path(package) + (" " + root_test(test) if test else "")
+
+
+def classify(text):
+    """Return a fixed category for one package-owned output line, or None. Never returns event text."""
+    if text == KILLED_LINE:
+        return "killed"
+    if TIMEOUT_LINE.fullmatch(text):
+        return "timeout"
+    return None
 
 
 def go_command(argv):
@@ -90,6 +114,9 @@ class Report:
         self.counts = {kind: dict.fromkeys(RESULTS, 0) for kind in ("packages", "tests")}
         self.decisive = {}
         self.failures = {}
+        self.inferred = {}
+        self.reported = {}
+        self.package_fails = {}
         self.races = set()
         self.race_packages = set()
         self.named_races = set()
@@ -98,6 +125,10 @@ class Report:
         self.malformed = 0
         self.open = set()
         self.phase = None
+        self.reasons = {}
+        self.failed_tests = set()
+        self.ipwatch_running = False
+        self.ipwatch_phase = None
 
     def add(self, bucket, line):
         """Count one event for line. Repeats share an entry. Overflow is counted as dropped."""
@@ -110,6 +141,16 @@ class Report:
         """Record a decisive cause once, because one cause may be reported several ways."""
         if line not in self.decisive:
             self.add(self.decisive, line)
+
+    def infer(self, line):
+        """Record a package-only inferred label or reason once, in its own bounded, lower-priority bucket."""
+        if line not in self.inferred:
+            self.add(self.inferred, line)
+
+    def note_reported(self, line):
+        """Record a raw race/build signature once, in its own bounded bucket above inferred reasons."""
+        if line not in self.reported:
+            self.add(self.reported, line)
 
     def feed(self, raw):
         event = parse(raw) if raw.endswith(b"\n") else None
@@ -132,49 +173,96 @@ class Report:
             self.open.add(package)
         if action == "build-fail":
             self.diagnose("build-fail " + package_path(event.get("ImportPath", "")))
+        elif action == "run":
+            if package == IPWATCH_PACKAGE and test == IPWATCH_TEST:
+                self.ipwatch_running = True
+                self.ipwatch_phase = None
         elif action == "output":
             self.output(package, test, event.get("Output", ""))
 
     def result(self, action, package, test, failed_build):
         self.counts["tests" if test else "packages"][action] += 1
+        if not test and failed_build:
+            self.diagnose("build-fail " + package_path(failed_build))
         if action == "fail":
             self.fail(package, test)
         if test:
+            if action in ("pass", "skip"):
+                reasons = self.reasons.get(package)
+                if reasons is not None:
+                    reasons.pop(test, None)
+                    if not reasons:
+                        del self.reasons[package]
             self.settle_phase(action, package, test)
             return
         self.open.discard(package)
-        if failed_build:
-            self.diagnose("build-fail " + package_path(failed_build))
+        if package == IPWATCH_PACKAGE:
+            self.ipwatch_running = False
+            self.ipwatch_phase = None
+        self.finish(package, action, failed_build)
+
+    def finish(self, package, action, failed_build):
+        """Report a fixed reason for a failed package without a named failure, then forget its state."""
+        path = package_path(package)
+        explained = (package in self.failed_tests or failed_build or path in self.build_packages
+                     or path in self.race_packages)
+        reasons = self.reasons.pop(package, {})
+        if action == "fail" and not explained:
+            reason = reasons.get("") or next(iter(reasons.values()), "unknown")
+            self.infer(f"reported reason {reason} {path}")
+        self.failed_tests.discard(package)
 
     def fail(self, package, test):
         """Count one failure. Race and build markers only become decisive once their scope fails."""
         name = label(package, test)
         path = package_path(package)
+        if test:
+            self.remember(self.failed_tests, package)
         if test and name in self.races:
             self.diagnose("race " + name)
             self.remember(self.named_races, path)
         elif not test:
-            if path in self.build_packages:
-                self.diagnose("build-fail " + path)
+            # Package-only signatures come from raw tool output, so they are labelled "reported".
+            # Structured build evidence was already diagnosed as an authoritative "build-fail".
+            if path in self.build_packages and "build-fail " + path not in self.decisive:
+                self.note_reported("reported build-fail " + path)
             if path in self.race_packages and path not in self.named_races:
-                self.diagnose("race " + path + " (package)")
-        self.add(self.failures, "fail " + name + ("" if test else " (package)"))
+                self.note_reported("reported race " + path)
+        self.add(self.failures if test else self.package_fails,
+                 "fail " + name + ("" if test else " (package)"))
 
     def test_output(self, package, test, text):
-        """Note a race line, or the whole-line phase marker of the one instrumented root test.
+        """Note a race line, or the whole-line phase marker of an instrumented root test.
 
         Subtests, other tests and other packages never match. The stored label is taken from
-        PHASES, so no event text reaches the summary.
+        PHASES / IPWATCH_PHASES, so no event text reaches the summary. The ipwatch marker also
+        needs a run event for its scope since the last result.
         """
         if RACE_TEST.fullmatch(text):
             self.note_race(label(package, test))
             return
+        if TIMEOUT_LINE.fullmatch(text):
+            # Go attributes the timeout panic to the running test. Only the fixed timeout category
+            # is kept; test-owned output is never classified as killed.
+            self.note_reason(package, text, test)
+            return
         match = PHASE_LINE.fullmatch(text)
         if match and package == PHASE_PACKAGE and test == PHASE_TEST and self.phase is None:
             self.phase = PHASES[PHASES.index(match.group(1))]
+            return
+        match = IPWATCH_LINE.fullmatch(text)
+        if (match and package == IPWATCH_PACKAGE and test == IPWATCH_TEST
+                and self.ipwatch_running and self.ipwatch_phase is None):
+            self.ipwatch_phase = IPWATCH_PHASES[IPWATCH_PHASES.index(match.group(1))]
 
     def settle_phase(self, action, package, test):
         """Pair a marker with its own root test result, then forget it. A pass never shows a phase."""
+        if package == IPWATCH_PACKAGE and test == IPWATCH_TEST:
+            if action == "fail" and self.ipwatch_phase:
+                self.diagnose(f"phase {self.ipwatch_phase} {IPWATCH_PACKAGE} {IPWATCH_TEST}")
+            self.ipwatch_phase = None
+            self.ipwatch_running = False
+            return
         if package != PHASE_PACKAGE or test != PHASE_TEST:
             return
         if action == "fail" and self.phase:
@@ -188,6 +276,24 @@ class Report:
     def note_race(self, name):
         self.remember(self.races, name)
 
+    def note_reason(self, package, text, test=""):
+        """Keep the first fixed category per scope and reserve each package's own slot."""
+        category = classify(text)
+        if not category:
+            return
+        reasons = self.reasons.get(package)
+        if reasons is None:
+            if len(self.reasons) >= MAX_DETAILS:
+                self.dropped += 1
+                return
+            reasons = self.reasons[package] = {}
+        if test in reasons:
+            return
+        if test and len(reasons.keys() - {""}) >= MAX_TEST_REASONS_PER_PACKAGE:
+            self.dropped += 1
+            return
+        reasons[test] = category
+
     def output(self, package, test, text):
         """Match exact Go lines only. test2json may attribute a race report to another test."""
         if text == RACE_LINE:
@@ -195,6 +301,7 @@ class Report:
         elif test:
             self.test_output(package, test, text)
         else:
+            self.note_reason(package, text)
             match = BUILD_LINE.fullmatch(text)
             if match and match.group(1) == package:
                 self.remember(self.build_packages, package_path(package))
@@ -210,7 +317,7 @@ def verdict(report, returncode, signum):
         return "FAIL: malformed or truncated event stream", 1
     if not sum(report.counts["packages"].values()):
         return "FAIL: no package results", 1
-    if report.decisive or report.failures:
+    if (report.decisive or report.counts["packages"]["fail"] or report.counts["tests"]["fail"]):
         return "FAIL: failures reported despite exit 0", 1
     return "PASS", 0
 
@@ -237,7 +344,11 @@ def entries(bucket):
 
 def render(report, status, code):
     """Return the summary. It is at most SUMMARY_LIMIT bytes, with totals and the omitted count last."""
-    details = entries(report.decisive) + entries(report.failures)
+    # Priority order is display order: decisive, named tests, raw race/build signatures, inferred
+    # package reasons, package failures.
+    details = [item for bucket in (report.decisive, report.failures, report.reported, report.inferred,
+                                   report.package_fails)
+               for item in entries(bucket)]
     omitted = report.dropped + sum(count for _, count in details)
     head = ["", HEADER]
     room = SUMMARY_LIMIT - size(head) - size(tail(report, status, code, omitted))

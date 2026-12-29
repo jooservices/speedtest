@@ -227,7 +227,7 @@ export async function startServer() {
       }
       if (url.pathname.startsWith('/api/notifications/deliveries/')) {
         const waiting = control.pending > 0 && control.pending--;
-        send(200, envelope({ id: url.pathname.split('/').pop(), eventId: null, channel: 'webhook', status: waiting ? 'pending' : control.deliveryFails ? 'failed' : 'sent', attempts: 1, createdAt: ts0(), lastAttempt: ts0(), error: control.deliveryFails ? 'the receiver answered 500' : null })); return;
+        send(200, envelope({ id: url.pathname.split('/').pop(), eventId: null, channel: 'webhook', status: waiting || control.deliveryPendingError ? 'pending' : control.deliveryFails ? 'failed' : 'sent', attempts: 1, createdAt: ts0(), lastAttempt: ts0(), error: control.deliveryPendingError ? 'notification attempt failed' : control.deliveryFails ? 'the receiver answered 500' : null })); return;
       }
       if (url.pathname.startsWith('/api/results/')) { send(200, envelope(data.result)); return; }
       if (url.pathname.startsWith('/api/nodes/')) { send(200, envelope(data.node)); return; }

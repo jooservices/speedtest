@@ -20,6 +20,14 @@
   };
   API.clear = function () { generation++; cache.clear(); };
   API.key = function () { return crypto.randomUUID(); };
+  API.creationFingerprint = async function (key) {
+    if (!key || !crypto.subtle) return null;
+    var digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+    return Array.from(new Uint8Array(digest), function (value) { return value.toString(16).padStart(2, '0'); }).join('');
+  };
+  API.creationReceipt = function (fingerprint) {
+    return API.request('/api/nodes/creation-receipt', { headers: { 'X-Node-Creation-Receipt': fingerprint } });
+  };
 
   API.request = async function (path, options) {
     options = options || {};

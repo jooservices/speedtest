@@ -553,7 +553,95 @@ func scanCommand(row pgx.Row) (map[string]any, error) {
 // the node's effective configuration revision; run_now is refused while the node is paused or
 // another run is already pending.
 func (s *Store) QueueCommand(ctx context.Context, id, typ, version string) (map[string]any, error) {
-	if !commandTypes[typ] || (typ == "update_agent" && (strings.TrimSpace(version) == "" || len(version) > 64)) || (typ != "update_agent" && version != "") {
+	return s.queueCommand(ctx, id, typ, version, "")
+}
+
+// QueueRun binds a manual run to the optional client-generated command UUID.
+// Retries on the same node return the existing command, including terminal runs.
+func (s *Store) QueueRun(ctx context.Context, id, commandID string) (map[string]any, error) {
+	if commandID != "" && !validUUID(commandID) {
+		return nil, ErrInvalid
+	}
+	return s.queueCommand(ctx, id, "run_now", "", commandID)
+}
+
+func validQueueCommand(typ, version string) bool {
+	if !commandTypes[typ] {
+		return false
+	}
+	if typ == "update_agent" {
+		return strings.TrimSpace(version) != "" && len(version) <= 64
+	}
+	return version == ""
+}
+
+// existingRunCommand returns (cmd, true, err) when the client-supplied command ID
+// already names a run_now command on this node; (nil, false, nil) means "not found,
+// continue queueing". Any other query error is reported as handled.
+func existingRunCommand(ctx context.Context, tx pgx.Tx, id, commandID string) (map[string]any, bool, error) {
+	if commandID == "" {
+		return nil, false, nil
+	}
+	cmd, err := scanCommand(tx.QueryRow(ctx, `SELECT `+commandColumns+` FROM agent_commands WHERE id=$1 AND node_id=$2 AND type='run_now'`, commandID, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	return cmd, true, err
+}
+
+func requireRunNowAllowed(ctx context.Context, tx pgx.Tx, id string, runnable bool) error {
+	if !runnable {
+		return ErrConflict
+	}
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM agent_commands WHERE node_id=$1 AND type='run_now' AND status IN ('pending','running')`, id).Scan(&open); err != nil {
+		return err
+	}
+	if open > 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// applyCommandEffect performs the per-type precondition check or node update, inside tx.
+func applyCommandEffect(ctx context.Context, tx pgx.Tx, id, typ string, runnable bool) error {
+	switch typ {
+	case "run_now":
+		return requireRunNowAllowed(ctx, tx, id, runnable)
+	case "pause", "resume":
+		_, err := tx.Exec(ctx, `UPDATE nodes SET enabled=$2, config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id, typ == "resume")
+		return err
+	case "update_config":
+		_, err := tx.Exec(ctx, `UPDATE nodes SET config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id)
+		return err
+	}
+	return nil
+}
+
+func insertCommand(ctx context.Context, tx pgx.Tx, id, typ, version, commandID string) (map[string]any, error) {
+	if commandID == "" {
+		var err error
+		if commandID, err = newUUID(); err != nil {
+			return nil, err
+		}
+	}
+	var v *string
+	if version != "" {
+		v = &version
+	}
+	cmd, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO agent_commands (id,node_id,type,version) VALUES ($1,$2,$3,$4) RETURNING `+commandColumns, commandID, id, typ, v))
+	if err != nil {
+		var duplicate *pgconn.PgError
+		if errors.As(err, &duplicate) && duplicate.Code == "23505" && duplicate.ConstraintName == "agent_commands_pkey" {
+			return nil, ErrConflict
+		}
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func (s *Store) queueCommand(ctx context.Context, id, typ, version, commandID string) (map[string]any, error) {
+	if !validQueueCommand(typ, version) {
 		return nil, ErrInvalid
 	}
 	tx, err := s.DB.Begin(ctx)
@@ -565,36 +653,13 @@ func (s *Store) QueueCommand(ctx context.Context, id, typ, version string) (map[
 	if err != nil {
 		return nil, err
 	}
-	switch typ {
-	case "run_now":
-		if !n.Enabled || !n.ScheduleOn {
-			return nil, ErrConflict
-		}
-		var open int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM agent_commands WHERE node_id=$1 AND type='run_now' AND status IN ('pending','running')`, id).Scan(&open); err != nil {
-			return nil, err
-		}
-		if open > 0 {
-			return nil, ErrConflict
-		}
-	case "pause", "resume":
-		if _, err := tx.Exec(ctx, `UPDATE nodes SET enabled=$2, config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id, typ == "resume"); err != nil {
-			return nil, err
-		}
-	case "update_config":
-		if _, err := tx.Exec(ctx, `UPDATE nodes SET config_revision=config_revision+1, updated_at=now() WHERE id=$1`, id); err != nil {
-			return nil, err
-		}
+	if cmd, handled, err := existingRunCommand(ctx, tx, id, commandID); handled {
+		return cmd, err
 	}
-	commandID, err := newUUID()
-	if err != nil {
+	if err := applyCommandEffect(ctx, tx, id, typ, n.Enabled && n.ScheduleOn); err != nil {
 		return nil, err
 	}
-	var v *string
-	if version != "" {
-		v = &version
-	}
-	cmd, err := scanCommand(tx.QueryRow(ctx, `INSERT INTO agent_commands (id,node_id,type,version) VALUES ($1,$2,$3,$4) RETURNING `+commandColumns, commandID, id, typ, v))
+	cmd, err := insertCommand(ctx, tx, id, typ, version, commandID)
 	if err != nil {
 		return nil, err
 	}

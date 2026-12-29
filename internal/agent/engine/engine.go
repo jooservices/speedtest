@@ -71,6 +71,9 @@ type Result struct {
 	Duration                             float64
 	Raw                                  json.RawMessage
 	Error                                string
+
+	// versionProbe carries local diagnostic metadata and is never serialized.
+	versionProbe versionProbe
 }
 
 // ErrorClass identifies actionable failures without exposing subprocess diagnostics.
