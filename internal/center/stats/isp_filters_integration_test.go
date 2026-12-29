@@ -48,7 +48,7 @@ func seedStatsISPs(t *testing.T, ctx context.Context, pool *pgxpool.Pool, from t
 		down          float64
 	}{{"00000000-0000-4000-8000-0000000000e4", statsISPA, "203.0.113.201", 100}, {"00000000-0000-4000-8000-0000000000e5", statsISPB, "203.0.113.202", 900}} {
 		if _, err := pool.Exec(ctx, `INSERT INTO results(id,node_id,ts,status,down_mbps,up_mbps,ping_ms,jitter_ms,loss_percent,server_id,server,ip,threads,isp_id)
-			VALUES ($1,$2,$3,'ok',$4,10,20,2,0.1,1,'{"id":1,"name":"fixture"}'::jsonb,$5,4,$6)`, fixture.id, statsISPNode, from.Add(time.Hour+time.Duration(i)*time.Minute), fixture.down, fixture.ip, fixture.ispID); err != nil {
+			VALUES ($1,$2,$3,'ok',$4,10,$7,2,0.1,1,'{"id":1,"name":"fixture"}'::jsonb,$5,4,$6)`, fixture.id, statsISPNode, from.Add(time.Hour+time.Duration(i)*time.Minute), fixture.down, fixture.ip, fixture.ispID, fixture.down/10); err != nil {
 			t.Fatal("seed ISP result:", err)
 		}
 	}
@@ -69,6 +69,10 @@ func assertFilteredSummary(t *testing.T, store *Store, ctx context.Context, q Qu
 	rows, err := store.Summary(ctx, q)
 	if err != nil || len(rows) != 1 || rows[0].Current.Count != 1 || rows[0].Current.Down.Mean == nil || *rows[0].Current.Down.Mean != want {
 		t.Fatalf("summary filtered to %v: %+v %v", q.ISPIDs, rows, err)
+	}
+	overview, err := store.SummaryOverview(ctx, q)
+	if err != nil || overview.Current.Ping == nil || *overview.Current.Ping != want/10 {
+		t.Fatalf("overview ping escaped ISP-id scope %v: %+v %v", q.ISPIDs, overview, err)
 	}
 }
 

@@ -426,6 +426,16 @@ export function dashboardSuite(T, ctx) {
         await T.open('#/stats', 'Statistics');
         await chooseSavedRange(T, '6h');
         await T.settled();
+        // Dashboard and Statistics cache this relative range independently for five seconds.
+        // The fixture edits the database directly, so wait for the Statistics cache to expire too.
+        const mixedStatsStarted = Date.now();
+        await T.eventually(async () => {
+          const row = await T.summaryRow('VM1').innerText();
+          if (/2\s+100\.0%\s+1 rate-limited excluded/.test(row)) return true;
+          await page.reload();
+          await T.settled();
+          return { row, elapsedMs: Date.now() - mixedStatsStarted };
+        }, 'mixed statistics show one eligible success and the excluded rate limit', 20000);
         assert.match(await T.summaryRow('VM1').innerText(), /2\s+100\.0%\s+1 rate-limited excluded/, 'mixed statistics show one eligible success and the excluded rate limit');
         await T.open('#/nodes/' + nodeId, 'VM1');
         nodeSuccess = page.locator('.stat').filter({ hasText: 'Success rate' });

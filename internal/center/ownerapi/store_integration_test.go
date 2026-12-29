@@ -88,6 +88,28 @@ func seedResult(t *testing.T, ctx context.Context, pool *pgxpool.Pool, n int, no
 	}
 }
 
+func TestLatestSamplesKeepPrimaryEngineAndTieOrder(t *testing.T) {
+	pool, ctx := openPool(t)
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	id := seedNode(t, ctx, pool, 1, "Mixed engines", &now)
+	seedResult(t, ctx, pool, 1, id, now.Add(-2*time.Minute), "ok", "203.0.113.5")
+	seedResult(t, ctx, pool, 2, id, now.Add(-time.Minute), "failed", "")
+	seedResult(t, ctx, pool, 3, id, now.Add(-time.Minute), "failed", "")
+	seedResult(t, ctx, pool, 4, id, now, "ok", "203.0.113.8")
+	if _, err := pool.Exec(ctx, `UPDATE results SET engine='librespeed' WHERE id=$1`, uid(1004)); err != nil {
+		t.Fatal(err)
+	}
+	views, _, err := (&Store{DB: pool, Now: func() time.Time { return now }}).List(ctx, 1, 10)
+	if err != nil || len(views) != 1 {
+		t.Fatalf("wanted one node view, got %d: %v", len(views), err)
+	}
+	latest, _ := views[0]["latest"].(map[string]any)
+	good, _ := views[0]["latestGood"].(map[string]any)
+	if latest["id"] != uid(1003) || good["id"] != uid(1001) || views[0]["currentIp"] != "203.0.113.8" {
+		t.Fatalf("incorrect latest sample, latest good sample, or current address")
+	}
+}
+
 func TestStoreListGetAndStatus(t *testing.T) {
 	pool, ctx := openPool(t)
 	s := &Store{DB: pool, Now: func() time.Time { return time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC) }}

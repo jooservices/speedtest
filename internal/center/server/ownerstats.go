@@ -298,9 +298,11 @@ func (h *ownerStats) window(w http.ResponseWriter, r *http.Request) (stats.Query
 		}
 		to = h.now().UTC()
 		from = to.Add(-duration)
+		q.Relative = true
 	default:
 		to = h.now().UTC()
 		from = to.Add(-statsRanges["7d"])
+		q.Relative = true
 	}
 	if !to.After(from) {
 		statsInvalid(w, r, "to must be later than from.")

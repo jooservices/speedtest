@@ -46,7 +46,9 @@ func Open(ctx context.Context, cfg config.DatabaseConfig) (*pgxpool.Pool, error)
 
 // Migrate applies all pending versions on up, or rolls back one version on down.
 // Goose keeps the version journal and serializes independent migration processes
-// with a PostgreSQL session advisory lock. SQL and version writes are atomic.
+// with a PostgreSQL session advisory lock. SQL and version writes are atomic
+// for transactional migrations. Migrations using NO TRANSACTION must tolerate
+// retries after the schema changes but before the journal write.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, direction string) error {
 	if direction != "up" && direction != "down" {
 		return errors.New("migration direction must be up or down")
