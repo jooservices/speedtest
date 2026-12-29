@@ -197,6 +197,33 @@ exec "$SPEEDTEST_TEST_NATIVE" "$@"
 	}
 }
 
+func TestCloseProbesJoinsPendingVersionCommand(t *testing.T) {
+	runner, _, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "3s")
+	_, _ = runner.Run(t.Context(), Options{})
+	runner.ver.mu.Lock()
+	pending := len(runner.ver.active)
+	runner.ver.mu.Unlock()
+	if pending != 1 {
+		t.Fatalf("pending version probes = %d, want 1", pending)
+	}
+	if countCalls(fixtureCalls(t, calls), "--version") != 1 {
+		t.Fatal("delayed version subprocess did not start")
+	}
+	started := time.Now()
+	runner.CloseProbes()
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("probe shutdown took %s, want under 1s", elapsed)
+	}
+	runner.CloseProbes() // repeated shutdown is safe
+	runner.ver.mu.Lock()
+	remaining, closed := len(runner.ver.active), runner.ver.closed
+	runner.ver.mu.Unlock()
+	if remaining != 0 || !closed {
+		t.Fatalf("probe shutdown incomplete: remaining=%d closed=%t", remaining, closed)
+	}
+}
+
 func TestPinnedFailureLeavesRetryBudgetWhenVersionProbeIsPending(t *testing.T) {
 	runner, _, _ := nativeVersionFixture(t)
 	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "3s")

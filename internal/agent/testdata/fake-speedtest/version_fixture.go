@@ -12,20 +12,24 @@ import (
 // versionFixture enables the offline diagnostic tests without changing the
 // default harness. The measurement stays alive long enough to observe its PID.
 func versionFixture(ctx context.Context, args []string, stdout, stderr io.Writer) (bool, int) {
+	versionOnly := len(args) == 1 && args[0] == "--version"
 	path := os.Getenv("SPEEDTEST_FAKE_VERSION_CALLS")
+	if path != "" {
+		if err := recordVersionFixtureCall(path, versionOnly); err != nil {
+			return true, 2
+		}
+		if !versionOnly {
+			return !fixtureWait(ctx, 100*time.Millisecond), 1
+		}
+	}
+	if versionOnly {
+		delay, _ := time.ParseDuration(os.Getenv("SPEEDTEST_FAKE_VERSION_DELAY"))
+		if delay > 0 && !fixtureWait(ctx, delay) {
+			return true, 1
+		}
+	}
 	if path == "" {
 		return false, 0
-	}
-	versionOnly := len(args) == 1 && args[0] == "--version"
-	if err := recordVersionFixtureCall(path, versionOnly); err != nil {
-		return true, 2
-	}
-	if !versionOnly {
-		return !fixtureWait(ctx, 100*time.Millisecond), 1
-	}
-	delay, _ := time.ParseDuration(os.Getenv("SPEEDTEST_FAKE_VERSION_DELAY"))
-	if delay > 0 && !fixtureWait(ctx, delay) {
-		return true, 1
 	}
 	_, _ = fmt.Fprintln(stdout, os.Getenv("SPEEDTEST_FAKE_VERSION_BANNER"))
 	_, _ = fmt.Fprintln(stderr, os.Getenv("SPEEDTEST_FAKE_VERSION_STDERR"))
