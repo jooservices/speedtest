@@ -220,12 +220,7 @@ func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal, ce
 	}()
 	// The scheduler announces a test before launching the CLI.
 	if err := awaitEngineReady(ready, 5*time.Second, func() {
-		if len(center.Heartbeats()) > 0 {
-			timeline.mark("heartbeat_observed")
-		}
-		if len(center.Acks()) > 0 {
-			timeline.mark("ack_observed")
-		}
+		observeSignalCenter(center, timeline)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -242,6 +237,15 @@ func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal, ce
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("agent did not stop")
+	}
+}
+
+func observeSignalCenter(center *testutil.Center, timeline *signalTimeline) {
+	if len(center.Heartbeats()) > 0 {
+		timeline.mark("heartbeat_observed")
+	}
+	if len(center.Acks()) > 0 {
+		timeline.mark("ack_observed")
 	}
 }
 
