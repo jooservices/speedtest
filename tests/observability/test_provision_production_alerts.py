@@ -176,7 +176,7 @@ class ProductionAlertsTest(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=False, timeout=15,
             )
 
-    def test_verify_names_missing_rule_and_writes_nothing(self):
+    def test_AC3_verify_names_missing_rule_and_writes_nothing(self):
         installation = Installation()
         for rule in MODEL["ALERTS"][1:]:
             installation.put_fixture(rule)
@@ -329,6 +329,34 @@ class ProductionAlertsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("alert writes: 0", result.stdout)
             self.assertEqual(installation.writes, [])
+
+    def test_AC3_AC4_one_missing_rule_is_named_created_once_and_reapplied_without_writes(self):
+        installation = Installation()
+        missing, *installed = MODEL["ALERTS"]
+        for rule in installed:
+            normalized = rule | {"event_type": "alerts"} if rule["kind"] == "sql" else rule
+            installation.put_fixture(normalized)
+        destinations = copy.deepcopy(installation.destinations)
+        verify = self.invoke(installation, "--verify", safe_fixture_manifest=True)
+        self.assertEqual(verify.returncode, 1, verify.stderr)
+        self.assertEqual([line for line in verify.stdout.splitlines() if line.startswith("missing: ")],
+                         [f"missing: {missing['name']}"])
+        self.assertEqual(installation.writes, [])
+
+        with tempfile.TemporaryDirectory() as folder:
+            backup = Path(folder) / "backup.jsonl"
+            first = self.with_inputs(installation, "--apply", "--backup", str(backup))
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(installation.writes, [("POST", ALERTS)])
+            ids = set(installation.alerts)
+            self.assertEqual(len(ids), len(MODEL["ALERTS"]))
+            installation.writes.clear()
+            second = self.with_inputs(installation, "--apply", "--backup", str(backup))
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("alert writes: 0", second.stdout)
+            self.assertEqual(installation.writes, [])
+            self.assertEqual(set(installation.alerts), ids)
+            self.assertEqual(installation.destinations, destinations)
 
     def test_successful_writes_are_rolled_back_after_later_failure(self):
         installation = Installation()
