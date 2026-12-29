@@ -34,7 +34,11 @@ validated manifest in memory through missing, unreadable or invalid refreshes.
 Platform and version checks still apply. The next valid load replaces the whole
 manifest. Refreshes run one at a time so an older read cannot overwrite a newer one.
 
-The warning `agent release manifest unavailable` appears once per failed check.
+For a missing served artifact, `agent release manifest unavailable` warns immediately
+on the first failure and at most once every five minutes for the same manifest
+version and file. A changed version or missing file warns when first observed.
+A successful refresh clears the warning state. Other manifest failures still
+warn on the existing refresh schedule.
 `unreadable_seconds` measures elapsed time since the first consecutive failure
 observed by this catalog. It starts at zero and resets after a successful load.
 For a missing artifact the warning includes the parsed manifest version and file

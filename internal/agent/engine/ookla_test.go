@@ -61,7 +61,8 @@ func TestRunnerPassesNetworkBindingFlags(t *testing.T) {
 	capture := filepath.Join(t.TempDir(), "args")
 	t.Setenv("ENGINE_TEST_FAKE", fake)
 	t.Setenv("ENGINE_TEST_ARGS", capture)
-	adapter := script(t, `printf '%s\n' "$@" > "$ENGINE_TEST_ARGS"
+	adapter := script(t, `[ "$#" -ne 1 ] || [ "$1" != --version ] || exit 0
+printf '%s\n' "$@" > "$ENGINE_TEST_ARGS"
 exec "$ENGINE_TEST_FAKE"
 `)
 	for _, tc := range []struct {

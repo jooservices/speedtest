@@ -30,7 +30,8 @@ func TestAC1AC2LastGoodUntilRecovery(t *testing.T) {
 	dir, m := fixture(t)
 	removePublication(t, dir)
 	now := time.Now()
-	c := &Catalog{Dir: dir, PublicURL: "https://center.test", now: func() time.Time { return now }}
+	var logs bytes.Buffer
+	c := &Catalog{Dir: dir, PublicURL: "https://center.test", Logger: slog.New(slog.NewJSONHandler(&logs, nil)), now: func() time.Time { return now }}
 	if got := c.Advertisement(olderAgent); got != nil {
 		t.Fatalf("cold failure advertised %v", got)
 	}
@@ -62,11 +63,33 @@ func TestAC1AC2LastGoodUntilRecovery(t *testing.T) {
 
 	// A readable manifest with one missing artifact must not expose a
 	// partial update, even when this particular platform still exists.
+	logs.Reset()
 	m.Version = "3.0.0"
 	m.Files["speedtest-agent.service"] = strings.Repeat("d", 64)
 	publish(t, dir, m)
 	now = now.Add(time.Minute)
 	check("2.0.0", nextHash)
+
+	checkWarning(t, &logs, 0)
+	publish(t, dir, manifest{})
+	now = now.Add(time.Minute)
+	check("2.0.0", nextHash)
+	checkWarning(t, &logs, 60)
+	publish(t, dir, m)
+	now = now.Add(time.Minute)
+	check("2.0.0", nextHash)
+	if logs.Len() != 0 {
+		t.Fatalf("missing file warned again while serving the last-good release: %s", &logs)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "speedtest-agent.service"), []byte("unit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	check("3.0.0", nextHash)
+	if logs.Len() != 0 {
+		t.Fatalf("valid replacement warned: %s", &logs)
+	}
 }
 
 // A request started while v1 was current can reach the catalog after a
