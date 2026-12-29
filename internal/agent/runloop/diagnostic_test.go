@@ -34,14 +34,14 @@ func diagnosticLogLines(t *testing.T, buf *bytes.Buffer) []map[string]any {
 }
 
 func sameDiagnostic(a, b engine.Diagnostic) bool {
-	return a.Stage == b.Stage && a.ExitFamily == b.ExitFamily && a.CLIVersion == b.CLIVersion
+	return a == b
 }
 
 func TestFinishMeasurementRunPathFailure(t *testing.T) {
 	pathErr := fmt.Errorf("network path: %w", errors.New("eth9 198.51.100.7 missing"))
 	typed := &netpath.PathError{Err: pathErr}
 	out := netpath.RunResult{}
-	diag, err := finishMeasurementRun(&out, typed)
+	diag, err := finishMeasurementRun(t.Context(), &out, typed)
 	if err != error(typed) {
 		t.Fatalf("error changed: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestFinishMeasurementRunPathFailure(t *testing.T) {
 
 func TestDiagnoseMeasurementRunPathWrapperOnly(t *testing.T) {
 	cause := errors.New("resolve failed")
-	got := diagnoseMeasurementRun(engine.Result{}, &netpath.PathError{Err: cause})
+	got := diagnoseMeasurementRun(t.Context(), engine.Result{}, &netpath.PathError{Err: cause})
 	if got.Stage != diagStageNetworkPath || got.ExitFamily != diagFamilyPathUnavailable || got.CLIVersion != "unknown" {
 		t.Fatalf("wrapped path diagnostic = %+v", got)
 	}
@@ -72,7 +72,7 @@ func TestDiagnoseMeasurementRunPathWrapperOnly(t *testing.T) {
 		{"mirrored measurement error", engine.Result{Error: "speedtest: execution"}, &netpath.PathError{Err: cause}},
 	}
 	for _, tc := range cases {
-		if got := diagnoseMeasurementRun(tc.m, tc.err); !sameDiagnostic(got, unknown) {
+		if got := diagnoseMeasurementRun(t.Context(), tc.m, tc.err); !sameDiagnostic(got, unknown) {
 			t.Fatalf("%s: diagnostic = %+v", tc.name, got)
 		}
 	}
@@ -80,7 +80,7 @@ func TestDiagnoseMeasurementRunPathWrapperOnly(t *testing.T) {
 
 func TestDiagnoseMeasurementRunWrappedRunErrorIsNotPath(t *testing.T) {
 	err := error(&netpath.PathError{Err: &engine.RunError{Class: engine.Timeout}})
-	got := diagnoseMeasurementRun(engine.Result{}, err)
+	got := diagnoseMeasurementRun(t.Context(), engine.Result{}, err)
 	want := engine.Diagnostic{Stage: "execution", ExitFamily: "timeout", CLIVersion: "unknown"}
 	if !sameDiagnostic(got, want) {
 		t.Fatalf("diagnostic = %+v", got)
@@ -97,7 +97,7 @@ func TestNetworkPathErrorPreservesTextAndChain(t *testing.T) {
 	if !errors.Is(err, cause) || !errors.As(err, &pathErr) || pathErr.Err != cause {
 		t.Fatalf("error chain broken: %v", err)
 	}
-	if got := diagnoseMeasurementRun(engine.Result{}, err); got.Stage != diagStageNetworkPath || got.ExitFamily != diagFamilyPathUnavailable {
+	if got := diagnoseMeasurementRun(t.Context(), engine.Result{}, err); got.Stage != diagStageNetworkPath || got.ExitFamily != diagFamilyPathUnavailable {
 		t.Fatalf("diagnostic = %+v", got)
 	}
 }
@@ -105,7 +105,7 @@ func TestNetworkPathErrorPreservesTextAndChain(t *testing.T) {
 func TestFinishMeasurementRunUntypedFailureKeepsLegacyError(t *testing.T) {
 	runErr := errors.New("unclassified failure")
 	out := netpath.RunResult{}
-	diag, err := finishMeasurementRun(&out, runErr)
+	diag, err := finishMeasurementRun(t.Context(), &out, runErr)
 	if err != runErr {
 		t.Fatalf("error changed: %v", err)
 	}
@@ -145,8 +145,8 @@ func TestLogMeasurementDiagnosticCountsOnlyKnownRetries(t *testing.T) {
 
 func TestFinishMeasurementRunPublicIPUnavailable(t *testing.T) {
 	out := netpath.RunResult{}
-	want := engine.Diagnose(out.Measurement, nil)
-	diag, err := finishMeasurementRun(&out, nil)
+	want := engine.Diagnose(t.Context(), out.Measurement, nil)
+	diag, err := finishMeasurementRun(t.Context(), &out, nil)
 	if err == nil || err.Error() != "speedtest: public_ip_unavailable" {
 		t.Fatalf("error = %v", err)
 	}
@@ -160,8 +160,8 @@ func TestFinishMeasurementRunPublicIPUnavailable(t *testing.T) {
 
 func TestFinishMeasurementRunSuccessUsesDiagnose(t *testing.T) {
 	out := netpath.RunResult{PublicIP: "203.0.113.10"}
-	want := engine.Diagnose(out.Measurement, nil)
-	diag, err := finishMeasurementRun(&out, nil)
+	want := engine.Diagnose(t.Context(), out.Measurement, nil)
+	diag, err := finishMeasurementRun(t.Context(), &out, nil)
 	if err != nil || out.Measurement.Error != "" {
 		t.Fatalf("success changed: err=%v measurement=%q", err, out.Measurement.Error)
 	}
@@ -173,8 +173,8 @@ func TestFinishMeasurementRunSuccessUsesDiagnose(t *testing.T) {
 func TestFinishMeasurementRunEngineFailureUsesDiagnose(t *testing.T) {
 	runErr := &engine.RunError{Class: engine.ServerUnavailable}
 	out := netpath.RunResult{Measurement: engine.Result{Error: runErr.Error()}, PublicIP: "203.0.113.10"}
-	want := engine.Diagnose(out.Measurement, runErr)
-	diag, err := finishMeasurementRun(&out, runErr)
+	want := engine.Diagnose(t.Context(), out.Measurement, runErr)
+	diag, err := finishMeasurementRun(t.Context(), &out, runErr)
 	if err != error(runErr) || out.Measurement.Error != runErr.Error() {
 		t.Fatalf("failure changed: err=%v measurement=%q", err, out.Measurement.Error)
 	}
@@ -277,7 +277,7 @@ func TestLogMeasurementDiagnosticIsSafe(t *testing.T) {
 		var buf bytes.Buffer
 		out := attempt.out
 		out.RetryFrom = engine.ServerUnavailable
-		diag, _ := finishMeasurementRun(&out, attempt.err)
+		diag, _ := finishMeasurementRun(t.Context(), &out, attempt.err)
 		diagnosticTestLoop(&buf).logMeasurementDiagnostic(true, "ookla", "result-3", out.RetryFrom, diag)
 		for _, secret := range secrets {
 			if strings.Contains(buf.String(), secret) {
@@ -293,5 +293,19 @@ func TestLogMeasurementDiagnosticIsSafe(t *testing.T) {
 				t.Fatalf("unexpected log field %q", key)
 			}
 		}
+	}
+}
+
+func TestLocalVersionProvenanceSurvivesDiagnosticCorrection(t *testing.T) {
+	var buf bytes.Buffer
+	input := engine.Diagnostic{Stage: "complete", ExitFamily: "ok", CLIVersion: "1.2.0.84", VersionFromExecutable: true}
+	diag := publicIPUnavailableDiagnostic(input)
+	diagnosticTestLoop(&buf).logMeasurementDiagnostic(true, "ookla", "result-1", "", diag)
+	lines := diagnosticLogLines(t, &buf)
+	if len(lines) != 1 {
+		t.Fatalf("local executable version emitted %d lines, want one", len(lines))
+	}
+	if lines[0]["cliVersion"] != "1.2.0.84" || lines[0]["cliVersionSource"] != "local_executable" || lines[0]["stage"] != "public_ip" {
+		t.Fatalf("corrected diagnostic dropped trusted local metadata: %v", lines[0])
 	}
 }
