@@ -236,7 +236,7 @@ For a local replay with no other traffic and no counter resets, the change in
 | Shipping | `vector.yaml` | reads the JSON log lines of the center, agents and the probe from Docker (swap in the `journald` source for a systemd install) and scrapes `/metrics` every 30 s; logs go to the stream `speedtest_logs` (fields `level`, `msg`, `request_id`, `method`, `path`, `status`, `duration_ms`, `service`, `node`), metrics to Prometheus streams named like the metric. It carries Vector unit tests (`vector test`) |
 | Runner | `observe.sh` | `env` writes a template `vector.env` (mode 0600, git-ignored) to fill in, `up` starts Vector, `probe` starts the probe (its `probe_id` is computed on the host), `probe-id` prints that id for a one-shot run, `probe-status` (prints only the known diagnostic fields of the last probe lines as bounded JSON, never a raw log line or legacy `target`; each field is validated against what `probe.sh` emits: HTTP status 0 or 100-599, bounded non-negative integer timings, `null` kept where the probe emits it, closed `outcome`/`stage`/`curl_family`/`cert_status` enums, a 12-hex `probe_id`; a value that does not fit is not printed and its name is listed in `invalid_fields`), `probe-down`, `status`, `down` (see "Public and internal probes") |
 | Probe | `probe.sh` | once a minute: `/readyz` status and time, days until the TLS certificate expires, free disk %, as one JSON log line |
-| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (13 panels) and 17 alert rules; dry run by default, `--apply` to write, `--verify` to compare the installation with those rules; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
+| Provisioning | `provision_openobserve.py` | idempotent; creates the dashboard "Speedtest overview" (13 panels) and 17 alert rules; dry run by default, legacy `--apply`/`--verify` for non-production alerts and `--dashboard-only` for the production dashboard; needs `OPENOBSERVE_USER`/`OPENOBSERVE_PASSWORD` for `--apply` and `--verify` (a dedicated user in production, never printed) |
 
 ```bash
 sg docker -c "deploy/observability/observe.sh env"      # then fill in deploy/observability/vector.env
@@ -321,7 +321,7 @@ before the field existed have no `probe_id`; they form the one explicit partitio
 unkeyed, see above) and ages out of the retention. The random ids written by the previous revision are valid 12-hex ids: they stay separate partitions and age out
 too. A `probe_id` that is not exactly 12 lower-case hex digits, including the literal `legacy`, is left out of the alert rows and shown
 as `hidden` on the panels. OpenObserve rejects a rule on a field the stream does not have yet, so the rules and panels need at least
-one fresh probe line that carries `probe_id` before `--apply`.
+one fresh probe line that carries `probe_id` before production alert reconciliation.
 
 ### Alert notification rows
 
@@ -338,12 +338,16 @@ python3 -I deploy/observability/check_probe_rows.py --env-file deploy/observabil
 
 Replace both example IDs with the fresh `probe_id` values from step 2, and add one `--expect` for every active probe. The example IDs are fictional and should report `MISSING` against a real stream.
 
-It prints one `ok` or `MISSING` line per expected pair and exits 0 only when every pair has a row in the window. One row of another probe, or any row of the stream, never satisfies a different probe: a `MISSING` line (or a non-zero exit, including an unreachable OpenObserve) blocks the cutover, so do not apply the per-probe rules until that probe's row arrives (check Vector with `observe.sh status`, then repeat). Do not provoke a failure in production to produce a row. (3) Only then run the provisioning with `--apply` to create these alerts. The two probe alert rows exclude `invalid` and every target that is not a safe label,
+It prints one `ok` or `MISSING` line per expected pair and exits 0 only when every pair has a row in the window. One row of another probe, or any row of the stream, never satisfies a different probe: a `MISSING` line (or a non-zero exit, including an unreachable OpenObserve) blocks the cutover, so do not apply the per-probe rules until that probe's row arrives (check Vector with `observe.sh status`, then repeat). Do not provoke a failure in production to produce a row. (3) Only then finish the remaining checks in [Production alert provisioning](#production-alert-provisioning) and use `--production-alerts --apply` to create these alerts. The two probe alert rows exclude `invalid` and every target that is not a safe label,
 so legacy unsafe targets are hidden on the panels and left out of alert rows until the old samples age out of the log retention. The
 safe-target regex passed unit tests and an isolated OpenObserve v1.1.2 `re_match` query with safe and unsafe historical labels.
 Production alert delivery is unverified.
 
-OpenObserve only accepts an alert on a stream that already exists, so a run before any data arrives creates the dashboard and skips
+#### Legacy non-production provisioning behavior
+
+Legacy `--apply` and `--verify` are for a development, staging or test alert installation only. Production follows [Production alert provisioning](#production-alert-provisioning); its missing streams stop preflight before any alert write.
+
+OpenObserve only accepts an alert on a stream that already exists, so a legacy run before any data arrives creates the dashboard and skips
 every rule. Run the provisioning again once the streams exist. A few minutes after the first data is enough: the script lists anything
 it still has to skip, creates the rules that were waiting, and updates a rule whose definition changed instead of adding a second copy.
 A second run with the same configuration makes no changes. The dashboard, destinations, templates and rules keep their IDs, and a rule
@@ -352,9 +356,9 @@ creates the new one first and then deletes the old dashboards with the same titl
 dashboards are not touched. When a list or an existing object cannot be read completely, the script changes nothing for that part and
 exits non-zero. A missing stream is different: its rules are listed as waiting and do not make the run fail. When OpenObserve holds more
 than one rule with the same name, the script leaves every copy as it is and exits non-zero. Delete the extra copy in OpenObserve and run
-again. Run `--verify` after `--apply`. It checks the configuration only and does not show that an alert reached anyone.
+again. For non-production, run legacy `--verify` after legacy `--apply`. Production uses `--production-alerts --verify` as described below. Neither check proves that an alert reached anyone.
 
-`--verify` compares the installation with the `ALERTS` list in `provision_openobserve.py` (it does not keep a second list). It prints
+Legacy `--verify` compares the non-production installation with the `ALERTS` list in `provision_openobserve.py` (it does not keep a second list). It prints
 every rule that is missing, disabled, pointed at a destination that does not exist, or still on `speedtest-unrouted`. The command exits
 non-zero when any of those is true, and zero when every defined rule is present, enabled and routed to a destination that exists. It
 only reads.
