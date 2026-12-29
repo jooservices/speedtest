@@ -145,8 +145,12 @@ Each bounded manual repeat exercised the real agent, center ingestion and
 PostgreSQL persistence. Each agent acknowledged its configured interval and
 offset. This run used manual triggers between schedule boundaries. The earlier
 natural-slot and fixture-replay observations cover their own recorded methods.
-The short manual trials did not exercise external notification delivery or
-retention execution.
+The fixture stored no retention override, so the candidate used its default
+retention of 365 days. The database migration seeded notification quiet hours of 23:00–07:00 in
+`Asia/Bangkok`, with critical alerts allowed to bypass quiet hours. The fixture
+had no external notification destination or delivery transport configured.
+External notification delivery and retention execution were outside the short
+measurement windows.
 
 CPU covers the sampled Center or Agent process and uses the kernel's CPU tick
 resolution. RSS excludes subprocesses. The two-link Agent allocation range
@@ -176,6 +180,19 @@ those recorded by all six terminal commands, with no unexplained missing rows, s
 container OOM kills. The standard uninstall removed each stock service,
 account and application paths. The Docker roots shared the host kernel and
 storage. The resource table uses the separate native host observations above.
+
+### Combined clean-root reproduction
+
+A fresh Ubuntu 24.04 systemd root ran the documented Center user unit and the
+stock Agent at their default installation paths. Each two-link repeat added a
+separate fresh Ubuntu systemd root for the second stock Agent. The fixture used
+an owned PostgreSQL database and certificate-verified TLS for the owner and
+Agents. All six persisted result IDs matched the six expected result IDs across
+two one-link and two reciprocal two-link manual repeats. Each stock Agent was
+uninstalled, and the fixture Center, containers, bridge and database were
+removed. The roots used private cgroup namespaces and shared the EX host kernel.
+Production network and multi-machine resource behavior were outside these
+bounded measurements.
 
 ## Environment
 
