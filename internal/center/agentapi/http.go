@@ -37,15 +37,17 @@ func observeIngest(ctx context.Context, status string) {
 
 // Failure stages and reasons are fixed words; the HTTP layer reports them for a 5xx instead of any error text.
 const (
-	StageStore         = "store"
-	StageConfigQuery   = "config_query"
-	StageConfigDecode  = "config_decode"
-	StageReleaseLookup = "release_lookup"
-	StageEncode        = "encode"
-	ReasonCanceled     = "canceled"
-	ReasonDeadline     = "deadline"
-	ReasonDependency   = "dependency"
-	ReasonEncoding     = "encoding"
+	StageStore          = "store"
+	StageConfigAcquire  = "config_acquire"
+	StageConfigQuery    = "config_query"
+	StageConfigDecode   = "config_decode"
+	StageReleaseAcquire = "release_acquire"
+	StageReleaseLookup  = "release_lookup"
+	StageEncode         = "encode"
+	ReasonCanceled      = "canceled"
+	ReasonDeadline      = "deadline"
+	ReasonDependency    = "dependency"
+	ReasonEncoding      = "encoding"
 )
 
 // StageError records which step of a store operation failed. errors.Is and errors.As still see the cause.

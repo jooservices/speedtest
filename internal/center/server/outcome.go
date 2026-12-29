@@ -25,8 +25,9 @@ const (
 
 // failureStages and failureReasons are the only values an outcome may carry; anything else is "unclassified".
 var (
-	failureStages = map[string]bool{stageAuth: true, stagePanic: true, agentapi.StageStore: true, agentapi.StageConfigQuery: true,
-		agentapi.StageConfigDecode: true, agentapi.StageReleaseLookup: true, agentapi.StageEncode: true}
+	failureStages = map[string]bool{stageAuth: true, stagePanic: true, agentapi.StageStore: true,
+		agentapi.StageConfigAcquire: true, agentapi.StageConfigQuery: true, agentapi.StageConfigDecode: true,
+		agentapi.StageReleaseAcquire: true, agentapi.StageReleaseLookup: true, agentapi.StageEncode: true}
 	failureReasons = map[string]bool{reasonPanic: true, agentapi.ReasonCanceled: true, agentapi.ReasonDeadline: true,
 		agentapi.ReasonDependency: true, agentapi.ReasonEncoding: true}
 )

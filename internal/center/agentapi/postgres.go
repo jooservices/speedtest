@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/speedtest/internal/center/release"
 	"github.com/jooservices/speedtest/internal/center/schedules"
 )
@@ -425,6 +426,26 @@ func (s *Postgres) runResultHook(ctx context.Context, tx pgx.Tx, node string, r 
 	return s.Hook.AfterResultStored(ctx, tx, node, r)
 }
 
+type pgxPoolAcquirer interface {
+	AcquireFunc(context.Context, func(*pgxpool.Conn) error) error
+}
+
+func (s *Postgres) acquireConfigQueryRow(ctx context.Context, acquireStage string, fn func(QueryRower) error) error {
+	pool, ok := s.Pool.(pgxPoolAcquirer)
+	if !ok {
+		return fn(s.Pool)
+	}
+	called := false
+	err := pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
+		called = true
+		return fn(conn)
+	})
+	if err != nil && !called {
+		return atStage(acquireStage, err)
+	}
+	return err
+}
+
 func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, error) {
 	var id, name, iface string
 	var down, up float64
@@ -435,17 +456,23 @@ func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, err
 	var revision, scheduleRevision int64
 	var settings, engineSchedules []byte
 	var primary string
-	err := s.Pool.QueryRow(ctx, `SELECT n.id::text,n.name,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.binding_interface,host(n.binding_source_ip),n.auto_update,n.config_revision,s.interval_minutes,s.offset_minutes,(s.enabled AND n.enabled),(SELECT sum(e.revision) FROM engine_schedules e WHERE e.node_id=n.id),
+	err := s.acquireConfigQueryRow(ctx, StageConfigAcquire, func(db QueryRower) error {
+		queryErr := db.QueryRow(ctx, `SELECT n.id::text,n.name,n.expected_down_mbps,n.expected_up_mbps,n.threads,n.server_id,n.binding_interface,host(n.binding_source_ip),n.auto_update,n.config_revision,s.interval_minutes,s.offset_minutes,(s.enabled AND n.enabled),(SELECT sum(e.revision) FROM engine_schedules e WHERE e.node_id=n.id),
  COALESCE((SELECT jsonb_object_agg(key,value) FROM settings WHERE key IN ('quietStart','quietEnd','timezone','agentRelease') AND value IS NOT NULL), '{}'::jsonb),n.primary_engine,
  (SELECT jsonb_agg(jsonb_build_object('engine',e.engine,'interval',e.interval_minutes,'offset',e.offset_minutes,'enabled',e.enabled AND n.enabled,
    'serverId',COALESCE(to_jsonb(ns.pinned_server_id),'"auto"'::jsonb)) ORDER BY e.engine)
    FROM engine_schedules e LEFT JOIN node_engine_servers ns ON ns.node_id=e.node_id AND ns.engine=e.engine WHERE e.node_id=n.id)
  FROM nodes n JOIN engine_schedules s ON s.node_id=n.id AND s.engine=n.primary_engine WHERE n.id=$1`, node).Scan(&id, &name, &down, &up, &threads, &server, &iface, &source, &autoUpdate, &revision, &interval, &offset, &enabled, &scheduleRevision, &settings, &primary, &engineSchedules)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
+		if errors.Is(queryErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if queryErr != nil {
+			return atStage(StageConfigQuery, queryErr)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, atStage(StageConfigQuery, err)
+		return nil, err
 	}
 	defaults := map[string]any{"quietStart": "", "quietEnd": "", "timezone": "UTC", "agentRelease": nil}
 	if err = json.Unmarshal(settings, &defaults); err != nil {
@@ -453,8 +480,14 @@ func (s *Postgres) Config(ctx context.Context, node string) (map[string]any, err
 	}
 	if defaults["agentRelease"] == nil && s.Releases != nil {
 		var agent string
-		if err := s.Pool.QueryRow(ctx, `SELECT agent FROM nodes WHERE id=$1`, node).Scan(&agent); err != nil {
-			return nil, atStage(StageReleaseLookup, err)
+		err := s.acquireConfigQueryRow(ctx, StageReleaseAcquire, func(db QueryRower) error {
+			if queryErr := db.QueryRow(ctx, `SELECT agent FROM nodes WHERE id=$1`, node).Scan(&agent); queryErr != nil {
+				return atStage(StageReleaseLookup, queryErr)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if advertised := s.Releases.Advertisement(agent); advertised != nil {
 			defaults["agentRelease"] = advertised
