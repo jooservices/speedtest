@@ -95,6 +95,88 @@ curl -sS http://127.0.0.1:8080/healthz
 is the reverse-proxy example. Both are templates — adjust the paths, hostname
 and certificates for the target machine.
 
+## Measured installation resources
+
+### Fresh Speedtest native application footprint for 0.0.0-dev+56590c66
+
+The fixture ran on an Ubuntu 24.04.5 LTS development VM with
+Linux 6.8.0-155-generic, systemd 255, eight logical CPUs and about 31.34 GiB guest
+RAM on ext4, with Go 1.27.3 and PostgreSQL 18.7. The pre-install inventory found the Speedtest Center and Agent
+units, binaries, account, data paths and loopback port 8080 unused. This was an
+existing development VM with an established OS. The native application install
+began with fresh application state and a separate owned PostgreSQL database.
+
+The Center used the unchanged documented user unit, release directory and
+loopback port. A local TLS reverse proxy kept production-mode owner
+authentication enabled. The published installer verified and installed the candidate
+Agent, unit and LibreSpeed v1.0.14 inside its documented scratch root. For
+sampling, real native Agent system units used the same candidate binary with
+distinct fixture directories on the same machine, the existing unprivileged
+fixture UID and no privileged self-update step. The test used the repository
+fake Ookla engine. The installer prerequisites and resource figures here cover
+a prepared Ubuntu host and loopback. Both configurations used a 200 Mbps
+down and 50 Mbps up plan. The stock Agent installation was
+verified separately below.
+
+| Observation per repeat | One link, two repeats | Two links, two reciprocal repeats |
+| --- | ---: | ---: |
+| Configured schedule | 60 min, offset 0 | 30 min, offset 0 |
+| Center idle CPU, % of one core | 0.1 | 0.1–0.301 |
+| Center idle peak RSS, KiB | 52,180–52,376 | 31,484–31,684 |
+| Center active CPU, % of one core | 1.333–1.363 | 2.197–2.345 |
+| Center active peak RSS, KiB | 52,256–53,676 | 31,556–31,684 |
+| Agent idle CPU, % of one core | 0.0–0.1 | 0.0–0.1 |
+| Agent idle peak RSS, KiB | 16,892–17,128 | 16,872–17,132 |
+| Agent active CPU, % of one core | 0.205–0.21 | 0.105–0.209 |
+| Agent active peak RSS, KiB | 17,392–17,568 | 17,272–17,720 |
+| Center release allocation, before → after, B | 50,925,568 → 50,925,568 | 50,925,568 → 50,925,568 |
+| Agent fixture allocation, before → after per agent, B | 23,478,272 → 23,478,272 | 69,632–23,478,272 → 69,632–23,478,272 |
+| PostgreSQL database, before → after, B | 11,286,207–11,491,007 → 11,491,007 | 11,491,007 → 11,491,007–11,605,695 |
+| Results relation and indexes, before → after, B | 98,304–172,032 → 172,032 | 172,032 → 172,032–212,992 |
+| Active sample duration, s | 9.537–9.751 | 9.56–9.807 |
+| Expected and inserted rows | 1 of 1 | 2 of 2 |
+| Actual Agent result JSON request bodies, B | 1,705 | 3,405 |
+| Synthetic engine reported down + up, B | 8,000,000 + 3,750,000 | 308,000,000 + 191,250,000 |
+| WAN engine payload, B | 0 | 0 |
+
+Observation window: 2026-12-29T09:45:39Z through 2026-12-29T09:50:09Z.
+
+Each bounded manual repeat exercised the real agent, center ingestion and
+PostgreSQL persistence. Each agent acknowledged its configured interval and
+offset. This run used manual triggers between schedule boundaries. The earlier
+natural-slot and fixture-replay observations cover their own recorded methods.
+The short manual trials did not exercise external notification delivery or
+retention execution.
+
+CPU covers the sampled Center or Agent process and uses the kernel's CPU tick
+resolution. RSS excludes subprocesses. The two-link Agent allocation range
+includes the scratch installation with its Agent and LibreSpeed executables and the second
+Agent's state-only directory with the shared candidate binary outside it. The
+four repeats shared one initially empty, freshly migrated database. Compare
+database growth within each repeat using the underlying before/after records.
+The JSON-body counter excludes HTTP headers, responses and transport overhead.
+A guaranteed minimum, capacity ceiling and long-term storage forecast require
+additional evidence.
+
+### Stock Agent installation reproduction
+
+The same native Center setup served the stock public installer. Six fresh
+Ubuntu 24.04.5 Agent roots booted independent systemd managers in Docker on the
+same development VM. The installer created the standard `speedtest-agent` account,
+installed and checksummed the service and the pinned LibreSpeed v1.0.14 package,
+wrote the credential with mode `0600`, and enabled the unchanged service at its
+documented paths. The Agent reported both installed engines. Its synthetic
+Ookla binary was configured through a systemd drop-in. The isolated bridge had
+no default route in the Agent roots.
+
+The stock service persisted 1 of 1 expected rows in each one-link repeat and
+2 of 2 in each reciprocal two-link repeat. The configured 60-minute and
+30-minute schedules used offset zero. The persisted result IDs matched
+those recorded by all six terminal commands, with no unexplained missing rows, service restarts or
+container OOM kills. The standard uninstall removed each stock service,
+account and application paths. The Docker roots shared the host kernel and
+storage. The resource table uses the separate native host observations above.
+
 ## Environment
 
 The binaries read configuration from environment variables only; there is no
