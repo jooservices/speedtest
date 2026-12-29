@@ -42,68 +42,17 @@ func (c *Cached) Series(ctx context.Context, q stats.Query, percent bool, maxPoi
 	return c.Source.Series(ctx, q, percent, maxPoints)
 }
 
+const maxCachedSnapshots = 64
+
 // Snapshot returns a snapshot at most TTL old.
 func (c *Cached) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) {
 	if c.TTL <= 0 {
 		return c.Source.Snapshot(ctx, q)
 	}
 	q = stats.CanonicalRelativeWindow(q, c.TTL)
-	now := time.Now()
-	if c.Now != nil {
-		now = c.Now()
-	}
+	now := c.now()
 	key := c.key(q)
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = map[string]*entry{}
-	}
-	e := c.entries[key]
-	if e != nil && !e.expires.IsZero() && now.After(e.expires) {
-		e = nil
-	}
-	if e == nil {
-		e = &entry{done: make(chan struct{})}
-		c.entries[key] = e
-		if len(c.entries) > 64 {
-			for k, v := range c.entries {
-				if k != key && !v.expires.IsZero() && now.After(v.expires) {
-					delete(c.entries, k)
-				}
-			}
-			// Exact explicit bounds can create many keys within one TTL. Keep
-			// in-flight work, but bound completed snapshots to 64 entries.
-			for k, v := range c.entries {
-				if len(c.entries) <= 64 {
-					break
-				}
-				if k == key || v.expires.IsZero() {
-					continue
-				}
-				select {
-				case <-v.done:
-					delete(c.entries, k)
-				default:
-				}
-			}
-		}
-		c.mu.Unlock()
-		// The computation is detached from the first caller so its cancellation does not fail the others.
-		go func() {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			e.snap, e.err = c.Source.Snapshot(cctx, q)
-			c.mu.Lock()
-			if e.err != nil {
-				delete(c.entries, key)
-			} else {
-				e.expires = now.Add(c.TTL)
-			}
-			c.mu.Unlock()
-			close(e.done)
-		}()
-	} else {
-		c.mu.Unlock()
-	}
+	e := c.lookupOrStart(ctx, key, q, now)
 	select {
 	case <-e.done:
 		return e.snap, e.err
@@ -112,10 +61,87 @@ func (c *Cached) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) 
 	}
 }
 
+func (c *Cached) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *Cached) lookupOrStart(ctx context.Context, key string, q stats.Query, now time.Time) *entry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]*entry{}
+	}
+	if e := c.entries[key]; e != nil && (e.expires.IsZero() || !now.After(e.expires)) {
+		return e
+	}
+	e := &entry{done: make(chan struct{})}
+	c.entries[key] = e
+	c.pruneLocked(key, now)
+	// The computation is detached from the first caller so its cancellation does not fail the others.
+	go c.run(ctx, key, e, q, now, now.Add(c.TTL))
+	return e
+}
+
+func (c *Cached) run(ctx context.Context, key string, e *entry, q stats.Query, now, expires time.Time) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	e.snap, e.err = c.Source.Snapshot(cctx, q)
+	c.finish(key, e, now, expires)
+}
+
+func (c *Cached) finish(key string, e *entry, now, expires time.Time) {
+	c.mu.Lock()
+	if e.err != nil {
+		if c.entries[key] == e {
+			delete(c.entries, key)
+		}
+	} else {
+		e.expires = expires
+		if c.entries[key] == e {
+			c.pruneLocked(key, now)
+		}
+	}
+	c.mu.Unlock()
+	close(e.done)
+}
+
+func (c *Cached) pruneLocked(keep string, now time.Time) {
+	if len(c.entries) <= maxCachedSnapshots {
+		return
+	}
+	c.deleteExpiredLocked(keep, now)
+	// Exact explicit bounds can create many keys within one TTL. Keep
+	// in-flight work and the just-published/new key, bounding completed entries.
+	for k, v := range c.entries {
+		if len(c.entries) <= maxCachedSnapshots {
+			return
+		}
+		if k != keep && !v.expires.IsZero() {
+			delete(c.entries, k)
+		}
+	}
+}
+
+func (c *Cached) deleteExpiredLocked(keep string, now time.Time) {
+	for k, v := range c.entries {
+		if k != keep && !v.expires.IsZero() && now.After(v.expires) {
+			delete(c.entries, k)
+		}
+	}
+}
+
 func (c *Cached) key(q stats.Query) string {
 	// Relative bounds were already canonicalized. Explicit bounds must stay exact:
 	// two user-selected windows inside one TTL step can contain different rows.
-	return fmt.Sprintf("%s|%v|%s|%v|%v|%d|%d|%d|%d|%s|%s|%s|%s", strings.Join(q.NodeIDs, ","), q.NodesSet,
+	return fmt.Sprintf("%s|%v|%s|%v|%v|%s|%s|%s|%s|%s|%s|%s|%s", strings.Join(q.NodeIDs, ","), q.NodesSet,
 		strings.Join(q.ISPIDs, ","), q.ISPsSet, q.Relative,
-		q.From.UnixNano(), q.To.UnixNano(), q.PreviousFrom.UnixNano(), q.PreviousTo.UnixNano(), q.Timezone, q.Bucket, q.Engine, q.ISP)
+		formatExactTime(q.From), formatExactTime(q.To), formatExactTime(q.PreviousFrom), formatExactTime(q.PreviousTo),
+		q.Timezone, q.Bucket, q.Engine, q.ISP)
+}
+
+func formatExactTime(t time.Time) string {
+	return fmt.Sprintf("%d.%09d", t.Unix(), t.Nanosecond())
 }

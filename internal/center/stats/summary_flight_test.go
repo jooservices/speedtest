@@ -623,3 +623,150 @@ func TestSummaryOverviewFallbackIsScopeGated(t *testing.T) {
 		})
 	}
 }
+
+func TestSummaryFlightsBoundSequentialCompletedEntriesAtFixedClock(t *testing.T) {
+	const cacheCap = 64
+	var f summaryFlights
+	compute := func(context.Context, Query) (Overview, error) {
+		return Overview{Items: []SummaryComparison{}}, nil
+	}
+	for i := range cacheCap + 1 {
+		q := relativeQuery(flightBase, time.Duration(i+1)*time.Minute)
+		if _, err := f.doOverview(context.Background(), 5*time.Second, fixedClock, q, compute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	got := len(f.entries)
+	f.mu.Unlock()
+	if got > cacheCap {
+		t.Fatalf("sequential completed entries = %d, want <= %d", got, cacheCap)
+	}
+}
+
+func summaryMixedOrder(total int) []int {
+	order := make([]int, 0, total)
+	order = append(order, 0, 1)
+	for i := total - 1; i >= 2; i-- {
+		order = append(order, i)
+	}
+	return order
+}
+
+func assertSummaryDrainResults(t *testing.T, queries []Query, results []Overview, errs []error) {
+	t.Helper()
+	for i := range queries {
+		want := queries[i].To.Sub(queries[i].From).String()
+		if errs[i] != nil || len(results[i].Items) != 1 || results[i].Items[0].NodeID != want {
+			t.Fatalf("flight %d got %+v err=%v, want node %s", i, results[i], errs[i], want)
+		}
+	}
+}
+
+func assertSummaryEntryCount(t *testing.T, f *summaryFlights, want int, label string) {
+	t.Helper()
+	f.mu.Lock()
+	got := len(f.entries)
+	f.mu.Unlock()
+	if got != want {
+		t.Fatalf("%s entries = %d, want %d", label, got, want)
+	}
+}
+
+func TestSummaryFlightsPruneAfterConcurrentCompletions(t *testing.T) {
+	const cacheCap = 64
+	const total = cacheCap + 1
+	started := make(chan struct{}, total)
+	release := make([]chan struct{}, total)
+	queries := make([]Query, total)
+	for i := range total {
+		release[i] = make(chan struct{})
+		queries[i] = relativeQuery(flightBase, time.Duration(i+1)*time.Minute)
+	}
+
+	compute := func(_ context.Context, q Query) (Overview, error) {
+		idx := int(q.To.Sub(q.From)/time.Minute) - 1
+		started <- struct{}{}
+		<-release[idx]
+		return Overview{Items: []SummaryComparison{{NodeID: q.To.Sub(q.From).String()}}}, nil
+	}
+
+	var f summaryFlights
+	var wg sync.WaitGroup
+	errs := make([]error, total)
+	results := make([]Overview, total)
+	for i := range total {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = f.doOverview(context.Background(), time.Minute, fixedClock, queries[idx], compute)
+		}(i)
+	}
+	for range total {
+		<-started
+	}
+	assertSummaryEntryCount(t, &f, total, "active")
+
+	order := summaryMixedOrder(total)
+	for _, idx := range order {
+		close(release[idx])
+		waitForSummaryPublished(t, &f, summaryKey(queries[idx], time.Minute))
+	}
+	wg.Wait()
+
+	assertSummaryDrainResults(t, queries, results, errs)
+	f.mu.Lock()
+	got := len(f.entries)
+	_, hasLast := f.entries[summaryKey(queries[order[len(order)-1]], time.Minute)]
+	f.mu.Unlock()
+	if got > cacheCap || !hasLast {
+		t.Fatalf("completed entries = %d (want <= %d), hasLast=%v", got, cacheCap, hasLast)
+	}
+}
+
+func TestSummaryFlightsSweepExpiredOnCompletion(t *testing.T) {
+	const cacheCap = 64
+	var f summaryFlights
+	now := flightBase
+	clock := func() time.Time { return now }
+	ttl := 5 * time.Second
+	compute := func(context.Context, Query) (Overview, error) {
+		return Overview{Items: []SummaryComparison{}}, nil
+	}
+	for i := range cacheCap {
+		q := relativeQuery(flightBase, time.Duration(i+1)*time.Minute)
+		if _, err := f.doOverview(context.Background(), ttl, clock, q, compute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Advance clock synchronously before launching the next flight so the
+	// caller-captured timestamp sweeps expired entries without reading clock asynchronously.
+	now = now.Add(ttl)
+	lateQuery := relativeQuery(flightBase, 99*time.Minute)
+	if _, err := f.doOverview(context.Background(), ttl, clock, lateQuery, compute); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	got := len(f.entries)
+	_, hasLate := f.entries[summaryKey(lateQuery, ttl)]
+	f.mu.Unlock()
+	if got != 1 || !hasLate {
+		t.Fatalf("after expiry sweep: len=%d hasLate=%v, want len=1 hasLate=true", got, hasLate)
+	}
+}
+
+func waitForSummaryPublished(t *testing.T, f *summaryFlights, key string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		e := f.entries[key]
+		done := e != nil && !e.expires.IsZero()
+		f.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("summary entry %q never published", key)
+}

@@ -55,16 +55,32 @@ export function statisticsSuite(T) {
       await page.getByRole('columnheader', { name: 'Average' }).waitFor();
       // The bandwidth fixture was just removed. The center shares relative summaries for five seconds,
       // so wait for its exact page scope to reflect that removal before checking the rendered value.
-      const summaryPath = await page.evaluate(() => '/api/stats/summary?range=' + encodeURIComponent(ST.settings().range)
-        + '&timezone=' + encodeURIComponent(ST.timezone())
-        + '&nodes=' + encodeURIComponent(ST.nodes().map(node => node.id).join(',')) + ST.engineQuery());
-      const expectedCount = Number(T.db("SELECT count(*) FROM results WHERE node_id='10000000-0000-4000-8000-000000000001' AND ts>=now()-interval '7 days'"));
+      const vm1Id = '10000000-0000-4000-8000-000000000001';
+      const scope = await page.evaluate(() => ({
+        range: ST.settings().range,
+        timezone: ST.timezone(),
+        nodes: ST.nodes().map(node => node.id),
+        engine: ST.selectedEngine || '',
+      }));
+      const summaryPath = '/api/stats/summary?range=' + encodeURIComponent(scope.range)
+        + '&timezone=' + encodeURIComponent(scope.timezone)
+        + '&nodes=' + encodeURIComponent(scope.nodes.join(','))
+        + (scope.engine ? '&engine=' + encodeURIComponent(scope.engine) : '');
+      const windowBounds = summaryWindowBounds(T, scope.range);
+      const expectedCount = scopedSummaryCount(T, { nodeId: vm1Id, engine: scope.engine, ...windowBounds });
+      const explicitSummaryPath = '/api/stats/summary?from=' + encodeURIComponent(windowBounds.from)
+        + '&to=' + encodeURIComponent(windowBounds.to)
+        + '&nodes=' + encodeURIComponent(vm1Id)
+        + (scope.engine ? '&engine=' + encodeURIComponent(scope.engine) : '');
       let vm1;
       await T.eventually(async () => {
         const summary = (await T.api(summaryPath)).body;
-        vm1 = summary.data.find(x => x.nodeId === '10000000-0000-4000-8000-000000000001')?.current;
+        vm1 = summary.data.find(x => x.nodeId === vm1Id)?.current;
         return vm1?.count === expectedCount;
       }, 'the center summary reflects fixture removal', 10000);
+      const explicitVm1 = (await T.api(explicitSummaryPath)).body.data.find(x => x.nodeId === vm1Id)?.current;
+      assert.equal(explicitVm1?.count, expectedCount, 'the explicit half-open summary window matches the scoped SQL oracle');
+      await verifySummaryMixedEngineScope(T, assert, vm1Id, windowBounds);
       await page.reload();
       await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
       const summaryCard = page.locator('.card').filter({ hasText: 'Summary by node' });
@@ -270,4 +286,63 @@ async function verifyEventCapIsolated(T, page, assert) {
     T.db(cleanup);
   }
   assert.equal(T.db("SELECT count(*) FROM alert_events WHERE title='E2E cap event' AND detail='plain text'"), '0', 'event-cap fixture does not leak into later scenarios');
+}
+
+const SUMMARY_RANGE_HOURS = { '6h': 6, '24h': 24, '7d': 168, '30d': 720 };
+const SUMMARY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SUMMARY_ENGINES = new Set(['', 'ookla', 'librespeed']);
+const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+function summaryWindowBounds(T, range) {
+  const hours = SUMMARY_RANGE_HOURS[range];
+  if (!hours) throw new Error(`unsupported summary range: ${range}`);
+  const to = T.db("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')");
+  const from = new Date(Date.parse(to) - hours * 3600000).toISOString();
+  return { from, to };
+}
+
+function scopedSummaryCount(T, { nodeId, engine, from, to }) {
+  if (!SUMMARY_UUID_RE.test(nodeId)) throw new Error(`invalid summary node id: ${nodeId}`);
+  if (!SUMMARY_ENGINES.has(engine)) throw new Error(`unsupported summary engine: ${engine}`);
+  if (!SUMMARY_ISO_RE.test(from) || !SUMMARY_ISO_RE.test(to)) throw new Error(`invalid summary window: ${from}..${to}`);
+  return Number(T.db(`SELECT count(*) FROM results r
+    JOIN nodes n ON n.id = r.node_id
+    WHERE r.node_id = '${nodeId}'
+      AND r.engine = COALESCE(NULLIF('${engine}',''), n.primary_engine)
+      AND r.ts >= '${from}'::timestamptz
+      AND r.ts < '${to}'::timestamptz`));
+}
+
+function unscopedSummaryCount(T, { nodeId, from, to }) {
+  if (!SUMMARY_UUID_RE.test(nodeId)) throw new Error(`invalid summary node id: ${nodeId}`);
+  if (!SUMMARY_ISO_RE.test(from) || !SUMMARY_ISO_RE.test(to)) throw new Error(`invalid summary window: ${from}..${to}`);
+  return Number(T.db(`SELECT count(*) FROM results
+    WHERE node_id = '${nodeId}'
+      AND ts >= '${from}'::timestamptz
+      AND ts < '${to}'::timestamptz`));
+}
+
+async function verifySummaryMixedEngineScope(T, assert, nodeId, windowBounds) {
+  const fixtureId = '27200000-0000-4000-8000-000000000272';
+  const cleanup = `DELETE FROM results WHERE id='${fixtureId}'`;
+  const baselinePrimary = scopedSummaryCount(T, { nodeId, engine: '', ...windowBounds });
+  const baselineLibre = scopedSummaryCount(T, { nodeId, engine: 'librespeed', ...windowBounds });
+  const baselineUnscoped = unscopedSummaryCount(T, { nodeId, ...windowBounds });
+  const fixtureTs = new Date(Date.parse(windowBounds.to) - 10 * 60000).toISOString();
+  T.db(cleanup);
+  try {
+    T.db(`INSERT INTO results(id,node_id,ts,status,engine,threads,bytes_down,bytes_up,duration_seconds,down_mbps,up_mbps,ping_ms,server_id,server,ip)
+      VALUES ('${fixtureId}','${nodeId}','${fixtureTs}'::timestamptz,'ok','librespeed',4,1024,512,1,100,50,10,9,'{"id":9,"name":"JOOST-272 fixture"}'::jsonb,'203.0.113.11')`);
+    assert.equal(unscopedSummaryCount(T, { nodeId, ...windowBounds }), baselineUnscoped + 1, 'unscoped oracle sees the extra LibreSpeed row');
+    assert.equal(scopedSummaryCount(T, { nodeId, engine: '', ...windowBounds }), baselinePrimary, 'primary-scoped oracle excludes the LibreSpeed row');
+    const baseQuery = `?from=${encodeURIComponent(windowBounds.from)}&to=${encodeURIComponent(windowBounds.to)}&nodes=${encodeURIComponent(nodeId)}`;
+    const primaryApi = (await T.api(`/api/stats/summary${baseQuery}`)).body.data.find(x => x.nodeId === nodeId)?.current;
+    assert.equal(primaryApi?.count, baselinePrimary, 'primary-scoped API excludes the LibreSpeed row');
+    const libreApi = (await T.api(`/api/stats/summary${baseQuery}&engine=librespeed`)).body.data.find(x => x.nodeId === nodeId)?.current;
+    assert.equal(scopedSummaryCount(T, { nodeId, engine: 'librespeed', ...windowBounds }), baselineLibre + 1, 'librespeed-scoped oracle increments by the fixture row');
+    assert.equal(libreApi?.count, baselineLibre + 1, 'librespeed-scoped API increments by the fixture row');
+  } finally {
+    T.db(cleanup);
+  }
+  assert.equal(T.db(`SELECT count(*) FROM results WHERE id='${fixtureId}'`), '0', 'mixed-engine fixture does not leak into later scenarios');
 }

@@ -141,14 +141,14 @@ func (f *summaryFlights) join(ctx context.Context, key string, now time.Time, tt
 		e = &summaryFlight{done: make(chan struct{}), cancel: cancel}
 		f.entries[key] = e
 		f.pruneLocked(key, now)
-		go f.run(cctx, key, e, q, now.Add(ttl), compute)
+		go f.run(cctx, key, e, q, now, now.Add(ttl), compute)
 	}
 	e.waiters++
 	f.mu.Unlock()
 	return e
 }
 
-func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, q Query, expires time.Time, compute overviewCompute) {
+func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, q Query, now, expires time.Time, compute overviewCompute) {
 	overview, err := compute(ctx, q)
 	f.mu.Lock()
 	e.overview, e.err = overview, err
@@ -158,6 +158,9 @@ func (f *summaryFlights) run(ctx context.Context, key string, e *summaryFlight, 
 		}
 	} else {
 		e.expires = expires
+		if f.entries[key] == e {
+			f.pruneLocked(key, now)
+		}
 	}
 	f.mu.Unlock()
 	e.cancel()
@@ -170,10 +173,24 @@ func cloneOverview(in Overview) Overview {
 		Previous: FleetMetrics{Ping: cloneFloat(in.Previous.Ping), IPChanges: in.Previous.IPChanges}}
 }
 
+const maxSummaryFlights = 64
+
 func (f *summaryFlights) pruneLocked(keep string, now time.Time) {
-	if len(f.entries) <= 64 {
+	if len(f.entries) <= maxSummaryFlights {
 		return
 	}
+	f.deleteExpiredLocked(keep, now)
+	for k, e := range f.entries {
+		if len(f.entries) <= maxSummaryFlights {
+			return
+		}
+		if k != keep && !e.expires.IsZero() {
+			delete(f.entries, k)
+		}
+	}
+}
+
+func (f *summaryFlights) deleteExpiredLocked(keep string, now time.Time) {
 	for k, e := range f.entries {
 		if k != keep && !e.expires.IsZero() && !now.Before(e.expires) {
 			delete(f.entries, k)
