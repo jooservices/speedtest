@@ -311,6 +311,10 @@ class ProductionAlertsTest(unittest.TestCase):
     def test_target_route_template_and_inventory_fail_closed(self):
         controls = [
             (lambda install: install.organizations.clear(), "could not be verified"),
+            (lambda install: install.organizations.append({"name": "Speedtest", "identifier": "duplicate"}),
+             "could not be verified"),
+            (lambda install: install.organizations.append({"name": "unrelated", "identifier": 0}),
+             "could not be verified"),
             (lambda install: install.destinations[0].update(url="https://not-approved.invalid/secret"),
              "installed destination differs"),
             (lambda install: install.destinations.append(copy.deepcopy(install.destinations[0])),

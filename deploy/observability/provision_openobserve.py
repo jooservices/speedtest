@@ -633,13 +633,17 @@ def _client(cfg: dict, verify: bool) -> "Client":
     return Client(cfg["url"], cfg["org"], user, password)
 
 
+def _organization_row(row) -> bool:
+    return isinstance(row, dict) and all(
+        isinstance(row.get(field), str) and bool(row[field]) for field in ("name", "identifier")
+    )
+
+
 def verify_org(c: "Client") -> None:
     """Require the authenticated API to bind this ID uniquely to the Speedtest display name."""
     response = _read(c, "/api/organizations")
     rows = response.get("data") if isinstance(response, dict) else None
-    if not isinstance(rows, list) or not all(
-            isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
-            and isinstance(row.get("identifier"), str) and row["identifier"] for row in rows):
+    if not isinstance(rows, list) or not all(map(_organization_row, rows)):
         sys.exit("OpenObserve Speedtest organization could not be verified.")
     matches = [(row["name"], row["identifier"]) for row in rows
                if row["name"].casefold() == "speedtest" or row["identifier"] == c.org]
@@ -710,20 +714,25 @@ def _parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-def main() -> int:
-    args = _parse_args()
-    read_env_file(args.env_file)
-    cfg = _settings()
+def _validate_args(args: argparse.Namespace) -> None:
     if args.verify and (args.apply or args.dashboard_only):
         sys.exit("--verify only reads the installation; do not combine it with --apply or --dashboard-only.")
     if args.production_alerts:
         if args.dashboard_only or (args.backup and not args.apply):
             sys.exit("--production-alerts requires alert-only options; --backup is for --apply.")
+    elif any((args.backup, args.center_revision, args.center_instance, args.expect)):
+        sys.exit("production options require --production-alerts.")
+
+
+def main() -> int:
+    args = _parse_args()
+    read_env_file(args.env_file)
+    cfg = _settings()
+    _validate_args(args)
+    if args.production_alerts:
         from provision_openobserve_production import run
 
         return run(args, cfg)
-    if args.backup or args.center_revision or args.center_instance or args.expect:
-        sys.exit("production options require --production-alerts.")
     if args.apply and not args.dashboard_only and os.environ.get("OPENOBSERVE_ENVIRONMENT") == "production":
         sys.exit("production alert changes require --production-alerts --apply.")
     if not args.apply and not args.verify:
