@@ -1,5 +1,6 @@
 import { modalFocusSteps } from '../steps/modal-focus.mjs';
 import { checkSidebarStatus } from '../steps/sidebar.mjs';
+import { stage } from '../diagnostics.mjs';
 
 const ROUTES = [['#/', 'Dashboard'], ['#/nodes', 'Nodes'], ['#/history', 'Results'], ['#/stats', 'Statistics'], ['#/network', 'IP & location'], ['#/isps', 'ISPs'], ['#/schedules', 'Schedules'], ['#/alerts', 'Alerts'], ['#/settings', 'Settings']];
 
@@ -128,26 +129,32 @@ export function qualitySuite(T) {
         await T.open(hash, title);
         if (tab) await T.tab(tab);
         await page.waitForLoadState('networkidle');
-        const violations = await T.axeViolations();
-        assert.deepEqual(violations, [], `${title}: axe WCAG 2.2 AA violations`);
-        const found = await page.evaluate(() => {
-          const out = [];
-          const name = el => (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || el.textContent || '').trim()
-            || (el.labels && el.labels.length ? 'label' : '') || (el.querySelector && el.querySelector('img[alt]:not([alt=""])') ? 'img' : '');
-          for (const el of document.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=tab]')) {
-            if (el.closest('.leaflet-control-container, [hidden]')) continue;
-            if (!name(el)) out.push(`${el.tagName.toLowerCase()}.${el.className} has no accessible name`);
-          }
-          if (document.querySelectorAll('h1').length !== 1) out.push(`${document.querySelectorAll('h1').length} h1 elements`);
-          if (!document.documentElement.lang) out.push('html has no lang');
-          return out;
+        await stage('scan-axe', async () => {
+          const violations = await T.axeViolations();
+          assert.deepEqual(violations, [], `${title}: axe WCAG 2.2 AA violations`);
         });
-        assert.deepEqual(found, [], `${title}: ${found.join('; ')}`);
-        await page.keyboard.press('Tab'); await page.keyboard.press('Tab'); await page.keyboard.press('Tab');
-        const focused = await page.evaluate(() => ({ tag: document.activeElement && document.activeElement.tagName,
-          visible: !!document.activeElement && document.activeElement.matches(':focus-visible'), outline: getComputedStyle(document.activeElement).outlineStyle }));
-        assert.ok(focused.tag && focused.tag !== 'BODY', `${title}: Tab does not move focus into the page`);
-        assert.ok(focused.visible && focused.outline !== 'none', `${title}: keyboard focus is not visible`);
+        await stage('scan-accessible-names', async () => {
+          const found = await page.evaluate(() => {
+            const out = [];
+            const name = el => (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || el.textContent || '').trim()
+              || (el.labels && el.labels.length ? 'label' : '') || (el.querySelector && el.querySelector('img[alt]:not([alt=""])') ? 'img' : '');
+            for (const el of document.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=tab]')) {
+              if (el.closest('.leaflet-control-container, [hidden]')) continue;
+              if (!name(el)) out.push(`${el.tagName.toLowerCase()}.${el.className} has no accessible name`);
+            }
+            if (document.querySelectorAll('h1').length !== 1) out.push(`${document.querySelectorAll('h1').length} h1 elements`);
+            if (!document.documentElement.lang) out.push('html has no lang');
+            return out;
+          });
+          assert.deepEqual(found, [], `${title}: ${found.join('; ')}`);
+        });
+        await stage('verify-focus', async () => {
+          await page.keyboard.press('Tab'); await page.keyboard.press('Tab'); await page.keyboard.press('Tab');
+          const focused = await page.evaluate(() => ({ tag: document.activeElement && document.activeElement.tagName,
+            visible: !!document.activeElement && document.activeElement.matches(':focus-visible'), outline: getComputedStyle(document.activeElement).outlineStyle }));
+          assert.ok(focused.tag && focused.tag !== 'BODY', `${title}: Tab does not move focus into the page`);
+          assert.ok(focused.visible && focused.outline !== 'none', `${title}: keyboard focus is not visible`);
+        });
       }
     },
 
