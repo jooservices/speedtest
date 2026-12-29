@@ -160,3 +160,217 @@ func TestCacheKeysSeparateEngines(t *testing.T) {
 		t.Fatal("engine filters share a cache key")
 	}
 }
+
+func TestCacheKeysKeepExplicitWindowsExact(t *testing.T) {
+	c := &Cached{TTL: 5 * time.Second}
+	to := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	a := stats.Query{From: to.Add(-time.Hour), To: to, PreviousFrom: to.Add(-2 * time.Hour), PreviousTo: to.Add(-time.Hour)}
+	b := a
+	b.To = b.To.Add(time.Second) // Same 5-second bucket, distinct explicit result set.
+	if c.key(a) == c.key(b) {
+		t.Fatal("distinct explicit windows share cached dashboard snapshot")
+	}
+	b = a
+	b.Relative = true
+	if c.key(a) == c.key(b) {
+		t.Fatal("relative and explicit windows share cached dashboard snapshot")
+	}
+}
+
+func TestCachedSharesRelativeWindowsWithinOneTTLStep(t *testing.T) {
+	to := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	a := stats.Query{From: to.Add(-time.Hour), To: to, PreviousFrom: to.Add(-2 * time.Hour), PreviousTo: to.Add(-time.Hour), Relative: true}
+	b := a
+	b.From = b.From.Add(time.Second)
+	b.To = b.To.Add(time.Second)
+	b.PreviousFrom = b.PreviousFrom.Add(time.Second)
+	b.PreviousTo = b.PreviousTo.Add(time.Second)
+	source := &countingSource{}
+	cache := &Cached{Source: source, TTL: 5 * time.Second, Now: func() time.Time { return to }}
+	for _, q := range []stats.Query{a, b} {
+		if _, err := cache.Snapshot(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if source.calls.Load() != 1 {
+		t.Fatalf("same-step relative windows computed %d times", source.calls.Load())
+	}
+}
+
+func TestCachedBoundsCompletedExplicitWindows(t *testing.T) {
+	to := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	source := &countingSource{}
+	cache := &Cached{Source: source, TTL: 5 * time.Second, Now: func() time.Time { return to }}
+	for i := range 80 {
+		end := to.Add(time.Duration(i) * time.Millisecond)
+		if _, err := cache.Snapshot(t.Context(), stats.Query{From: end.Add(-time.Hour), To: end}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(cache.entries); got > 64 {
+		t.Fatalf("explicit windows retained %d completed snapshots, want <=64", got)
+	}
+}
+
+type windowSource struct {
+	calls atomic.Int32
+	fn    func(context.Context, stats.Query) (Snapshot, error)
+}
+
+func (s *windowSource) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) {
+	s.calls.Add(1)
+	return s.fn(ctx, q)
+}
+
+func (*windowSource) Series(context.Context, stats.Query, bool, int) ([]stats.Series, error) {
+	return nil, nil
+}
+
+func unixNanoCollides(a, b stats.Query) bool {
+	return a.From.UnixNano() == b.From.UnixNano() && a.To.UnixNano() == b.To.UnixNano() &&
+		a.PreviousFrom.UnixNano() == b.PreviousFrom.UnixNano() && a.PreviousTo.UnixNano() == b.PreviousTo.UnixNano()
+}
+
+func assertSnapshotCount(t *testing.T, c *Cached, q stats.Query, want int, label string) {
+	t.Helper()
+	got, err := c.Snapshot(t.Context(), q)
+	if err != nil || got.OpenAlertCount != want {
+		t.Fatalf("%s snapshot = %+v err=%v, want %d", label, got, err, want)
+	}
+}
+
+func TestCacheKeysDistinguishUnixNanoOverflowWindows(t *testing.T) {
+	earlyFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	earlyTo := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	lateFrom := time.Date(2610, 7, 22, 23, 34, 33, 709551616, time.UTC)
+	lateTo := time.Date(2610, 7, 23, 23, 34, 33, 709551616, time.UTC)
+	early := stats.Query{From: earlyFrom, To: earlyTo, PreviousFrom: earlyFrom.Add(-24 * time.Hour), PreviousTo: earlyFrom}
+	late := stats.Query{From: lateFrom, To: lateTo, PreviousFrom: lateFrom.Add(-24 * time.Hour), PreviousTo: lateFrom}
+
+	if !unixNanoCollides(early, late) {
+		t.Fatal("test fixture does not collide under UnixNano")
+	}
+
+	src := &windowSource{fn: func(_ context.Context, q stats.Query) (Snapshot, error) {
+		if q.From.Equal(earlyFrom) {
+			return Snapshot{OpenAlertCount: 1}, nil
+		}
+		return Snapshot{OpenAlertCount: 0}, nil
+	}}
+	c := &Cached{Source: src, TTL: time.Minute, Now: func() time.Time { return earlyTo }}
+	if c.key(early) == c.key(late) {
+		t.Fatal("windows differing by 2^64 ns share a cache key")
+	}
+	assertSnapshotCount(t, c, early, 1, "early")
+	assertSnapshotCount(t, c, late, 0, "late")
+	if got := src.calls.Load(); got != 2 {
+		t.Fatalf("source calls = %d, want 2 independent computations", got)
+	}
+
+	// UTC-equivalent locations must still share one cache key.
+	plus7 := time.FixedZone("UTC+7", 7*3600)
+	equiv := stats.Query{
+		From: earlyFrom.In(plus7), To: earlyTo.In(plus7),
+		PreviousFrom: early.PreviousFrom.In(plus7), PreviousTo: early.PreviousTo.In(plus7),
+	}
+	if c.key(early) != c.key(equiv) {
+		t.Fatal("UTC-equivalent explicit windows do not share a cache key")
+	}
+}
+
+func mixedCompletionOrder(total int) []int {
+	order := make([]int, 0, total)
+	order = append(order, 0, 1)
+	for i := total - 1; i >= 2; i-- {
+		order = append(order, i)
+	}
+	return order
+}
+
+func assertDashboardDrainResults(t *testing.T, snaps []Snapshot, errs []error) {
+	t.Helper()
+	for i := range snaps {
+		if errs[i] != nil || snaps[i].OpenAlertCount != i+1 {
+			t.Fatalf("flight %d got snap=%+v err=%v, want count=%d", i, snaps[i], errs[i], i+1)
+		}
+	}
+}
+
+func TestCachedPrunesAfterConcurrentCompletions(t *testing.T) {
+	const total = 65
+	base := time.Date(2026, 11, 3, 12, 0, 1, 0, time.UTC)
+	started := make(chan struct{}, total)
+	release := make([]chan struct{}, total)
+	queries := make([]stats.Query, total)
+	for i := range total {
+		release[i] = make(chan struct{})
+		end := base.Add(time.Duration(i) * time.Millisecond)
+		queries[i] = stats.Query{From: end.Add(-time.Hour), To: end}
+	}
+
+	src := &windowSource{fn: func(_ context.Context, q stats.Query) (Snapshot, error) {
+		idx := int(q.To.Sub(base) / time.Millisecond)
+		started <- struct{}{}
+		<-release[idx]
+		return Snapshot{OpenAlertCount: idx + 1}, nil
+	}}
+	c := &Cached{Source: src, TTL: time.Minute, Now: func() time.Time { return base }}
+
+	var wg sync.WaitGroup
+	errs := make([]error, total)
+	snaps := make([]Snapshot, total)
+	for i := range total {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			snaps[idx], errs[idx] = c.Snapshot(t.Context(), queries[idx])
+		}(i)
+	}
+	for range total {
+		<-started
+	}
+	assertDashboardEntryCount(t, c, total, "in-flight")
+
+	order := mixedCompletionOrder(total)
+	for _, idx := range order {
+		close(release[idx])
+		waitForPublished(t, c, c.key(queries[idx]))
+	}
+	wg.Wait()
+
+	assertDashboardDrainResults(t, snaps, errs)
+	c.mu.Lock()
+	gotEntries := len(c.entries)
+	_, hasLast := c.entries[c.key(queries[order[len(order)-1]])]
+	c.mu.Unlock()
+	const cacheCap = 64
+	if gotEntries > cacheCap || !hasLast {
+		t.Fatalf("completed entries = %d (want <= %d), hasLast=%v", gotEntries, cacheCap, hasLast)
+	}
+}
+
+func assertDashboardEntryCount(t *testing.T, c *Cached, want int, label string) {
+	t.Helper()
+	c.mu.Lock()
+	got := len(c.entries)
+	c.mu.Unlock()
+	if got != want {
+		t.Fatalf("%s entries = %d, want %d", label, got, want)
+	}
+}
+
+func waitForPublished(t *testing.T, c *Cached, key string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		e := c.entries[key]
+		done := e != nil && !e.expires.IsZero()
+		c.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("entry %q never published", key)
+}

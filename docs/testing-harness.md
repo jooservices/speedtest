@@ -128,7 +128,13 @@ unknown-IP failures and cancellation. The HTTP boundary validates results and
 acknowledgements through the production ingestion parsers. CLI subprocess tests
 send both SIGTERM and SIGINT during a measurement, check exit 0, then reopen the
 spool and verify the interrupted result remains durable. No PostgreSQL is used
-by these tests.
+by these tests. The signal cases also delay the optional local version
+probe and require the agent to cancel and join it before exit. Bounded
+signal_timeline_us output records when heartbeat and acknowledgement were
+observed, fake-engine entry, signal, process reaping and spool persistence
+without child output or credentials. A separate missing-ready control preserves
+the readiness failure after the original five-second window and reaps its
+private process group.
 
 ```sh
 TMPDIR="$PWD/.tmp" GOTMPDIR="$PWD/.tmp" go test -race -v ./internal/agent/runloop ./cmd/agent

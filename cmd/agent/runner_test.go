@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -120,12 +121,19 @@ func TestAgentSignalsJoinAndCloseSpool(t *testing.T) {
 		t.Setenv("SPEEDTEST_SPOOL_MAX_BYTES", "1")
 		checkAgentSignals(t)
 	})
+	t.Run("AC4 delayed version probe is joined before agent exit", func(t *testing.T) {
+		t.Setenv("SPEEDTEST_SPOOL_MAX_BYTES", "")
+		t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "500ms")
+		checkAgentSignals(t)
+	})
 }
 
 func checkAgentSignals(t *testing.T) {
 	t.Helper()
 	for _, sig := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
 		t.Run(sig.String(), func(t *testing.T) {
+			timeline := newSignalTimeline()
+			defer timeline.report(t)
 			center := testutil.NewCenter(testutil.WithCommands(testutil.Command{ID: "manual-signal", Type: "run_now"}))
 			defer center.Close()
 			dir := t.TempDir()
@@ -151,6 +159,7 @@ func checkAgentSignals(t *testing.T) {
 				"SPEEDTEST_OOKLA_BINARY=" + testutil.BuildFakeSpeedtest(t),
 				`SPEEDTEST_OOKLA_ARGS=["--scenario","timeout"]`,
 				"SPEEDTEST_FAKE_TIMEOUT_READY=" + ready,
+				"SPEEDTEST_FAKE_VERSION_DELAY=" + os.Getenv("SPEEDTEST_FAKE_VERSION_DELAY"),
 			}
 			if coverDir := os.Getenv("GOCOVERDIR"); coverDir != "" {
 				absCoverDir, err := filepath.Abs(coverDir)
@@ -162,7 +171,7 @@ func checkAgentSignals(t *testing.T) {
 			var out safeLog
 			cmd.Stdout = &out
 			cmd.Stderr = &out
-			interruptAgent(t, cmd, ready, sig)
+			interruptAgent(t, cmd, ready, sig, center, timeline)
 			checkSignalLog(t, out.String())
 			spool, err := report.Open(report.SpoolConfig{Dir: filepath.Join(dir, "spool")}, nil)
 			if err != nil {
@@ -173,11 +182,12 @@ func checkAgentSignals(t *testing.T) {
 			if err != nil || len(rows) != 1 || rows[0].Status != "failed" {
 				t.Fatal("interrupted measurement not durable", err)
 			}
+			timeline.mark("spool_persisted")
 		})
 	}
 }
 
-func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal) {
+func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal, center *testutil.Center, timeline *signalTimeline) {
 	t.Helper()
 	// Bound the copy goroutines even if a descendant inherits the log pipe.
 	cmd.WaitDelay = 100 * time.Millisecond
@@ -185,6 +195,7 @@ func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	timeline.mark("child_started")
 	done := make(chan struct{})
 	var waitErr error
 	go func() {
@@ -195,22 +206,32 @@ func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal) {
 		failed := t.Failed()
 		// Always reap the private group; after a clean stop any survivor is leaked child work.
 		if err := stop(done); err != nil {
+			timeline.mark("group_cleanup_failed")
 			if failed {
 				t.Logf("stop during cleanup: %v", err)
 			} else {
 				t.Errorf("child work outlived the agent: %v", err)
 			}
+		} else {
+			timeline.mark("group_reaped")
 		}
 		// Join the sole waiter even if a readiness or shutdown assertion failed.
 		<-done
 	}()
 	// The scheduler announces a test before launching the CLI.
-	waitForEngine(t, ready)
+	if err := awaitEngineReady(ready, 5*time.Second, func() {
+		observeSignalCenter(center, timeline)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	timeline.mark("engine_ready")
 	if err := cmd.Process.Signal(sig); err != nil {
 		t.Fatal(err)
 	}
+	timeline.mark("signal_sent")
 	select {
 	case <-done:
+		timeline.mark("agent_wait_returned")
 		if waitErr != nil {
 			t.Fatal(waitErr)
 		}
@@ -219,18 +240,54 @@ func interruptAgent(t *testing.T, cmd *exec.Cmd, ready string, sig os.Signal) {
 	}
 }
 
-func waitForEngine(t *testing.T, ready string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+func observeSignalCenter(center *testutil.Center, timeline *signalTimeline) {
+	if len(center.Heartbeats()) > 0 {
+		timeline.mark("heartbeat_observed")
+	}
+	if len(center.Acks()) > 0 {
+		timeline.mark("ack_observed")
+	}
+}
+
+// awaitEngineReady preserves the first readiness failure for the diagnostic
+// control while retaining the production signal test's original five-second limit.
+func awaitEngineReady(ready string, window time.Duration, observe func()) error {
+	deadline := time.Now().Add(window)
 	for time.Now().Before(deadline) {
+		if observe != nil {
+			observe()
+		}
 		if _, err := os.Stat(ready); err == nil {
-			return
+			return nil
 		} else if !os.IsNotExist(err) {
-			t.Fatal(err)
+			return fmt.Errorf("fake engine readiness: %w", err)
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Fatal("fake engine did not start")
+	return fmt.Errorf("fake engine did not start within %s", window)
+}
+
+type signalTimeline struct {
+	started time.Time
+	marks   []string
+	seen    map[string]bool
+}
+
+func newSignalTimeline() *signalTimeline {
+	return &signalTimeline{started: time.Now(), seen: make(map[string]bool)}
+}
+
+func (s *signalTimeline) mark(label string) {
+	if s.seen[label] {
+		return
+	}
+	s.seen[label] = true
+	s.marks = append(s.marks, fmt.Sprintf("%s=%d", label, time.Since(s.started).Microseconds()))
+}
+
+func (s *signalTimeline) report(t *testing.T) {
+	t.Helper()
+	t.Logf("signal_timeline_us %s", strings.Join(s.marks, " "))
 }
 
 func checkSignalLog(t *testing.T, log string) {

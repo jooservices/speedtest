@@ -29,9 +29,11 @@ type versionState struct {
 	mu      sync.Mutex
 	timeout time.Duration
 	hold    time.Duration
-	file    fs.FileInfo    // the most recently observed identity
-	version string         // empty means unidentified
-	flight  *versionFlight // shared by callers observing the same executable state
+	file    fs.FileInfo                 // the most recently observed identity
+	version string                      // empty means unidentified
+	flight  *versionFlight              // shared by callers observing the same executable state
+	active  map[*versionFlight]struct{} // all probes, including replaced executable identities
+	closed  bool
 }
 
 func newVersionState() *versionState {
@@ -43,6 +45,7 @@ type versionFlight struct {
 	executable *os.File
 	identity   fs.FileInfo
 	done       chan struct{}
+	cancel     context.CancelFunc
 	version    string
 }
 
@@ -87,6 +90,9 @@ func (v *versionState) lookup(file *os.File, identity fs.FileInfo) versionProbe 
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.closed {
+		return versionProbe{}
+	}
 	if v.file != nil && sameFileState(identity, v.file) {
 		return versionProbe{version: v.version}
 	}
@@ -97,23 +103,30 @@ func (v *versionState) lookup(file *os.File, identity fs.FileInfo) versionProbe 
 	if err != nil {
 		return versionProbe{}
 	}
-	f := &versionFlight{executable: executable, identity: identity, done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), v.timeout)
+	f := &versionFlight{executable: executable, identity: identity, done: make(chan struct{}), cancel: cancel}
+	if v.active == nil {
+		v.active = make(map[*versionFlight]struct{})
+	}
+	v.active[f] = struct{}{}
 	v.flight = f
-	go v.runFlight(f)
+	go v.runFlight(ctx, f)
 	return versionProbe{flight: f, hold: v.hold}
 }
 
-func (v *versionState) runFlight(f *versionFlight) {
+func (v *versionState) runFlight(ctx context.Context, f *versionFlight) {
+	defer f.cancel()
 	defer func() { _ = f.executable.Close() }()
-	version := runVersionProbe(f.executable, v.timeout)
+	version := runVersionProbe(ctx, f.executable)
 	unchanged := unchangedExecutable(f.executable, f.identity)
 	if unchanged {
 		f.version = version
 	}
 	v.mu.Lock()
+	delete(v.active, f)
 	if v.flight == f {
 		v.flight = nil
-		if unchanged {
+		if unchanged && !v.closed {
 			v.file, v.version = f.identity, version
 		}
 	}
@@ -121,9 +134,28 @@ func (v *versionState) runFlight(f *versionFlight) {
 	close(f.done)
 }
 
-func runVersionProbe(executable *os.File, timeout time.Duration) string {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+// close cancels and joins every probe before its owner exits. A replaced
+// executable may have an older flight even when flight points to a newer one.
+func (v *versionState) close() {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	v.closed = true
+	flights := make([]*versionFlight, 0, len(v.active))
+	for f := range v.active {
+		flights = append(flights, f)
+	}
+	v.mu.Unlock()
+	for _, f := range flights {
+		f.cancel()
+	}
+	for _, f := range flights {
+		<-f.done
+	}
+}
+
+func runVersionProbe(ctx context.Context, executable *os.File) string {
 	cmd := versionCommand(ctx, executable)
 	cmd.WaitDelay = 100 * time.Millisecond
 	stdout, stderr := capture{limit: maxVersionOutput}, capture{limit: maxVersionOutput}

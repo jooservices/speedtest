@@ -1,0 +1,189 @@
+{
+  "order": [
+    "A",
+    "B",
+    "B",
+    "A",
+    "A",
+    "B"
+  ],
+  "baseline": "031d86e164485ed7df56f4a9e3a2ad25a3ad8102",
+  "candidate": "eb894367c03a0dbfe423b199e97a9fe0b5bd4f65",
+  "host": "vm-dev-workspaces-ex",
+  "trials": [
+    {
+      "arm": "A",
+      "sha": "031d86e164485ed7df56f4a9e3a2ad25a3ad8102",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1484,
+        "p50": 3.2,
+        "p95": 264.7,
+        "max": 668.2,
+        "centerCpuPercent": 16,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 599.7,
+        "/api/nodes?page=1&size=100": 13.8,
+        "/api/results?page=1&size=100": 159.5,
+        "/api/stats/summary": 329.3,
+        "/api/alerts/events?page=1&size=50": 6.8,
+        "/api/schedules": 4.9,
+        "/api/settings": 7.9
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-29T18:25:18.260+00:00",
+      "endedUtc": "2026-12-29T18:26:04.110+00:00",
+      "host": "vm-dev-workspaces-ex"
+    },
+    {
+      "arm": "B",
+      "sha": "eb894367c03a0dbfe423b199e97a9fe0b5bd4f65",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1617,
+        "p50": 4,
+        "p95": 150.8,
+        "max": 740.3,
+        "centerCpuPercent": 13.4,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 686.7,
+        "/api/nodes?page=1&size=100": 19.8,
+        "/api/results?page=1&size=100": 150.2,
+        "/api/stats/summary": 9.2,
+        "/api/alerts/events?page=1&size=50": 10.9,
+        "/api/schedules": 7.6,
+        "/api/settings": 9.7
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-29T18:26:04.209+00:00",
+      "endedUtc": "2026-12-29T18:26:49.787+00:00",
+      "host": "vm-dev-workspaces-ex"
+    },
+    {
+      "arm": "B",
+      "sha": "eb894367c03a0dbfe423b199e97a9fe0b5bd4f65",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1750,
+        "p50": 3.3,
+        "p95": 122.3,
+        "max": 628.5,
+        "centerCpuPercent": 14.4,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 616.1,
+        "/api/nodes?page=1&size=100": 16.9,
+        "/api/results?page=1&size=100": 159.4,
+        "/api/stats/summary": 14.4,
+        "/api/alerts/events?page=1&size=50": 8.9,
+        "/api/schedules": 7.9,
+        "/api/settings": 8.7
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-29T18:26:49.875+00:00",
+      "endedUtc": "2026-12-29T18:27:26.410+00:00",
+      "host": "vm-dev-workspaces-ex"
+    },
+    {
+      "arm": "A",
+      "sha": "031d86e164485ed7df56f4a9e3a2ad25a3ad8102",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 1,
+      "result": {
+        "users": 10,
+        "requests": 1442,
+        "p50": 4.1,
+        "p95": 311.8,
+        "max": 649.9,
+        "centerCpuPercent": 15.2,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 611.8,
+        "/api/nodes?page=1&size=100": 14.9,
+        "/api/results?page=1&size=100": 177.1,
+        "/api/stats/summary": 344.4,
+        "/api/alerts/events?page=1&size=50": 6.7,
+        "/api/schedules": 6.2,
+        "/api/settings": 7.7
+      },
+      "meetsThresholds": false,
+      "startedUtc": "2026-12-29T18:27:26.493+00:00",
+      "endedUtc": "2026-12-29T18:28:04.005+00:00",
+      "host": "vm-dev-workspaces-ex"
+    },
+    {
+      "arm": "A",
+      "sha": "031d86e164485ed7df56f4a9e3a2ad25a3ad8102",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1484,
+        "p50": 3.4,
+        "p95": 281.2,
+        "max": 638.6,
+        "centerCpuPercent": 15.5,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 580.5,
+        "/api/nodes?page=1&size=100": 19.7,
+        "/api/results?page=1&size=100": 169.2,
+        "/api/stats/summary": 319.4,
+        "/api/alerts/events?page=1&size=50": 6.5,
+        "/api/schedules": 5.1,
+        "/api/settings": 6.4
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-29T18:28:04.089+00:00",
+      "endedUtc": "2026-12-29T18:28:42.248+00:00",
+      "host": "vm-dev-workspaces-ex"
+    },
+    {
+      "arm": "B",
+      "sha": "eb894367c03a0dbfe423b199e97a9fe0b5bd4f65",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1701,
+        "p50": 3.9,
+        "p95": 137.4,
+        "max": 736.8,
+        "centerCpuPercent": 14.1,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 637.9,
+        "/api/nodes?page=1&size=100": 15.5,
+        "/api/results?page=1&size=100": 150.1,
+        "/api/stats/summary": 13.4,
+        "/api/alerts/events?page=1&size=50": 10.1,
+        "/api/schedules": 9.2,
+        "/api/settings": 12
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-29T18:28:42.334+00:00",
+      "endedUtc": "2026-12-29T18:29:19.707+00:00",
+      "host": "vm-dev-workspaces-ex"
+    }
+  ]
+}

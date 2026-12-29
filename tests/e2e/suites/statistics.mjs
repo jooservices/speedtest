@@ -53,14 +53,17 @@ export function statisticsSuite(T) {
       await verifySeededBandwidthSwitch(T);
       await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
       await page.getByRole('columnheader', { name: 'Average' }).waitFor();
-      const summary = (await T.api('/api/stats/summary?range=7d')).body;
-      const vm1 = summary.data.find(x => x.nodeId === '10000000-0000-4000-8000-000000000001').current.down.mean;
+      const vm1Id = '10000000-0000-4000-8000-000000000001';
+      const scope = await page.evaluate(() => ({
+        range: ST.settings().range,
+        timezone: ST.timezone(),
+        nodes: ST.nodes().map(node => node.id),
+        engine: ST.selectedEngine || '',
+      }));
+      const windowBounds = summaryWindowBounds(T, scope.range);
+      await verifySummaryMixedEngineScope(T, assert, vm1Id, windowBounds);
       const summaryCard = page.locator('.card').filter({ hasText: 'Summary by node' });
-      assert.ok((await summaryCard.getByRole('row').filter({ hasText: 'VM1' }).innerText()).includes(vm1.toFixed(1)), 'the summary shows the center average');
-      const before = await summaryCard.locator('table').innerText();
-      await T.tab('Upload');
-      await page.getByRole('heading', { name: 'Summary by node' }).waitFor();
-      assert.notEqual(await page.locator('.card').filter({ hasText: 'Summary by node' }).locator('table').innerText(), before, 'switching to upload changes the figures');
+      await verifyRelativeSummaryDisplay(T, summaryCard, vm1Id, scope, windowBounds);
       for (const section of ['Trend', 'Time of day', 'Week at a glance', 'Distribution']) await page.getByRole('heading', { name: section, exact: true }).waitFor();
       await page.getByRole('heading', { name: 'Bandwidth' }).waitFor();
       await page.getByRole('img', { name: 'Daily bandwidth usage by node and engine' }).waitFor();
@@ -255,4 +258,146 @@ async function verifyEventCapIsolated(T, page, assert) {
     T.db(cleanup);
   }
   assert.equal(T.db("SELECT count(*) FROM alert_events WHERE title='E2E cap event' AND detail='plain text'"), '0', 'event-cap fixture does not leak into later scenarios');
+}
+
+async function verifyRelativeSummaryDisplay(T, summaryCard, nodeId, scope, windowBounds) {
+  const { page, assert } = T;
+  const markerId = '27200000-0000-4000-8000-000000000273';
+  const markerDown = 987654321;
+  const markerTime = Date.parse(windowBounds.to) - 10 * 60000;
+  const markerAt = new Date(markerTime).toISOString();
+  const cleanup = `DELETE FROM results WHERE id='${markerId}'`;
+  const relative = new URLSearchParams({
+    range: scope.range, timezone: scope.timezone, nodes: scope.nodes.join(','),
+  });
+  if (scope.engine) relative.set('engine', scope.engine);
+  T.db(cleanup);
+  try {
+    insertSummaryFixture(T, { id: markerId, nodeId, at: markerAt, engine: scope.engine, down: markerDown });
+    await verifySummaryBoundary(T, nodeId, scope.engine, markerTime, markerDown);
+    await T.eventually(async () => {
+      const { body } = await T.api(`/api/stats/summary?${relative}`);
+      return body.data.find(item => item.nodeId === nodeId)?.current.down.max === markerDown;
+    }, 'relative Summary includes the in-window marker', 10000);
+
+    const response = waitForRelativeSummary(page, relative, scope.engine);
+    await page.reload();
+    const { data } = await (await response).json();
+    const vm1 = data.find(item => item.nodeId === nodeId)?.current;
+    assert.equal(vm1?.down.max, markerDown, 'browser response includes the relative marker');
+    const vm1Cells = summaryCard.getByRole('row').filter({ hasText: 'VM1' }).getByRole('cell');
+    const displayed = await page.evaluate(value => ({
+      count: ST.fmt.count(value.count), average: ST.fmt.metric('down', value.down.mean),
+    }), vm1);
+    await T.eventually(async () =>
+      await vm1Cells.nth(1).innerText() === displayed.count &&
+      await vm1Cells.nth(3).innerText() === displayed.average,
+    'the summary shows the count and average from its actual browser response');
+    const before = await summaryCard.locator('table').innerText();
+    const uploadResponse = waitForRelativeSummary(page, relative, scope.engine);
+    await T.tab('Upload');
+    const upload = (await (await uploadResponse).json()).data.find(item => item.nodeId === nodeId)?.current;
+    assert.equal(upload?.down.max, markerDown, 'Upload browser response still includes the marker');
+    const uploadMean = await page.evaluate(value => ST.fmt.metric('up', value), upload.up.mean);
+    await T.eventually(async () => await vm1Cells.nth(3).innerText() === uploadMean,
+      'the Upload summary shows the center upload average with the marker still present');
+    assert.notEqual(await summaryCard.locator('table').innerText(), before, 'switching to upload changes the figures');
+  } finally {
+    T.db(cleanup);
+  }
+}
+
+function waitForRelativeSummary(page, relative, engine) {
+  return page.waitForResponse(reply => {
+      const url = new URL(reply.url());
+      return reply.ok() && url.pathname === '/api/stats/summary' &&
+        [...relative].every(([key, value]) => url.searchParams.get(key) === value) &&
+        (url.searchParams.get('engine') || '') === engine;
+  });
+}
+
+async function verifySummaryBoundary(T, nodeId, engine, markerTime, markerDown) {
+  const from = new Date(markerTime).toISOString();
+  const shiftedFrom = new Date(markerTime + 5000).toISOString();
+  const to = new Date(markerTime + 60000).toISOString();
+  const pinned = scopedSummaryCount(T, { nodeId, engine, from, to });
+  const shifted = scopedSummaryCount(T, { nodeId, engine, from: shiftedFrom, to });
+  const query = new URLSearchParams({ from, to, nodes: nodeId });
+  if (engine) query.set('engine', engine);
+  const { body } = await T.api(`/api/stats/summary?${query}`);
+  const vm1 = body.data.find(item => item.nodeId === nodeId)?.current;
+  T.assert.equal(vm1?.count, pinned, 'the explicit half-open summary matches the scoped SQL oracle');
+  T.assert.equal(vm1?.down.max, markerDown, 'the explicit lower bound includes the marker');
+  query.set('from', shiftedFrom);
+  const shiftedReply = await T.api(`/api/stats/summary?${query}`);
+  const shiftedVm1 = shiftedReply.body.data.find(item => item.nodeId === nodeId)?.current;
+  T.assert.equal(shiftedVm1?.count, shifted, 'the shifted half-open summary matches its own scoped SQL oracle');
+  T.assert.notEqual(shiftedVm1?.down.max, markerDown, 'the shifted lower bound excludes the marker');
+}
+
+function insertSummaryFixture(T, { id, nodeId, at, engine, down }) {
+  if (!SUMMARY_UUID_RE.test(id) || !SUMMARY_UUID_RE.test(nodeId) || !SUMMARY_ISO_RE.test(at) ||
+      !SUMMARY_ENGINES.has(engine) || !Number.isSafeInteger(down)) throw new Error('invalid Summary fixture');
+  T.db(`INSERT INTO results(id,node_id,ts,status,engine,threads,bytes_down,bytes_up,duration_seconds,down_mbps,up_mbps,ping_ms,server_id,server,ip)
+    SELECT '${id}', id, '${at}'::timestamptz, 'ok', COALESCE(NULLIF('${engine}', ''), primary_engine),
+      4, 1024, 512, 1, ${down}, 50, 10, 9, '{"id":9,"name":"JOOST-272 fixture"}'::jsonb, '203.0.113.11'
+    FROM nodes WHERE id = '${nodeId}'`);
+}
+
+const SUMMARY_RANGE_HOURS = { '6h': 6, '24h': 24, '7d': 168, '30d': 720 };
+const SUMMARY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SUMMARY_ENGINES = new Set(['', 'ookla', 'librespeed']);
+const SUMMARY_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+function summaryWindowBounds(T, range) {
+  const hours = SUMMARY_RANGE_HOURS[range];
+  if (!hours) throw new Error(`unsupported summary range: ${range}`);
+  const to = T.db("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')");
+  const from = new Date(Date.parse(to) - hours * 3600000).toISOString();
+  return { from, to };
+}
+
+function scopedSummaryCount(T, { nodeId, engine, from, to }) {
+  if (!SUMMARY_UUID_RE.test(nodeId)) throw new Error(`invalid summary node id: ${nodeId}`);
+  if (!SUMMARY_ENGINES.has(engine)) throw new Error(`unsupported summary engine: ${engine}`);
+  if (!SUMMARY_ISO_RE.test(from) || !SUMMARY_ISO_RE.test(to)) throw new Error(`invalid summary window: ${from}..${to}`);
+  return Number(T.db(`SELECT count(*) FROM results r
+    JOIN nodes n ON n.id = r.node_id
+    WHERE r.node_id = '${nodeId}'
+      AND r.engine = COALESCE(NULLIF('${engine}',''), n.primary_engine)
+      AND r.ts >= '${from}'::timestamptz
+      AND r.ts < '${to}'::timestamptz`));
+}
+
+function unscopedSummaryCount(T, { nodeId, from, to }) {
+  if (!SUMMARY_UUID_RE.test(nodeId)) throw new Error(`invalid summary node id: ${nodeId}`);
+  if (!SUMMARY_ISO_RE.test(from) || !SUMMARY_ISO_RE.test(to)) throw new Error(`invalid summary window: ${from}..${to}`);
+  return Number(T.db(`SELECT count(*) FROM results
+    WHERE node_id = '${nodeId}'
+      AND ts >= '${from}'::timestamptz
+      AND ts < '${to}'::timestamptz`));
+}
+
+async function verifySummaryMixedEngineScope(T, assert, nodeId, windowBounds) {
+  const fixtureId = '27200000-0000-4000-8000-000000000272';
+  const cleanup = `DELETE FROM results WHERE id='${fixtureId}'`;
+  const baselinePrimary = scopedSummaryCount(T, { nodeId, engine: '', ...windowBounds });
+  const baselineLibre = scopedSummaryCount(T, { nodeId, engine: 'librespeed', ...windowBounds });
+  const baselineUnscoped = unscopedSummaryCount(T, { nodeId, ...windowBounds });
+  const fixtureTs = new Date(Date.parse(windowBounds.to) - 10 * 60000).toISOString();
+  T.db(cleanup);
+  try {
+    insertSummaryFixture(T, { id: fixtureId, nodeId, at: fixtureTs, engine: 'librespeed', down: 100 });
+    assert.equal(unscopedSummaryCount(T, { nodeId, ...windowBounds }), baselineUnscoped + 1, 'unscoped oracle sees the extra LibreSpeed row');
+    assert.equal(scopedSummaryCount(T, { nodeId, engine: '', ...windowBounds }), baselinePrimary, 'primary-scoped oracle excludes the LibreSpeed row');
+    const baseQuery = `?from=${encodeURIComponent(windowBounds.from)}&to=${encodeURIComponent(windowBounds.to)}&nodes=${encodeURIComponent(nodeId)}`;
+    const primaryApi = (await T.api(`/api/stats/summary${baseQuery}`)).body.data.find(x => x.nodeId === nodeId)?.current;
+    assert.equal(primaryApi?.count, baselinePrimary, 'primary-scoped API excludes the LibreSpeed row');
+    const libreApi = (await T.api(`/api/stats/summary${baseQuery}&engine=librespeed`)).body.data.find(x => x.nodeId === nodeId)?.current;
+    assert.equal(scopedSummaryCount(T, { nodeId, engine: 'librespeed', ...windowBounds }), baselineLibre + 1, 'librespeed-scoped oracle increments by the fixture row');
+    assert.equal(libreApi?.count, baselineLibre + 1, 'librespeed-scoped API increments by the fixture row');
+  } finally {
+    T.db(cleanup);
+  }
+  assert.equal(T.db(`SELECT count(*) FROM results WHERE id='${fixtureId}'`), '0', 'mixed-engine fixture does not leak into later scenarios');
 }

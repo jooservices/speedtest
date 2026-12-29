@@ -127,6 +127,10 @@ func TestStoreShortCircuitsEmptyNodeSelectionAndRejectsInvalidQueries(t *testing
 	if got, err := store.Summary(ctx, empty); err != nil || len(got) != 0 {
 		t.Fatalf("empty summary = %v, err=%v", got, err)
 	}
+	if got, err := store.SummaryOverview(ctx, empty); err != nil || got.Items == nil || len(got.Items) != 0 ||
+		got.Current.Ping != nil || got.Current.IPChanges != 0 || got.Previous.Ping != nil || got.Previous.IPChanges != 0 {
+		t.Fatalf("empty overview = %+v, err=%v", got, err)
+	}
 	if got, err := store.Trend(ctx, empty); err != nil || len(got) != 0 {
 		t.Fatalf("empty trend = %v, err=%v", got, err)
 	}
