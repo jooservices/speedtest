@@ -115,6 +115,9 @@ func main() {
 // code: 0 for a successful measurement, 1 when the timeout scenario is
 // cancelled, 2 for usage or engine errors.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if handled, code := versionFixture(ctx, args, stdout, stderr); handled {
+		return code
+	}
 	if hasArg(args, "--servers") {
 		return writeServerList(stdout)
 	}
