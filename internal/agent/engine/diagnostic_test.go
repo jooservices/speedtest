@@ -54,7 +54,7 @@ func runFailure(class ErrorClass, cause error) error {
 
 func TestDiagnoseSuccess(t *testing.T) {
 	want := Diagnostic{Stage: "complete", ExitFamily: "ok", CLIVersion: "unknown"}
-	if got := Diagnose(Result{}, nil); got != want {
+	if got := Diagnose(t.Context(), Result{}, nil); got != want {
 		t.Fatalf("Diagnose() = %+v, want %+v", got, want)
 	}
 }
@@ -84,7 +84,7 @@ func TestDiagnoseErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			want := Diagnostic{Stage: tc.stage, ExitFamily: tc.family, CLIVersion: "unknown"}
-			if got := Diagnose(Result{}, tc.err); got != want {
+			if got := Diagnose(t.Context(), Result{}, tc.err); got != want {
 				t.Fatalf("Diagnose() = %+v, want %+v", got, want)
 			}
 		})
@@ -94,7 +94,7 @@ func TestDiagnoseErrors(t *testing.T) {
 func TestDiagnoseExitedProcess(t *testing.T) {
 	err := runFailure(Execution, helperExitError(t, "exit", false))
 	want := Diagnostic{Stage: "execution", ExitFamily: "exited", CLIVersion: "unknown"}
-	if got := Diagnose(Result{}, err); got != want {
+	if got := Diagnose(t.Context(), Result{}, err); got != want {
 		t.Fatalf("Diagnose() = %+v, want %+v", got, want)
 	}
 }
@@ -105,7 +105,7 @@ func TestDiagnoseSignaledProcess(t *testing.T) {
 	}
 	err := runFailure(ServerUnavailable, helperExitError(t, "block", true))
 	want := Diagnostic{Stage: "execution", ExitFamily: "signaled", CLIVersion: "unknown"}
-	if got := Diagnose(Result{}, err); got != want {
+	if got := Diagnose(t.Context(), Result{}, err); got != want {
 		t.Fatalf("Diagnose() = %+v, want %+v", got, want)
 	}
 }
@@ -141,7 +141,7 @@ func TestDiagnoseCLIVersion(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Diagnose(Result{Raw: json.RawMessage(tc.raw)}, nil).CLIVersion; got != tc.want {
+			if got := Diagnose(t.Context(), Result{Raw: json.RawMessage(tc.raw)}, nil).CLIVersion; got != tc.want {
 				t.Fatalf("CLIVersion = %q, want %q", got, tc.want)
 			}
 		})
@@ -151,7 +151,7 @@ func TestDiagnoseCLIVersion(t *testing.T) {
 func TestDiagnoseFailureKeepsVersion(t *testing.T) {
 	r := Result{Raw: json.RawMessage(`{"cli_version":"1.2.3","error":"boom"}`)}
 	want := Diagnostic{Stage: "execution", ExitFamily: "failed", CLIVersion: "1.2.3"}
-	if got := Diagnose(r, runFailure(Execution, nil)); got != want {
+	if got := Diagnose(t.Context(), r, runFailure(Execution, nil)); got != want {
 		t.Fatalf("Diagnose() = %+v, want %+v", got, want)
 	}
 }
@@ -167,7 +167,7 @@ func TestDiagnoseNeverCopiesSensitiveData(t *testing.T) {
 		nil,
 	}
 	for _, err := range errs {
-		d := Diagnose(r, err)
+		d := Diagnose(t.Context(), r, err)
 		for _, field := range []string{d.Stage, d.ExitFamily, d.CLIVersion} {
 			if strings.Contains(field, secret) {
 				t.Fatalf("Diagnose() = %+v leaks sensitive data", d)

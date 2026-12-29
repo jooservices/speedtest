@@ -195,7 +195,14 @@ upload is pending. LibreSpeed results and results not spooled get no message.
 - `stage` and `exitFamily` are fixed tokens, `complete` and `ok` on success.
   An error the engine cannot prove logs `unknown` for both. Path and public IP
   failures log `network_path`/`path_unavailable` and `public_ip`/`public_ip_unavailable`.
-- `cliVersion` is an explicit top-level version string from the report, or `unknown`.
+- `cliVersion` uses a valid top-level version in the report when present. Otherwise
+  Linux agents can use the native Ookla executable observed through the running
+  process. The bounded local `--version` probe runs from a file descriptor for
+  that executable, caches its validated version by file identity, and marks it
+  with `cliVersionSource: local_executable`. The terminal diagnostic can wait briefly
+  for the probe after the retry decision. A missing, delayed or unverified version
+  remains `unknown`, including when a configured script launches another executable.
+  The probe does not start a measurement.
 - `retryCount` counts the automatic fallback measurement after a pinned server
   fails with server unavailable, no route or timeout. Server list lookups never
   count. `firstFailureClass` appears only when `retryCount` is above zero.
