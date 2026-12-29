@@ -224,6 +224,71 @@ func TestCloseProbesJoinsPendingVersionCommand(t *testing.T) {
 	}
 }
 
+// Replacing the binary must not hide an older in-flight probe from shutdown.
+func TestCloseProbesJoinsBothReplacedExecutableFlights(t *testing.T) {
+	runner, binary, calls := nativeVersionFixture(t)
+	runner.ver.hold = 10 * time.Millisecond
+	runner.ver.timeout = 15 * time.Second
+	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "10s")
+	defer runner.CloseProbes()
+
+	if _, err := runner.Run(t.Context(), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(testutil.BuildFakeSpeedtest(t), binary); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var flights []*versionFlight
+	for {
+		runner.ver.mu.Lock()
+		flights = flights[:0]
+		for flight := range runner.ver.active {
+			flights = append(flights, flight)
+		}
+		latest := runner.ver.flight
+		runner.ver.mu.Unlock()
+		if len(flights) == 2 && countCalls(fixtureCalls(t, calls), "--version") == 2 {
+			if latest != flights[0] && latest != flights[1] {
+				t.Fatal("latest flight does not belong to the two active probes")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending version probes = %d, version calls = %d; want two of each", len(flights), countCalls(fixtureCalls(t, calls), "--version"))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if sameFileState(flights[0].identity, flights[1].identity) {
+		t.Fatal("replacement did not create distinct executable identities")
+	}
+
+	started := time.Now()
+	runner.CloseProbes()
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("two-probe shutdown took %s, want under 1s", elapsed)
+	}
+	runner.CloseProbes()
+	for _, flight := range flights {
+		select {
+		case <-flight.done:
+		default:
+			t.Fatal("replaced executable probe was not joined")
+		}
+	}
+	runner.ver.mu.Lock()
+	remaining, closed := len(runner.ver.active), runner.ver.closed
+	cachedVersion, cachedFile, latest := runner.ver.version, runner.ver.file, runner.ver.flight
+	runner.ver.mu.Unlock()
+	if remaining != 0 || !closed || cachedVersion != "" || cachedFile != nil || latest != nil {
+		t.Fatalf("probe shutdown retained state: remaining=%d closed=%t cachedVersion=%q cachedFile=%t latest=%t", remaining, closed, cachedVersion, cachedFile != nil, latest != nil)
+	}
+}
+
 func TestPinnedFailureLeavesRetryBudgetWhenVersionProbeIsPending(t *testing.T) {
 	runner, _, _ := nativeVersionFixture(t)
 	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "3s")
