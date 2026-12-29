@@ -123,20 +123,35 @@ func (e *Ookla) Run(ctx context.Context, opts Options) (Result, error) {
 		args = append(args, "--ip", opts.SourceIP)
 	}
 	cmd := exec.CommandContext(ctx, e.config.Binary, args...)
-	probe := e.startVersionProbe(ctx, cmd)
-	result, err := runOoklaMeasurement(ctx, cmd)
-	if cmd.ProcessState != nil {
-		result.versionProbe = probe
-	}
-	return result, err
+	return e.runMeasurement(ctx, cmd)
 }
 
-func runOoklaMeasurement(ctx context.Context, cmd *exec.Cmd) (Result, error) {
+func (e *Ookla) runMeasurement(ctx context.Context, cmd *exec.Cmd) (Result, error) {
 	// Inherited pipes from a wrapper's descendants must not delay cancellation indefinitely.
 	cmd.WaitDelay = 100 * time.Millisecond
 	var stdout, stderr capture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+
+	identity := configuredExecutable(ctx, cmd)
+	if err := cmd.Start(); err != nil {
+		return ooklaMeasurementResult(ctx, err, stdout, stderr)
+	}
+	file := observedExecutable(cmd.Process.Pid, identity)
+	if file == nil {
+		err := cmd.Wait()
+		return ooklaMeasurementResult(ctx, err, stdout, stderr)
+	}
+	defer file.Close()
+	probe := e.ver.lookup(file, identity)
+	err := cmd.Wait()
+	result, runErr := ooklaMeasurementResult(ctx, err, stdout, stderr)
+	if unchangedExecutable(file, identity) {
+		result.versionProbe = probe
+	}
+	return result, runErr
+}
+
+func ooklaMeasurementResult(ctx context.Context, err error, stdout, stderr capture) (Result, error) {
 	if measurementErr := ctx.Err(); measurementErr != nil {
 		class := Canceled
 		if errors.Is(measurementErr, context.DeadlineExceeded) {

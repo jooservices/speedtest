@@ -5,8 +5,6 @@ import (
 	"context"
 	"io/fs"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,65 +24,51 @@ const (
 	maxBuildHex      = 40
 )
 
-// versionState caches the trusted local version for one executable identity.
-// It is never populated from measurement output.
+// versionState caches the trusted local version for one observed executable identity.
 type versionState struct {
 	mu      sync.Mutex
-	timeout time.Duration // per-instance bound for one probe process
-	hold    time.Duration // per-instance bound for waiting after a measurement
-	path    string
-	fi      fs.FileInfo
-	probed  bool
+	timeout time.Duration
+	hold    time.Duration
+	file    fs.FileInfo    // the most recently observed identity
 	version string         // empty means unidentified
-	flight  *versionFlight // at most one in-flight probe per executable identity
+	flight  *versionFlight // shared by callers observing the same executable state
 }
 
 func newVersionState() *versionState {
 	return &versionState{timeout: defaultVersionProbeTimeout, hold: versionHoldBound}
 }
 
-// versionFlight is one background probe. value and ok are written before done is closed.
+// versionFlight owns the probe descriptor. Its value is published by closing done.
 type versionFlight struct {
-	path  string
-	fi    fs.FileInfo
-	done  chan struct{}
-	value string
+	executable *os.File
+	identity   fs.FileInfo
+	done       chan struct{}
+	version    string
 }
 
-func (f *versionFlight) result() executableVersion {
-	return executableVersion{f.path, f.fi, f.value}
-}
-
-// versionProbe is either an already cached answer or a handle on an in-flight probe.
+// versionProbe carries an immediate cache hit or a handle to a bounded background probe.
 type versionProbe struct {
-	ready  executableVersion
-	flight *versionFlight
-	hold   time.Duration
+	version string
+	flight  *versionFlight
+	hold    time.Duration
 }
 
-// wait returns the probe outcome without blocking beyond hold, and not at all once ctx is done.
-func (p versionProbe) wait(ctx context.Context) executableVersion {
+func (p versionProbe) wait(ctx context.Context) string {
 	if ctx.Err() != nil {
-		return executableVersion{}
+		return ""
 	}
-	f := p.flight
-	if f == nil {
-		return p.ready
-	}
-	select {
-	case <-f.done:
-		return f.result()
-	default:
+	if p.flight == nil {
+		return p.version
 	}
 	t := time.NewTimer(p.hold)
 	defer t.Stop()
 	select {
-	case <-f.done:
-		return f.result()
+	case <-p.flight.done:
+		return p.flight.version
 	case <-t.C:
 	case <-ctx.Done():
 	}
-	return executableVersion{}
+	return ""
 }
 
 func sameFileState(a, b fs.FileInfo) bool {
@@ -92,99 +76,59 @@ func sameFileState(a, b fs.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && sameChangeTime(a, b)
 }
 
-type executableVersion struct {
-	path  string
-	file  fs.FileInfo
-	value string
+func unchangedExecutable(file *os.File, expected fs.FileInfo) bool {
+	info, err := file.Stat()
+	return err == nil && sameFileState(expected, info)
 }
 
-// verifiedValue rechecks the identity after running the measurement. A binary
-// replaced during the run has no reliable local provenance for that result.
-func (v executableVersion) verifiedValue() string {
-	if v.value == "" {
-		return ""
-	}
-	after, err := os.Stat(v.path)
-	if err != nil || !sameFileState(v.file, after) {
-		return ""
-	}
-	return v.value
-}
-
-// startVersionProbe never blocks on the probe. A cached identity answers immediately; a
-// new or replaced identity starts one background "--version" process, shared by concurrent
-// runs, whose outcome (including an unidentified one) is then cached. The shared probe has
-// its own deadline. Each caller can stop waiting independently. The version command receives
-// only --version.
-func (e *Ookla) startVersionProbe(ctx context.Context, cmd *exec.Cmd) versionProbe {
-	if e.ver == nil || cmd.Err != nil || ctx.Err() != nil {
+func (v *versionState) lookup(file *os.File, identity fs.FileInfo) versionProbe {
+	if v == nil {
 		return versionProbe{}
 	}
-	path, err := resolvedExecutablePath(cmd.Path)
-	if err != nil {
-		return versionProbe{}
-	}
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() || !sameChangeTime(fi, fi) {
-		return versionProbe{}
-	}
-	// Both commands must use this target even if the configured alias is retargeted.
-	cmd.Path = path
-	return e.ver.lookup(path, fi)
-}
-
-func resolvedExecutablePath(path string) (string, error) {
-	target, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", err
-	}
-	// An absolute path also prevents the probe from performing a second PATH lookup.
-	return filepath.Abs(target)
-}
-
-func (v *versionState) lookup(path string, fi fs.FileInfo) versionProbe {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.probed && v.path == path && sameFileState(fi, v.fi) {
-		return versionProbe{ready: executableVersion{path, fi, v.version}}
+	if v.file != nil && sameFileState(identity, v.file) {
+		return versionProbe{version: v.version}
 	}
-	f := v.flight
-	if f == nil || f.path != path || !sameFileState(fi, f.fi) {
-		f = &versionFlight{path: path, fi: fi, done: make(chan struct{})}
-		v.flight = f
-		go v.runFlight(f)
+	if f := v.flight; f != nil && sameFileState(identity, f.identity) {
+		return versionProbe{flight: f, hold: v.hold}
 	}
+	executable, err := duplicateExecutable(file)
+	if err != nil {
+		return versionProbe{}
+	}
+	f := &versionFlight{executable: executable, identity: identity, done: make(chan struct{})}
+	v.flight = f
+	go v.runFlight(f)
 	return versionProbe{flight: f, hold: v.hold}
 }
 
 func (v *versionState) runFlight(f *versionFlight) {
-	value := runVersionProbe(context.Background(), f.path, v.timeout)
-	after, err := os.Stat(f.path)
-	unchanged := err == nil && sameFileState(f.fi, after)
+	defer f.executable.Close()
+	version := runVersionProbe(f.executable, v.timeout)
+	unchanged := unchangedExecutable(f.executable, f.identity)
 	if unchanged {
-		f.value = value
+		f.version = version
 	}
 	v.mu.Lock()
 	if v.flight == f {
 		v.flight = nil
 		if unchanged {
-			v.path, v.fi, v.probed, v.version = f.path, f.fi, true, value
-		} else {
-			v.probed = false
+			v.file, v.version = f.identity, version
 		}
 	}
 	v.mu.Unlock()
 	close(f.done)
 }
 
-func runVersionProbe(ctx context.Context, path string, timeout time.Duration) string {
-	pctx, cancel := context.WithTimeout(ctx, timeout)
+func runVersionProbe(executable *os.File, timeout time.Duration) string {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(pctx, path, "--version")
+	cmd := versionCommand(ctx, executable)
 	cmd.WaitDelay = 100 * time.Millisecond
 	stdout, stderr := capture{limit: maxVersionOutput}, capture{limit: maxVersionOutput}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil || pctx.Err() != nil || stdout.overflow {
+	if err := cmd.Run(); err != nil || ctx.Err() != nil || stdout.overflow {
 		return ""
 	}
 	return parseVersionBanner(stdout.data)

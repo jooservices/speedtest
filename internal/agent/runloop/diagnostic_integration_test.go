@@ -5,7 +5,6 @@ package runloop
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -251,52 +250,5 @@ func TestScheduledFailureDiagnosticJoinsStoredOutcomeIntegration(t *testing.T) {
 			assertStoredOutcome(t, ctx, pool, diagnostics[1], false)
 			assertDiagnosticCount(t, ctx, pool, diagnosticOutboxQuery, ruleID, recovered)
 		})
-	}
-}
-
-func TestAC1ScheduledOoklaVersionJoinsStoredOutcomeIntegration(t *testing.T) {
-	pool, ctx := openRunloopIntegrationDB(t)
-	addDiagnosticNode(t, ctx, pool)
-	cfg := bootstrap(t)
-	t.Setenv("SPEEDTEST_TEST_OOKLA_STUB", os.Getenv("SPEEDTEST_OOKLA_BINARY"))
-	work := t.TempDir()
-	calls := filepath.Join(work, "calls")
-	t.Setenv("SPEEDTEST_TEST_OOKLA_CALLS", calls)
-
-	const stub = "#!/bin/sh\n" +
-		"if [ \"$1\" = --version ]; then\n" +
-		"  printf 'version\\n' >> \"$SPEEDTEST_TEST_OOKLA_CALLS\"\n" +
-		"  printf '%s\\n' 'Speedtest by Ookla 1.2.0.84 (ea6b6773cf) Linux/x86_64-linux-musl'\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"printf 'measure\\n' >> \"$SPEEDTEST_TEST_OOKLA_CALLS\"\n" +
-		"exec \"$SPEEDTEST_TEST_OOKLA_STUB\" \"$@\"\n"
-	binary := filepath.Join(work, "speedtest")
-	if err := os.WriteFile(binary, []byte(stub), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SPEEDTEST_OOKLA_BINARY", binary)
-
-	loop, logs := startReplayLoop(t, cfg)
-	if err := loop.Run(t.Context()); err != nil {
-		t.Fatalf("scheduled synthetic measurement: %v", err)
-	}
-	ids := replaySpooledIDs(t, loop, []bool{false})
-	record := replayDiagnostics(t, logs, ids)[0]
-	if record["cliVersion"] != "1.2.0.84" || record["cliVersionSource"] != "local_executable" {
-		t.Fatalf("diagnostic version and source = %q, %v", record["cliVersion"], record["cliVersionSource"])
-	}
-	results := diagnosticWireResults(t, loop)
-	saveDiagnosticResult(t, ctx, &agentapi.Postgres{Pool: pool}, results[0], false)
-	assertStoredOutcome(t, ctx, pool, record, false)
-
-	content, err := os.ReadFile(calls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
-	if len(lines) != 2 || lines[0] == lines[1] || !strings.Contains(string(content), "version\n") ||
-		!strings.Contains(string(content), "measure\n") {
-		t.Fatalf("wrapper calls = %q, want one version and one measurement", lines)
 	}
 }

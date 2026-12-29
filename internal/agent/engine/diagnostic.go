@@ -47,7 +47,7 @@ var processClasses = map[ErrorClass]bool{
 func Diagnose(ctx context.Context, r Result, err error) Diagnostic {
 	d := Diagnostic{Stage: diagUnknown, ExitFamily: diagUnknown, CLIVersion: cliVersion(r.Raw)}
 	if d.CLIVersion == diagUnknown {
-		if version := r.versionProbe.wait(ctx).verifiedValue(); version != "" {
+		if version := r.versionProbe.wait(ctx); version != "" {
 			d.CLIVersion = version
 			d.VersionFromExecutable = true
 		}
