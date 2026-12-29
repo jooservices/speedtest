@@ -106,11 +106,17 @@ and their evidence are kept until manually removed.
 The standard `scripts/verify-final.sh` keeps a failed run under the Git common directory's
 `ai-gates/speedtest-final.*` path, outside the disposable stage checkout; a passing run removes only its own root.
 Before allocating another run, it reserves the recorder's 256 MiB maximum and refuses if four failed roots already exist
-or if existing apparent bytes plus that reserve would exceed 512 MiB. It never deletes evidence automatically. To
-unblock, first record the reviewed root's manifest and masked screenshot hashes, then verify that the chosen path is a
-non-symlink directory directly under this checkout's Git common `ai-gates` directory and remove **only that exact
-reviewed root**. Keep any run still under investigation. Recheck root count and apparent bytes with `du -sb` before
-retrying; the gate itself enforces the limit. Never clear the whole `ai-gates` directory.
+or if existing apparent bytes plus that reserve would exceed 512 MiB. It never deletes evidence automatically.
+A final run that fails before the recorder writes can leave an empty root, which still counts toward the four-root limit.
+
+1. Identify the exact path from the failed run's `preflight: final failed; e2e evidence kept at` log line. Confirm
+   that the run has ended and its investigation is complete. Use `git rev-parse --path-format=absolute --git-common-dir`
+   to verify that the path is a non-symlink `speedtest-final.*` directory directly under this checkout's Git common
+   `ai-gates` directory, which must also be a non-symlink.
+2. Record the exact path and the hashes of the manifest and masked screenshots that exist. For each missing artifact
+   type, record that the manifest or masked screenshots are absent. If the directory is empty, record that as well.
+3. Remove **only that exact reviewed root**. Keep any run still under investigation. Recheck root count and apparent
+   bytes with `du -sb` before retrying. Never clear the whole `ai-gates` directory.
 
 Scenario failures are captured before runner viewport cleanup. Fixtures that change browser state capture a failing state before their
 own restore step. The original scenario error stays the scenario failure if capture fails. A failed capture or cleanup has a separate safe
