@@ -47,7 +47,7 @@ lint-new-code:
 	golangci-lint run --enable-only=gosec --new-from-merge-base "$(BASE)" ./internal/center/auth
 
 ## ci runs the same checks as CI: vet, test, build and lint.
-ci: vet test build lint test-install test-docker-staging test-staging-deploy test-matrix typecheck python-tests
+ci: vet test build lint test-install test-docker-staging test-staging-deploy test-deploy-prod-fixtures test-matrix typecheck python-tests
 
 ## run-center starts the command center from the current .env.
 run-center:
@@ -81,7 +81,8 @@ test-perf-latency:
 
 ## shellcheck lints the shell scripts shipped or used by the project.
 shellcheck:
-	shellcheck internal/center/install/install.sh scripts/verify-final.sh scripts/test-install.sh tests/install-systemd/run.sh tests/install-systemd/in-container.sh internal/center/installer/*_remote.sh deploy/prod/prod.sh deploy/prod/entrypoint.sh deploy/observability/observe.sh deploy/observability/probe.sh deploy/docker/entrypoint.sh deploy/docker/node-entrypoint.sh deploy/docker/nodes.sh scripts/test-docker-staging.sh deploy/docker/stg-deploy.sh scripts/test-staging-deploy.sh
+	shellcheck internal/center/install/install.sh scripts/verify-final.sh scripts/test-install.sh tests/install-systemd/run.sh tests/install-systemd/in-container.sh internal/center/installer/*_remote.sh deploy/prod/prod.sh deploy/prod/entrypoint.sh deploy/observability/observe.sh deploy/observability/probe.sh deploy/docker/entrypoint.sh deploy/docker/node-entrypoint.sh deploy/docker/nodes.sh scripts/test-docker-staging.sh deploy/docker/stg-deploy.sh scripts/test-staging-deploy.sh deploy/prod/tests/release-activation-test.sh deploy/prod/tests/release-first-install-recovery-test.sh deploy/prod/tests/release-build-test.sh deploy/prod/tests/installer-cutover.sh
+	shellcheck --shell=bash deploy/prod/lib/*.sh
 
 ## test-install runs ShellCheck and the installer test against a fake download server.
 test-install: shellcheck
@@ -94,6 +95,14 @@ test-docker-staging:
 ## test-staging-deploy checks the staging deploy script with fake docker, curl, node and cloudflared.
 test-staging-deploy:
 	bash scripts/test-staging-deploy.sh
+
+.PHONY: test-deploy-prod-fixtures
+## test-deploy-prod-fixtures runs the fixture-only release activation and installer cutover regressions.
+test-deploy-prod-fixtures:
+	bash deploy/prod/tests/release-activation-test.sh
+	bash deploy/prod/tests/release-build-test.sh
+	bash deploy/prod/tests/release-first-install-recovery-test.sh
+	sh deploy/prod/tests/installer-cutover.sh
 
 ## test-install-systemd runs the installer and uninstall path under real systemd in Docker.
 test-install-systemd:
