@@ -100,8 +100,9 @@ and certificates for the target machine.
 ### Fresh Speedtest native application footprint for 0.0.0-dev+56590c66
 
 The fixture ran on an Ubuntu 24.04.5 LTS development VM with
-Linux 6.8.0-155-generic, systemd 255, eight logical CPUs and about 31.34 GiB guest
-RAM on ext4, with Go 1.27.3 and PostgreSQL 18.7. The pre-install inventory found the Speedtest Center and Agent
+Linux 6.8.0-155-generic, systemd 255, eight logical CPUs and MemTotal
+32,866,096 KiB (~31.34 GiB) on ext4, with Go 1.27.3 and PostgreSQL 18.7.
+The runtime SHA is 56590c661c3d86facd201f6a3e67f023e74d40c0. The pre-install inventory found the Speedtest Center and Agent
 units, binaries, account, data paths and loopback port 8080 unused. This was an
 existing development VM with an established OS. The native application install
 began with fresh application state and a separate owned PostgreSQL database.
@@ -115,8 +116,12 @@ distinct fixture directories on the same machine, the existing unprivileged
 fixture UID and no privileged self-update step. The test used the repository
 fake Ookla engine. The installer prerequisites and resource figures here cover
 a prepared Ubuntu host and loopback. Both configurations used a 200 Mbps
-down and 50 Mbps up plan. The stock Agent installation was
+down and 50 Mbps up plan. 200/50 is the configured plan, not achieved
+throughput. The stock Agent installation was
 verified separately below.
+
+Reciprocal means impairing the opposite agent position across the pair of
+repeats.
 
 | Observation per repeat | One link, two repeats | Two links, two reciprocal repeats |
 | --- | ---: | ---: |
@@ -130,21 +135,33 @@ verified separately below.
 | Agent active CPU, % of one core | 0.205–0.21 | 0.105–0.209 |
 | Agent active peak RSS, KiB | 17,392–17,568 | 17,272–17,720 |
 | Center release allocation, before → after, B | 50,925,568 → 50,925,568 | 50,925,568 → 50,925,568 |
-| Agent fixture allocation, before → after per agent, B | 23,478,272 → 23,478,272 | 69,632–23,478,272 → 69,632–23,478,272 |
+| Agent scratch install, before → after, B | 23,478,272 → 23,478,272 | 23,478,272 → 23,478,272 |
+| Second Agent state directory, before → after, B | none | 69,632 → 69,632 |
 | PostgreSQL database, before → after, B | 11,286,207–11,491,007 → 11,491,007 | 11,491,007 → 11,491,007–11,605,695 |
 | Results relation and indexes, before → after, B | 98,304–172,032 → 172,032 | 172,032 → 172,032–212,992 |
 | Active sample duration, s | 9.537–9.751 | 9.56–9.807 |
 | Expected and inserted rows | 1 of 1 | 2 of 2 |
-| Actual Agent result JSON request bodies, B | 1,705 | 3,405 |
-| Synthetic engine reported down + up, B | 8,000,000 + 3,750,000 | 308,000,000 + 191,250,000 |
-| WAN engine payload, B | 0 | 0 |
+| Observed transferred HTTP bodies, B | 1,705 | 3,405 |
+| Synthetic script output counters, down + up, B | 8,000,000 + 3,750,000 | 308,000,000 + 191,250,000 |
+| WAN measurement, B | 0 | 0 |
+
+Four native repeats:
+
+| Repeat | Active sample duration, s | PostgreSQL database before → after, B | Results relation and indexes before → after, B | Matching HTTP and inserted rows | Actual HTTP body, B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A impaired | 9.537 | 11,286,207 → 11,491,007 | 98,304 → 172,032 | 1/1 | 1,705 |
+| C impaired | 9.751 | 11,491,007 → 11,491,007 | 172,032 → 172,032 | 1/1 | 1,705 |
+| D/E, D impaired | 9.560 | 11,491,007 → 11,491,007 | 172,032 → 172,032 | 2/2 | 3,405 |
+| F/G, G impaired | 9.807 | 11,491,007 → 11,605,695 | 172,032 → 212,992 | 2/2 | 3,405 |
 
 Observation window: 2026-12-29T09:45:39Z through 2026-12-29T09:50:09Z.
 
 Each bounded manual repeat exercised the real agent, center ingestion and
 PostgreSQL persistence. Each agent acknowledged its configured interval and
-offset. This run used manual triggers between schedule boundaries. The earlier
-natural-slot and fixture-replay observations cover their own recorded methods.
+offset. This run used manual triggers between schedule boundaries. Six unique
+accepted HTTP IDs matched the inserted PostgreSQL rows, with no missing or
+extra rows. Native does not establish command-ID matching; QEMU separately does.
+The historical shared-kernel stock install and QEMU IDs are from distinct runs.
 The fixture stored no retention override, so the candidate used its default
 retention of 365 days. The database migration seeded notification quiet hours of 23:00–07:00 in
 `Asia/Bangkok`, with critical alerts allowed to bypass quiet hours. The fixture
@@ -152,13 +169,18 @@ had no external notification destination or delivery transport configured.
 External notification delivery and retention execution were outside the short
 measurement windows.
 
-CPU covers the sampled Center or Agent process and uses the kernel's CPU tick
-resolution. RSS excludes subprocesses. The two-link Agent allocation range
-includes the scratch installation with its Agent and LibreSpeed executables and the second
-Agent's state-only directory with the shared candidate binary outside it. The
-four repeats shared one initially empty, freshly migrated database. Compare
-database growth within each repeat using the underlying before/after records.
-The JSON-body counter excludes HTTP headers, responses and transport overhead.
+CPU and RSS values are sampled processes. CPU uses the kernel's CPU tick
+resolution. RSS is the maximum within each window and excludes subprocesses.
+The Center MainPID was identical and NRestarts=0 in all four repeats. The
+cause of the lower two-link RSS is unverified. The sample establishes no
+effect attributable to link count. Agent scratch install allocation is
+23,478,272 → 23,478,272 bytes for both profiles and includes the Agent and
+LibreSpeed executables. The second Agent state directory is 69,632 → 69,632
+bytes for both reciprocal repeats only. The second executable is outside that
+directory. The four repeats shared one initially empty, freshly migrated
+database. Observed transferred HTTP bodies are separate from synthetic script
+output counters and from explicit WAN measurement bytes = 0. The observed
+HTTP body counter excludes HTTP headers, responses and transport overhead.
 A guaranteed minimum, capacity ceiling and long-term storage forecast require
 additional evidence.
 
