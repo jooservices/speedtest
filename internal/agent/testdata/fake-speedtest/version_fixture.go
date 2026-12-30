@@ -94,8 +94,11 @@ func waitForVersionFixtureCondition(ctx context.Context, ready func() bool) bool
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		if ready() {
-			return true
+			return ctx.Err() == nil
 		}
 		select {
 		case <-tick.C:

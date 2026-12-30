@@ -35,6 +35,13 @@ func TestAC3AC4VersionFixtureReadinessIsBoundedAndFailsClosed(t *testing.T) {
 		t.Fatal("measurement did not resume after explicit release")
 	}
 
+	readyCtx, readyCancel := context.WithCancel(t.Context())
+	readyCancel()
+	stderr.Reset()
+	if handled, code := versionFixture(readyCtx, nil, &stdout, &stderr); !handled || code != 1 || !strings.Contains(stderr.String(), "readiness failed") {
+		t.Fatalf("canceled ready marker: handled=%t code=%d stderr=%q", handled, code, stderr.String())
+	}
+
 	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "start:0")
 	stderr.Reset()
 	if handled, code := versionFixture(t.Context(), nil, &stdout, &stderr); !handled || code != 1 || !strings.Contains(stderr.String(), "readiness failed") {
