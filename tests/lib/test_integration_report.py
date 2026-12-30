@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -136,6 +137,9 @@ class IntegrationReportTest(unittest.TestCase):
         path.write_text(events, encoding="utf-8")
         env = dict(os.environ, FAKE_GO_EVENTS=str(path), FAKE_GO_ARGV=str(self.dir / "argv.json"),
                    FAKE_GO_EXIT=str(exit_code))
+        # A full gate can opt into private geo capture. Unit cases must not
+        # share that path across subprocesses unless a case sets it itself.
+        env.pop("SPEEDTEST_GEO_TEST_JSON_PATH", None)
         env.update(extra)
         return env
 
@@ -199,6 +203,14 @@ class IntegrationReportTest(unittest.TestCase):
         code, _, _ = self.run_report(PASSING, SPEEDTEST_GEO_TEST_JSON_PATH=str(existing))
         self.assertEqual(code, 2)
         self.assertEqual(existing.read_text(encoding="utf-8"), "must stay intact")
+
+    def test_inherited_geo_capture_path_does_not_leak_into_unit_cases(self):
+        inherited = self.dir / "speedtest-geo-inherited.jsonl"
+        with mock.patch.dict(os.environ, SPEEDTEST_GEO_TEST_JSON_PATH=str(inherited)):
+            code, out, _ = self.run_report(PASSING)
+        self.assertEqual(code, 0)
+        self.assertIn("result: PASS (exit 0)", out)
+        self.assertFalse(inherited.exists())
 
     def test_geo_capture_size_limit_stops_before_writing_oversized_event(self):
         module = runpy.run_path(str(SCRIPT))
