@@ -34,6 +34,9 @@ func versionFixture(ctx context.Context, args []string, stdout, stderr io.Writer
 		}
 	}
 	if versionOnly {
+		if release := os.Getenv("SPEEDTEST_FAKE_VERSION_RELEASE_FILE"); release != "" && !waitForVersionFixtureEvent(ctx, path, "release:"+release) {
+			return true, 1
+		}
 		delay, _ := time.ParseDuration(os.Getenv("SPEEDTEST_FAKE_VERSION_DELAY"))
 		if delay > 0 && !fixtureWait(ctx, delay) {
 			return true, 1

@@ -72,23 +72,72 @@ func TestOoklaVersionFallbackForMeasurementWithoutVersion(t *testing.T) {
 	}
 }
 
-func TestOoklaSharesVersionProbeAcrossConcurrentRuns(t *testing.T) {
-	runner, _, calls := nativeVersionFixture(t)
-	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:1")
-	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "200ms")
+func TestOoklaSharesVersionProbeAcrossConcurrentLookups(t *testing.T) {
+	runner, binary, calls := nativeVersionFixture(t)
+	release := filepath.Join(t.TempDir(), "version-release")
+	t.Setenv("SPEEDTEST_FAKE_VERSION_RELEASE_FILE", release)
+	file, err := os.Open(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	identity, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	probes := concurrentVersionLookups(runner.ver, file, identity)
+	shared := assertSameVersionFlight(t, probes)
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertSharedVersionCompleted(t, runner, file, identity, probes, shared, calls)
+}
+
+func concurrentVersionLookups(state *versionState, file *os.File, identity os.FileInfo) [5]versionProbe {
+	var probes [5]versionProbe
 	var runs sync.WaitGroup
-	for range 5 {
-		runs.Go(func() {
-			if _, diag := nativeDiagnostic(t.Context(), runner); diag.CLIVersion != "1.2.0.84" {
-				t.Errorf("concurrent version = %q", diag.CLIVersion)
-			}
-		})
+	for i := range probes {
+		index := i
+		runs.Go(func() { probes[index] = state.lookup(file, identity) })
 	}
 	runs.Wait()
-	nativeDiagnostic(t.Context(), runner)
+	return probes
+}
+
+func assertSameVersionFlight(t *testing.T, probes [5]versionProbe) *versionFlight {
+	t.Helper()
+	shared := probes[0].flight
+	if shared == nil {
+		t.Fatal("first lookup did not start a version probe")
+	}
+	for i, probe := range probes {
+		if probe.flight != shared {
+			t.Fatalf("lookup %d did not share the in-flight probe", i)
+		}
+	}
+	return shared
+}
+
+func assertSharedVersionCompleted(t *testing.T, runner *Ookla, file *os.File, identity os.FileInfo, probes [5]versionProbe, shared *versionFlight, calls string) {
+	t.Helper()
+	deadline := time.NewTimer(defaultVersionProbeTimeout + time.Second)
+	defer deadline.Stop()
+	select {
+	case <-shared.done:
+	case <-deadline.C:
+		t.Fatal("shared version probe did not finish within its bounded timeout")
+	}
+	for i, probe := range probes {
+		if got := probe.wait(t.Context()); got != "1.2.0.84" {
+			t.Fatalf("lookup %d version = %q", i, got)
+		}
+	}
+	if cached := runner.ver.lookup(file, identity); cached.flight != nil || cached.version != "1.2.0.84" {
+		t.Fatalf("version cache = %+v, want verified version", cached)
+	}
 	lines := fixtureCalls(t, calls)
-	if countCalls(lines, "--version") != 1 || countCalls(lines, "--measure") != 6 {
-		t.Fatalf("calls = %v, want one shared probe and six measurements", lines)
+	if countCalls(lines, "--version") != 1 || countCalls(lines, "--measure") != 0 {
+		t.Fatalf("calls = %v, want one shared local probe and no measurement", lines)
 	}
 }
 
