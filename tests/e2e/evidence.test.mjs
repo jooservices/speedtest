@@ -192,6 +192,74 @@ test('AC1 AC2 JOOST-329 Statistics hangs fail within a finite bound with phase d
   await theme.finish();
 });
 
+test('AC2 JOOST-329 saved and failed captures expose the canonical page id', async () => {
+  const root = await fixtureRoot();
+  const evidence = await createEvidence({ root, sourceCommit, partial: true, limits: { statisticsCaptureMs: 20 } });
+  evidence.setScenario('SC-QUALITY-01');
+
+  const saved = await evidence.capturePage(fakePage({
+    url: 'https://example.test/?query-secret=private#/nodes/private-node-id?token=private-query',
+  }));
+  assert.equal(saved.status, 'saved');
+
+  // Theme evaluation is the phase before an image path exists. The statistics id is already known.
+  const themeFailed = await evidence.capturePage(fakePage({
+    url: 'https://example.test/#/stats', evaluate: () => new Promise(() => {}),
+  }));
+  assert.equal(themeFailed.status, 'failed');
+  assert.equal(themeFailed.diagnostic, 'capture-timeout');
+  assert.equal(themeFailed.file, null);
+
+  const unknown = await evidence.capturePage(fakePage({ url: 'https://example.test/#/private-route?token=hidden' }));
+  assert.equal(unknown.status, 'failed');
+  assert.equal(unknown.diagnostic, 'page-not-in-inventory');
+
+  const optional = await evidence.captureOptional(fakePage({ url: 'https://example.test/#/not-a-page?token=optional-secret' }));
+  assert.equal(optional.status, 'saved');
+
+  const entries = await rows(evidence.directory);
+  const captures = entries.filter(row => row.kind === 'baseline' || row.kind === 'optional');
+  const allowed = new Set([...PAGE_TYPES.map(item => item.id), 'unknown']);
+  assert.ok(captures.every(row => allowed.has(row.pageId)));
+
+  const savedRow = captures.find(row => row.status === 'saved' && row.kind === 'baseline');
+  assert.equal(savedRow.pageId, 'node-detail');
+  assert.equal(savedRow.page, 'Node detail');
+  assert.equal(savedRow.route, '#/nodes/:id');
+  assert.equal(savedRow.deadlineMs, EVIDENCE_LIMITS.captureMs);
+  assert.equal(savedRow.sha256, createHash('sha256').update(Buffer.from('masked-image')).digest('hex'));
+
+  const themeRow = captures.find(row => row.phase === 'theme');
+  assert.equal(themeRow.pageId, 'statistics');
+  assert.equal(themeRow.page, 'Statistics');
+  assert.equal(themeRow.route, '#/stats');
+  assert.equal(themeRow.status, 'failed');
+  assert.equal(themeRow.diagnostic, 'capture-timeout');
+  assert.equal(themeRow.file, null);
+  assert.equal(themeRow.sha256, undefined);
+  assert.equal(themeRow.deadlineMs, 20);
+  assert.deepEqual(themeRow.phaseEvents.map(event => [event.phase, event.outcome]), [['theme', 'timeout']]);
+
+  const unknownRow = captures.find(row => row.diagnostic === 'page-not-in-inventory');
+  assert.equal(unknownRow.pageId, 'unknown');
+  assert.equal(unknownRow.page, 'Unknown');
+  assert.equal(unknownRow.route, 'unknown');
+  assert.equal(unknownRow.file, null);
+
+  const optionalRow = captures.find(row => row.kind === 'optional');
+  assert.equal(optionalRow.pageId, 'unknown');
+  assert.equal(optionalRow.page, 'Unknown');
+  assert.equal(optionalRow.route, 'unknown');
+  assert.equal(optionalRow.status, 'saved');
+  assert.ok(optionalRow.sha256);
+
+  const manifest = await fs.readFile(join(evidence.directory, 'manifest.jsonl'), 'utf8');
+  for (const secret of ['private-node-id', 'private-query', 'query-secret', 'hidden', 'private-route', 'not-a-page', 'optional-secret']) {
+    assert.equal(manifest.includes(secret), false);
+  }
+  await evidence.finish();
+});
+
 test('AC1 filtered navigation records visited pages and declares partial coverage', async () => {
   const root = await fixtureRoot();
   const evidence = await createEvidence({ root, sourceCommit, partial: true });

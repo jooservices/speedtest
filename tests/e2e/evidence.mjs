@@ -42,6 +42,11 @@ function pageForRoute(hash) {
   return PAGE_TYPES.find(item => item.route === route);
 }
 
+// Inventory ids only. An unrecognized route must not copy its hash into the manifest.
+function pageIdFor(item) {
+  return PAGE_TYPES.find(entry => entry.id === item?.id)?.id || 'unknown';
+}
+
 function safeScenario(value) {
   return /^SC-[A-Z0-9]+-\d{2}$/.test(value) ? value : 'unknown-scenario';
 }
@@ -187,7 +192,7 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
         screenshotMs = Math.max(0, Math.round(performance.now() - screenshotStarted));
         if (!Buffer.isBuffer(image)) throw Object.assign(new Error('invalid screenshot buffer'), { code: 'SCREENSHOT_FAILED' });
         const row = {
-          sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', theme, viewport,
+          sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', pageId: pageIdFor(item), theme, viewport,
           timestamp: new Date().toISOString(), file, status: 'saved', kind, bytes: image.length,
           sha256: createHash('sha256').update(image).digest('hex'), deadlineMs, themeMs, screenshotMs, phaseEvents,
         };
@@ -221,7 +226,7 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       failed = true;
       failures.add(diagnostic);
       const row = {
-        sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', theme, viewport,
+        sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', pageId: pageIdFor(item), theme, viewport,
         timestamp: new Date().toISOString(), file: file || null, status: 'failed', kind,
         diagnostic, phase, elapsedMs: Math.max(0, Math.round(performance.now() - wallStarted)), deadlineMs, phaseEvents,
       };
@@ -251,7 +256,7 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
           failed = true;
           failures.add('page-not-in-inventory');
           await append({
-            sourceCommit, run: runId, worker: workerId, scenario, route: 'unknown', page: 'Unknown', theme: 'unknown', viewport: null,
+            sourceCommit, run: runId, worker: workerId, scenario, route: 'unknown', page: 'Unknown', pageId: pageIdFor(null), theme: 'unknown', viewport: null,
             timestamp: new Date().toISOString(), file: null, status: 'failed', kind: 'baseline', diagnostic: 'page-not-in-inventory',
           });
           return { status: 'failed', file: null, diagnostic: 'page-not-in-inventory' };
