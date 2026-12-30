@@ -343,7 +343,7 @@ func readProbeClientHello(reader *bufio.Reader) error {
 	return err
 }
 
-func TestJOOST324AcceptedSTARTTLSHandshakeFailure(t *testing.T) {
+func TestAC1JOOST324AcceptedSTARTTLSHandshakeFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		reset bool
@@ -378,7 +378,7 @@ func (conn cappedDeadlineConn) SetDeadline(deadline time.Time) error {
 	return conn.Conn.SetDeadline(deadline)
 }
 
-func TestJOOST324AcceptedSTARTTLSTimeout(t *testing.T) {
+func TestAC2JOOST324AcceptedSTARTTLSTimeout(t *testing.T) {
 	client, relay := net.Pipe()
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -482,7 +482,7 @@ func verifyPreflightTLSChild(t *testing.T, addr string) {
 	}
 }
 
-func TestJOOST241PreflightStageDeadlines(t *testing.T) {
+func TestAC2JOOST241PreflightStageDeadlines(t *testing.T) {
 	for _, tt := range []struct {
 		name, user, password, transcript string
 		replies                          map[string]string
@@ -532,7 +532,7 @@ func TestJOOST241PreflightSilentRelayHitsDeadline(t *testing.T) {
 	}
 }
 
-func TestJOOST241PreflightCancelAfterEHLO(t *testing.T) {
+func TestAC2JOOST241PreflightCancelAfterEHLO(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() {
 		_ = client.Close()
