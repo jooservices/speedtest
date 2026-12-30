@@ -102,6 +102,11 @@ test('AC1 a full run indexes every normalized page with source, scenario, viewpo
     assert.equal(row.deadlineMs, row.page === 'Statistics' ? 12000 : 5000);
     assert.ok(Number.isInteger(row.themeMs) && row.themeMs >= 0);
     assert.ok(Number.isInteger(row.screenshotMs) && row.screenshotMs >= 0);
+    assert.deepEqual(row.phaseEvents.map(event => [event.phase, event.outcome]),
+      [['theme', 'completed'], ['screenshot', 'completed']]);
+    assert.ok(row.phaseEvents.every(event => Number.isInteger(event.startMs) && Number.isInteger(event.endMs)
+      && event.startMs >= 0 && event.endMs >= event.startMs));
+    assert.ok(row.phaseEvents[0].endMs <= row.phaseEvents[1].startMs);
   }
   assert.equal(new Set(paths).size, PAGE_TYPES.length);
   const manifest = await fs.readFile(join(evidence.directory, 'manifest.jsonl'), 'utf8');
@@ -126,6 +131,9 @@ test('JOOST-329 a six-second masked Statistics baseline saves with a matching im
   assert.equal(page.calls[0].timeout, EVIDENCE_LIMITS.statisticsCaptureMs);
   assert.equal(row.deadlineMs, 12000);
   assert.equal(row.sha256, createHash('sha256').update(payload).digest('hex'));
+  assert.deepEqual(row.phaseEvents.map(event => [event.phase, event.outcome]),
+    [['theme', 'completed'], ['screenshot', 'completed']]);
+  assert.ok(row.phaseEvents[1].endMs - row.phaseEvents[1].startMs >= 5900);
   assert.deepEqual(await fs.readFile(captured.file), payload);
 });
 
@@ -142,6 +150,9 @@ test('JOOST-329 Statistics and other pages keep separate finite hang bounds and 
   assert.equal(statsRow.phase, 'screenshot');
   assert.equal(statsRow.deadlineMs, 20);
   assert.ok(statsRow.elapsedMs >= 20 && statsRow.elapsedMs < 1000);
+  assert.deepEqual(statsRow.phaseEvents.map(event => [event.phase, event.outcome]),
+    [['theme', 'completed'], ['screenshot', 'timeout']]);
+  assert.ok(statsRow.phaseEvents[1].endMs - statsRow.phaseEvents[1].startMs >= 15);
   assert.equal(statsRow.sha256, undefined);
   await statistics.finish();
 
@@ -150,14 +161,18 @@ test('JOOST-329 Statistics and other pages keep separate finite hang bounds and 
   const dashboardResult = await dashboard.capturePage(dashboardPage);
   assert.equal(dashboardResult.diagnostic, 'capture-timeout');
   assert.equal(dashboardPage.calls[0].timeout, 10);
-  assert.equal((await rows(dashboard.directory)).find(row => row.kind === 'baseline').deadlineMs, 10);
+  const dashboardRow = (await rows(dashboard.directory)).find(row => row.kind === 'baseline');
+  assert.equal(dashboardRow.deadlineMs, 10);
+  assert.equal(dashboardRow.phaseEvents[1].outcome, 'timeout');
   await dashboard.finish();
 
   const theme = await createEvidence({ root, sourceCommit, partial: true, limits });
   const themePage = fakePage({ url: 'https://example.test/#/stats', evaluate: () => new Promise(() => {}) });
   const themeResult = await theme.capturePage(themePage);
   assert.equal(themeResult.diagnostic, 'capture-timeout');
-  assert.equal((await rows(theme.directory)).find(row => row.kind === 'baseline').phase, 'theme');
+  const themeRow = (await rows(theme.directory)).find(row => row.kind === 'baseline');
+  assert.equal(themeRow.phase, 'theme');
+  assert.deepEqual(themeRow.phaseEvents.map(event => [event.phase, event.outcome]), [['theme', 'timeout']]);
   await theme.finish();
 });
 

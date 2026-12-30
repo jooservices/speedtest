@@ -132,12 +132,28 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
     let phase = 'page-state';
     let themeMs = null;
     let screenshotMs = null;
+    const phaseEvents = [];
     let route = 'unknown';
     let viewport;
     let theme = 'unknown';
     let diagnostic = '';
     let file = '';
     let status = 'failed';
+
+    // Relative milliseconds carry no page content or absolute browser timing.
+    async function recordPhase(name, action) {
+      const started = performance.now();
+      let outcome = 'completed';
+      try {
+        return await action();
+      } catch (error) {
+        outcome = error?.code === 'CAPTURE_TIMEOUT' || error?.name === 'TimeoutError' ? 'timeout' : 'error';
+        throw error;
+      } finally {
+        phaseEvents.push({ phase: name, startMs: Math.max(0, Math.round(started - wallStarted)),
+          endMs: Math.max(0, Math.round(performance.now() - wallStarted)), outcome });
+      }
+    }
 
     try {
       const hash = new URL(page.url()).hash;
@@ -149,7 +165,8 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       viewport = { width: size.width, height: size.height };
       phase = 'theme';
       const themeStarted = performance.now();
-      const themeValue = await withCaptureDeadline(page.evaluate(() => document.documentElement.getAttribute('data-theme')), deadlineMs);
+      const themeValue = await recordPhase('theme', () => withCaptureDeadline(
+        page.evaluate(() => document.documentElement.getAttribute('data-theme')), deadlineMs));
       themeMs = Math.max(0, Math.round(performance.now() - themeStarted));
       if (themeValue === 'dark' || themeValue === 'light') theme = themeValue;
     } catch (error) {
@@ -166,13 +183,13 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       phase = 'screenshot';
       try {
         const screenshotStarted = performance.now();
-        const image = await screenshotBuffer(page, deadlineMs);
+        const image = await recordPhase('screenshot', () => screenshotBuffer(page, deadlineMs));
         screenshotMs = Math.max(0, Math.round(performance.now() - screenshotStarted));
         if (!Buffer.isBuffer(image)) throw Object.assign(new Error('invalid screenshot buffer'), { code: 'SCREENSHOT_FAILED' });
         const row = {
           sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', theme, viewport,
           timestamp: new Date().toISOString(), file, status: 'saved', kind, bytes: image.length,
-          sha256: createHash('sha256').update(image).digest('hex'), deadlineMs, themeMs, screenshotMs,
+          sha256: createHash('sha256').update(image).digest('hex'), deadlineMs, themeMs, screenshotMs, phaseEvents,
         };
         const rowBytes = Buffer.byteLength(`${JSON.stringify(row)}\n`);
         if (image.length > limits.imageBytes) throw Object.assign(new Error('image size limit'), { code: 'IMAGE_SIZE_LIMIT' });
@@ -206,7 +223,7 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       const row = {
         sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', theme, viewport,
         timestamp: new Date().toISOString(), file: file || null, status: 'failed', kind,
-        diagnostic, phase, elapsedMs: Math.max(0, Math.round(performance.now() - wallStarted)), deadlineMs,
+        diagnostic, phase, elapsedMs: Math.max(0, Math.round(performance.now() - wallStarted)), deadlineMs, phaseEvents,
       };
       await append(row);
     }
