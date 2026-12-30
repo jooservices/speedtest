@@ -108,8 +108,14 @@ column and the table, so the counters restart from 0 after a rollback.
 of a paced geolocation provider and the lowest per-minute allowance used on the
 shared ledger. Its down migration drops those two columns; every center that
 expects them must be stopped first, because reservations for all providers use
-the same statement. JOOST-298 merges first with `00050`; the JOOST-272 index
-migration will be renumbered to `00051` and merged later.
+the same statement. `00051_results_history_order.sql` builds the descending
+history index concurrently for pagination, then drops it concurrently on rollback.
+An upgrade retry rebuilds an invalid index left by an interrupted build and
+reuses a valid index left by an interrupted journal write. A conflicting object
+under either migration index name stops the upgrade before index changes.
+Rollback rejects a conflicting object at the canonical name, and a retry also
+succeeds if the index is already gone.
+Its upgrade follows the released geolocation lease migration at version 50.
 SQL files are embedded by
 `migrations.Files`; the migration binary needs no source directory at runtime.
 Goose records applied versions in `goose_db_version`. Add a new numbered file

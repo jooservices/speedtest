@@ -1,0 +1,182 @@
+{
+  "order": [
+    "A",
+    "B",
+    "B",
+    "A",
+    "A",
+    "B"
+  ],
+  "baseline": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+  "candidate": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+  "trials": [
+    {
+      "arm": "A",
+      "sha": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 1,
+      "result": {
+        "users": 10,
+        "requests": 1379,
+        "p50": 4.5,
+        "p95": 335.2,
+        "max": 954.9,
+        "centerCpuPercent": 17.4,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 937.9,
+        "/api/nodes?page=1&size=100": 17.3,
+        "/api/results?page=1&size=100": 143.3,
+        "/api/stats/summary": 364.6,
+        "/api/alerts/events?page=1&size=50": 7.3,
+        "/api/schedules": 8.6,
+        "/api/settings": 8.6
+      },
+      "meetsThresholds": false,
+      "startedUtc": "2026-12-27T15:02:27.194+00:00",
+      "endedUtc": "2026-12-27T15:03:17.459+00:00"
+    },
+    {
+      "arm": "B",
+      "sha": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1610,
+        "p50": 5.1,
+        "p95": 149.5,
+        "max": 1082.8,
+        "centerCpuPercent": 16.8,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 895.9,
+        "/api/nodes?page=1&size=100": 14.5,
+        "/api/results?page=1&size=100": 155.3,
+        "/api/stats/summary": 300.3,
+        "/api/alerts/events?page=1&size=50": 15.8,
+        "/api/schedules": 12.1,
+        "/api/settings": 12.7
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-27T15:03:17.547+00:00",
+      "endedUtc": "2026-12-27T15:04:05.487+00:00"
+    },
+    {
+      "arm": "B",
+      "sha": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1540,
+        "p50": 5.4,
+        "p95": 157.7,
+        "max": 974.9,
+        "centerCpuPercent": 15.6,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 829.6,
+        "/api/nodes?page=1&size=100": 16.5,
+        "/api/results?page=1&size=100": 153.2,
+        "/api/stats/summary": 14.8,
+        "/api/alerts/events?page=1&size=50": 13.1,
+        "/api/schedules": 10.9,
+        "/api/settings": 13.2
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-27T15:04:35.573+00:00",
+      "endedUtc": "2026-12-27T15:05:13.135+00:00"
+    },
+    {
+      "arm": "A",
+      "sha": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1540,
+        "p50": 4.6,
+        "p95": 262.2,
+        "max": 837.7,
+        "centerCpuPercent": 18.7,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 485,
+        "/api/nodes?page=1&size=100": 21.5,
+        "/api/results?page=1&size=100": 144.2,
+        "/api/stats/summary": 308.8,
+        "/api/alerts/events?page=1&size=50": 8.5,
+        "/api/schedules": 7.7,
+        "/api/settings": 9.2
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-27T15:05:13.230+00:00",
+      "endedUtc": "2026-12-27T15:05:52.323+00:00"
+    },
+    {
+      "arm": "A",
+      "sha": "8ad4452c800ca28217e7194772bb8714d02e6a63",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 1,
+      "result": {
+        "users": 10,
+        "requests": 1330,
+        "p50": 5,
+        "p95": 496.9,
+        "max": 766.7,
+        "centerCpuPercent": 16.6,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 753.2,
+        "/api/nodes?page=1&size=100": 14.2,
+        "/api/results?page=1&size=100": 144.5,
+        "/api/stats/summary": 345.1,
+        "/api/alerts/events?page=1&size=50": 8.1,
+        "/api/schedules": 6.2,
+        "/api/settings": 8.3
+      },
+      "meetsThresholds": false,
+      "startedUtc": "2026-12-27T15:06:42.412+00:00",
+      "endedUtc": "2026-12-27T15:07:22.472+00:00"
+    },
+    {
+      "arm": "B",
+      "sha": "799825b16c07af115963b4fa6e56210dfc9ab9ce",
+      "seededResults": 70050,
+      "secondsConfigured": 30,
+      "exit": 0,
+      "result": {
+        "users": 10,
+        "requests": 1638,
+        "p50": 5,
+        "p95": 172.9,
+        "max": 927.7,
+        "centerCpuPercent": 16.1,
+        "errors": {}
+      },
+      "perPathP95": {
+        "/api/dashboard": 754.5,
+        "/api/nodes?page=1&size=100": 13.7,
+        "/api/results?page=1&size=100": 150.7,
+        "/api/stats/summary": 266.6,
+        "/api/alerts/events?page=1&size=50": 11.8,
+        "/api/schedules": 9.8,
+        "/api/settings": 11.2
+      },
+      "meetsThresholds": true,
+      "startedUtc": "2026-12-27T15:08:42.559+00:00",
+      "endedUtc": "2026-12-27T15:09:24.001+00:00"
+    }
+  ]
+}

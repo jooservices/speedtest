@@ -68,6 +68,9 @@ type Query struct {
 	Bucket       string
 	Bins         int
 	Combined     bool
+	// Relative marks a window derived from the current time (range/default or
+	// Dashboard). Only such windows may share Summary work; explicit from/to never do.
+	Relative bool
 }
 
 type MetricSummary struct {
@@ -105,6 +108,19 @@ type SummaryComparison struct {
 	NodeID   string      `json:"nodeId"`
 	Current  NodeSummary `json:"current"`
 	Previous NodeSummary `json:"previous"`
+}
+
+// FleetMetrics are derived in the same PostgreSQL statement as node summaries.
+// A dashboard must not combine a cached Count with a later Ping/IP query.
+type FleetMetrics struct {
+	Ping      *float64
+	IPChanges int
+}
+
+type Overview struct {
+	Items    []SummaryComparison
+	Current  FleetMetrics
+	Previous FleetMetrics
 }
 
 type Point struct {
@@ -166,7 +182,17 @@ type DB interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
-type Store struct{ DB DB }
+type Store struct {
+	DB DB
+	// SummaryTTL, when positive, lets Relative Summary calls with the same scope
+	// and window lengths whose end falls in the same absolute TTL step share one
+	// computation. Zero disables sharing.
+	SummaryTTL time.Duration
+	Now        func() time.Time
+
+	summaries summaryFlights
+	overviews summaryFlights
+}
 
 const selectedNodes = `
 SELECT id, name, expected_down_mbps, expected_up_mbps, primary_engine
@@ -181,17 +207,54 @@ func (q Query) nodeIDs() []string {
 }
 
 func (s *Store) Summary(ctx context.Context, q Query) ([]SummaryComparison, error) {
-	if q.NodesSet && len(q.NodeIDs) == 0 {
-		return []SummaryComparison{}, nil
+	var fallback *summaryFlights
+	if q.overviewInlinesSelectedNodes() {
+		fallback = &s.overviews
 	}
-	query := summarySQL()
+	overview, err := s.cachedOverview(ctx, q, &s.summaries, fallback, s.summaryUncached)
+	return overview.Items, err
+}
+
+func (s *Store) SummaryOverview(ctx context.Context, q Query) (Overview, error) {
+	return s.cachedOverview(ctx, q, &s.overviews, nil, s.overviewUncached)
+}
+
+func (s *Store) cachedOverview(ctx context.Context, q Query, flights, fallback *summaryFlights, compute overviewCompute) (Overview, error) {
+	if q.NodesSet && len(q.NodeIDs) == 0 {
+		return Overview{Items: []SummaryComparison{}}, nil
+	}
+	if s.SummaryTTL > 0 && q.Relative {
+		q = CanonicalRelativeWindow(q, s.SummaryTTL)
+		clock := s.Now
+		if clock == nil {
+			clock = time.Now
+		}
+		return flights.doOverviewWithFallback(ctx, s.SummaryTTL, clock, q, fallback, compute)
+	}
+	return compute(ctx, q)
+}
+
+func (s *Store) summaryUncached(ctx context.Context, q Query) (Overview, error) {
+	return s.loadSummary(ctx, q, summarySQL(), false)
+}
+
+func (q Query) overviewInlinesSelectedNodes() bool {
+	return q.Engine == "" && q.ISP == "" && !q.ISPsSet && !q.NodesSet
+}
+
+func (s *Store) overviewUncached(ctx context.Context, q Query) (Overview, error) {
+	return s.loadSummary(ctx, q, overviewSQL(q), true)
+}
+
+func (s *Store) loadSummary(ctx context.Context, q Query, query string, withFleet bool) (Overview, error) {
 	rows, err := s.query(ctx, q, query, q.nodeIDs(), q.From, q.To, q.PreviousFrom, q.PreviousTo)
 	if err != nil {
-		return nil, fmt.Errorf("query statistics summary: %w", err)
+		return Overview{}, fmt.Errorf("query statistics summary: %w", err)
 	}
 	defer rows.Close()
 
 	items := make([]SummaryComparison, 0)
+	overview := Overview{Items: items}
 	byID := make(map[string]int)
 	for rows.Next() {
 		var id, name, period string
@@ -201,11 +264,19 @@ func (s *Store) Summary(ctx context.Context, q Query) ([]SummaryComparison, erro
 			dest = append(dest, metricDest(metric)...)
 		}
 		var expectedDown, expectedUp float64
+		var fleetPing *float64
+		var fleetIPs int
 		dest = append(dest, &expectedDown, &expectedUp)
+		if withFleet {
+			dest = append(dest, &fleetPing, &fleetIPs)
+		}
 		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("scan statistics summary: %w", err)
+			return Overview{}, fmt.Errorf("scan statistics summary: %w", err)
 		}
 		summary.derive(expectedDown, expectedUp)
+		if withFleet {
+			overview.setFleetMetrics(period, fleetPing, fleetIPs)
+		}
 
 		idx, found := byID[id]
 		if !found {
@@ -220,9 +291,19 @@ func (s *Store) Summary(ctx context.Context, q Query) ([]SummaryComparison, erro
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read statistics summary: %w", err)
+		return Overview{}, fmt.Errorf("read statistics summary: %w", err)
 	}
-	return items, nil
+	overview.Items = items
+	return overview, nil
+}
+
+func (o *Overview) setFleetMetrics(period string, ping *float64, ipChanges int) {
+	metrics := FleetMetrics{Ping: ping, IPChanges: ipChanges}
+	if period == "current" {
+		o.Current = metrics
+	} else {
+		o.Previous = metrics
+	}
 }
 
 // derive fills the percentiles, success rate, percentages of the expected speed and the stability from the raw aggregates.
@@ -253,21 +334,80 @@ func (summary *NodeSummary) setSuccessRate() {
 }
 
 func summarySQL() string {
+	// Aggregate existing results per node and period first, then LEFT JOIN the
+	// selected-node x period scaffold so empty periods still yield zero counts.
+	countAliases := []string{"total_n", "ok_n", "failed_n", "rate_limited_n", "ip_n"}
+	inner := []string{"n.id AS node_id", "p.period AS period",
+		"count(r.id)::int AS total_n",
+		"count(r.id) FILTER (WHERE r.status <> 'failed')::int AS ok_n",
+		"count(r.id) FILTER (WHERE r.status = 'failed')::int AS failed_n",
+		"count(r.id) FILTER (WHERE r.status = 'failed' AND r.failure_class = 'rate_limited')::int AS rate_limited_n",
+		"count(DISTINCT r.ip)::int AS ip_n"}
+	selects := []string{"n.id::text", "n.name", "p.period"}
+	for _, alias := range countAliases {
+		selects = append(selects, "COALESCE(a."+alias+", 0)")
+	}
+	suffixes := []string{"n", "avg", "min", "max", "sd", "pct"}
+	for _, col := range []string{"down_mbps", "up_mbps", "ping_ms", "jitter_ms", "loss_percent"} {
+		for i, expr := range metricAggregate("r." + col) {
+			alias := col + "_" + suffixes[i]
+			inner = append(inner, expr+" AS "+alias)
+			if i == 0 {
+				selects = append(selects, "COALESCE(a."+alias+", 0)")
+			} else {
+				selects = append(selects, "a."+alias)
+			}
+		}
+	}
+	selects = append(selects, "n.expected_down_mbps", "n.expected_up_mbps")
+	return `WITH selected_nodes AS MATERIALIZED (` + selectedNodes + `), periods(period, start_at, end_at) AS (
+ SELECT 'current', $2::timestamptz, $3::timestamptz
+ UNION ALL SELECT 'previous', $4::timestamptz, $5::timestamptz
+), agg AS (
+ SELECT ` + joinSQL(inner) + `
+ FROM selected_nodes n CROSS JOIN periods p
+ JOIN results r ON r.node_id = n.id AND r.ts >= p.start_at AND r.ts < p.end_at
+ GROUP BY n.id, p.period
+)
+SELECT ` + joinSQL(selects) + `
+FROM selected_nodes n CROSS JOIN periods p
+LEFT JOIN agg a ON a.node_id = n.id AND a.period = p.period
+ORDER BY n.name, n.id, p.period`
+}
+
+func summarySelects() []string {
 	selects := []string{"n.id::text", "n.name", "p.period", "count(r.id)::int", "count(r.id) FILTER (WHERE r.status <> 'failed')::int",
 		"count(r.id) FILTER (WHERE r.status = 'failed')::int", "count(r.id) FILTER (WHERE r.status = 'failed' AND r.failure_class = 'rate_limited')::int",
 		"count(DISTINCT r.ip)::int"}
 	for _, col := range []string{"down_mbps", "up_mbps", "ping_ms", "jitter_ms", "loss_percent"} {
 		selects = append(selects, metricAggregate("r."+col)...)
 	}
-	selects = append(selects, "n.expected_down_mbps", "n.expected_up_mbps")
-	return `WITH selected_nodes AS (` + selectedNodes + `), periods(period, start_at, end_at) AS (
+	return append(selects, "n.expected_down_mbps", "n.expected_up_mbps")
+}
+
+func overviewSQL(q Query) string {
+	cte := "selected_nodes AS ("
+	if q.overviewInlinesSelectedNodes() {
+		cte = "selected_nodes AS NOT MATERIALIZED ("
+	}
+	selects := append(summarySelects(), "f.ping_median", "f.ip_changes")
+	return `WITH ` + cte + selectedNodes + `), periods(period, start_at, end_at) AS (
  SELECT 'current', $2::timestamptz, $3::timestamptz
  UNION ALL SELECT 'previous', $4::timestamptz, $5::timestamptz
+), fleet AS MATERIALIZED (
+ SELECT p.period,
+  (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY r.ping_ms)
+   FROM results r JOIN selected_nodes n ON r.node_id = n.id
+   WHERE r.ts >= p.start_at AND r.ts < p.end_at AND r.status = 'ok' AND r.ping_ms IS NOT NULL) AS ping_median,
+  (SELECT count(*) FROM node_ip_history h
+   WHERE h.ts >= p.start_at AND h.ts < p.end_at AND h.from_ip IS NOT NULL)::int AS ip_changes
+ FROM periods p
 )
 SELECT ` + joinSQL(selects) + `
 FROM selected_nodes n CROSS JOIN periods p
+JOIN fleet f ON f.period = p.period
 LEFT JOIN results r ON r.node_id = n.id AND r.ts >= p.start_at AND r.ts < p.end_at
-GROUP BY n.id, n.name, n.expected_down_mbps, n.expected_up_mbps, p.period
+GROUP BY n.id, n.name, n.expected_down_mbps, n.expected_up_mbps, p.period, f.ping_median, f.ip_changes
 ORDER BY n.name, n.id, p.period`
 }
 

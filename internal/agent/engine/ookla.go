@@ -126,6 +126,10 @@ func (e *Ookla) Run(ctx context.Context, opts Options) (Result, error) {
 	return e.runMeasurement(ctx, cmd)
 }
 
+// CloseProbes cancels and joins optional version subprocesses when this agent
+// engine is retired or its owning run loop stops.
+func (e *Ookla) CloseProbes() { e.ver.close() }
+
 func (e *Ookla) runMeasurement(ctx context.Context, cmd *exec.Cmd) (Result, error) {
 	// Inherited pipes from a wrapper's descendants must not delay cancellation indefinitely.
 	cmd.WaitDelay = 100 * time.Millisecond

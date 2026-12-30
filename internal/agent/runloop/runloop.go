@@ -162,6 +162,21 @@ func openRateLimitSpool(logger *slog.Logger) (*report.Spool, *report.RateLimitGa
 // Close releases the spool after all workers have joined.
 func (l *Loop) Close() error { return l.spool.Close() }
 
+type probeCloser interface{ CloseProbes() }
+
+// closeEngineProbes runs after all workers join, or while applyConfig holds
+// the loop mutex before replacing the old engine instances.
+func (l *Loop) closeEngineProbes() {
+	if c, ok := l.cfg.engine.(probeCloser); ok {
+		c.CloseProbes()
+	}
+	for _, cfg := range l.engineConfigs {
+		if c, ok := cfg.engine.(probeCloser); ok {
+			c.CloseProbes()
+		}
+	}
+}
+
 // Serve runs the workers, cancels siblings on fatal storage/protocol errors,
 // and joins every worker before returning. Transient delivery retries are owned
 // by Reporter; cancellation leaves committed results for the next startup.
@@ -182,6 +197,9 @@ func (l *Loop) Serve(ctx context.Context) error {
 		cancel()
 	}
 	wg.Wait()
+	// Worker shutdown is not complete until optional engine metadata probes
+	// have been canceled and reaped.
+	l.closeEngineProbes()
 	if err == nil {
 		select {
 		case err = <-l.fatal:
@@ -787,6 +805,7 @@ func (l *Loop) applyConfig(remote control.AgentConfig, schedule sched.Schedule) 
 	if err != nil {
 		return err
 	}
+	l.closeEngineProbes()
 	l.cfg = cfg
 	l.revision = schedule.Revision
 	l.engineConfigs = configs
@@ -847,6 +866,7 @@ func (l *Loop) runnableSchedules(primary string, inputs []control.ScheduleInput,
 	installed := engineSnapshot(captured)
 	if !slices.Contains(installed, primary) {
 		// Never substitute the previous provider for a missing primary.
+		l.closeEngineProbes()
 		l.engineConfigs = nil
 		l.engineHeld = true
 		l.revision = ""

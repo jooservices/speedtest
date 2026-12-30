@@ -7,7 +7,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/alerts"
 	"github.com/jooservices/speedtest/internal/center/stats"
 )
@@ -47,7 +46,7 @@ type (
 	}
 	// Stats provides the per-node summaries and sparkline series.
 	Stats interface {
-		Summary(ctx context.Context, q stats.Query) ([]stats.SummaryComparison, error)
+		SummaryOverview(ctx context.Context, q stats.Query) (stats.Overview, error)
 		Series(ctx context.Context, q stats.Query, percent bool, maxPoints int) ([]stats.Series, error)
 	}
 	// Results lists results for the snapshot.
@@ -58,15 +57,10 @@ type (
 	Alerts interface {
 		ListEvents(ctx context.Context, filter alerts.EventFilter, page, size int) ([]alerts.Event, int, error)
 	}
-	// DB is the subset of the pool used for the fleet figures.
-	DB interface {
-		QueryRow(context.Context, string, ...any) pgx.Row
-	}
 )
 
 // Store assembles the dashboard.
 type Store struct {
-	DB      DB
 	Nodes   Nodes
 	Stats   Stats
 	Results Results
@@ -124,7 +118,7 @@ func mean(values []float64) *float64 {
 // fleet follows the preview: down/up are the unweighted mean of each node's percentage of its expected speed
 // (nodes without data are left out), success excludes rate-limited failures (shown separately), ips counts
 // address changes and ping is the median of every successful test's latency.
-func (s *Store) fleet(ctx context.Context, summaries []stats.SummaryComparison, current bool, from, to time.Time, engine string) (Fleet, error) {
+func fleet(summaries []stats.SummaryComparison, current bool, metrics stats.FleetMetrics) Fleet {
 	var downs, ups []float64
 	var ok, count, rateLimited int
 	for _, item := range summaries {
@@ -147,10 +141,8 @@ func (s *Store) fleet(ctx context.Context, summaries []stats.SummaryComparison, 
 		success := float64(ok) / float64(eligible) * 100
 		f.Success = &success
 	}
-	err := s.DB.QueryRow(ctx, `SELECT
-		(SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY ping_ms) FROM results r JOIN nodes n ON n.id=r.node_id WHERE r.engine=COALESCE(NULLIF($3,''),n.primary_engine) AND ts >= $1 AND ts < $2 AND status = 'ok' AND ping_ms IS NOT NULL),
-		(SELECT count(*) FROM node_ip_history WHERE ts >= $1 AND ts < $2 AND from_ip IS NOT NULL)::int`, from, to, engine).Scan(&f.Ping, &f.IPs)
-	return f, err
+	f.Ping, f.IPs = metrics.Ping, metrics.IPChanges
+	return f
 }
 
 func (s *Store) allNodes(ctx context.Context) ([]NodeView, error) {
@@ -170,14 +162,13 @@ func (s *Store) allNodes(ctx context.Context) ([]NodeView, error) {
 // Snapshot builds the dashboard for the window [q.From, q.To) and the equally long period before it.
 func (s *Store) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) {
 	out := Snapshot{Nodes: []NodeCard{}, LatestResults: []map[string]any{}, OpenAlerts: []alerts.Event{}}
-	nodes, summaries, err := s.nodesAndSummaries(ctx, q)
+	nodes, overview, err := s.nodesAndSummaries(ctx, q)
 	if err != nil {
 		return out, err
 	}
-	if out.Current, out.Previous, err = s.bothFleets(ctx, summaries, q); err != nil {
-		return out, err
-	}
-	if out.Nodes, err = s.nodeCards(ctx, q, nodes, summaries); err != nil {
+	out.Current = fleet(overview.Items, true, overview.Current)
+	out.Previous = fleet(overview.Items, false, overview.Previous)
+	if out.Nodes, err = s.nodeCards(ctx, q, nodes, overview.Items); err != nil {
 		return out, err
 	}
 	if out.LatestResults, _, err = s.Results.ListForDashboard(ctx, ResultFilter{Engine: q.Engine, Sort: "ts", Dir: "desc"}, 1, RecentResults); err != nil {
@@ -186,26 +177,16 @@ func (s *Store) Snapshot(ctx context.Context, q stats.Query) (Snapshot, error) {
 	return s.withOpenAlerts(ctx, out)
 }
 
-func (s *Store) nodesAndSummaries(ctx context.Context, q stats.Query) ([]NodeView, []stats.SummaryComparison, error) {
+func (s *Store) nodesAndSummaries(ctx context.Context, q stats.Query) ([]NodeView, stats.Overview, error) {
 	nodes, err := s.allNodes(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, stats.Overview{}, err
 	}
-	summaries, err := s.Stats.Summary(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo})
+	overview, err := s.Stats.SummaryOverview(ctx, stats.Query{Engine: q.Engine, From: q.From, To: q.To, PreviousFrom: q.PreviousFrom, PreviousTo: q.PreviousTo, Relative: q.Relative})
 	if err != nil {
-		return nil, nil, err
+		return nil, stats.Overview{}, err
 	}
-	return nodes, summaries, nil
-}
-
-func (s *Store) bothFleets(ctx context.Context, summaries []stats.SummaryComparison, q stats.Query) (current, previous Fleet, err error) {
-	if current, err = s.fleet(ctx, summaries, true, q.From, q.To, q.Engine); err != nil {
-		return Fleet{}, Fleet{}, err
-	}
-	if previous, err = s.fleet(ctx, summaries, false, q.PreviousFrom, q.PreviousTo, q.Engine); err != nil {
-		return Fleet{}, Fleet{}, err
-	}
-	return current, previous, nil
+	return nodes, overview, nil
 }
 
 func (s *Store) nodeCards(ctx context.Context, q stats.Query, nodes []NodeView, summaries []stats.SummaryComparison) ([]NodeCard, error) {

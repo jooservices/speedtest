@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/speedtest/internal/center/alerts"
 	"github.com/jooservices/speedtest/internal/center/stats"
 )
@@ -36,6 +35,8 @@ func (f *fakeNodes) ListNodeViews(_ context.Context, page, size int) ([]NodeView
 
 type fakeStats struct {
 	summaries []stats.SummaryComparison
+	current   stats.FleetMetrics
+	previous  stats.FleetMetrics
 	series    []stats.Series
 	err       error
 	query     stats.Query
@@ -43,9 +44,9 @@ type fakeStats struct {
 	maxPoints int
 }
 
-func (f *fakeStats) Summary(_ context.Context, q stats.Query) ([]stats.SummaryComparison, error) {
+func (f *fakeStats) SummaryOverview(_ context.Context, q stats.Query) (stats.Overview, error) {
 	f.query = q
-	return f.summaries, f.err
+	return stats.Overview{Items: f.summaries, Current: f.current, Previous: f.previous}, f.err
 }
 func (f *fakeStats) Series(_ context.Context, q stats.Query, percent bool, maxPoints int) ([]stats.Series, error) {
 	f.query, f.percent, f.maxPoints = q, percent, maxPoints
@@ -76,44 +77,15 @@ func (f *fakeAlerts) ListEvents(_ context.Context, filter alerts.EventFilter, _,
 	return f.events, f.total, f.err
 }
 
-type fakeRow struct {
-	ping *float64
-	ips  int
-	err  error
-}
-
-func (r fakeRow) Scan(dest ...any) error {
-	if r.err != nil {
-		return r.err
-	}
-	*(dest[0].(**float64)) = r.ping
-	*(dest[1].(*int)) = r.ips
-	return nil
-}
-
-type fakeDB struct {
-	row    fakeRow
-	args   [][]any
-	failAt int
-}
-
-func (f *fakeDB) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
-	f.args = append(f.args, args)
-	if f.failAt == len(f.args) {
-		return fakeRow{err: errors.New("boom")}
-	}
-	return f.row
-}
-
 func fp(v float64) *float64 { return &v }
 
 func summary(downPct, upPct *float64, ok, count int) stats.NodeSummary {
 	return stats.NodeSummary{DownPct: downPct, UpPct: upPct, OK: ok, Count: count}
 }
 
-func newStore(f *fakeStats, db *fakeDB) (*Store, *fakeResults, *fakeAlerts) {
+func newStore(f *fakeStats) (*Store, *fakeResults, *fakeAlerts) {
 	results, al := &fakeResults{}, &fakeAlerts{}
-	return &Store{DB: db, Nodes: &fakeNodes{total: 2}, Stats: f, Results: results, Alerts: al,
+	return &Store{Nodes: &fakeNodes{total: 2}, Stats: f, Results: results, Alerts: al,
 		Now: func() time.Time { return time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC) }}, results, al
 }
 
@@ -124,21 +96,20 @@ func window() stats.Query {
 
 func TestSnapshotFleetFollowsThePreviewFormulas(t *testing.T) {
 	f := &fakeStats{
+		current: stats.FleetMetrics{Ping: fp(12.5), IPChanges: 3},
 		summaries: []stats.SummaryComparison{
 			{NodeID: "n000", Current: summary(fp(90), fp(80), 9, 10), Previous: summary(fp(50), nil, 1, 4)},
 			{NodeID: "n001", Current: summary(fp(70), nil, 3, 10), Previous: summary(nil, nil, 0, 0)},
 		},
 		series: []stats.Series{{NodeID: strPtr("n000"), Points: []stats.Point{{TS: time.Unix(0, 0), Value: fp(1), Count: 1}}}},
 	}
-	db := &fakeDB{row: fakeRow{ping: fp(12.5), ips: 3}}
-	store, results, al := newStore(f, db)
+	store, results, al := newStore(f)
 	al.events, al.total = []alerts.Event{{ID: "e1"}}, 17
 	snap, err := store.Snapshot(t.Context(), window())
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertSnapshotAggregates(t, snap)
-	assertSnapshotFleetQuery(t, db)
 	assertSnapshotNodes(t, snap)
 	assertSnapshotSparklineQuery(t, f)
 	assertSnapshotResultsQuery(t, results)
@@ -163,13 +134,6 @@ func assertPreviousSnapshotAggregates(t *testing.T, summary Fleet) {
 	t.Helper()
 	if *summary.Down != 50 || summary.Up != nil || *summary.Success != 25 || summary.Count != 4 {
 		t.Fatalf("previous = %+v", summary)
-	}
-}
-
-func assertSnapshotFleetQuery(t *testing.T, db *fakeDB) {
-	t.Helper()
-	if len(db.args) != 2 || db.args[0][0].(time.Time).After(db.args[0][1].(time.Time)) {
-		t.Fatalf("fleet queries = %v", db.args)
 	}
 }
 
@@ -202,7 +166,7 @@ func assertSnapshotAlertsQuery(t *testing.T, al *fakeAlerts, snap Snapshot) {
 }
 
 func TestSnapshotOfAnEmptyFleetHasEmptyListsAndNullAggregates(t *testing.T) {
-	store, _, _ := newStore(&fakeStats{}, &fakeDB{})
+	store, _, _ := newStore(&fakeStats{})
 	store.Nodes = &fakeNodes{}
 	snap, err := store.Snapshot(t.Context(), window())
 	if err != nil {
@@ -216,7 +180,7 @@ func TestSnapshotOfAnEmptyFleetHasEmptyListsAndNullAggregates(t *testing.T) {
 
 func TestAllNodesReadsEveryPage(t *testing.T) {
 	nodes := &fakeNodes{total: 250}
-	store, _, _ := newStore(&fakeStats{}, &fakeDB{})
+	store, _, _ := newStore(&fakeStats{})
 	store.Nodes = nodes
 	got, err := store.allNodes(t.Context())
 	if err != nil || len(got) != 250 || nodes.calls != 3 {
@@ -226,24 +190,22 @@ func TestAllNodesReadsEveryPage(t *testing.T) {
 
 func TestSnapshotReportsEveryFailure(t *testing.T) {
 	boom := errors.New("boom")
-	for name, mutate := range map[string]func(*Store, *fakeStats, *fakeDB){
-		"nodes":    func(s *Store, _ *fakeStats, _ *fakeDB) { s.Nodes = &fakeNodes{err: boom} },
-		"summary":  func(_ *Store, f *fakeStats, _ *fakeDB) { f.err = boom },
-		"fleet":    func(_ *Store, _ *fakeStats, db *fakeDB) { db.failAt = 1 },
-		"previous": func(_ *Store, _ *fakeStats, db *fakeDB) { db.failAt = 2 },
-		"results":  func(s *Store, _ *fakeStats, _ *fakeDB) { s.Results = &fakeResults{err: boom} },
-		"alerts":   func(s *Store, _ *fakeStats, _ *fakeDB) { s.Alerts = &fakeAlerts{err: boom} },
+	for name, mutate := range map[string]func(*Store, *fakeStats){
+		"nodes":   func(s *Store, _ *fakeStats) { s.Nodes = &fakeNodes{err: boom} },
+		"summary": func(_ *Store, f *fakeStats) { f.err = boom },
+		"results": func(s *Store, _ *fakeStats) { s.Results = &fakeResults{err: boom} },
+		"alerts":  func(s *Store, _ *fakeStats) { s.Alerts = &fakeAlerts{err: boom} },
 	} {
-		f, db := &fakeStats{}, &fakeDB{}
-		store, _, _ := newStore(f, db)
-		mutate(store, f, db)
+		f := &fakeStats{}
+		store, _, _ := newStore(f)
+		mutate(store, f)
 		if _, err := store.Snapshot(t.Context(), window()); err == nil {
 			t.Errorf("%s failure was swallowed", name)
 		}
 	}
 	// A sparkline failure after the summaries succeed is also reported.
 	f := &fakeStats{}
-	store, _, _ := newStore(f, &fakeDB{})
+	store, _, _ := newStore(f)
 	failing := &sparkFails{fakeStats: f}
 	store.Stats = failing
 	if _, err := store.Snapshot(t.Context(), window()); err == nil {
@@ -259,7 +221,7 @@ func (s *sparkFails) Series(context.Context, stats.Query, bool, int) ([]stats.Se
 
 func TestSeriesDelegatesAndClockDefaults(t *testing.T) {
 	f := &fakeStats{series: []stats.Series{{Name: "x"}}}
-	store, _, _ := newStore(f, &fakeDB{})
+	store, _, _ := newStore(f)
 	got, err := store.Series(t.Context(), stats.Query{Metric: stats.Upload}, true, 120)
 	if err != nil || len(got) != 1 || !f.percent || f.maxPoints != 120 || f.query.Metric != stats.Upload {
 		t.Fatalf("series = %v %v (%+v)", got, err, f)
