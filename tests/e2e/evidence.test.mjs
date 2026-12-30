@@ -76,7 +76,7 @@ test('AC1 the inventory has eleven page types and parallel recorders keep separa
   assert.equal((await fs.readFile(b.file)).toString(), 'masked-image');
 });
 
-test('AC1 a full run indexes every normalized page with source, scenario, viewport, theme and timestamp', async () => {
+test('AC2 JOOST-329 a full run indexes every page with source commit, phase events and image digests', async () => {
   const root = await fixtureRoot();
   const evidence = await createEvidence({ root, sourceCommit });
   evidence.setScenario('SC-QUALITY-01');
@@ -115,8 +115,24 @@ test('AC1 a full run indexes every normalized page with source, scenario, viewpo
   assert.equal(result.totalBytes, result.imageBytes + result.manifestBytes);
 });
 
-test('JOOST-329 a six-second masked Statistics baseline saves with a matching image digest', async () => {
+test('AC1 JOOST-329 a six-second Statistics capture fails under five seconds and saves under twelve', async () => {
   const root = await fixtureRoot();
+  const oldEvidence = await createEvidence({ root, sourceCommit, partial: true,
+    limits: { statisticsCaptureMs: 5000 } });
+  const oldPage = fakePage({ url: 'https://example.test/#/stats', screenshot: async () => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    return Buffer.from('masked-statistics-control');
+  } });
+  const oldCapture = await oldEvidence.capturePage(oldPage);
+  const oldSummary = await oldEvidence.finish();
+  const [oldRow] = (await rows(oldEvidence.directory)).filter(entry => entry.kind === 'baseline');
+  assert.equal(oldCapture.status, 'failed');
+  assert.equal(oldCapture.diagnostic, 'capture-timeout');
+  assert.equal(oldSummary.ok, false);
+  assert.equal(oldPage.calls[0].timeout, 5000);
+  assert.equal(oldRow.deadlineMs, 5000);
+  assert.equal(oldRow.sha256, undefined);
+
   const evidence = await createEvidence({ root, sourceCommit, partial: true });
   const payload = Buffer.from('masked-statistics-control');
   const page = fakePage({ url: 'https://example.test/#/stats', screenshot: async () => {
@@ -137,7 +153,7 @@ test('JOOST-329 a six-second masked Statistics baseline saves with a matching im
   assert.deepEqual(await fs.readFile(captured.file), payload);
 });
 
-test('JOOST-329 Statistics and other pages keep separate finite hang bounds and phase diagnostics', async () => {
+test('AC1 AC2 JOOST-329 Statistics hangs fail within a finite bound with phase diagnostics', async () => {
   const root = await fixtureRoot();
   const limits = { captureMs: 10, statisticsCaptureMs: 20 };
   const statistics = await createEvidence({ root, sourceCommit, partial: true, limits });

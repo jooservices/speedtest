@@ -22,7 +22,7 @@ const registry = scenarios({ T: stub, S: stub });
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const count = (lines, re) => lines.filter(line => re.test(line)).length;
 
-test('AC3 a saved full E2E run passed every registry scenario, with a clean API contract and all 11 evidence views', () => {
+test('AC3 JOOST-329 a saved full E2E run passed every registry scenario and all 11 evidence views', () => {
   const path = process.argv[2];
   assert.ok(path, 'usage: node dashboard-coverage.mjs <log-path>');
   const raw = readFileSync(path, 'utf8');
