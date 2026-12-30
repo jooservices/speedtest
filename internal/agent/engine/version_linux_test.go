@@ -54,6 +54,7 @@ func countCalls(calls []string, want string) int {
 
 func TestOoklaVersionFallbackForMeasurementWithoutVersion(t *testing.T) {
 	runner, _, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:1")
 	t.Setenv("SPEEDTEST_FAKE_VERSION_STDERR", "private-fixture-sentinel")
 	result, diag := nativeDiagnostic(t.Context(), runner)
 	if diag.Stage != "complete" || diag.CLIVersion != "1.2.0.84" || !diag.VersionFromExecutable {
@@ -73,6 +74,7 @@ func TestOoklaVersionFallbackForMeasurementWithoutVersion(t *testing.T) {
 
 func TestOoklaSharesVersionProbeAcrossConcurrentRuns(t *testing.T) {
 	runner, _, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:1")
 	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "200ms")
 	var runs sync.WaitGroup
 	for range 5 {
@@ -92,6 +94,7 @@ func TestOoklaSharesVersionProbeAcrossConcurrentRuns(t *testing.T) {
 
 func TestOoklaReprobesReplacedExecutable(t *testing.T) {
 	runner, binary, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:1")
 	if _, diag := nativeDiagnostic(t.Context(), runner); diag.CLIVersion != "1.2.0.84" {
 		t.Fatalf("original version = %q", diag.CLIVersion)
 	}
@@ -99,6 +102,7 @@ func TestOoklaReprobesReplacedExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SPEEDTEST_FAKE_VERSION_BANNER", "Speedtest by Ookla 2.2.0.84 (ea6b6773cf)")
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "start:2")
 	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "1500ms")
 	result, err := runner.Run(t.Context(), Options{})
 	if result.versionProbe.flight == nil {
@@ -125,11 +129,13 @@ func TestOoklaReprobesReplacedExecutable(t *testing.T) {
 
 func TestOoklaReprobesSameInodeWithRestoredMtime(t *testing.T) {
 	runner, binary, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:1")
 	if _, diag := nativeDiagnostic(t.Context(), runner); diag.CLIVersion != "1.2.0.84" {
 		t.Fatalf("original version = %q", diag.CLIVersion)
 	}
 	overwriteExecutablePreservingMtime(t, binary)
 	t.Setenv("SPEEDTEST_FAKE_VERSION_BANNER", "Speedtest by Ookla 2.2.0.84 (ea6b6773cf)")
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:2")
 	if _, diag := nativeDiagnostic(t.Context(), runner); diag.CLIVersion != "2.2.0.84" {
 		t.Fatalf("rewritten version = %q", diag.CLIVersion)
 	}
@@ -172,6 +178,7 @@ func TestOoklaUnavailableVersionDoesNotChangeMeasurement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner, _, calls := nativeVersionFixture(t)
+			t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "start:1")
 			runner.ver.timeout = 250 * time.Millisecond
 			t.Setenv("SPEEDTEST_FAKE_VERSION_BANNER", tc.banner)
 			t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", tc.delay)
@@ -215,6 +222,7 @@ exec "$SPEEDTEST_TEST_NATIVE" "$@"
 
 func TestCloseProbesJoinsPendingVersionCommand(t *testing.T) {
 	runner, _, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "start:1")
 	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "3s")
 	_, _ = runner.Run(t.Context(), Options{})
 	runner.ver.mu.Lock()
@@ -243,6 +251,7 @@ func TestCloseProbesJoinsPendingVersionCommand(t *testing.T) {
 // Replacing the binary must not hide an older in-flight probe from shutdown.
 func TestCloseProbesJoinsBothReplacedExecutableFlights(t *testing.T) {
 	runner, binary, calls := nativeVersionFixture(t)
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "start:1")
 	runner.ver.hold = 10 * time.Millisecond
 	runner.ver.timeout = 15 * time.Second
 	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "10s")
@@ -252,6 +261,7 @@ func TestCloseProbesJoinsBothReplacedExecutableFlights(t *testing.T) {
 	if err := os.Rename(testutil.BuildFakeSpeedtest(t), binary); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "start:2")
 	runVersionProbeMeasurement(t, runner)
 	flights := awaitBothVersionFlights(t, runner, calls)
 	if sameFileState(flights[0].identity, flights[1].identity) {
@@ -335,6 +345,7 @@ func TestPinnedFailureLeavesRetryBudgetWhenVersionProbeIsPending(t *testing.T) {
 
 func TestObservedExecutableRejectsRestoredAlias(t *testing.T) {
 	_, a, _ := nativeVersionFixture(t)
+	release := holdFixtureProcess(t)
 	b := testutil.BuildFakeSpeedtest(t)
 	alias := filepath.Join(t.TempDir(), "speedtest")
 	replaceFixtureAlias(t, alias, a)
@@ -347,6 +358,7 @@ func TestObservedExecutableRejectsRestoredAlias(t *testing.T) {
 		_ = observed.Close()
 		t.Fatal("attributed B's measurement to configured executable A")
 	}
+	release()
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
@@ -354,6 +366,7 @@ func TestObservedExecutableRejectsRestoredAlias(t *testing.T) {
 
 func TestObservedExecutableRejectsRestoredDirectory(t *testing.T) {
 	_, a, _ := nativeVersionFixture(t)
+	release := holdFixtureProcess(t)
 	b := testutil.BuildFakeSpeedtest(t)
 	root := t.TempDir()
 	live, standby, saved := filepath.Join(root, "live"), filepath.Join(root, "standby"), filepath.Join(root, "saved")
@@ -370,6 +383,7 @@ func TestObservedExecutableRejectsRestoredDirectory(t *testing.T) {
 		_ = observed.Close()
 		t.Fatal("attributed B's measurement to configured executable A after its directory was restored")
 	}
+	release()
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
@@ -377,6 +391,7 @@ func TestObservedExecutableRejectsRestoredDirectory(t *testing.T) {
 
 func TestProbeUsesObservedFileAfterAliasReplacement(t *testing.T) {
 	runner, a, calls := nativeVersionFixture(t)
+	release := holdFixtureProcess(t)
 	b, err := exec.LookPath("false")
 	if err != nil {
 		t.Fatal(err)
@@ -395,6 +410,7 @@ func TestProbeUsesObservedFileAfterAliasReplacement(t *testing.T) {
 	if got := runner.ver.lookup(observed, expected).wait(t.Context()); got != "1.2.0.84" {
 		t.Fatalf("actual executable's version = %q, want 1.2.0.84", got)
 	}
+	release()
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
@@ -413,6 +429,17 @@ func TestObservedExecutableMayExitBeforeInspection(t *testing.T) {
 	if file := observedExecutable(cmd.Process.Pid, expected); file != nil {
 		_ = file.Close()
 		t.Fatal("accepted a process that had already exited and been reaped")
+	}
+}
+
+func holdFixtureProcess(t *testing.T) func() {
+	t.Helper()
+	releasePath := filepath.Join(t.TempDir(), "release")
+	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "release:"+releasePath)
+	return func() {
+		if err := os.WriteFile(releasePath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
