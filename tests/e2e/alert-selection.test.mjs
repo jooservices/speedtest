@@ -14,21 +14,21 @@ const verify = (eventually, read) => stage('verify-selection-scope',
   () => verifyAlertAckStates(eventually, read, expected, selected));
 const singlePoll = async check => { if (!check()) throw fail; };
 
-test('JOOST-318 reports selected and nonselected acknowledgement changes, additions and deletions without identifiers', async () => {
+test('JOOST-318 AC1 reports selected and nonselected acknowledgement changes, additions and deletions without identifiers', async () => {
   const actual = new Map([[selectedId, 'false'], [outsideId, 'true'], [addedId, 'false']]);
   await assert.rejects(verify(singlePoll, () => actual), error => error === fail);
   assert.match(describeFailure(fail), /^Error stage=verify-selection-scope selectedExpectedAcked=1 selectedActualAcked=0 selectedMismatches=1 nonselectedExpectedAcked=1 nonselectedActualAcked=1 nonselectedMismatches=2 added=1 removed=1 readErrors=0(?: |$)/);
   assert.doesNotMatch(describeFailure(fail), /private/);
 });
 
-test('JOOST-318 reports a database exception before the first snapshot without fabricated counts', async () => {
+test('JOOST-318 AC1 reports a database exception before the first snapshot without fabricated counts', async () => {
   const readError = new Error('private database or timeout description');
   await assert.rejects(verify(singlePoll, () => { throw readError; }), error => error === readError);
   assert.match(describeFailure(readError), /^Error stage=verify-selection-scope readErrors=1(?: |$)/);
   assert.doesNotMatch(describeFailure(readError), /private|[Aa]cked/);
 });
 
-test('JOOST-318 records no diagnostics on a successful retry', async () => {
+test('JOOST-318 AC1 records no diagnostics on a successful retry', async () => {
   const actual = new Map(expected);
   let reads = 0;
   await verify(async check => {
@@ -42,7 +42,7 @@ test('JOOST-318 records no diagnostics on a successful retry', async () => {
   assert.equal(reads, 2);
 });
 
-test('JOOST-318 accepts an independently added alert and keeps verifying every baseline ID', async () => {
+test('JOOST-318 AC1 accepts an independently added alert and keeps verifying every baseline ID', async () => {
   const withLateActivity = new Map([...expected, [addedId, 'false']]);
   await verify(singlePoll, () => withLateActivity);
   const missingBaseline = new Map(withLateActivity);
@@ -54,7 +54,7 @@ test('JOOST-318 accepts an independently added alert and keeps verifying every b
 });
 
 
-test('JOOST-318 the late fixture keeps the primary failure when capture rejects and still removes its own row', async () => {
+test('JOOST-318 AC1 the late fixture keeps the primary failure when capture rejects and still removes its own row', async () => {
   const diagnostics = [];
   const primary = new Error('original scope failure');
   const T = {
@@ -72,7 +72,7 @@ test('JOOST-318 the late fixture keeps the primary failure when capture rejects 
   assert.deepEqual(diagnostics, ['INSERT', 'SELECT', 'DELETE']);
 });
 
-test('JOOST-318 the late fixture verifies and removes its row without a recorder', async () => {
+test('JOOST-318 AC1 the late fixture verifies and removes its row without a recorder', async () => {
   const diagnostics = [];
   const T = {
     assert,
