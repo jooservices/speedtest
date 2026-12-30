@@ -86,7 +86,7 @@ export function alertsSuite(T) {
       await T.open('#/alerts', 'Alerts');
       await T.tab(/Activity/);
       const activity = alertAcknowledgementSteps(T);
-      const before = activity.read();
+      const before = await activity.baseline('verify-acknowledgement-stored');
       assert.ok([...before.values()].filter(acked => acked === 'false').length >= 2);
       const firstOpenAlert = page.getByRole('button', { name: 'Acknowledge', exact: true }).first();
       const alertTitle = await firstOpenAlert.locator('xpath=..').locator('b').innerText();
@@ -99,7 +99,7 @@ export function alertsSuite(T) {
       await T.choose(T.selectWith('Acknowledged or not'), '');
       await T.settled();
       const alertRow = page.locator('.list-row').filter({ hasText: alertTitle }).first();
-      const beforeReopen = activity.read();
+      const beforeReopen = await activity.baseline('verify-reopen-stored');
       assert.equal(beforeReopen.get(id), 'true');
       const [reopened] = await stage('reopen-one', () => Promise.all([activity.waitForWrite(), T.press('Reopen', alertRow)]));
       assert.equal(reopened.status(), 200);
@@ -155,7 +155,7 @@ export function alertsSuite(T) {
       await T.expectNoLoadError();
       const outside = (await T.api('/api/alerts/events?state=all&size=100&unacked=true')).body.data.filter(event => event.severity !== scoped.severity);
       assert.ok(outside.length >= 1, 'the fixture keeps unacknowledged alerts outside the scoped importance');
-      const unchanged = activity.read();
+      const unchanged = await activity.baseline('verify-cancel-scope');
       const cancelled = await previewScope(scoped.severity);
       assert.ok(cancelled.preview.ids.map(id => id.toLowerCase()).includes(id));
       await withLateAlertActivity(T, cancelled.preview.asOf, async () => {
@@ -167,17 +167,16 @@ export function alertsSuite(T) {
         await activity.verify('verify-cancel-scope', unchanged);
       });
       const filtered = await previewScope(scoped.severity);
-      await confirmScope(scoped.severity, filtered, activity.read());
+      await confirmScope(scoped.severity, filtered, await activity.baseline('verify-selection-scope'));
       page.off('request', watchLegacy);
       assert.deepEqual(legacy, [], 'Activity never calls the legacy acknowledgement route');
       await T.choose(T.selectWith('Any importance'), 'all');
       await T.settled();
       const unfiltered = await previewScope(undefined);
-      const previous = activity.read();
-      const covered = new Map([...filtered.preview.ids, ...unfiltered.preview.ids].map(id => [id.toLowerCase(), 'true']));
+      const previous = await activity.baseline('verify-final-state');
       await withLateAlertActivity(T, unfiltered.preview.asOf, async () => {
         await confirmScope(undefined, unfiltered, previous);
-        await activity.verify('verify-final-state', covered, covered);
+        await activity.verifyFinal(previous, [...filtered.preview.ids, ...unfiltered.preview.ids]);
       });
     },
   };

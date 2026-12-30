@@ -3,13 +3,15 @@
 // an accepted exception kind, a reviewed checkpoint code, the project file and line of the first assertion site,
 // an exact, reviewed fixed message, and the fixed alert acknowledgement counters.
 
-const ALERT_ACK_CHECKPOINTS = [
+export const ALERT_ACK_CHECKPOINTS = Object.freeze([
   'verify-acknowledgement-stored',
   'verify-reopen-stored',
   'verify-cancel-scope',
   'verify-selection-scope',
   'verify-final-state',
-];
+  'verify-late-activity-open',
+  'verify-late-activity-unchanged',
+]);
 
 // Reviewed stage names. Adding one is a code change that has to be reviewed.
 export const CHECKPOINTS = Object.freeze([
@@ -23,8 +25,6 @@ export const CHECKPOINTS = Object.freeze([
   'cancel-preview',
   'wait-for-selection',
   'wait-for-confirm-toast',
-  'verify-late-activity-open',
-  'verify-late-activity-unchanged',
   'sign-in-invalid',
   'sign-in-valid',
   'wait-for-dashboard',
