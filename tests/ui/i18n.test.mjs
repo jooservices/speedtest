@@ -12,10 +12,15 @@ async function openBrowserPage(t, options = {}, registerCleanup = cleanup => t.a
   const browser = process.env.PW_TEST_CONNECT_WS_ENDPOINT ? await chromium.connect(process.env.PW_TEST_CONNECT_WS_ENDPOINT)
     : await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ?
       { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
-  registerCleanup(() => browser.close());
+  registerCleanup(browserCloseTask(() => browser.close()));
   const context = await browser.newContext(options);
   registerCleanup(() => context.close());
   return context.newPage();
+}
+
+// Playwright waits for the launched process and profile cleanup. A clean exit took 5,983 ms on .100 (JOOST-327).
+function browserCloseTask(close, timeoutMs = 10_000) {
+  return Object.assign(close, { label: 'browser close', timeoutMs });
 }
 
 function deferred() {
@@ -35,8 +40,9 @@ async function runCleanups(tasks, { timeoutMs } = {}) {
   const errors = [];
   for (const [index, task] of tasks.entries()) {
     try {
-      await (timeoutMs === undefined ? task()
-        : withDeadline((async () => task())(), timeoutMs, task.label ?? `cleanup task ${index + 1}`));
+      const limitMs = task.timeoutMs ?? timeoutMs;
+      await (limitMs === undefined ? task()
+        : withDeadline((async () => task())(), limitMs, task.label ?? `cleanup task ${index + 1}`));
     } catch (error) { errors.push(error); }
   }
   if (errors.length === 1) throw errors[0];
@@ -44,7 +50,7 @@ async function runCleanups(tasks, { timeoutMs } = {}) {
 }
 
 // Drain routes while the server still answers, then close context and browser (reverse registration), then the server.
-// Every step is bounded by taskMs, so a stuck drain surfaces as a deadline error and the later steps still run.
+// The browser process has its own bounded close; route drain, context and server use taskMs.
 function teardownBrowserTest({ page, browserCleanups, server, taskMs = 5_000 }) {
   const drain = Object.assign(() => page?.unrouteAll({ behavior: 'wait' }), { label: 'route drain' });
   return runCleanups([drain, ...[...browserCleanups].reverse(), () => server.close()], { timeoutMs: taskMs });
@@ -792,6 +798,38 @@ test('AC3 teardown surfaces a stuck drain deadline and still runs every cleanup 
     error => error instanceof AggregateError && error.errors.length === 2
       && /^route drain exceeded 20ms$/.test(error.errors[0].message) && error.errors[1] === closeFailure);
   assert.deepEqual(order, ['drain', 'context', 'browser', 'server']);
+});
+
+test('AC3 a graceful browser close can outlast the other cleanup deadlines', async () => {
+  const order = [];
+  const page = { unrouteAll: () => { order.push('drain'); } };
+  const server = { close: () => { order.push('server'); } };
+  const close = browserCloseTask(async () => {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    order.push('browser');
+  }, 1_000);
+  const browserCleanups = [close, () => { order.push('context'); }];
+  await teardownBrowserTest({ page, browserCleanups, server, taskMs: 20 });
+  assert.deepEqual(order, ['drain', 'context', 'browser', 'server']);
+});
+
+test('AC3 a stalled browser close reports its deadline and still closes the server', async () => {
+  const pending = deferred();
+  const order = [];
+  const page = { unrouteAll: () => { order.push('drain'); } };
+  const server = { close: () => { order.push('server'); } };
+  const close = browserCloseTask(() => {
+    order.push('browser');
+    return pending.promise;
+  }, 20);
+  const browserCleanups = [close, () => { order.push('context'); }];
+  try {
+    await assert.rejects(teardownBrowserTest({ page, browserCleanups, server, taskMs: 1_000 }),
+      { message: 'browser close exceeded 20ms' });
+    assert.deepEqual(order, ['drain', 'context', 'browser', 'server']);
+  } finally {
+    pending.resolve();
+  }
 });
 
 test('AC3 teardown keeps an injected cleanup failure and still closes browser and server', async t => {
