@@ -99,11 +99,27 @@ func TestOoklaReprobesReplacedExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SPEEDTEST_FAKE_VERSION_BANNER", "Speedtest by Ookla 2.2.0.84 (ea6b6773cf)")
-	if _, diag := nativeDiagnostic(t.Context(), runner); diag.CLIVersion != "2.2.0.84" {
+	t.Setenv("SPEEDTEST_FAKE_VERSION_DELAY", "1500ms")
+	result, err := runner.Run(t.Context(), Options{})
+	if result.versionProbe.flight == nil {
+		t.Fatal("replacement executable did not start a version probe")
+	}
+	deadline := time.NewTimer(defaultVersionProbeTimeout + time.Second)
+	defer deadline.Stop()
+	select {
+	case <-result.versionProbe.flight.done:
+	case <-deadline.C:
+		t.Fatal("replacement version probe did not finish within its bounded timeout")
+	}
+	if diag := Diagnose(t.Context(), result, err); diag.CLIVersion != "2.2.0.84" {
 		t.Fatalf("replacement version = %q", diag.CLIVersion)
 	}
-	if got := countCalls(fixtureCalls(t, calls), "--version"); got != 2 {
+	lines := fixtureCalls(t, calls)
+	if got := countCalls(lines, "--version"); got != 2 {
 		t.Fatalf("version probe count = %d, want two", got)
+	}
+	if got := countCalls(lines, "--measure"); got != 2 {
+		t.Fatalf("measurement count = %d, want two", got)
 	}
 }
 
