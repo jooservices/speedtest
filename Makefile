@@ -14,6 +14,7 @@ build:
 test:
 	python3 scripts/geo-test-fixtures.py
 	$(GO) test ./...
+	$(GO) test ./internal/agent/testdata/fake-speedtest
 
 ## vet reports suspicious constructs.
 vet:
