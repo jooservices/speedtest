@@ -181,18 +181,30 @@ container OOM kills. The standard uninstall removed each stock service,
 account and application paths. The Docker roots shared the host kernel and
 storage. The resource table uses the separate native host observations above.
 
-### Combined clean-root reproduction
+### Independent clean-host witness
 
-A fresh Ubuntu 24.04 systemd root ran the documented Center user unit and the
-stock Agent at their default installation paths. Each two-link repeat added a
-separate fresh Ubuntu systemd root for the second stock Agent. The fixture used
-an owned PostgreSQL database and certificate-verified TLS for the owner and
-Agents. All six persisted result IDs matched the six expected result IDs across
-two one-link and two reciprocal two-link manual repeats. Each stock Agent was
-uninstalled, and the fixture Center, containers, bridge and database were
-removed. The roots used private cgroup namespaces and shared the EX host kernel.
-Production network and multi-machine resource behavior were outside these
-bounded measurements.
+Fresh Ubuntu 24.04.5 QEMU guests with independent kernels and systemd 255 ran
+runtime candidate 56590c661c3d86facd201f6a3e67f023e74d40c0. Before install the
+guests had no stock paths or account and no IPv4 or IPv6 default routes. The
+primary guest used the unchanged documented loopback Center user unit and a
+stock Agent. Two-link runs used a simultaneous stock Agent at the default
+paths in a separate guest. PostgreSQL was isolated and TLS was
+certificate-verified.
+
+Two 60-minute offset-zero one-link repeats each reconciled 1 expected command
+result, accepted HTTP ID and stored result (9.995 and 10.263 s; 1705 actual
+HTTP request-body bytes each). Two reciprocal 30-minute offset-zero two-link
+repeats each reconciled 2 (10.384 and 10.192 s; 3405 bytes each). There were
+six unique IDs in total, zero unexplained missing or extra rows, and zero
+stock service restarts. Six standard uninstalls were verified. The fixture
+was removed.
+
+The engine was synthetic, with zero WAN measurement bytes. The total of 10220
+bytes counts JSON request bodies only. Retention was 365 days. Quiet hours
+were 23:00–07:00 Asia/Bangkok with critical bypass, and no external
+notification was delivered. Triggers were bounded and manual. This QEMU
+functional witness does not supply the native resource observations, a
+capacity forecast, or production load evidence.
 
 ## Environment
 
