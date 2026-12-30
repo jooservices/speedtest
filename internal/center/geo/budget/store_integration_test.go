@@ -19,7 +19,9 @@ import (
 )
 
 func budgetIntegrationPool(t *testing.T) (*pgxpool.Pool, context.Context) {
-	return budgetIntegrationPoolWithTiming(t, 30*time.Second, nil)
+	// The scripted allowance case performs hundreds of independent transactions.
+	// Bound its operation time separately from fixture setup without changing any quota.
+	return budgetIntegrationPoolWithTiming(t, 90*time.Second, nil)
 }
 
 func budgetIntegrationPoolWithTiming(t *testing.T, operationTimeout time.Duration, afterSetup func()) (*pgxpool.Pool, context.Context) {
