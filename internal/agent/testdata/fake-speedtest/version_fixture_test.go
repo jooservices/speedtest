@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestVersionFixtureReadinessIsBoundedAndFailsClosed(t *testing.T) {
+func TestAC3AC4VersionFixtureReadinessIsBoundedAndFailsClosed(t *testing.T) {
 	calls := filepath.Join(t.TempDir(), "calls")
 	t.Setenv("SPEEDTEST_FAKE_VERSION_CALLS", calls)
 	t.Setenv("SPEEDTEST_FAKE_VERSION_BANNER", "Speedtest by Ookla 1.2.0.84 (ea6b6773cf)")

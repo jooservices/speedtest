@@ -72,7 +72,7 @@ func TestOoklaVersionFallbackForMeasurementWithoutVersion(t *testing.T) {
 	}
 }
 
-func TestOoklaSharesVersionProbeAcrossConcurrentLookups(t *testing.T) {
+func TestAC3OoklaSharesVersionProbeAcrossConcurrentLookups(t *testing.T) {
 	runner, binary, calls := nativeVersionFixture(t)
 	release := filepath.Join(t.TempDir(), "version-release")
 	t.Setenv("SPEEDTEST_FAKE_VERSION_RELEASE_FILE", release)
@@ -141,7 +141,7 @@ func assertSharedVersionCompleted(t *testing.T, runner *Ookla, file *os.File, id
 	}
 }
 
-func TestOoklaReprobesReplacedExecutable(t *testing.T) {
+func TestAC1AC2OoklaReprobesReplacedExecutable(t *testing.T) {
 	runner, binary, calls := nativeVersionFixture(t)
 	t.Setenv("SPEEDTEST_FAKE_MEASURE_WAIT_FOR_VERSION", "finish:1")
 	if _, diag := nativeDiagnostic(t.Context(), runner); diag.CLIVersion != "1.2.0.84" {
