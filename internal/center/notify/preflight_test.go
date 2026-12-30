@@ -366,6 +366,47 @@ func TestJOOST324AcceptedSTARTTLSHandshakeFailure(t *testing.T) {
 	}
 }
 
+type cappedDeadlineConn struct {
+	net.Conn
+	max time.Duration
+}
+
+func (conn cappedDeadlineConn) SetDeadline(deadline time.Time) error {
+	if cap := time.Now().Add(conn.max); deadline.After(cap) {
+		deadline = cap
+	}
+	return conn.Conn.SetDeadline(deadline)
+}
+
+func TestJOOST324AcceptedSTARTTLSTimeout(t *testing.T) {
+	client, relay := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = relay.Close()
+	})
+	observed := make(chan error, 1)
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		reader := bufio.NewReader(relay)
+		err := acceptProbeSTARTTLS(relay, reader)
+		if err == nil {
+			err = readProbeClientHello(reader)
+		}
+		observed <- err
+		<-release // Keep the accepted connection silent until the client deadline expires.
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	got := (&Transport{SMTPFrom: "sender@example.com"}).preflightConn(ctx, cappedDeadlineConn{client, 500 * time.Millisecond}, "localhost", "recipient@example.test", "")
+	if err := receiveWithin(t, observed, "accepted stalled STARTTLS relay"); err != nil {
+		t.Fatalf("relay failed to observe ClientHello: %v", err)
+	}
+	if want := (PreflightResult{Result: "connection_failed"}); got != want {
+		t.Fatalf("result = %+v, want %+v", got, want)
+	}
+}
+
 // Re-run the real client in a child to keep root-certificate test settings local to that process.
 func TestJOOST241PreflightSTARTTLSTrustAndEnvelope(t *testing.T) {
 	if addr := os.Getenv(envJoost241RelayAddr); addr != "" {
