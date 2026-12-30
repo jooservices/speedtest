@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test, { after } from 'node:test';
 import * as fs from 'node:fs/promises';
 import { join } from 'node:path';
@@ -56,7 +57,8 @@ test('AC1 the inventory has eleven page types and parallel recorders keep separa
   assert.deepEqual(PAGE_TYPES.map(item => item.page), [
     'Sign in', 'Dashboard', 'Nodes', 'Node detail', 'Results', 'Statistics', 'IP & location', 'ISPs', 'Schedules', 'Alerts', 'Settings',
   ]);
-  assert.deepEqual(EVIDENCE_LIMITS, { captureMs: 5000, imageBytes: 8 * 1024 * 1024, runBytes: 256 * 1024 * 1024, overheadMs: 60000 });
+  assert.deepEqual(EVIDENCE_LIMITS, { captureMs: 5000, statisticsCaptureMs: 12000,
+    imageBytes: 8 * 1024 * 1024, runBytes: 256 * 1024 * 1024, overheadMs: 60000 });
   const root = await fixtureRoot();
   const [first, second] = await Promise.all([
     createEvidence({ root, sourceCommit, partial: true }),
@@ -94,11 +96,69 @@ test('AC1 a full run indexes every normalized page with source, scenario, viewpo
   assert.ok(entries.every(row => row.sourceCommit === sourceCommit && row.run === evidence.runId && row.worker === evidence.workerId));
   assert.ok(entries.every(row => row.theme === 'light' && row.viewport.width === 1440 && row.viewport.height === 900));
   assert.ok(entries.every(row => Number.isFinite(Date.parse(row.timestamp)) && !row.file.startsWith('/')));
+  for (const row of entries) {
+    const image = await fs.readFile(join(evidence.directory, row.file));
+    assert.equal(row.sha256, createHash('sha256').update(image).digest('hex'));
+    assert.equal(row.deadlineMs, row.page === 'Statistics' ? 12000 : 5000);
+    assert.ok(Number.isInteger(row.themeMs) && row.themeMs >= 0);
+    assert.ok(Number.isInteger(row.screenshotMs) && row.screenshotMs >= 0);
+  }
   assert.equal(new Set(paths).size, PAGE_TYPES.length);
   const manifest = await fs.readFile(join(evidence.directory, 'manifest.jsonl'), 'utf8');
   for (const secret of ['private-node-id', 'private-query', 'query-secret']) assert.equal(manifest.includes(secret), false);
   assert.equal(result.missing.length, 0);
   assert.equal(result.totalBytes, result.imageBytes + result.manifestBytes);
+});
+
+test('JOOST-329 a six-second masked Statistics baseline saves with a matching image digest', async () => {
+  const root = await fixtureRoot();
+  const evidence = await createEvidence({ root, sourceCommit, partial: true });
+  const payload = Buffer.from('masked-statistics-control');
+  const page = fakePage({ url: 'https://example.test/#/stats', screenshot: async () => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    return payload;
+  } });
+  const captured = await evidence.capturePage(page);
+  const summary = await evidence.finish();
+  const [row] = (await rows(evidence.directory)).filter(entry => entry.kind === 'baseline');
+  assert.equal(captured.status, 'saved');
+  assert.equal(summary.ok, true);
+  assert.equal(page.calls[0].timeout, EVIDENCE_LIMITS.statisticsCaptureMs);
+  assert.equal(row.deadlineMs, 12000);
+  assert.equal(row.sha256, createHash('sha256').update(payload).digest('hex'));
+  assert.deepEqual(await fs.readFile(captured.file), payload);
+});
+
+test('JOOST-329 Statistics and other pages keep separate finite hang bounds and phase diagnostics', async () => {
+  const root = await fixtureRoot();
+  const limits = { captureMs: 10, statisticsCaptureMs: 20 };
+  const statistics = await createEvidence({ root, sourceCommit, partial: true, limits });
+  const statsPage = fakePage({ url: 'https://example.test/#/stats', screenshot: () => new Promise(() => {}) });
+  const statsResult = await statistics.capturePage(statsPage);
+  assert.equal(statsResult.status, 'failed');
+  assert.equal(statsResult.diagnostic, 'capture-timeout');
+  assert.equal(statsPage.calls[0].timeout, 20);
+  const statsRow = (await rows(statistics.directory)).find(row => row.kind === 'baseline');
+  assert.equal(statsRow.phase, 'screenshot');
+  assert.equal(statsRow.deadlineMs, 20);
+  assert.ok(statsRow.elapsedMs >= 20 && statsRow.elapsedMs < 1000);
+  assert.equal(statsRow.sha256, undefined);
+  await statistics.finish();
+
+  const dashboard = await createEvidence({ root, sourceCommit, partial: true, limits });
+  const dashboardPage = fakePage({ url: 'https://example.test/#/', screenshot: () => new Promise(() => {}) });
+  const dashboardResult = await dashboard.capturePage(dashboardPage);
+  assert.equal(dashboardResult.diagnostic, 'capture-timeout');
+  assert.equal(dashboardPage.calls[0].timeout, 10);
+  assert.equal((await rows(dashboard.directory)).find(row => row.kind === 'baseline').deadlineMs, 10);
+  await dashboard.finish();
+
+  const theme = await createEvidence({ root, sourceCommit, partial: true, limits });
+  const themePage = fakePage({ url: 'https://example.test/#/stats', evaluate: () => new Promise(() => {}) });
+  const themeResult = await theme.capturePage(themePage);
+  assert.equal(themeResult.diagnostic, 'capture-timeout');
+  assert.equal((await rows(theme.directory)).find(row => row.kind === 'baseline').phase, 'theme');
+  await theme.finish();
 });
 
 test('AC1 filtered navigation records visited pages and declares partial coverage', async () => {
