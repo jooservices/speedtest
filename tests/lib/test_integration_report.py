@@ -1,6 +1,8 @@
+import io
 import json
 import os
 import re
+import runpy
 import signal
 import subprocess
 import sys
@@ -165,6 +167,50 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn("omitted: 0", summary)
         self.assertIn("result: PASS (exit 0)", summary)
         self.assert_private(out, err, "=== RUN   TestParent/child", "(cached)", "[no test files]")
+
+    def test_explicit_geo_capture_is_private_filtered_and_not_echoed(self):
+        package = "github.com/jooservices/speedtest/internal/center/geo/budget"
+        capture = self.dir / "speedtest-geo-capture.jsonl"
+        stream = "".join([
+            event("start", package),
+            event("run", package, "TestGeo"),
+            event("output", package, "TestGeo", Output=SENTINEL + "\n"),
+            event("fail", package, "TestGeo"),
+            event("fail", package),
+            event("start", "example.com/unrelated"),
+            event("output", "example.com/unrelated", Output="unrelated-private-output\n"),
+            event("pass", "example.com/unrelated"),
+        ])
+        code, out, err = self.run_report(stream, exit_code=1, SPEEDTEST_GEO_TEST_JSON_PATH=str(capture))
+        self.assertEqual(code, 1)
+        self.assertEqual(capture.stat().st_mode & 0o777, 0o600)
+        raw = capture.read_text(encoding="utf-8")
+        self.assertIn(SENTINEL, raw)
+        self.assertNotIn("unrelated-private-output", raw)
+        self.assert_private(out, err, SENTINEL, "unrelated-private-output")
+
+    def test_geo_capture_rejects_unsafe_or_existing_path_before_launch(self):
+        bad = self.dir / "raw.jsonl"
+        code, _, _ = self.run_report(PASSING, SPEEDTEST_GEO_TEST_JSON_PATH=str(bad))
+        self.assertEqual(code, 2)
+        self.assertFalse(bad.exists())
+        existing = self.dir / "speedtest-geo-existing.jsonl"
+        existing.write_text("must stay intact", encoding="utf-8")
+        code, _, _ = self.run_report(PASSING, SPEEDTEST_GEO_TEST_JSON_PATH=str(existing))
+        self.assertEqual(code, 2)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "must stay intact")
+
+    def test_geo_capture_size_limit_stops_before_writing_oversized_event(self):
+        module = runpy.run_path(str(SCRIPT))
+        first = event("start", "github.com/jooservices/speedtest/internal/center/geo").encode()
+        second = event("output", "github.com/jooservices/speedtest/internal/center/geo",
+                       "TestGeo", Output=SENTINEL + "\n").encode()
+        module["supervise"].__globals__["GEO_RAW_LIMIT"] = len(first)
+        child = type("Child", (), {"stdout": io.BytesIO(first + second)})()
+        capture = io.BytesIO()
+        with self.assertRaisesRegex(OSError, "16 MiB limit"):
+            module["supervise"](child, module["Report"](), capture)
+        self.assertEqual(capture.getvalue(), first)
 
     def test_child_exit_status_is_preserved(self):
         code, out, _ = self.run_report(PASSING, exit_code=3)

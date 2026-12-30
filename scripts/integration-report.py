@@ -3,12 +3,16 @@
 
 Usage: python3 scripts/integration-report.py GO test [flags] [packages]
 
-Test output, malformed lines and stderr are discarded. Only the summary is written.
+Test output, malformed lines and stderr are discarded by default. Only the summary is written.
 The summary holds only valid Go import paths, root test identifiers, fixed phase labels and
-counts. It never holds raw output, subtest names or stderr. No state is kept between runs.
+counts. It never holds raw output, subtest names or stderr. An explicit
+SPEEDTEST_GEO_TEST_JSON_PATH under the local temp directory captures only geo-package
+JSON events to a new mode-0600 file for private diagnosis; it is never echoed in the summary.
 """
+from contextlib import nullcontext
 import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -53,6 +57,11 @@ IPWATCH_TEST = "TestAC1NeverSeenAddressLockIsNotHeldDuringLookupIntegration"
 IPWATCH_PHASES = ("open-transaction", "node-lock-unavailable", "waiter-missing")
 IPWATCH_LINE = re.compile(r" {4}outside_tx_integration_test\.go:[0-9]{1,6}: ipwatch-phase failed=("
                         + "|".join(map(re.escape, IPWATCH_PHASES)) + r")\n")
+
+GEO_PACKAGES = frozenset({"github.com/jooservices/speedtest/internal/center/geo",
+                          "github.com/jooservices/speedtest/internal/center/geo/budget"})
+GEO_RAW_ENV = "SPEEDTEST_GEO_TEST_JSON_PATH"
+GEO_RAW_LIMIT = 16 * 1024 * 1024
 
 
 def sanitize(name):
@@ -156,8 +165,9 @@ class Report:
         event = parse(raw) if raw.endswith(b"\n") else None
         if event is None:
             self.malformed += 1
-            return
+            return None
         self.handle(event)
+        return event
 
     def handle(self, event):
         action = event["Action"]
@@ -368,10 +378,11 @@ def wait_unreaped(child):
         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
 
 
-def supervise(child, report):
+def supervise(child, report, geo_raw=None):
     """Pump the event stream and forward SIGINT/SIGTERM. Return (returncode, caught signal)."""
     caught = []
     exited = []
+    geo_bytes = 0
 
     def forward(signum, _frame):
         caught.append(signum)
@@ -382,7 +393,12 @@ def supervise(child, report):
     try:
         with child.stdout:
             for raw in iter(lambda: child.stdout.readline(MAX_LINE), b""):
-                report.feed(raw)
+                event = report.feed(raw)
+                if geo_raw is not None and event is not None and event.get("Package") in GEO_PACKAGES:
+                    geo_bytes += len(raw)
+                    if geo_bytes > GEO_RAW_LIMIT:
+                        raise OSError("private geo capture exceeded its 16 MiB limit")
+                    geo_raw.write(raw)
         wait_unreaped(child)
         exited.append(True)
         returncode = child.wait()
@@ -398,12 +414,36 @@ def main(argv):
         sys.stderr.write("usage: integration-report.py GO test [flags] [packages]\n")
         return 2
     report = Report()
+    raw_path = os.environ.get(GEO_RAW_ENV)
+    if raw_path:
+        path = Path(raw_path)
+        temp_root = Path("/tmp")
+        if (not path.is_absolute() or not path.name.startswith("speedtest-geo-")
+                or not path.parent.resolve().is_relative_to(temp_root)):
+            sys.stderr.write("integration-report: private geo capture must be under the local temp directory\n")
+            return 2
+        try:
+            raw_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            sys.stderr.write("integration-report: cannot create private geo capture\n")
+            return 2
+        geo_raw = os.fdopen(raw_fd, "wb", buffering=0)
+    else:
+        geo_raw = nullcontext(None)
     try:
-        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with geo_raw as capture:
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            returncode, signum = supervise(child, report, capture)
     except OSError as error:
+        if "child" in locals() and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
         sys.stderr.write(f"integration-report: cannot run {sanitize(command[0])}: {error.strerror}\n")
         return 127
-    returncode, signum = supervise(child, report)
     status, code = verdict(report, returncode, signum)
     sys.stdout.buffer.write(render(report, status, code).encode("ascii"))
     sys.stdout.buffer.flush()
