@@ -407,6 +407,104 @@ func TestAC2JOOST324AcceptedSTARTTLSTimeout(t *testing.T) {
 	}
 }
 
+// acceptedSTARTTLSPipe returns the client end of a pipe whose relay accepted STARTTLS (220) and read the whole
+// ClientHello, then stays silent. The returned channel reports that point; the test cancels the context afterwards.
+func acceptedSTARTTLSPipe(t *testing.T) (net.Conn, <-chan error) {
+	t.Helper()
+	client, relay := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = relay.Close()
+	})
+	observed := make(chan error, 1)
+	go func() {
+		reader := bufio.NewReader(relay)
+		err := acceptProbeSTARTTLS(relay, reader)
+		if err == nil {
+			err = readProbeClientHello(reader)
+		}
+		observed <- err
+		_, _ = io.Copy(io.Discard, relay) // Stay silent until the pipe is closed.
+	}()
+	return client, observed
+}
+
+func TestAC2JOOST324AcceptedSTARTTLSCancellation(t *testing.T) {
+	client, observed := acceptedSTARTTLSPipe(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan string, 1)
+	go func() {
+		tr := Transport{SMTPFrom: "sender@example.com"}
+		done <- tr.preflightConn(ctx, client, "localhost", "recipient@example.test", "").Result
+	}()
+	if err := receiveWithin(t, observed, "accepted STARTTLS relay"); err != nil {
+		t.Fatalf("relay failed to observe ClientHello: %v", err)
+	}
+	cancel()
+	if got, want := receiveWithin(t, done, "canceled session"), "connection_failed"; got != want {
+		t.Fatalf("result = %q, want %q", got, want)
+	}
+}
+
+// serveClosedBeforeSTARTTLSReply reads the STARTTLS command and ends the connection (FIN or RST) without sending 220.
+func serveClosedBeforeSTARTTLSReply(listener net.Listener, reset bool) error {
+	conn, err := listener.Accept()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	reader := bufio.NewReader(conn)
+	if _, err := io.WriteString(conn, "220 fixture\r\n"); err != nil {
+		return err
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(conn, "250-fixture\r\n250 STARTTLS\r\n"); err != nil {
+		return err
+	}
+	if _, err := reader.ReadString('\n'); err != nil {
+		return err
+	}
+	if reset {
+		return conn.(*net.TCPConn).SetLinger(0)
+	}
+	return nil
+}
+
+func TestAC2JOOST324BeforeSTARTTLSAcceptanceDropIsConnectionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset bool
+	}{
+		{name: "EOF before 220"},
+		{name: "RST before 220", reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			observed := make(chan error, 1)
+			go func() { observed <- serveClosedBeforeSTARTTLSReply(listener, tc.reset) }()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			got := (&Transport{SMTPAddr: listener.Addr().String(), SMTPFrom: "sender@example.com"}).Preflight(ctx, "recipient@example.test", "")
+			if err := receiveWithin(t, observed, "pre-220 relay"); err != nil {
+				t.Fatalf("relay failed to observe STARTTLS: %v", err)
+			}
+			if want := (PreflightResult{Result: "connection_failed"}); got != want {
+				t.Fatalf("result = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
 // Re-run the real client in a child to keep root-certificate test settings local to that process.
 func TestJOOST241PreflightSTARTTLSTrustAndEnvelope(t *testing.T) {
 	if addr := os.Getenv(envJoost241RelayAddr); addr != "" {
