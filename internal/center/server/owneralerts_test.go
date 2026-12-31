@@ -26,6 +26,7 @@ type fakeOwnerAlerts struct {
 	unchanged  bool
 	ids        []string
 	calls      []string
+	summary    *alerts.Summary
 }
 
 func (f *fakeOwnerAlerts) ListRules(_ context.Context, page, size int) ([]alerts.Rule, int, error) {
@@ -74,6 +75,26 @@ func (f *fakeOwnerAlerts) AcknowledgeAll(context.Context) (string, error) {
 	return commandID, f.err
 }
 
+func (f *fakeOwnerAlerts) Summary(context.Context) (alerts.Summary, error) {
+	f.calls = append(f.calls, "summary")
+	if f.err != nil {
+		return alerts.Summary{}, f.err
+	}
+	if f.summary != nil {
+		return *f.summary, nil
+	}
+	return defaultOwnerAlertSummary(), nil
+}
+
+func defaultOwnerAlertSummary() alerts.Summary {
+	id := nodeID
+	return alerts.Summary{
+		Events:     []alerts.Event{{ID: nodeID, NodeID: &id, Severity: "warn", TS: "2026-01-02T03:04:05Z", Title: "slow", Detail: ""}},
+		OpenCount:  1,
+		BadgeCount: 1,
+	}
+}
+
 func (f *fakeOwnerAlerts) PreviewAcknowledge(_ context.Context, filter alerts.EventFilter) (alerts.AckPreview, error) {
 	f.calls = append(f.calls, "ack-preview")
 	f.filter = filter
@@ -93,6 +114,8 @@ func (f *fakeOwnerAlerts) AcknowledgeSelected(_ context.Context, principal, key 
 var (
 	_ OwnerAlertsSelectiveAck = (*fakeOwnerAlerts)(nil)
 	_ OwnerAlertsSelectiveAck = (*alerts.Store)(nil)
+	_ OwnerAlertsSummary      = (*fakeOwnerAlerts)(nil)
+	_ OwnerAlertsSummary      = (*alerts.Store)(nil)
 )
 
 // The legacy acknowledge-everything collection and its dedicated selective acknowledgement actions.
@@ -118,7 +141,7 @@ func alertsHandlerFor(store OwnerAlertsStore) http.Handler {
 func TestOwnerAlertsAuthenticationAndRoutes(t *testing.T) {
 	store := &fakeOwnerAlerts{}
 	h := alertsHandlerFor(store)
-	for _, path := range []string{"/api/alerts/rules", "/api/alerts/rules/" + nodeID, "/api/alerts/events", "/api/alerts/events/" + nodeID} {
+	for _, path := range []string{"/api/alerts/rules", "/api/alerts/rules/" + nodeID, "/api/alerts/events", "/api/alerts/events/" + nodeID, "/api/alerts/summary"} {
 		if rec := do(h, http.MethodGet, path, "", nil); rec.Code != http.StatusUnauthorized {
 			t.Errorf("GET %s without session = %d", path, rec.Code)
 		}
@@ -211,6 +234,82 @@ func TestOwnerAlertRuleValidationAndMethods(t *testing.T) {
 	}
 }
 
+func TestOwnerAlertSummaryEnvelope(t *testing.T) {
+	node := nodeID
+	resolved := "2026-01-02T04:00:00Z"
+	store := &fakeOwnerAlerts{summary: &alerts.Summary{
+		Events: []alerts.Event{{
+			ID: nodeID, RuleID: &node, NodeID: &node, ISPID: &node, Severity: "info",
+			TS: "2026-01-02T03:04:05.123456Z", ResolvedAt: &resolved, Title: "note", Detail: "older than the display range",
+		}},
+		OpenCount: 9, BadgeCount: 3,
+	}}
+	h := alertsHandlerFor(store)
+	rec := do(h, http.MethodGet, "/api/alerts/summary?state=open&from=2020-01-01T00:00:00Z", "", ownerRead)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("summary = %d cache=%q %s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+	var body struct {
+		Success bool           `json:"success"`
+		Code    int            `json:"code"`
+		Message string         `json:"message"`
+		Data    alerts.Summary `json:"data"`
+		Meta    map[string]any `json:"meta"`
+		Errors  any            `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.Success || body.Code != http.StatusOK || body.Message != "Success" || body.Errors != nil || len(body.Meta) != 0 {
+		t.Fatalf("envelope = %+v", body)
+	}
+	if body.Data.OpenCount != 9 || body.Data.BadgeCount != 3 || len(body.Data.Events) != 1 || body.Data.Events[0].ID != nodeID || body.Data.Events[0].Severity != "info" {
+		t.Fatalf("counts were recomputed from the page: %+v", body.Data)
+	}
+	if strings.Join(store.calls, ",") != "summary" {
+		t.Fatalf("calls = %v", store.calls)
+	}
+
+	store.summary = &alerts.Summary{OpenCount: 2, BadgeCount: 1}
+	empty := do(h, http.MethodGet, "/api/alerts/summary", "", ownerRead)
+	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), `"events":[]`) || !strings.Contains(empty.Body.String(), `"openCount":2`) || !strings.Contains(empty.Body.String(), `"badgeCount":1`) {
+		t.Fatalf("nil events = %d %s", empty.Code, empty.Body.String())
+	}
+}
+
+func TestOwnerAlertSummaryAuthAndRateLimit(t *testing.T) {
+	store := &fakeOwnerAlerts{}
+	full := alertsHandlerFor(store)
+	if rec := do(full, http.MethodGet, "/api/alerts/summary", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET without session = %d", rec.Code)
+	}
+	if rec := do(full, http.MethodPost, "/api/alerts/summary", "", ownerWriteWith(nil)); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("POST = %d allow=%q body=%s", rec.Code, rec.Header().Get("Allow"), rec.Body.String())
+	}
+	if !ownerAlertsRoute("/api/alerts/summary") || ownerAlertsRoute("/api/alerts/summary/"+nodeID) || ownerAlertsRoute("/api/alerts/settings") {
+		t.Fatal("summary route detection")
+	}
+
+	limited := &ownerAlerts{store: store, limiter: newNodeRateLimiter(60, 1)}
+	serve := http.HandlerFunc(limited.serve)
+	asOwner := func(r *http.Request) {
+		*r = *r.WithContext(context.WithValue(r.Context(), ownerIdentityContextKey{}, "owner-id"))
+	}
+	store.calls = nil
+	if rec := do(serve, http.MethodGet, "/api/alerts/summary", "", nil); rec.Code != http.StatusUnauthorized || len(store.calls) != 0 {
+		t.Fatalf("direct unauthenticated = %d calls=%v", rec.Code, store.calls)
+	}
+	if rec := do(serve, http.MethodGet, "/api/alerts/summary", "", asOwner); rec.Code != http.StatusOK {
+		t.Fatalf("first summary = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(serve, http.MethodGet, "/api/alerts/summary", "", asOwner); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("rate limited = %d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if strings.Join(store.calls, ",") != "summary" {
+		t.Fatalf("calls = %v", store.calls)
+	}
+}
+
 func TestOwnerAlertEventsFiltersAndAcknowledgement(t *testing.T) {
 	store := &fakeOwnerAlerts{}
 	h := alertsHandlerFor(store)
@@ -282,6 +381,7 @@ func TestOwnerAlertStorageFailuresAcrossEndpoints(t *testing.T) {
 		{"PUT", "/api/alerts/rules/" + nodeID, alertRuleJSON}, {"DELETE", "/api/alerts/rules/" + nodeID, ""},
 		{"POST", "/api/alerts/rules", alertRuleJSON}, {"GET", "/api/alerts/events", ""},
 		{"GET", "/api/alerts/events/" + nodeID, ""}, {"PUT", "/api/alerts/events/" + nodeID + "/ack", `{"acked":true}`},
+		{"GET", "/api/alerts/summary", ""},
 		{"POST", "/api/alerts/acknowledgements", ""},
 	} {
 		t.Run(tc.method+tc.path, func(t *testing.T) {

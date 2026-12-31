@@ -232,6 +232,7 @@ export async function startServer() {
       if (url.pathname.startsWith('/api/results/')) { send(200, envelope(data.result)); return; }
       if (url.pathname.startsWith('/api/nodes/')) { send(200, envelope(data.node)); return; }
       if (url.pathname.startsWith('/api/alerts/rules/')) { send(200, envelope(data.rule)); return; }
+      if (url.pathname === '/api/alerts/summary') { send(200, envelope({ events: [], openCount: 0, badgeCount: 0 })); return; }
       if (url.pathname.startsWith('/api/alerts/events/')) { send(200, envelope(data.event)); return; }
       const lists = {
         '/api/nodes': [data.node], '/api/results': [data.result], '/api/isps': [data.isp], '/api/alerts/rules': [], '/api/alerts/events': [],

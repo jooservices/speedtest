@@ -310,8 +310,9 @@
     var write = ST.can.write(), mine = ++renders;
     // A refresh of the same view keeps a pending acknowledgement; another tab, another scope or lost write access ends it.
     if (bulk && (!write || q.tab !== 'events' || bulk.scope !== scopeKey())) cancelBulk();
-    var events = ST.events(), rules = ST.rules(), open = events.filter(function (e) { return !e.acked; });
-    var head = null, openCount = openTotal == null ? open.length : openTotal;
+    var rules = ST.rules();
+    // The summary total is every unacknowledged alert. The list below still pages the filtered history on its own.
+    var head = null, openCount = openTotal == null ? ST.openAlertTotal() : openTotal;
     if (write) head = [q.tab === 'rules' ? U.btn(tr('New rule'), { id: 'new-rule', icon: 'plus', variant: 'primary', onClick: function () { ruleDialog(null); } }) : U.btn(tr('Acknowledge all'), { icon: 'check', disabled: !openCount || q.unacked === 'false', onClick: ackMatching })];
     root.appendChild(U.pageHead(tr('Alerts'), tr('Get told when a connection slows down, drops, or changes address.'), head));
     root.appendChild(U.tabs([{ value: 'events', label: tr('Activity'), count: openCount }, { value: 'rules', label: tr('Rules'), count: rules.length }], q.tab, function (v) { if (v !== q.tab) cancelBulk(); q.tab = v; ST.refresh(); }));

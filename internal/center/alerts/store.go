@@ -288,16 +288,26 @@ func ruleNodeIDs(in RuleInput) []string {
 	return in.NodeIDs
 }
 
+// querier is the read side shared by DB and a transaction, so Activity and Summary scan the same rows.
+type querier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
 // ListEvents returns a newest-first page matching the event activity filters. With a cursor the page starts right
 // after it and the total counts the earlier pages as full, so a traversal stays consistent with what it has shown.
 func (s *Store) ListEvents(ctx context.Context, filter EventFilter, page, size int) ([]Event, int, error) {
+	return listEvents(ctx, s.DB, filter, page, size)
+}
+
+func listEvents(ctx context.Context, q querier, filter EventFilter, page, size int) ([]Event, int, error) {
 	where, args := eventWhere(filter)
 	where, args, skipped := eventCursor(filter, where, args, (page-1)*size)
 	var total int
-	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&total); err != nil {
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM alert_events e WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $10 OFFSET $11`, append(args, size, (page-1)*size-skipped)...)
+	rows, err := q.Query(ctx, `SELECT `+qualifyEventColumns("e")+` FROM alert_events e WHERE `+where+` ORDER BY e.ts DESC,e.id DESC LIMIT $10 OFFSET $11`, append(args, size, (page-1)*size-skipped)...)
 	if err != nil {
 		return nil, 0, err
 	}

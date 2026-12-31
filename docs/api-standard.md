@@ -181,6 +181,7 @@ Each finding has one row below with a decision:
 | `list-page GET /api/schedules` | fix | Per-node schedules grow with the fleet; add `page` and `size`. |
 | `plural /api/audit` | alias | The owner change log is a collection; add `/api/v1/audit-entries` and keep `/api/audit` as an alias. |
 | `action-method PUT /api/alerts/events/{id}/ack` | alias | Clients send PUT today; add `POST /api/v1/alerts/events/{id}/ack` and keep the PUT. |
+| `plural /api/alerts/summary` | exception | Singleton bootstrap of alert attention, not a collection. |
 | `list-page GET /api/notifications/events` | exception | The event catalog is bounded by the events the product defines. |
 | `patch-media PATCH /api/notifications/events/{key}` | fix | Accept `application/merge-patch+json`, as `PATCH /api/settings` does. |
 | `if-match PATCH /api/notifications/events/{key}` | fix | The event setting is editable; accept `If-Match` with 412 and 428. |

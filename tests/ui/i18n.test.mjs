@@ -1002,6 +1002,12 @@ for (const language of ['en', 'vi']) {
       if (new URL(route.request().url()).pathname !== '/api/ip/history') return route.continue();
       await fulfillListPage(route, changes);
     });
+    await page.route('**/api/alerts/summary**', async route => {
+      if (new URL(route.request().url()).pathname !== '/api/alerts/summary') return route.continue();
+      const open = events.filter(event => !event.acked);
+      const badge = open.filter(event => event.severity !== 'info' && (event.resolvedAt == null || Date.now() - Date.parse(event.resolvedAt) < 72 * 60 * 60 * 1000));
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(envelope({ events: open.slice(0, 6), openCount: open.length, badgeCount: badge.length })) });
+    });
     await page.route('**/api/alerts/events**', async route => {
       if (new URL(route.request().url()).pathname !== '/api/alerts/events') return route.continue();
       await fulfillListPage(route, events);
