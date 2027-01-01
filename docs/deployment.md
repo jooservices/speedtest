@@ -95,6 +95,139 @@ curl -sS http://127.0.0.1:8080/healthz
 is the reverse-proxy example. Both are templates — adjust the paths, hostname
 and certificates for the target machine.
 
+## Measured installation resources
+
+### Fresh Speedtest native application footprint for 0.0.0-dev+56590c66
+
+The fixture ran on an Ubuntu 24.04.5 LTS development VM with
+Linux 6.8.0-155-generic, systemd 255, eight logical CPUs and MemTotal
+32,866,096 KiB (~31.34 GiB) on ext4, with Go 1.27.3 and PostgreSQL 18.7.
+The runtime SHA is 56590c661c3d86facd201f6a3e67f023e74d40c0. The pre-install inventory found the Speedtest Center and Agent
+units, binaries, account, data paths and loopback port 8080 unused. This was an
+existing development VM with an established OS. The native application install
+began with fresh application state and a separate owned PostgreSQL database.
+
+The Center used the unchanged documented user unit, release directory and
+loopback port. A local TLS reverse proxy kept production-mode owner
+authentication enabled. The published installer verified and installed the candidate
+Agent, unit and LibreSpeed v1.0.14 inside its documented scratch root. For
+sampling, real native Agent system units used the same candidate binary with
+distinct fixture directories on the same machine, the existing unprivileged
+fixture UID and no privileged self-update step. The test used the repository
+fake Ookla engine. The installer prerequisites and resource figures here cover
+a prepared Ubuntu host and loopback. Both configurations used a 200 Mbps
+down and 50 Mbps up plan. 200/50 is the configured plan, not achieved
+throughput. The stock Agent installation was
+verified separately below.
+
+Reciprocal means impairing the opposite agent position across the pair of
+repeats.
+
+| Observation per repeat | One link, two repeats | Two links, two reciprocal repeats |
+| --- | ---: | ---: |
+| Configured schedule | 60 min, offset 0 | 30 min, offset 0 |
+| Center idle CPU, % of one core | 0.1 | 0.1–0.301 |
+| Center idle peak RSS, KiB | 52,180–52,376 | 31,484–31,684 |
+| Center active CPU, % of one core | 1.333–1.363 | 2.197–2.345 |
+| Center active peak RSS, KiB | 52,256–53,676 | 31,556–31,684 |
+| Agent idle CPU, % of one core | 0.0–0.1 | 0.0–0.1 |
+| Agent idle peak RSS, KiB | 16,892–17,128 | 16,872–17,132 |
+| Agent active CPU, % of one core | 0.205–0.21 | 0.105–0.209 |
+| Agent active peak RSS, KiB | 17,392–17,568 | 17,272–17,720 |
+| Center release allocation, before → after, B | 50,925,568 → 50,925,568 | 50,925,568 → 50,925,568 |
+| Agent scratch install, before → after, B | 23,478,272 → 23,478,272 | 23,478,272 → 23,478,272 |
+| Second Agent state directory, before → after, B | none | 69,632 → 69,632 |
+| PostgreSQL database, before → after, B | 11,286,207–11,491,007 → 11,491,007 | 11,491,007 → 11,491,007–11,605,695 |
+| Results relation and indexes, before → after, B | 98,304–172,032 → 172,032 | 172,032 → 172,032–212,992 |
+| Active sample duration, s | 9.537–9.751 | 9.56–9.807 |
+| Expected and inserted rows | 1 of 1 | 2 of 2 |
+| Observed transferred HTTP bodies, B | 1,705 | 3,405 |
+| Synthetic script output counters, down + up, B | 8,000,000 + 3,750,000 | 308,000,000 + 191,250,000 |
+| WAN measurement, B | 0 | 0 |
+
+Four native repeats:
+
+| Repeat | Active sample duration, s | PostgreSQL database before → after, B | Results relation and indexes before → after, B | Matching HTTP and inserted rows | Actual HTTP body, B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A impaired | 9.537 | 11,286,207 → 11,491,007 | 98,304 → 172,032 | 1/1 | 1,705 |
+| C impaired | 9.751 | 11,491,007 → 11,491,007 | 172,032 → 172,032 | 1/1 | 1,705 |
+| D/E, D impaired | 9.560 | 11,491,007 → 11,491,007 | 172,032 → 172,032 | 2/2 | 3,405 |
+| F/G, G impaired | 9.807 | 11,491,007 → 11,605,695 | 172,032 → 212,992 | 2/2 | 3,405 |
+
+Observation window: 2026-12-29T09:45:39Z through 2026-12-29T09:50:09Z.
+
+Each bounded manual repeat exercised the real agent, center ingestion and
+PostgreSQL persistence. Each agent acknowledged its configured interval and
+offset. This run used manual triggers between schedule boundaries. Six unique
+accepted HTTP IDs matched the inserted PostgreSQL rows, with no missing or
+extra rows. Native does not establish command-ID matching; QEMU separately does.
+The historical shared-kernel stock install and QEMU IDs are from distinct runs.
+The fixture stored no retention override, so the candidate used its default
+retention of 365 days. The database migration seeded notification quiet hours of 23:00–07:00 in
+`Asia/Bangkok`, with critical alerts allowed to bypass quiet hours. The fixture
+had no external notification destination or delivery transport configured.
+External notification delivery and retention execution were outside the short
+measurement windows.
+
+CPU and RSS values are sampled processes. CPU uses the kernel's CPU tick
+resolution. RSS is the maximum within each window and excludes subprocesses.
+The Center MainPID was identical and NRestarts=0 in all four repeats. The
+cause of the lower two-link RSS is unverified. The sample establishes no
+effect attributable to link count. Agent scratch install allocation is
+23,478,272 → 23,478,272 bytes for both profiles and includes the Agent and
+LibreSpeed executables. The second Agent state directory is 69,632 → 69,632
+bytes for both reciprocal repeats only. The second executable is outside that
+directory. The four repeats shared one initially empty, freshly migrated
+database. Observed transferred HTTP bodies are separate from synthetic script
+output counters and from explicit WAN measurement bytes = 0. The observed
+HTTP body counter excludes HTTP headers, responses and transport overhead.
+A guaranteed minimum, capacity ceiling and long-term storage forecast require
+additional evidence.
+
+### Stock Agent installation reproduction
+
+The same native Center setup served the stock public installer. Six fresh
+Ubuntu 24.04.5 Agent roots booted independent systemd managers in Docker on the
+same development VM. The installer created the standard `speedtest-agent` account,
+installed and checksummed the service and the pinned LibreSpeed v1.0.14 package,
+wrote the credential with mode `0600`, and enabled the unchanged service at its
+documented paths. The Agent reported both installed engines. Its synthetic
+Ookla binary was configured through a systemd drop-in. The isolated bridge had
+no default route in the Agent roots.
+
+The stock service persisted 1 of 1 expected rows in each one-link repeat and
+2 of 2 in each reciprocal two-link repeat. The configured 60-minute and
+30-minute schedules used offset zero. The persisted result IDs matched
+those recorded by all six terminal commands, with no unexplained missing rows, service restarts or
+container OOM kills. The standard uninstall removed each stock service,
+account and application paths. The Docker roots shared the host kernel and
+storage. The resource table uses the separate native host observations above.
+
+### Independent clean-host witness
+
+Fresh Ubuntu 24.04.5 QEMU guests with independent kernels and systemd 255 ran
+runtime candidate 56590c661c3d86facd201f6a3e67f023e74d40c0. Before install the
+guests had no stock paths or account and no IPv4 or IPv6 default routes. The
+primary guest used the unchanged documented loopback Center user unit and a
+stock Agent. Two-link runs used a simultaneous stock Agent at the default
+paths in a separate guest. PostgreSQL was isolated and TLS was
+certificate-verified.
+
+Two 60-minute offset-zero one-link repeats each reconciled 1 expected command
+result, accepted HTTP ID and stored result (9.995 and 10.263 s; 1705 actual
+HTTP request-body bytes each). Two reciprocal 30-minute offset-zero two-link
+repeats each reconciled 2 (10.384 and 10.192 s; 3405 bytes each). There were
+six unique IDs in total, zero unexplained missing or extra rows, and zero
+stock service restarts. Six standard uninstalls were verified. The fixture
+was removed.
+
+The engine was synthetic, with zero WAN measurement bytes. The total of 10220
+bytes counts JSON request bodies only. Retention was 365 days. Quiet hours
+were 23:00–07:00 Asia/Bangkok with critical bypass, and no external
+notification was delivered. Triggers were bounded and manual. This QEMU
+functional witness does not supply the native resource observations, a
+capacity forecast, or production load evidence.
+
 ## Environment
 
 The binaries read configuration from environment variables only; there is no
