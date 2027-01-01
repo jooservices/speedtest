@@ -174,9 +174,9 @@ export function alertsSuite(T) {
       await T.settled();
       const unfiltered = await previewScope(undefined);
       const previous = await activity.baseline('verify-final-state');
-      await withLateAlertActivity(T, unfiltered.preview.asOf, async () => {
+      await withLateAlertActivity(T, unfiltered.preview.asOf, async lateId => {
         await confirmScope(undefined, unfiltered, previous);
-        await activity.verifyFinal(previous, [...filtered.preview.ids, ...unfiltered.preview.ids]);
+        await activity.verifyFinal(previous, [...filtered.preview.ids, ...unfiltered.preview.ids], lateId);
       });
     },
   };

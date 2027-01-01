@@ -88,7 +88,9 @@ cancellation and confirmation. The final check uses the full snapshot from befor
 confirmation and the union of the IDs from both successful previews. Every previewed ID must
 be present and acknowledged. One that is already absent from that snapshot is a selected
 mismatch and is not counted as a removed baseline row. Every other pre-existing
-row must keep its acknowledgement state; a change or removal fails the check. One row inserted
+row must keep its baseline acknowledgement state; a change or removal fails the check. The only
+open ID left after the confirmation is the late fixture, so an older open row outside both previews
+fails whether it stays open or is acknowledged, and counts as one nonselected mismatch. One row inserted
 after the snapshot counts as one added row. Fresh activity is acknowledged only when its ID was
 previewed. After the cancellation and unfiltered previews, the fixture inserts an unacknowledged
 alert with an event time within the preview cutoff. Cancel and Confirm must leave that late alert

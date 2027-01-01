@@ -75,14 +75,24 @@ test('JOOST-318 AC1 the late fixture keeps the primary failure when capture reje
 
 test('JOOST-318 AC1 the late fixture verifies and removes its row without a recorder', async () => {
   const diagnostics = [];
+  const rows = new Map();
+  let fixtureId;
   const T = {
     assert,
     db(sql) {
       diagnostics.push(sql.split(' ')[0]);
-      return 'false';
+      const id = sql.startsWith('INSERT') ? /SELECT '([^']+)'/.exec(sql)?.[1] : /id='([^']+)'/.exec(sql)?.[1];
+      if (sql.startsWith('INSERT')) rows.set(id, 'false');
+      if (sql.startsWith('DELETE')) rows.delete(id);
+      return sql.startsWith('SELECT') ? rows.get(id) ?? '' : '';
     },
   };
-  await withLateAlertActivity(T, '2026-01-01T00:00:00Z', async () => {});
+  await withLateAlertActivity(T, '2026-01-01T00:00:00Z', async id => {
+    fixtureId = id;
+    assert.equal(rows.get(id), 'false', 'the exact late fixture is open at confirmation');
+    assert.equal(rows.size, 1);
+  });
+  assert.equal(rows.has(fixtureId), false, 'scoped cleanup removes the exact fixture');
   assert.deepEqual(diagnostics, ['INSERT', 'SELECT', 'SELECT', 'DELETE']);
 });
 
@@ -130,39 +140,94 @@ test('JOOST-318 AC1 an error without a counted snapshot stays unclassified', () 
 });
 
 test('JOOST-318 AC1 final checkpoint counts one late row when a selected acknowledgement mismatches', async () => {
-  const before = new Map([[selectedId, 'false'], [otherId, 'false']]);
-  const actual = new Map([[selectedId, 'false'], [otherId, 'false'], [lateId, 'false']]);
+  const before = new Map([[selectedId, 'false'], [otherId, 'true']]);
+  const actual = new Map([[selectedId, 'false'], [otherId, 'true'], [lateId, 'false']]);
   const failure = new Error('private database or timeout description');
-  await assert.rejects(() => activityFor(actual, failure).verifyFinal(before, [selectedId]), error => error === failure);
+  await assert.rejects(() => activityFor(actual, failure).verifyFinal(before, [selectedId], lateId), error => error === failure);
   const line = describeFailure(failure);
-  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=0 selectedMismatches=1 nonselectedExpectedAcked=0 nonselectedActualAcked=0 nonselectedMismatches=0 added=1 removed=0 readErrors=0');
+  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=0 selectedMismatches=1 nonselectedExpectedAcked=1 nonselectedActualAcked=1 nonselectedMismatches=0 added=1 removed=0 readErrors=0');
   assert.doesNotMatch(line, /private/);
 });
 
-test('JOOST-318 AC1 final checkpoint rejects a changed and a removed pre-existing nonselected row', async () => {
-  const before = new Map([[selectedId, 'false'], [changedId, 'false'], [removedId, 'true']]);
-  const actual = new Map([[selectedId, 'true'], [changedId, 'true']]);
+test('JOOST-318 AC1 final checkpoint rejects an older open alert absent from both previews', async () => {
+  const before = new Map([[selectedId, 'false'], [otherId, 'false']]);
+  const actual = new Map([[selectedId, 'true'], [otherId, 'false'], [lateId, 'false']]);
   const failure = new Error('private database or timeout description');
-  await assert.rejects(() => activityFor(actual, failure).verifyFinal(before, [selectedId]), error => error === failure);
+  await assert.rejects(() => activityFor(actual, failure).verifyFinal(before, [selectedId], lateId), error => error === failure);
   const line = describeFailure(failure);
-  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=1 selectedMismatches=0 nonselectedExpectedAcked=1 nonselectedActualAcked=1 nonselectedMismatches=2 added=0 removed=1 readErrors=0');
+  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=1 selectedMismatches=0 nonselectedExpectedAcked=0 nonselectedActualAcked=0 nonselectedMismatches=1 added=1 removed=0 readErrors=0');
+  assert.doesNotMatch(line, /private/);
+});
+
+test('JOOST-318 AC1 final checkpoint rejects an older open alert acknowledged outside both previews', async () => {
+  const before = new Map([[selectedId, 'false'], [otherId, 'false']]);
+  const actual = new Map([[selectedId, 'true'], [otherId, 'true'], [lateId, 'false']]);
+  const failure = new Error('private database or timeout description');
+  await assert.rejects(() => activityFor(actual, failure).verifyFinal(before, [selectedId], lateId), error => error === failure);
+  const line = describeFailure(failure);
+  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=1 selectedMismatches=0 nonselectedExpectedAcked=0 nonselectedActualAcked=1 nonselectedMismatches=1 added=1 removed=0 readErrors=0');
+  assert.doesNotMatch(line, /private/);
+});
+
+test('JOOST-318 AC1 final checkpoint rejects an open and a removed pre-existing nonselected row', async () => {
+  const before = new Map([[selectedId, 'false'], [changedId, 'false'], [removedId, 'true']]);
+  const actual = new Map([[selectedId, 'true'], [changedId, 'false'], [lateId, 'false']]);
+  const failure = new Error('private database or timeout description');
+  await assert.rejects(() => activityFor(actual, failure).verifyFinal(before, [selectedId], lateId), error => error === failure);
+  const line = describeFailure(failure);
+  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=1 selectedMismatches=0 nonselectedExpectedAcked=1 nonselectedActualAcked=0 nonselectedMismatches=2 added=1 removed=1 readErrors=0');
   assert.doesNotMatch(line, /private/);
 });
 
 test('JOOST-318 AC1 final checkpoint accepts one open unpreviewed row and rejects acknowledging it', async () => {
   const before = new Map([[selectedId, 'false'], [otherId, 'false']]);
-  const open = new Map([[selectedId, 'true'], [otherId, 'false'], [lateId, 'false']]);
-  const openActivity = activityFor(open, new Error('private unused'));
-  await openActivity.verify('verify-selection-scope', before, new Map([[selectedId, 'true']]));
-  await openActivity.verifyFinal(before, ['PRIVATE-SELECTED']);
+  const scoped = new Map([[selectedId, 'true'], [otherId, 'false'], [lateId, 'false']]);
+  await activityFor(scoped, new Error('private unused')).verify('verify-selection-scope', before, new Map([[selectedId, 'true']]));
+  const open = new Map([[selectedId, 'true'], [otherId, 'true'], [lateId, 'false']]);
+  await activityFor(open, new Error('private unused')).verifyFinal(before, ['PRIVATE-SELECTED', otherId], lateId);
   const cancelled = new Map([[selectedId, 'false'], [otherId, 'false'], [lateId, 'false']]);
   await activityFor(cancelled, new Error('private unused')).verify('verify-cancel-scope', before);
   const failure = new Error('private database or timeout description');
-  const acknowledged = new Map([[selectedId, 'true'], [otherId, 'false'], [lateId, 'true']]);
-  await assert.rejects(() => activityFor(acknowledged, failure).verifyFinal(before, [selectedId]), error => error === failure);
+  const acknowledged = new Map([[selectedId, 'true'], [otherId, 'true'], [lateId, 'true']]);
+  await assert.rejects(() => activityFor(acknowledged, failure).verifyFinal(before, [selectedId, otherId], lateId), error => error === failure);
   const line = describeFailure(failure);
-  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=1 selectedActualAcked=1 selectedMismatches=0 nonselectedExpectedAcked=0 nonselectedActualAcked=1 nonselectedMismatches=1 added=1 removed=0 readErrors=0');
+  assert.equal(line, 'Error stage=verify-final-state selectedExpectedAcked=2 selectedActualAcked=2 selectedMismatches=0 nonselectedExpectedAcked=0 nonselectedActualAcked=1 nonselectedMismatches=1 added=1 removed=0 readErrors=0');
   assert.doesNotMatch(line, /private/);
+});
+
+const finalBefore = () => new Map([[selectedId, 'false'], [otherId, 'false']]);
+
+async function expectFinalRejection(actual, counters) {
+  const failure = new Error('private database or timeout description');
+  await assert.rejects(() => activityFor(actual, failure).verifyFinal(finalBefore(), [selectedId, otherId], lateId), error => error === failure);
+  const line = describeFailure(failure);
+  assert.equal(line, `Error stage=verify-final-state selectedExpectedAcked=2 selectedActualAcked=2 selectedMismatches=0 ${counters}`);
+  assert.doesNotMatch(line, /private/);
+}
+
+test('JOOST-318 AC1 final checkpoint rejects a missing late ID', async () => {
+  await expectFinalRejection(new Map([[selectedId, 'true'], [otherId, 'true']]),
+    'nonselectedExpectedAcked=0 nonselectedActualAcked=0 nonselectedMismatches=1 added=0 removed=0 readErrors=0');
+});
+
+test('JOOST-318 AC1 final checkpoint rejects an extra open unpreviewed ID', async () => {
+  await expectFinalRejection(new Map([[selectedId, 'true'], [otherId, 'true'], [lateId, 'false'], [addedId, 'false']]),
+    'nonselectedExpectedAcked=0 nonselectedActualAcked=0 nonselectedMismatches=1 added=2 removed=0 readErrors=0');
+});
+
+test('JOOST-318 AC1 final checkpoint rejects an extra acknowledged unpreviewed ID and reports its actual state', async () => {
+  await expectFinalRejection(new Map([[selectedId, 'true'], [otherId, 'true'], [lateId, 'false'], [addedId, 'true']]),
+    'nonselectedExpectedAcked=0 nonselectedActualAcked=1 nonselectedMismatches=1 added=2 removed=0 readErrors=0');
+});
+
+test('JOOST-318 AC1 final read errors report no invented row counters', async () => {
+  const failure = new Error('private database read failure');
+  const activity = alertAcknowledgementSteps({
+    db() { throw failure; },
+    async eventually(check) { check(); },
+  });
+  await assert.rejects(() => activity.verifyFinal(new Map([[selectedId, 'false']]), [selectedId], lateId), error => error === failure);
+  assert.equal(describeFailure(failure), 'Error stage=verify-final-state readErrors=1');
 });
 
 test('JOOST-318 AC1 an unpreviewed late row that is acknowledged or missing fails with a nonselected mismatch', async () => {
