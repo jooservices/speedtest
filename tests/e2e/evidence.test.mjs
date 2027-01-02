@@ -20,6 +20,17 @@ async function fixtureRoot() {
   return root;
 }
 
+// Timers and rounded performance.now() samples can land a few milliseconds under the requested timeout
+// (19 ms was observed for 20 ms), so the lower bound allows that tolerance; the upper bound stays finite.
+const TIMER_TOLERANCE_MS = 5;
+const ELAPSED_UPPER_BOUND_MS = 1000;
+
+function assertElapsedWithinTimeout(elapsedMs, timeoutMs) {
+  assert.ok(Number.isFinite(elapsedMs), `elapsedMs must be finite: ${elapsedMs}`);
+  assert.ok(elapsedMs >= timeoutMs - TIMER_TOLERANCE_MS, `elapsedMs ${elapsedMs} is below ${timeoutMs} ms minus tolerance`);
+  assert.ok(elapsedMs < ELAPSED_UPPER_BOUND_MS, `elapsedMs ${elapsedMs} is not finite-bounded`);
+}
+
 function fakePage({
   url = 'http://example.test/#/', theme = 'dark', viewport = { width: 1440, height: 900 },
   image = Buffer.from('masked-image'), screenshot, closed = false, evaluate,
@@ -165,7 +176,7 @@ test('AC1 AC2 JOOST-329 Statistics hangs fail within a finite bound with phase d
   const statsRow = (await rows(statistics.directory)).find(row => row.kind === 'baseline');
   assert.equal(statsRow.phase, 'screenshot');
   assert.equal(statsRow.deadlineMs, 20);
-  assert.ok(statsRow.elapsedMs >= 20 && statsRow.elapsedMs < 1000);
+  assertElapsedWithinTimeout(statsRow.elapsedMs, 20);
   assert.deepEqual(statsRow.phaseEvents.map(event => [event.phase, event.outcome]),
     [['theme', 'completed'], ['screenshot', 'timeout']]);
   assert.ok(statsRow.phaseEvents[1].endMs - statsRow.phaseEvents[1].startMs >= 15);
@@ -190,6 +201,16 @@ test('AC1 AC2 JOOST-329 Statistics hangs fail within a finite bound with phase d
   assert.equal(themeRow.phase, 'theme');
   assert.deepEqual(themeRow.phaseEvents.map(event => [event.phase, event.outcome]), [['theme', 'timeout']]);
   await theme.finish();
+});
+
+test('AC1 JOOST-329 elapsed timeout assertion tolerates timer rounding but keeps both bounds', () => {
+  assert.doesNotThrow(() => assertElapsedWithinTimeout(19, 20));
+  assert.doesNotThrow(() => assertElapsedWithinTimeout(15, 20));
+  assert.doesNotThrow(() => assertElapsedWithinTimeout(999, 20));
+  assert.throws(() => assertElapsedWithinTimeout(14, 20), /below 20 ms/);
+  assert.throws(() => assertElapsedWithinTimeout(1000, 20), /not finite-bounded/);
+  assert.throws(() => assertElapsedWithinTimeout(Infinity, 20), /finite/);
+  assert.throws(() => assertElapsedWithinTimeout(undefined, 20), /finite/);
 });
 
 test('AC2 JOOST-329 saved and failed captures expose the canonical page id', async () => {
