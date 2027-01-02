@@ -205,7 +205,7 @@ class CiStageTests(unittest.TestCase):
         scripts_runs = [run for _, _, run in scripts]
         observability_runs = [run for _, _, run in observability]
         tooling = scripts_runs.index(LIB_SUITE)
-        for command in ("make test-install test-docker-staging", "make test-install-systemd"):
+        for command in ("make test-install test-docker-staging test-deploy-prod-fixtures", "make test-install-systemd"):
             index = scripts_runs.index(command)
             self.assertGreater(index, tooling, command)
             self.assertEqual(scripts[index][1], "${{ !cancelled() }}", command)

@@ -136,7 +136,7 @@ class CheckTargetRunnerTests(unittest.TestCase):
         # test runs as its own CI step rather than in the local stage, so the eight minutes of container work
         # stay off the final check every ticket pays for, and so the local stage keeps a command that matches
         # a CI step exactly, which tests/lib/test_ci_stages.py requires.
-        self.assertEqual(scripts["cmd"], "make test-install test-docker-staging")
+        self.assertEqual(scripts["cmd"], "make test-install test-docker-staging test-deploy-prod-fixtures")
         self.assertIn(scripts["cmd"], workflows)
         self.assertIn("make test-install-systemd", workflows)
         self.assertNotIn("test-install-systemd", scripts["cmd"])
