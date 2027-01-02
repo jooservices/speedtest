@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test, { after } from 'node:test';
 import * as fs from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +18,17 @@ async function fixtureRoot() {
   const root = await fs.mkdtemp(join(process.cwd(), '.tmp', 'joost-140-evidence-'));
   roots.push(root);
   return root;
+}
+
+// Timers and rounded performance.now() samples can land a few milliseconds under the requested timeout
+// (19 ms was observed for 20 ms), so the lower bound allows that tolerance; the upper bound stays finite.
+const TIMER_TOLERANCE_MS = 5;
+const ELAPSED_UPPER_BOUND_MS = 1000;
+
+function assertElapsedWithinTimeout(elapsedMs, timeoutMs) {
+  assert.ok(Number.isFinite(elapsedMs), `elapsedMs must be finite: ${elapsedMs}`);
+  assert.ok(elapsedMs >= timeoutMs - TIMER_TOLERANCE_MS, `elapsedMs ${elapsedMs} is below ${timeoutMs} ms minus tolerance`);
+  assert.ok(elapsedMs < ELAPSED_UPPER_BOUND_MS, `elapsedMs ${elapsedMs} is not finite-bounded`);
 }
 
 function fakePage({
@@ -56,7 +68,8 @@ test('AC1 the inventory has eleven page types and parallel recorders keep separa
   assert.deepEqual(PAGE_TYPES.map(item => item.page), [
     'Sign in', 'Dashboard', 'Nodes', 'Node detail', 'Results', 'Statistics', 'IP & location', 'ISPs', 'Schedules', 'Alerts', 'Settings',
   ]);
-  assert.deepEqual(EVIDENCE_LIMITS, { captureMs: 5000, imageBytes: 8 * 1024 * 1024, runBytes: 256 * 1024 * 1024, overheadMs: 60000 });
+  assert.deepEqual(EVIDENCE_LIMITS, { captureMs: 5000, statisticsCaptureMs: 12000,
+    imageBytes: 8 * 1024 * 1024, runBytes: 256 * 1024 * 1024, overheadMs: 60000 });
   const root = await fixtureRoot();
   const [first, second] = await Promise.all([
     createEvidence({ root, sourceCommit, partial: true }),
@@ -74,7 +87,7 @@ test('AC1 the inventory has eleven page types and parallel recorders keep separa
   assert.equal((await fs.readFile(b.file)).toString(), 'masked-image');
 });
 
-test('AC1 a full run indexes every normalized page with source, scenario, viewport, theme and timestamp', async () => {
+test('AC2 JOOST-329 a full run indexes every page with source commit, phase events and image digests', async () => {
   const root = await fixtureRoot();
   const evidence = await createEvidence({ root, sourceCommit });
   evidence.setScenario('SC-QUALITY-01');
@@ -94,11 +107,178 @@ test('AC1 a full run indexes every normalized page with source, scenario, viewpo
   assert.ok(entries.every(row => row.sourceCommit === sourceCommit && row.run === evidence.runId && row.worker === evidence.workerId));
   assert.ok(entries.every(row => row.theme === 'light' && row.viewport.width === 1440 && row.viewport.height === 900));
   assert.ok(entries.every(row => Number.isFinite(Date.parse(row.timestamp)) && !row.file.startsWith('/')));
+  for (const row of entries) {
+    const image = await fs.readFile(join(evidence.directory, row.file));
+    assert.equal(row.sha256, createHash('sha256').update(image).digest('hex'));
+    assert.equal(row.deadlineMs, row.page === 'Statistics' ? 12000 : 5000);
+    assert.ok(Number.isInteger(row.themeMs) && row.themeMs >= 0);
+    assert.ok(Number.isInteger(row.screenshotMs) && row.screenshotMs >= 0);
+    assert.deepEqual(row.phaseEvents.map(event => [event.phase, event.outcome]),
+      [['theme', 'completed'], ['screenshot', 'completed']]);
+    assert.ok(row.phaseEvents.every(event => Number.isInteger(event.startMs) && Number.isInteger(event.endMs)
+      && event.startMs >= 0 && event.endMs >= event.startMs));
+    assert.ok(row.phaseEvents[0].endMs <= row.phaseEvents[1].startMs);
+  }
   assert.equal(new Set(paths).size, PAGE_TYPES.length);
   const manifest = await fs.readFile(join(evidence.directory, 'manifest.jsonl'), 'utf8');
   for (const secret of ['private-node-id', 'private-query', 'query-secret']) assert.equal(manifest.includes(secret), false);
   assert.equal(result.missing.length, 0);
   assert.equal(result.totalBytes, result.imageBytes + result.manifestBytes);
+});
+
+test('AC1 JOOST-329 a six-second Statistics capture fails under five seconds and saves under twelve', async () => {
+  const root = await fixtureRoot();
+  const oldEvidence = await createEvidence({ root, sourceCommit, partial: true,
+    limits: { statisticsCaptureMs: 5000 } });
+  const oldPage = fakePage({ url: 'https://example.test/#/stats', screenshot: async () => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    return Buffer.from('masked-statistics-control');
+  } });
+  const oldCapture = await oldEvidence.capturePage(oldPage);
+  const oldSummary = await oldEvidence.finish();
+  const [oldRow] = (await rows(oldEvidence.directory)).filter(entry => entry.kind === 'baseline');
+  assert.equal(oldCapture.status, 'failed');
+  assert.equal(oldCapture.diagnostic, 'capture-timeout');
+  assert.equal(oldSummary.ok, false);
+  assert.equal(oldPage.calls[0].timeout, 5000);
+  assert.equal(oldRow.deadlineMs, 5000);
+  assert.equal(oldRow.sha256, undefined);
+
+  const evidence = await createEvidence({ root, sourceCommit, partial: true });
+  const payload = Buffer.from('masked-statistics-control');
+  const page = fakePage({ url: 'https://example.test/#/stats', screenshot: async () => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    return payload;
+  } });
+  const captured = await evidence.capturePage(page);
+  const summary = await evidence.finish();
+  const [row] = (await rows(evidence.directory)).filter(entry => entry.kind === 'baseline');
+  assert.equal(captured.status, 'saved');
+  assert.equal(summary.ok, true);
+  assert.equal(page.calls[0].timeout, EVIDENCE_LIMITS.statisticsCaptureMs);
+  assert.equal(row.deadlineMs, 12000);
+  assert.equal(row.sha256, createHash('sha256').update(payload).digest('hex'));
+  assert.deepEqual(row.phaseEvents.map(event => [event.phase, event.outcome]),
+    [['theme', 'completed'], ['screenshot', 'completed']]);
+  assert.ok(row.phaseEvents[1].endMs - row.phaseEvents[1].startMs >= 5900);
+  assert.deepEqual(await fs.readFile(captured.file), payload);
+});
+
+test('AC1 AC2 JOOST-329 Statistics hangs fail within a finite bound with phase diagnostics', async () => {
+  const root = await fixtureRoot();
+  const limits = { captureMs: 10, statisticsCaptureMs: 20 };
+  const statistics = await createEvidence({ root, sourceCommit, partial: true, limits });
+  const statsPage = fakePage({ url: 'https://example.test/#/stats', screenshot: () => new Promise(() => {}) });
+  const statsResult = await statistics.capturePage(statsPage);
+  assert.equal(statsResult.status, 'failed');
+  assert.equal(statsResult.diagnostic, 'capture-timeout');
+  assert.equal(statsPage.calls[0].timeout, 20);
+  const statsRow = (await rows(statistics.directory)).find(row => row.kind === 'baseline');
+  assert.equal(statsRow.phase, 'screenshot');
+  assert.equal(statsRow.deadlineMs, 20);
+  assertElapsedWithinTimeout(statsRow.elapsedMs, 20);
+  assert.deepEqual(statsRow.phaseEvents.map(event => [event.phase, event.outcome]),
+    [['theme', 'completed'], ['screenshot', 'timeout']]);
+  assert.ok(statsRow.phaseEvents[1].endMs - statsRow.phaseEvents[1].startMs >= 15);
+  assert.equal(statsRow.sha256, undefined);
+  await statistics.finish();
+
+  const dashboard = await createEvidence({ root, sourceCommit, partial: true, limits });
+  const dashboardPage = fakePage({ url: 'https://example.test/#/', screenshot: () => new Promise(() => {}) });
+  const dashboardResult = await dashboard.capturePage(dashboardPage);
+  assert.equal(dashboardResult.diagnostic, 'capture-timeout');
+  assert.equal(dashboardPage.calls[0].timeout, 10);
+  const dashboardRow = (await rows(dashboard.directory)).find(row => row.kind === 'baseline');
+  assert.equal(dashboardRow.deadlineMs, 10);
+  assert.equal(dashboardRow.phaseEvents[1].outcome, 'timeout');
+  await dashboard.finish();
+
+  const theme = await createEvidence({ root, sourceCommit, partial: true, limits });
+  const themePage = fakePage({ url: 'https://example.test/#/stats', evaluate: () => new Promise(() => {}) });
+  const themeResult = await theme.capturePage(themePage);
+  assert.equal(themeResult.diagnostic, 'capture-timeout');
+  const themeRow = (await rows(theme.directory)).find(row => row.kind === 'baseline');
+  assert.equal(themeRow.phase, 'theme');
+  assert.deepEqual(themeRow.phaseEvents.map(event => [event.phase, event.outcome]), [['theme', 'timeout']]);
+  await theme.finish();
+});
+
+test('AC1 JOOST-329 elapsed timeout assertion tolerates timer rounding but keeps both bounds', () => {
+  assert.doesNotThrow(() => assertElapsedWithinTimeout(19, 20));
+  assert.doesNotThrow(() => assertElapsedWithinTimeout(15, 20));
+  assert.doesNotThrow(() => assertElapsedWithinTimeout(999, 20));
+  assert.throws(() => assertElapsedWithinTimeout(14, 20), /below 20 ms/);
+  assert.throws(() => assertElapsedWithinTimeout(1000, 20), /not finite-bounded/);
+  assert.throws(() => assertElapsedWithinTimeout(Infinity, 20), /finite/);
+  assert.throws(() => assertElapsedWithinTimeout(undefined, 20), /finite/);
+});
+
+test('AC2 JOOST-329 saved and failed captures expose the canonical page id', async () => {
+  const root = await fixtureRoot();
+  const evidence = await createEvidence({ root, sourceCommit, partial: true, limits: { statisticsCaptureMs: 20 } });
+  evidence.setScenario('SC-QUALITY-01');
+
+  const saved = await evidence.capturePage(fakePage({
+    url: 'https://example.test/?query-secret=private#/nodes/private-node-id?token=private-query',
+  }));
+  assert.equal(saved.status, 'saved');
+
+  // Theme evaluation is the phase before an image path exists. The statistics id is already known.
+  const themeFailed = await evidence.capturePage(fakePage({
+    url: 'https://example.test/#/stats', evaluate: () => new Promise(() => {}),
+  }));
+  assert.equal(themeFailed.status, 'failed');
+  assert.equal(themeFailed.diagnostic, 'capture-timeout');
+  assert.equal(themeFailed.file, null);
+
+  const unknown = await evidence.capturePage(fakePage({ url: 'https://example.test/#/private-route?token=hidden' }));
+  assert.equal(unknown.status, 'failed');
+  assert.equal(unknown.diagnostic, 'page-not-in-inventory');
+
+  const optional = await evidence.captureOptional(fakePage({ url: 'https://example.test/#/not-a-page?token=optional-secret' }));
+  assert.equal(optional.status, 'saved');
+
+  const entries = await rows(evidence.directory);
+  const captures = entries.filter(row => row.kind === 'baseline' || row.kind === 'optional');
+  const allowed = new Set([...PAGE_TYPES.map(item => item.id), 'unknown']);
+  assert.ok(captures.every(row => allowed.has(row.pageId)));
+
+  const savedRow = captures.find(row => row.status === 'saved' && row.kind === 'baseline');
+  assert.equal(savedRow.pageId, 'node-detail');
+  assert.equal(savedRow.page, 'Node detail');
+  assert.equal(savedRow.route, '#/nodes/:id');
+  assert.equal(savedRow.deadlineMs, EVIDENCE_LIMITS.captureMs);
+  assert.equal(savedRow.sha256, createHash('sha256').update(Buffer.from('masked-image')).digest('hex'));
+
+  const themeRow = captures.find(row => row.phase === 'theme');
+  assert.equal(themeRow.pageId, 'statistics');
+  assert.equal(themeRow.page, 'Statistics');
+  assert.equal(themeRow.route, '#/stats');
+  assert.equal(themeRow.status, 'failed');
+  assert.equal(themeRow.diagnostic, 'capture-timeout');
+  assert.equal(themeRow.file, null);
+  assert.equal(themeRow.sha256, undefined);
+  assert.equal(themeRow.deadlineMs, 20);
+  assert.deepEqual(themeRow.phaseEvents.map(event => [event.phase, event.outcome]), [['theme', 'timeout']]);
+
+  const unknownRow = captures.find(row => row.diagnostic === 'page-not-in-inventory');
+  assert.equal(unknownRow.pageId, 'unknown');
+  assert.equal(unknownRow.page, 'Unknown');
+  assert.equal(unknownRow.route, 'unknown');
+  assert.equal(unknownRow.file, null);
+
+  const optionalRow = captures.find(row => row.kind === 'optional');
+  assert.equal(optionalRow.pageId, 'unknown');
+  assert.equal(optionalRow.page, 'Unknown');
+  assert.equal(optionalRow.route, 'unknown');
+  assert.equal(optionalRow.status, 'saved');
+  assert.ok(optionalRow.sha256);
+
+  const manifest = await fs.readFile(join(evidence.directory, 'manifest.jsonl'), 'utf8');
+  for (const secret of ['private-node-id', 'private-query', 'query-secret', 'hidden', 'private-route', 'not-a-page', 'optional-secret']) {
+    assert.equal(manifest.includes(secret), false);
+  }
+  await evidence.finish();
 });
 
 test('AC1 filtered navigation records visited pages and declares partial coverage', async () => {

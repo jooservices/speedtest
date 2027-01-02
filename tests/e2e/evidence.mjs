@@ -1,11 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { threadId } from 'node:worker_threads';
 
 const MEBIBYTE = 1024 * 1024;
 const SUMMARY_RESERVE = 4096;
-export const EVIDENCE_LIMITS = Object.freeze({ captureMs: 5000, imageBytes: 8 * MEBIBYTE, runBytes: 256 * MEBIBYTE, overheadMs: 60000 });
+// A measured Statistics baseline exceeded the original capture deadline.
+// Keep its extra wait finite and leave every other capture at five seconds.
+export const EVIDENCE_LIMITS = Object.freeze({ captureMs: 5000, statisticsCaptureMs: 12000,
+  imageBytes: 8 * MEBIBYTE, runBytes: 256 * MEBIBYTE, overheadMs: 60000 });
 
 export const PAGE_TYPES = Object.freeze([
   { id: 'sign-in', page: 'Sign in', route: '#/signin' },
@@ -37,6 +40,11 @@ function pageForRoute(hash) {
   const route = hash.split('?')[0];
   if (/^#\/nodes\/[^/]+$/.test(route)) return PAGE_TYPES.find(item => item.id === 'node-detail');
   return PAGE_TYPES.find(item => item.route === route);
+}
+
+// Inventory ids only. An unrecognized route must not copy its hash into the manifest.
+function pageIdFor(item) {
+  return PAGE_TYPES.find(entry => entry.id === item?.id)?.id || 'unknown';
 }
 
 function safeScenario(value) {
@@ -99,13 +107,13 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
   // Every read from the page is bounded by the same capture deadline. A renderer that stops answering must
   // not hold the chain: captureFailure is awaited by the runner before it logs the failure and restores the
   // viewport, later captures queue behind it, and finish() waits for the chain to write its summary.
-  async function withCaptureDeadline(task) {
+  async function withCaptureDeadline(task, timeoutMs = limits.captureMs) {
     let timer;
     try {
       return await Promise.race([
         task,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error('capture timeout'), { code: 'CAPTURE_TIMEOUT' })), limits.captureMs);
+          timer = setTimeout(() => reject(Object.assign(new Error('capture timeout'), { code: 'CAPTURE_TIMEOUT' })), timeoutMs);
         }),
       ]);
     } finally {
@@ -113,17 +121,23 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
     }
   }
 
-  async function screenshotBuffer(page) {
+  async function screenshotBuffer(page, timeoutMs = limits.captureMs) {
     return withCaptureDeadline(page.screenshot({
       fullPage: false,
-      timeout: limits.captureMs,
+      timeout: timeoutMs,
       mask: [page.locator(SENSITIVE_SELECTOR)],
-    }));
+    }), timeoutMs);
   }
 
   async function captureSerial(page, kind, explicitPage) {
     const captureStarted = now();
+    const wallStarted = performance.now();
     let item = explicitPage;
+    let deadlineMs = limits.captureMs;
+    let phase = 'page-state';
+    let themeMs = null;
+    let screenshotMs = null;
+    const phaseEvents = [];
     let route = 'unknown';
     let viewport;
     let theme = 'unknown';
@@ -131,14 +145,34 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
     let file = '';
     let status = 'failed';
 
+    // Relative milliseconds carry no page content or absolute browser timing.
+    async function recordPhase(name, action) {
+      const started = performance.now();
+      let outcome = 'completed';
+      try {
+        return await action();
+      } catch (error) {
+        outcome = error?.code === 'CAPTURE_TIMEOUT' || error?.name === 'TimeoutError' ? 'timeout' : 'error';
+        throw error;
+      } finally {
+        phaseEvents.push({ phase: name, startMs: Math.max(0, Math.round(started - wallStarted)),
+          endMs: Math.max(0, Math.round(performance.now() - wallStarted)), outcome });
+      }
+    }
+
     try {
       const hash = new URL(page.url()).hash;
       item ||= pageForRoute(hash);
+      if (kind === 'baseline' && item?.id === 'statistics') deadlineMs = limits.statisticsCaptureMs;
       if (item) route = item.route;
       const size = page.viewportSize();
       if (!size) throw Object.assign(new Error('viewport unavailable'), { code: 'PAGE_STATE_UNAVAILABLE' });
       viewport = { width: size.width, height: size.height };
-      const themeValue = await withCaptureDeadline(page.evaluate(() => document.documentElement.getAttribute('data-theme')));
+      phase = 'theme';
+      const themeStarted = performance.now();
+      const themeValue = await recordPhase('theme', () => withCaptureDeadline(
+        page.evaluate(() => document.documentElement.getAttribute('data-theme')), deadlineMs));
+      themeMs = Math.max(0, Math.round(performance.now() - themeStarted));
       if (themeValue === 'dark' || themeValue === 'light') theme = themeValue;
     } catch (error) {
       diagnostic = error?.code === 'CAPTURE_TIMEOUT' || error?.name === 'TimeoutError' ? 'capture-timeout'
@@ -151,13 +185,16 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       const prefix = kind === 'failure' ? `failures/${safeScenario(scenario)}-${index}`
         : kind === 'baseline' ? `pages/${item.id}` : `optional/${String(index).padStart(5, '0')}`;
       file = `${prefix}.png`;
-      let phase = 'screenshot';
+      phase = 'screenshot';
       try {
-        const image = await screenshotBuffer(page);
+        const screenshotStarted = performance.now();
+        const image = await recordPhase('screenshot', () => screenshotBuffer(page, deadlineMs));
+        screenshotMs = Math.max(0, Math.round(performance.now() - screenshotStarted));
         if (!Buffer.isBuffer(image)) throw Object.assign(new Error('invalid screenshot buffer'), { code: 'SCREENSHOT_FAILED' });
         const row = {
-          sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', theme, viewport,
+          sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', pageId: pageIdFor(item), theme, viewport,
           timestamp: new Date().toISOString(), file, status: 'saved', kind, bytes: image.length,
+          sha256: createHash('sha256').update(image).digest('hex'), deadlineMs, themeMs, screenshotMs, phaseEvents,
         };
         const rowBytes = Buffer.byteLength(`${JSON.stringify(row)}\n`);
         if (image.length > limits.imageBytes) throw Object.assign(new Error('image size limit'), { code: 'IMAGE_SIZE_LIMIT' });
@@ -189,9 +226,9 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
       failed = true;
       failures.add(diagnostic);
       const row = {
-        sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', theme, viewport,
+        sourceCommit, run: runId, worker: workerId, scenario, route, page: item?.page || 'Unknown', pageId: pageIdFor(item), theme, viewport,
         timestamp: new Date().toISOString(), file: file || null, status: 'failed', kind,
-        diagnostic,
+        diagnostic, phase, elapsedMs: Math.max(0, Math.round(performance.now() - wallStarted)), deadlineMs, phaseEvents,
       };
       await append(row);
     }
@@ -219,7 +256,7 @@ export async function createEvidence({ root, sourceCommit, partial = false, io =
           failed = true;
           failures.add('page-not-in-inventory');
           await append({
-            sourceCommit, run: runId, worker: workerId, scenario, route: 'unknown', page: 'Unknown', theme: 'unknown', viewport: null,
+            sourceCommit, run: runId, worker: workerId, scenario, route: 'unknown', page: 'Unknown', pageId: pageIdFor(null), theme: 'unknown', viewport: null,
             timestamp: new Date().toISOString(), file: null, status: 'failed', kind: 'baseline', diagnostic: 'page-not-in-inventory',
           });
           return { status: 'failed', file: null, diagnostic: 'page-not-in-inventory' };
