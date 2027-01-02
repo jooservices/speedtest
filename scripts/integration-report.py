@@ -9,7 +9,6 @@ counts. It never holds raw output, subtest names or stderr. An explicit
 SPEEDTEST_GEO_TEST_JSON_PATH under the local temp directory captures only geo-package
 JSON events to a new mode-0600 file for private diagnosis; it is never echoed in the summary.
 """
-from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 SUMMARY_LIMIT = 8192
 MAX_LINE = 1 << 20
@@ -63,10 +63,18 @@ GEO_PACKAGES = frozenset({"github.com/jooservices/speedtest/internal/center/geo"
 GEO_RAW_ENV = "SPEEDTEST_GEO_TEST_JSON_PATH"
 GEO_RAW_LIMIT = 16 * 1024 * 1024
 GEO_RAW_CAP_MESSAGE = "integration-report: private geo capture exceeded its 16 MiB limit\n"
+GEO_RAW_IO_MESSAGE = "integration-report: private geo capture I/O failed\n"
+# With an owned process group, cancellation waits this long for the leader before killing the group.
+# It stays well under a caller's 0.5 s TERM-to-KILL escalation.
+CANCEL_GRACE = 0.2
 
 
 class CaptureLimitExceeded(Exception):
     """The private geo capture reached its size cap. It carries no event text or path."""
+
+
+class CaptureIOError(Exception):
+    """A private geo capture write or close failed. It carries no event text, path or errno."""
 
 
 def sanitize(name):
@@ -383,6 +391,13 @@ def wait_unreaped(child):
         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
 
 
+def leader_exited(child):
+    """Report, without reaping, whether the child has exited."""
+    if not hasattr(os, "waitid"):
+        return False
+    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
 def signal_child(child, signum, own_group):
     """Signal the child, or its whole process group when it leads a session this reporter created."""
     if own_group:
@@ -394,45 +409,139 @@ def signal_child(child, signum, own_group):
         os.kill(child.pid, signum)
 
 
-def supervise(child, report, geo_raw=None, own_group=False):
-    """Pump the event stream and forward SIGINT/SIGTERM. Return (returncode, caught signal).
+class Signals:
+    """Own SIGINT/SIGTERM handling from before the child exists until its group is reaped.
+
+    Without an owned group a signal is forwarded to the child. With one, the signal is sent to the
+    group, given CANCEL_GRACE to end the leader, and then the whole group is killed. That bounds the
+    abort below a caller's own TERM-to-KILL escalation even when a descendant ignores the signal or
+    keeps stdout open. Every group signal is sent while the leader is still unreaped, so the group id
+    cannot belong to anyone else. Once retire() is called nothing is signalled again.
+    """
+
+    def __init__(self):
+        self.caught = []
+        self.child = None
+        self.own_group = False
+        self.retired = False
+        self.stopping = False
+        self.previous = {}
+
+    def install(self):
+        self.previous = {sig: signal.signal(sig, self.handle) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    def restore(self):
+        for sig, handler in self.previous.items():
+            signal.signal(sig, handler)
+        self.previous = {}
+
+    def attach(self, child, own_group):
+        """Register the running child, and act at once on a signal that arrived before it existed."""
+        self.child = child
+        self.own_group = own_group
+        if self.caught:
+            self.deliver(self.caught[0])
+
+    def retire(self):
+        """Stop signalling. Call before the leader is reaped."""
+        self.retired = True
+
+    def handle(self, signum, _frame):
+        self.caught.append(signum)
+        self.deliver(signum)
+
+    def deliver(self, signum):
+        if self.child is None or self.retired:
+            return
+        if not self.own_group:
+            signal_child(self.child, signum, False)
+            return
+        if self.stopping:
+            return
+        self.stopping = True
+        signal_child(self.child, signum, True)
+        deadline = time.monotonic() + CANCEL_GRACE
+        while time.monotonic() < deadline and not leader_exited(self.child):
+            time.sleep(0.01)
+        signal_child(self.child, signal.SIGKILL, True)
+
+
+def write_exactly(sink, data):
+    """Write data in one call. A failed, refused or short write is an I/O failure, never a success."""
+    try:
+        written = sink.write(data)
+    except OSError:
+        raise CaptureIOError() from None
+    if written != len(data):
+        raise CaptureIOError()
+
+
+def supervise(child, report, geo_raw=None, own_group=False, signals=None):
+    """Pump the event stream. Return (returncode, caught signal).
 
     With own_group the child was started as the leader of its own session, so its pid is also its
     process group id. The leader stays unreaped until it is waited for here, so that group id cannot
-    be reused while a signal or the cap-abort kill is sent to it.
+    be reused while a signal or an abort kill is sent to it. Any failure, including a capture write
+    or the final sink close, kills the group before the leader is reaped. An interrupted run keeps its
+    interrupted result: capture errors after the signal are ignored. The sink is closed here on
+    success and by the caller on every other path.
     """
-    caught = []
-    exited = []
     geo_bytes = 0
-
-    def forward(signum, _frame):
-        caught.append(signum)
-        if not exited:
-            signal_child(child, signum, own_group)
-
-    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
+    owner = signals is None
+    if owner:
+        signals = Signals()
+        signals.install()
     try:
+        signals.attach(child, own_group)
         with child.stdout:
             for raw in iter(lambda: child.stdout.readline(MAX_LINE), b""):
                 event = report.feed(raw)
+                if signals.caught:
+                    geo_raw = None  # interrupted: collect no more capture bytes
                 if geo_raw is not None and event is not None and event.get("Package") in GEO_PACKAGES:
                     geo_bytes += len(raw)
                     if geo_bytes > GEO_RAW_LIMIT:
-                        if own_group:
-                            signal_child(child, signal.SIGKILL, True)
-                            # Disarm forwarding before the wait reaps the leader, so a queued signal
-                            # cannot reach a reused process group.
-                            exited.append(True)
-                            child.wait()
-                        raise CaptureLimitExceeded()
-                    geo_raw.write(raw)
+                        # A cap reached before any signal stays primary; afterwards the run is interrupted.
+                        if not signals.caught:
+                            raise CaptureLimitExceeded()
+                        geo_raw = None
+                    else:
+                        try:
+                            write_exactly(geo_raw, raw)
+                        except CaptureIOError:
+                            if not signals.caught:
+                                raise
+                            geo_raw = None
         wait_unreaped(child)
-        exited.append(True)
+        if geo_raw is not None:
+            try:
+                geo_raw.close()
+            except OSError:
+                if not signals.caught:
+                    raise CaptureIOError() from None
+        signals.retire()
         returncode = child.wait()
+    except BaseException:
+        if own_group and not signals.retired:
+            signal_child(child, signal.SIGKILL, True)
+            # Disarm signalling before the wait reaps the leader, so a queued signal cannot reach a
+            # reused process group.
+            signals.retire()
+            child.wait()
+        raise
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-    return returncode, caught[0] if caught else 0
+        if owner:
+            signals.restore()
+    return returncode, signals.caught[0] if signals.caught else 0
+
+
+def close_quietly(sink):
+    """Close the private capture. A secondary failure never replaces the primary result."""
+    if sink is not None:
+        try:
+            sink.close()
+        except (OSError, ValueError):
+            pass
 
 
 def main(argv):
@@ -442,6 +551,7 @@ def main(argv):
         return 2
     report = Report()
     raw_path = os.environ.get(GEO_RAW_ENV)
+    sink = None
     if raw_path:
         path = Path(raw_path)
         temp_root = Path("/tmp")
@@ -454,17 +564,26 @@ def main(argv):
         except OSError:
             sys.stderr.write("integration-report: cannot create private geo capture\n")
             return 2
-        geo_raw = os.fdopen(raw_fd, "wb", buffering=0)
-    else:
-        geo_raw = nullcontext(None)
+        try:
+            sink = os.fdopen(raw_fd, "wb", buffering=0)
+        except OSError:
+            os.close(raw_fd)
+            sys.stderr.write(GEO_RAW_IO_MESSAGE)
+            return 127
+    # Opt-in capture installs handling before the spawn; otherwise supervise registers it as before.
+    signals = Signals() if sink is not None else None
+    if signals is not None:
+        signals.install()
     try:
-        with geo_raw as capture:
-            # Only raw capture owns a session, so its whole tree can be stopped at the cap.
-            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     start_new_session=capture is not None)
-            returncode, signum = supervise(child, report, capture, own_group=capture is not None)
+        # Only raw capture owns a session, so its whole tree can be stopped on failure or cancellation.
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 start_new_session=sink is not None)
+        returncode, signum = supervise(child, report, sink, own_group=sink is not None, signals=signals)
     except CaptureLimitExceeded:
         sys.stderr.write(GEO_RAW_CAP_MESSAGE)
+        return 127
+    except CaptureIOError:
+        sys.stderr.write(GEO_RAW_IO_MESSAGE)
         return 127
     except OSError as error:
         if "child" in locals() and child.poll() is None:
@@ -476,6 +595,10 @@ def main(argv):
                 child.wait()
         sys.stderr.write(f"integration-report: cannot run {sanitize(command[0])}: {error.strerror}\n")
         return 127
+    finally:
+        if signals is not None:
+            signals.restore()
+        close_quietly(sink)
     status, code = verdict(report, returncode, signum)
     sys.stdout.buffer.write(render(report, status, code).encode("ascii"))
     sys.stdout.buffer.flush()

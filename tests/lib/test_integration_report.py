@@ -67,6 +67,93 @@ time.sleep(60)
 '''
 
 
+# A fake `go` for capture failures and cancellation. It starts a delayed descendant in the owned
+# group (optionally ignoring SIGTERM, optionally keeping stdout), waits for it, emits one geo event,
+# then stays alive until it is stopped.
+HOLD_GO = '''import json
+import os
+import subprocess
+import sys
+import time
+
+CHILD = (
+    "import os,signal,time\\n"
+    "if os.environ.get('FAKE_GO_IGNORE_TERM'): signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+    "open(os.environ['FAKE_GO_READY'], 'w').close()\\n"
+    "time.sleep(1.5)\\n"
+    "open(os.environ['FAKE_GO_SENTINEL'], 'w').close()\\n"
+)
+keep = None if os.environ.get("FAKE_GO_HOLD_STDOUT") else subprocess.DEVNULL
+subprocess.Popen([sys.executable, "-c", CHILD], stdout=keep, stderr=subprocess.DEVNULL)
+while not os.path.exists(os.environ["FAKE_GO_READY"]):
+    time.sleep(0.02)
+if os.environ.get("FAKE_GO_IGNORE_TERM"):
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+package = "github.com/jooservices/speedtest/internal/center/geo"
+sys.stdout.write(json.dumps({"Action": "output", "Package": package, "Test": "TestGeo",
+                             "Output": "SENTINEL-6f1d2c-secret\\n"}) + "\\n")
+sys.stdout.flush()
+if os.environ.get("FAKE_GO_EXIT_NOW"):
+    sys.exit(0)
+time.sleep(60)
+'''
+
+# Runs main() in-process with an injected failing sink or an injected signal right after Popen.
+HARNESS = '''import errno, os, runpy, signal, subprocess, sys
+
+module = runpy.run_path(sys.argv[1])
+mode = os.environ["HARNESS_MODE"]
+real_fdopen = os.fdopen
+
+
+class Sink:
+    def __init__(self, inner):
+        self.inner = inner
+
+    def write(self, data):
+        if mode == "short":
+            return self.inner.write(data[:-1]) if data[:-1] else 0
+        if mode == "noprogress":
+            return 0
+        if mode == "enospc":
+            raise OSError(errno.ENOSPC, "no space left at /private/secret")
+        return self.inner.write(data)
+
+    def close(self):
+        self.inner.close()
+        if mode in ("eio", "eio-cap", "feedsig", "feedsig-eio"):
+            raise OSError(errno.EIO, "close failed at /private/secret")
+
+
+if mode in ("short", "noprogress", "enospc", "eio", "eio-cap", "feedsig", "feedsig-eio"):
+    os.fdopen = lambda fd, *a, **k: Sink(real_fdopen(fd, *a, **k))
+if mode in ("eio-cap", "feedsig", "feedsig-eio"):
+    module["main"].__globals__["GEO_RAW_LIMIT"] = 1
+if mode in ("feedsig", "feedsig-eio"):
+    # SIGTERM lands right after the geo event is parsed and before the cap check.
+    real_feed = module["Report"].feed
+
+    def feed(self, raw):
+        event = real_feed(self, raw)
+        if event is not None and event.get("Package", "").endswith("/geo"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        return event
+
+    module["Report"].feed = feed
+if mode == "startup":
+    real_popen = subprocess.Popen
+
+    def popen(*a, **k):
+        child = real_popen(*a, **k)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return child
+
+    subprocess.Popen = popen
+sys.exit(module["main"](sys.argv[2:]))
+'''
+
+
 def event(action, package="", test="", **fields):
     record = {"Action": action}
     if package:
@@ -278,6 +365,146 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertIn(SENTINEL, capture.read_text(encoding="utf-8"))
         time.sleep(2.5)  # longer than the descendant's delay
         self.assertFalse(sentinel.exists(), "the owned descendant survived the reporter")
+
+    def hold(self, mode, popen_kwargs=None, **extra):
+        """Start the reporter under the harness with a capture path and a fake go that holds a descendant."""
+        go = self.dir / "go-hold"
+        go.write_text(f"#!{sys.executable}\n" + HOLD_GO, encoding="utf-8")
+        go.chmod(0o755)
+        harness = self.dir / "harness.py"
+        harness.write_text(HARNESS, encoding="utf-8")
+        self.capture = self.dir / "speedtest-geo-hold.jsonl"
+        self.sentinel = self.dir / "descendant-ran"
+        self.ready = self.dir / "descendant-ready"
+        env = self.env("", FAKE_GO_SENTINEL=str(self.sentinel), FAKE_GO_READY=str(self.ready),
+                       SPEEDTEST_GEO_TEST_JSON_PATH=str(self.capture), HARNESS_MODE=mode, **extra)
+        return subprocess.Popen([sys.executable, str(harness), str(SCRIPT), str(go), *GO_ARGS], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **(popen_kwargs or {}))
+
+    def assert_descendant_stopped(self, started=True):
+        # A startup interruption may end the tree before the descendant has run at all.
+        self.assertTrue(self.ready.exists() or not started, "the descendant must have started")
+        time.sleep(2.2)  # longer than the descendant's delay
+        self.assertFalse(self.sentinel.exists(), "the owned descendant survived the reporter")
+
+    def test_capture_sink_failures_report_constant_message_and_stop_owned_tree(self):
+        for mode in ("short", "noprogress", "enospc", "eio"):
+            with self.subTest(mode):
+                for name in ("descendant-ran", "descendant-ready"):
+                    (self.dir / name).unlink(missing_ok=True)
+                (self.dir / "speedtest-geo-hold.jsonl").unlink(missing_ok=True)
+                run = self.hold(mode, FAKE_GO_EXIT_NOW="1" if mode == "eio" else "")
+                out, err = run.communicate(timeout=60)
+                self.assertEqual(run.returncode, 127)
+                self.assertEqual(err.decode(), "integration-report: private geo capture I/O failed\n")
+                self.assertEqual(out, b"")
+                self.assertNotIn(b"/private/secret", err)
+                self.assertNotIn(SENTINEL.encode(), out + err)
+                self.assertEqual(self.capture.stat().st_mode & 0o777, 0o600)
+                self.assert_descendant_stopped()
+
+    def test_capture_close_failure_never_replaces_cap_diagnostic(self):
+        run = self.hold("eio-cap")
+        out, err = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, 127)
+        self.assertEqual(err.decode(), "integration-report: private geo capture exceeded its 16 MiB limit\n")
+        self.assertEqual(out, b"")
+        self.assert_descendant_stopped()
+
+    def test_capture_close_failure_never_replaces_interrupted_result(self):
+        run = self.hold("eio")
+        deadline = time.monotonic() + 30
+        while not self.capture.exists() or not self.capture.stat().st_size:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        run.send_signal(signal.SIGINT)
+        out, err = run.communicate(timeout=30)
+        self.assertEqual(run.returncode, 130)
+        self.assertIn("result: INTERRUPTED (signal 2) (exit 130)", self.summary(out.decode()))
+        self.assertEqual(err, b"")
+        self.assert_descendant_stopped()
+
+    def test_signal_during_startup_stops_owned_tree_and_keeps_143(self):
+        run = self.hold("startup", FAKE_GO_IGNORE_TERM="1")
+        out, err = run.communicate(timeout=30)
+        self.assertEqual(run.returncode, 128 + signal.SIGTERM)
+        self.assertIn("result: INTERRUPTED (signal 15) (exit 143)", self.summary(out.decode()))
+        self.assertEqual(err, b"")
+        self.assert_descendant_stopped(started=False)
+
+    def test_signal_after_parse_before_cap_check_keeps_interrupted_result(self):
+        for mode in ("feedsig", "feedsig-eio"):
+            with self.subTest(mode):
+                for name in ("descendant-ran", "descendant-ready", "speedtest-geo-hold.jsonl"):
+                    (self.dir / name).unlink(missing_ok=True)
+                run = self.hold(mode)
+                out, err = run.communicate(timeout=60)
+                self.assertEqual(run.returncode, 128 + signal.SIGTERM)
+                self.assertIn("result: INTERRUPTED (signal 15) (exit 143)", self.summary(out.decode()))
+                self.assertEqual(err, b"")
+                self.assertEqual(self.capture.read_bytes(), b"", "no capture byte after the signal")
+                self.assert_descendant_stopped()
+
+    def test_default_mode_registers_handlers_only_in_supervise(self):
+        module = runpy.run_path(str(SCRIPT))
+        seen = []
+        real = signal.signal
+        main = module["main"]
+
+        def spy(sig, handler):
+            seen.append(sig)
+            return real(sig, handler)
+
+        with mock.patch.object(signal, "signal", spy), \
+                mock.patch.object(module["subprocess"], "Popen", side_effect=lambda *a, **k: seen.append("popen") or (_ for _ in ()).throw(FileNotFoundError(2, "x"))):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SPEEDTEST_GEO_TEST_JSON_PATH", None)
+                self.assertEqual(main(["go", "test"]), 127)
+        self.assertEqual(seen, ["popen"], "no handler before spawn without capture")
+
+    def test_term_ignoring_descendant_holding_stdout_is_stopped_within_runner_grace(self):
+        run = self.hold("plain", {"start_new_session": True}, FAKE_GO_IGNORE_TERM="1", FAKE_GO_HOLD_STDOUT="1")
+        deadline = time.monotonic() + 30
+        while not self.capture.exists() or not self.capture.stat().st_size:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        started = time.monotonic()
+        os.killpg(run.pid, signal.SIGTERM)  # the runner reaches only the reporter's own group
+        try:
+            run.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            os.killpg(run.pid, signal.SIGKILL)
+            run.wait()
+        elapsed = time.monotonic() - started
+        out = run.stdout.read().decode()
+        run.stdout.close()
+        run.stderr.close()
+        self.assertEqual(run.returncode, 128 + signal.SIGTERM, "the reporter needed the runner's KILL")
+        self.assertLess(elapsed, 0.5)
+        self.assertIn("result: INTERRUPTED (signal 15) (exit 143)", self.summary(out))
+        self.assert_descendant_stopped()
+
+    def test_supervise_rejects_short_and_refused_writes_without_a_success_result(self):
+        module = runpy.run_path(str(SCRIPT))
+        package = "github.com/jooservices/speedtest/internal/center/geo"
+        raw = event("output", package, "TestGeo", Output=SENTINEL + "\n").encode()
+
+        class Sink:
+            def __init__(self, result):
+                self.result = result
+
+            def write(self, data):
+                return len(data) - 1 if self.result == "short" else self.result
+
+            def close(self):
+                pass
+
+        for result in ("short", 0, None):
+            with self.subTest(result):
+                child = type("Child", (), {"stdout": io.BytesIO(raw)})()
+                with self.assertRaises(module["CaptureIOError"]):
+                    module["supervise"](child, module["Report"](), Sink(result))
+
 
     def test_child_exit_status_is_preserved(self):
         code, out, _ = self.run_report(PASSING, exit_code=3)
