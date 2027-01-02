@@ -41,6 +41,32 @@ sys.exit(int(os.environ.get("FAKE_GO_EXIT", "0")))
 '''
 
 
+# A fake `go` for the cap abort. It starts a descendant that would write a sentinel file after a
+# short delay, waits until that descendant runs, then floods geo events beyond the test's tiny cap.
+FLOOD_GO = '''import json
+import os
+import subprocess
+import sys
+import time
+
+CHILD = (
+    "import os,time\\n"
+    "open(os.environ['FAKE_GO_READY'], 'w').close()\\n"
+    "time.sleep(1.5)\\n"
+    "open(os.environ['FAKE_GO_SENTINEL'], 'w').close()\\n"
+)
+subprocess.Popen([sys.executable, "-c", CHILD], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not os.path.exists(os.environ["FAKE_GO_READY"]):
+    time.sleep(0.02)
+package = "github.com/jooservices/speedtest/internal/center/geo"
+for index in range(200):
+    line = {"Action": "output", "Package": package, "Test": "TestGeo", "Output": "%s %d\\n" % ("SENTINEL-6f1d2c-secret", index)}
+    sys.stdout.write(json.dumps(line) + "\\n")
+    sys.stdout.flush()
+time.sleep(60)
+'''
+
+
 def event(action, package="", test="", **fields):
     record = {"Action": action}
     if package:
@@ -125,7 +151,7 @@ def watch_stream(*attempts, package=IPWATCH_PACKAGE):
 
 class IntegrationReportTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.go = self.dir / "go"
@@ -220,9 +246,38 @@ class IntegrationReportTest(unittest.TestCase):
         module["supervise"].__globals__["GEO_RAW_LIMIT"] = len(first)
         child = type("Child", (), {"stdout": io.BytesIO(first + second)})()
         capture = io.BytesIO()
-        with self.assertRaisesRegex(OSError, "16 MiB limit"):
+        with self.assertRaises(module["CaptureLimitExceeded"]):
             module["supervise"](child, module["Report"](), capture)
         self.assertEqual(capture.getvalue(), first)
+
+    def test_geo_capture_cap_abort_reports_constant_message_and_stops_owned_tree(self):
+        # The fake go starts a delayed descendant in its own process tree, then floods geo events.
+        go = self.dir / "go-flood"
+        go.write_text(f"#!{sys.executable}\n" + FLOOD_GO, encoding="utf-8")
+        go.chmod(0o755)
+        capture = self.dir / "speedtest-geo-cap.jsonl"
+        sentinel = self.dir / "descendant-ran"
+        ready = self.dir / "descendant-ready"
+        script = (
+            "import runpy,sys\n"
+            "module = runpy.run_path(sys.argv[1])\n"
+            "module['main'].__globals__['GEO_RAW_LIMIT'] = 2048\n"
+            "sys.exit(module['main'](sys.argv[2:]))\n")
+        env = self.env("", FAKE_GO_SENTINEL=str(sentinel), FAKE_GO_READY=str(ready),
+                       SPEEDTEST_GEO_TEST_JSON_PATH=str(capture))
+        done = subprocess.run([sys.executable, "-c", script, str(SCRIPT), str(go), *GO_ARGS],
+                              env=env, capture_output=True, timeout=60)
+        out, err = done.stdout.decode("utf-8"), done.stderr.decode("utf-8")
+        self.assertEqual(done.returncode, 127)
+        self.assertEqual(err, "integration-report: private geo capture exceeded its 16 MiB limit\n")
+        self.assertEqual(out, "")
+        self.assert_private(out, err, SENTINEL, str(go), str(self.dir), "None")
+        self.assertTrue(ready.exists(), "the descendant must have started before the cap")
+        self.assertEqual(capture.stat().st_mode & 0o777, 0o600)
+        self.assertLessEqual(capture.stat().st_size, 2048)
+        self.assertIn(SENTINEL, capture.read_text(encoding="utf-8"))
+        time.sleep(2.5)  # longer than the descendant's delay
+        self.assertFalse(sentinel.exists(), "the owned descendant survived the reporter")
 
     def test_child_exit_status_is_preserved(self):
         code, out, _ = self.run_report(PASSING, exit_code=3)

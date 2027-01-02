@@ -62,6 +62,11 @@ GEO_PACKAGES = frozenset({"github.com/jooservices/speedtest/internal/center/geo"
                           "github.com/jooservices/speedtest/internal/center/geo/budget"})
 GEO_RAW_ENV = "SPEEDTEST_GEO_TEST_JSON_PATH"
 GEO_RAW_LIMIT = 16 * 1024 * 1024
+GEO_RAW_CAP_MESSAGE = "integration-report: private geo capture exceeded its 16 MiB limit\n"
+
+
+class CaptureLimitExceeded(Exception):
+    """The private geo capture reached its size cap. It carries no event text or path."""
 
 
 def sanitize(name):
@@ -378,8 +383,24 @@ def wait_unreaped(child):
         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
 
 
-def supervise(child, report, geo_raw=None):
-    """Pump the event stream and forward SIGINT/SIGTERM. Return (returncode, caught signal)."""
+def signal_child(child, signum, own_group):
+    """Signal the child, or its whole process group when it leads a session this reporter created."""
+    if own_group:
+        try:
+            os.killpg(child.pid, signum)
+        except ProcessLookupError:
+            pass
+    else:
+        os.kill(child.pid, signum)
+
+
+def supervise(child, report, geo_raw=None, own_group=False):
+    """Pump the event stream and forward SIGINT/SIGTERM. Return (returncode, caught signal).
+
+    With own_group the child was started as the leader of its own session, so its pid is also its
+    process group id. The leader stays unreaped until it is waited for here, so that group id cannot
+    be reused while a signal or the cap-abort kill is sent to it.
+    """
     caught = []
     exited = []
     geo_bytes = 0
@@ -387,7 +408,7 @@ def supervise(child, report, geo_raw=None):
     def forward(signum, _frame):
         caught.append(signum)
         if not exited:
-            os.kill(child.pid, signum)
+            signal_child(child, signum, own_group)
 
     previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -397,7 +418,13 @@ def supervise(child, report, geo_raw=None):
                 if geo_raw is not None and event is not None and event.get("Package") in GEO_PACKAGES:
                     geo_bytes += len(raw)
                     if geo_bytes > GEO_RAW_LIMIT:
-                        raise OSError("private geo capture exceeded its 16 MiB limit")
+                        if own_group:
+                            signal_child(child, signal.SIGKILL, True)
+                            # Disarm forwarding before the wait reaps the leader, so a queued signal
+                            # cannot reach a reused process group.
+                            exited.append(True)
+                            child.wait()
+                        raise CaptureLimitExceeded()
                     geo_raw.write(raw)
         wait_unreaped(child)
         exited.append(True)
@@ -432,8 +459,13 @@ def main(argv):
         geo_raw = nullcontext(None)
     try:
         with geo_raw as capture:
-            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            returncode, signum = supervise(child, report, capture)
+            # Only raw capture owns a session, so its whole tree can be stopped at the cap.
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     start_new_session=capture is not None)
+            returncode, signum = supervise(child, report, capture, own_group=capture is not None)
+    except CaptureLimitExceeded:
+        sys.stderr.write(GEO_RAW_CAP_MESSAGE)
+        return 127
     except OSError as error:
         if "child" in locals() and child.poll() is None:
             child.terminate()
