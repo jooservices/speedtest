@@ -405,6 +405,9 @@ export function resultsSuite(T) {
         const removeScoped = async () => {
           T.db(`DELETE FROM alert_events WHERE ${eventIDs}`);
           T.db(`DELETE FROM results WHERE ${resultIDs}`);
+          // History keeps its filters in module state, which only a reload clears for the next scenario.
+          await page.reload();
+          await T.settled();
         };
         if (T.evidence) await T.evidence.cleanup(removeScoped);
         else await removeScoped();
