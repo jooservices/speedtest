@@ -412,3 +412,118 @@ test('an initiating HTTP failure is not replaced by a later abort', async t => {
   assert.equal(Object.hasOwn(records[0], 'error'), false);
   assert.deepEqual(seen, []);
 });
+
+// Holds a CSRF token and a cached read, so a test can show the failed request touched neither.
+async function primed(respond) {
+  const calls = [];
+  const { ST, context } = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) { bytes.fill(5); },
+    fetch: async (url, init) => {
+      calls.push({ path: url.pathname, csrf: init.headers.get('X-CSRF-Token') });
+      if (url.pathname === '/api/auth/me') return Response.json(envelope({ csrfToken: 'kept' }));
+      if (url.pathname === '/api/target') return respond();
+      return Response.json(envelope({}));
+    }
+  });
+  await ST.api.session();
+  await ST.api.request('/api/kept', { cacheMs: 5000 });
+  context.location.hash = '#/nodes';
+  return { ST, context, calls };
+}
+
+async function failure(ST, options) {
+  const records = [];
+  const error = await ST.api.request('/api/target', {
+    ...options, operation: 'Nodes', diagnose: record => records.push(record)
+  }).then(() => { throw new Error('resolved'); }, caught => caught);
+  return { error, records };
+}
+
+async function assertStateKept({ ST, context, calls }) {
+  assert.equal(context.location.hash, '#/nodes');
+  const before = calls.length;
+  await ST.api.request('/api/kept', { cacheMs: 5000 });
+  assert.equal(calls.length, before, 'the cached read survives');
+  await ST.api.request('/api/probe', { method: 'POST' });
+  assert.equal(calls.length, before + 1, 'the CSRF token is not fetched again');
+  assert.equal(calls.at(-1).csrf, 'kept');
+}
+
+function assertOneRecord(records, reason, status) {
+  assert.deepEqual(records.map(record => [record.reason, record.status]), [[reason, status]]);
+}
+
+for (const status of [204, 304]) {
+  test(`an abort while a ${status} write response is handled cancels it without state changes`, async () => {
+    const controller = new AbortController();
+    // No await separates the two abort checks, so the status read is the only place to abort between them.
+    const app = await primed(() => ({
+      headers: new Headers(),
+      get status() { controller.abort(); return status; }
+    }));
+
+    const { error, records } = await failure(app.ST, { method: 'DELETE', signal: controller.signal });
+
+    assert.equal(error, controller.signal.reason);
+    assert.equal(error.name, 'AbortError');
+    assertOneRecord(records, 'canceled', status);
+    await assertStateKept(app);
+  });
+}
+
+test('an abort during response.json() rethrows the signal reason without state changes', async () => {
+  const controller = new AbortController();
+  const reason = new Error('left the page');
+  const app = await primed(() => ({
+    status: 200, ok: true, headers: new Headers(),
+    json: async () => { controller.abort(reason); throw new SyntaxError('truncated'); }
+  }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE', signal: controller.signal });
+
+  assert.equal(error, reason);
+  assertOneRecord(records, 'canceled', 200);
+  await assertStateKept(app);
+});
+
+test('an AbortError from response.json() without an aborted signal is rethrown unchanged', async () => {
+  const original = Object.assign(new Error('body stream aborted'), { name: 'AbortError' });
+  const app = await primed(() => ({
+    status: 200, ok: true, headers: new Headers(),
+    json: async () => { throw original; }
+  }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE' });
+
+  assert.equal(error, original);
+  assertOneRecord(records, 'canceled', 200);
+  await assertStateKept(app);
+});
+
+test('malformed JSON on an HTTP error keeps the status and is classified as an HTTP failure', async () => {
+  const app = await primed(() => new Response('broken', { status: 502 }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE' });
+
+  assert.equal(error.status, 502);
+  assert.notEqual(error.name, 'AbortError');
+  assert.match(error.message, /invalid JSON/);
+  assertOneRecord(records, 'http', 502);
+  await assertStateKept(app);
+});
+
+test('an abort after JSON is parsed cancels the write without state changes', async () => {
+  const controller = new AbortController();
+  const app = await primed(() => ({
+    status: 200, ok: true, headers: new Headers(),
+    json: async () => { controller.abort(); return envelope({}); }
+  }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE', signal: controller.signal });
+
+  assert.equal(error, controller.signal.reason);
+  assert.equal(error.name, 'AbortError');
+  assertOneRecord(records, 'canceled', 200);
+  await assertStateKept(app);
+});
