@@ -15,6 +15,7 @@ import (
 	"net/smtp"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -196,8 +197,9 @@ func negotiateSTARTTLS(client *smtp.Client, host string) (bool, error) {
 	}
 	if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
 		state, started := client.TLSConnectionState()
-		// Once the relay accepts the upgrade, an EOF during the unfinished handshake is a TLS failure.
-		if started && !state.HandshakeComplete && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		// Once the relay accepts the upgrade (220), an unfinished handshake that ends in EOF or a reset is a TLS
+		// failure. Every other error, including timeouts and closed connections, keeps the session classification.
+		if started && !state.HandshakeComplete && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)) {
 			return false, errTLS
 		}
 		return state.HandshakeComplete, sessionStage(err, errTLS)
