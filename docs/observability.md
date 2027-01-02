@@ -215,6 +215,15 @@ time, release, route and method. Callers can reuse values, including
 values from unrelated requests. A digest match alone cannot establish identity or uniqueness. Report multiple
 candidates as ambiguous. If you find no match, check the response status, log delivery and retention.
 
+A `GET /api/nodes` or `GET /api/results` is left uncommitted, and is not sent to Sentry, only when that request's own
+context is canceled (`r.Context().Err() == context.Canceled`): the client closed the connection, or a sibling bootstrap
+request aborted it. Its log line is INFO, message `http request`, with the fixed `stage=store`, `reason=canceled`,
+`method`, `route`, `release`, `duration_ms`, an opaque `request_id`, and `status` (`0` when the handler committed none).
+A caller-supplied response ID appears only as `response_id_sha256`. The line has no path, query, address, payload or
+error text. A store `context.Canceled` while that request context is still live is a dependency failure: HTTP 500,
+`reason=dependency`, and it is exported. A deadline (`reason=deadline`) or another store failure (`reason=dependency`)
+on those two reads remains a 500 outcome and is still exported. Other routes keep their existing problem responses.
+
 Use `stage` and `reason` to distinguish authentication, store and encoding failures. A legacy row without a matching
 event ID needs independent evidence before assigning a cause.
 

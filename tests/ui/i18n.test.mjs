@@ -987,7 +987,9 @@ for (const language of ['en', 'vi']) {
       ts: new Date(now - index * 60000).toISOString(), status: 'failed', failureClass: 'rate_limited', down: null, up: null, ping: null }));
     const changes = Array.from({ length: total }, (_, index) => ({ nodeId: server.data.node.id,
       ts: new Date(now - index * 60000).toISOString(), from: `203.0.113.${index % 250 + 1}`, to: `198.51.100.${index % 250 + 1}` }));
-    const events = Array.from({ length: total }, (_, index) => ({ ...server.data.event, id: `event-${index}` }));
+    const events = Array.from({ length: total }, (_, index) => ({ ...server.data.event, id: `event-${index}`,
+      ...(index < 7 && { title: `Fixture alert ${index + 1}` }), ...(index === total - 1 && { severity: 'info' }) }));
+    const expectedBadge = language === 'vi' ? '1.233' : '1233';
     const audit = Array.from({ length: total }, (_, index) => ({ id: `audit-${index}`, ts: new Date(now - index * 1000).toISOString(),
       actor: 'owner@example.com', action: 'settings.update', authMethod: 'session', targetType: 'settings', targetId: '', summary: 'Changed settings', remote: '127.0.0.1' }));
     let expandedNodes = false;
@@ -1001,6 +1003,12 @@ for (const language of ['en', 'vi']) {
     await page.route('**/api/ip/history**', async route => {
       if (new URL(route.request().url()).pathname !== '/api/ip/history') return route.continue();
       await fulfillListPage(route, changes);
+    });
+    await page.route('**/api/alerts/summary**', async route => {
+      if (new URL(route.request().url()).pathname !== '/api/alerts/summary') return route.continue();
+      const open = events.filter(event => !event.acked);
+      const badge = open.filter(event => event.severity !== 'info' && (event.resolvedAt == null || Date.now() - Date.parse(event.resolvedAt) < 72 * 60 * 60 * 1000));
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(envelope({ events: open.slice(0, 6), openCount: open.length, badgeCount: badge.length })) });
     });
     await page.route('**/api/alerts/events**', async route => {
       if (new URL(route.request().url()).pathname !== '/api/alerts/events') return route.continue();
@@ -1048,6 +1056,10 @@ for (const language of ['en', 'vi']) {
     const dashboardCount = page.locator('.stat').filter({ hasText: language === 'vi' ? 'Lần đổi IP' : 'IP changes' }).locator('.stat-value');
     await dashboardCount.waitFor();
     assert.equal(await dashboardCount.locator('span').first().innerText(), expected);
+    const openAlerts = page.locator('.card').filter({ has: page.getByRole('heading', { name: tx('Open alerts'), exact: true }) });
+    assert.deepEqual(await openAlerts.locator('.list-row .grow > div:first-child').allInnerTexts(),
+      events.slice(0, 6).map(event => event.title));
+    assert.equal(await openAlerts.getByText(events[6].title, { exact: true }).count(), 0);
 
     await page.goto(`${server.origin}/#/nodes/node-contract`);
     const nodeSummary = tx('{failed} failed; {excluded} rate-limited excluded of {total}', { failed: expected, excluded: expected, total: expected });
@@ -1078,7 +1090,7 @@ for (const language of ['en', 'vi']) {
     await page.getByText(tx('{count} changes shown.', { count: expected }), { exact: true }).waitFor();
 
     await page.goto(`${server.origin}/#/alerts`);
-    await page.locator('.nav a[href="#/alerts"] .badge').getByText(expected, { exact: true }).waitFor();
+    await page.locator('.nav a[href="#/alerts"] .badge').getByText(expectedBadge, { exact: true }).waitFor();
     await page.getByRole('tab', { name: new RegExp(`${tx('Activity')}\\s*${expected.replace('.', '\\.')}`) }).waitFor();
     expandedNodes = true;
     await page.evaluate(() => ST.load());

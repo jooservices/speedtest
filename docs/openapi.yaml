@@ -3614,6 +3614,41 @@ paths:
           schema:
             type: string
             maxLength: 60
+  /api/alerts/summary:
+    get:
+      x-rest-exception: "plural /api/alerts/summary: Singleton bootstrap of alert attention, not a collection."
+      operationId: getAlertSummary
+      deprecated: true
+      x-canonical-path: "/api/v1/alerts/summary"
+      x-access-token-scope: read
+      tags:
+        - Alerts
+      summary: Read the bounded alert attention bootstrap
+      description: Returns the newest six unacknowledged events, ordered by ts then id descending, plus exact
+        counts. openCount is every unacknowledged event. badgeCount is every unacknowledged event whose
+        severity is not info and that is unresolved or was resolved strictly later than 72 hours before the
+        request. Both counts include rows older than any activity display range. The event list holds at
+        most six rows. The counts are SQL counts of every matching row. Query parameters are ignored.
+      security:
+        - SessionCookie: []
+        - OwnerBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/getAlertSummaryResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/alerts/events:
     get:
       operationId: listEvents
@@ -8374,6 +8409,34 @@ components:
         - acked
       description: Acknowledgement is independent of resolution. Setting acked=false reopens attention,
         not the underlying streak. One event per streak; system events may have null ruleId or nodeId.
+    AlertSummary:
+      type: object
+      additionalProperties: false
+      description: Bounded bootstrap of alert attention. events holds at most the newest six unacknowledged
+        rows. openCount and badgeCount are exact totals over every stored row, including rows older than any
+        activity display range.
+      required:
+        - events
+        - openCount
+        - badgeCount
+      properties:
+        events:
+          type: array
+          maxItems: 6
+          description: Newest unacknowledged events, ts then id descending. Severity info is included.
+            An empty result is an empty array.
+          items:
+            $ref: "#/components/schemas/AlertEvent"
+        openCount:
+          type: integer
+          minimum: 0
+          description: Every unacknowledged event, with no lower bound on ts.
+        badgeCount:
+          type: integer
+          minimum: 0
+          description: Unacknowledged events whose severity is not info and that are unresolved or were
+            resolved strictly later than 72 hours before the request. A resolved_at equal to that instant
+            is excluded. Unresolved rows stay included however old ts is.
     Acknowledgement:
       type: object
       additionalProperties: false
@@ -10388,6 +10451,15 @@ components:
                   $ref: "#/components/schemas/Pagination"
               required:
                 - pagination
+    getAlertSummaryResponse:
+      allOf:
+        - $ref: "#/components/schemas/Success"
+        - type: object
+          properties:
+            code:
+              const: 200
+            data:
+              $ref: "#/components/schemas/AlertSummary"
     getEventResponse:
       allOf:
         - $ref: "#/components/schemas/Success"

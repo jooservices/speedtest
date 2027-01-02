@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jooservices/speedtest/internal/center/agentapi"
 	"github.com/jooservices/speedtest/internal/center/ownerapi"
 )
 
@@ -161,7 +162,7 @@ func (h *ownerNodes) list(w http.ResponseWriter, r *http.Request, method string)
 	}
 	items, total, err := h.store.List(r.Context(), page, size)
 	if err != nil {
-		writeOwnerError(w, r, err)
+		noteOwnerListFailure(w, r, err)
 		return
 	}
 	writePage(w, items, page, size, total)
@@ -250,6 +251,23 @@ func requireIfMatch(w http.ResponseWriter, r *http.Request) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(values[0]), true
+}
+
+// noteOwnerListFailure classifies one nodes or results list read. The handler leaves the response
+// uncommitted only when this request's own context is canceled. A store context.Canceled while that
+// context is still live is a dependency failure and uses the safe problem response, as do a deadline
+// and any other store failure. Returning with no write would let net/http finishRequest send an empty 200.
+func noteOwnerListFailure(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() == context.Canceled {
+		agentapi.NoteFailure(r.Context(), agentapi.StageStore, agentapi.ReasonCanceled)
+		return
+	}
+	reason := agentapi.FailureReason(r.Context(), err)
+	if reason == agentapi.ReasonCanceled {
+		reason = agentapi.ReasonDependency
+	}
+	agentapi.NoteFailure(r.Context(), agentapi.StageStore, reason)
+	writeOwnerError(w, r, err)
 }
 
 func writeOwnerError(w http.ResponseWriter, r *http.Request, err error) {

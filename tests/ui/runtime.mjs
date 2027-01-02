@@ -7,8 +7,12 @@ export function runtime(origin, options = {}) {
   const storage = options.storage || new Map();
   const url = new URL(origin + (options.demo ? '/?demo=1' : '/'));
   url.reload = options.reload || (() => {});
+  const crypto = options.crypto !== undefined ? options.crypto
+    : typeof options.getRandomValues === 'function'
+      ? { getRandomValues: options.getRandomValues, randomUUID: () => webcrypto.randomUUID(), subtle: webcrypto.subtle }
+      : webcrypto;
   const context = vm.createContext({ console, URL, URLSearchParams, Headers, AbortController, structuredClone,
-    crypto: webcrypto, location: url, setTimeout, clearTimeout, document: { body: true },
+    crypto, location: url, setTimeout, clearTimeout, document: { body: true },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
     fetch: (path, init) => (options.fetch || fetch)(new URL(path, origin), init) });
   context.window = context;

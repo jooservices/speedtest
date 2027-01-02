@@ -90,7 +90,7 @@ func (h *ownerResults) list(w http.ResponseWriter, r *http.Request) {
 	}
 	items, total, err := h.store.ListResults(r.Context(), filter, page, size)
 	if err != nil {
-		writeOwnerError(w, r, err)
+		noteOwnerListFailure(w, r, err)
 		return
 	}
 	writePage(w, items, page, size, total)

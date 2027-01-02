@@ -271,5 +271,147 @@ export function resultsSuite(T) {
         });
       }
     },
+
+    // Scoped Activity rows make canonical page 1001 exist. The 145 results stay behind History's own filters.
+    async boundedBootstrapAndActivity() {
+      const eventIDs = "id::text LIKE '332e0000-0000-4000-8000-%'";
+      const resultIDs = "id::text LIKE '332d0000-0000-4000-8000-%'";
+      const phrase = 'JOOST-332 cohort';
+      const pager = (start, end) => `${start}\u2013${end} of 145`;
+      let onRequest = null;
+      let summaryRouted = false;
+      let resultsRouted = false;
+      let release = () => {};
+      let obsolete = async route => { await route.continue(); };
+      const showCohort = async () => {
+        await page.locator('#view').getByLabel('Time range').selectOption('30d');
+        await T.selectWith('Any status').selectOption('failed');
+        await page.locator('#view').getByLabel('Failure class').selectOption('timeout');
+        await page.locator('#view').getByLabel('Rows per page').selectOption('100');
+        const search = page.getByRole('searchbox', { name: 'Search results' });
+        const [response] = await Promise.all([
+          page.waitForResponse(candidate => {
+            const url = new URL(candidate.url());
+            const query = url.searchParams;
+            return candidate.request().method() === 'GET' && url.pathname === '/api/results'
+              && query.get('q') === phrase && query.get('status') === 'failed'
+              && query.get('failureClass') === 'timeout' && query.get('size') === '100'
+              && query.get('page') === '1';
+          }),
+          search.fill(phrase),
+        ]);
+        assert.equal(response.status(), 200, 'the filtered results request succeeds');
+        await T.see('145 results');
+        await T.see(pager(1, 100));
+        assert.equal(await page.locator('#view tbody tr').count(), 100, 'the first results page renders 100 rows');
+        return search;
+      };
+      try {
+        // filterOpenExport leaves this same History URL, so opening it again does not bootstrap.
+        await T.open('#/history', 'Results');
+        T.db(`INSERT INTO alert_events(id,node_id,severity,ts,title,detail,acked)
+          SELECT ('332e0000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid,
+            n.id,'info',timestamptz '2010-01-01' + i * interval '1 second',
+            'JOOST-332 activity ' || i,'',true
+          FROM nodes n CROSS JOIN generate_series(1,100005) i WHERE n.name='VM1'`);
+        T.db(`INSERT INTO results(id,node_id,ts,status,threads,error,engine,failure_class,bytes_down,bytes_up,duration_seconds)
+          SELECT ('332d0000-0000-4000-8000-' || lpad(i::text,12,'0'))::uuid, n.id,
+            now()-i*interval '1 minute','failed',4,'JOOST-332 cohort ' || i,'ookla','timeout',0,0,0
+          FROM nodes n CROSS JOIN generate_series(1,145) i WHERE n.name='VM1'`);
+        assert.equal(T.db(`SELECT count(*) FROM alert_events WHERE ${eventIDs}`), '100005');
+        assert.equal(T.db(`SELECT count(*) FROM results WHERE ${resultIDs}`), '145');
+        const counts = { summary: 0, activity: 0 };
+        onRequest = request => {
+          if (request.method() !== 'GET') return;
+          const url = new URL(request.url());
+          if (url.pathname === '/api/alerts/summary') counts.summary += 1;
+          if (url.pathname === '/api/alerts/events') counts.activity += 1;
+        };
+        page.on('request', onRequest);
+        await page.reload();
+        await T.settled();
+        assert.equal(counts.summary, 1, 'bootstrap reads the alert summary once');
+        assert.equal(counts.activity, 0, 'bootstrap does not read canonical Activity');
+        page.off('request', onRequest);
+        onRequest = null;
+        await showCohort();
+        await page.getByRole('button', { name: 'Next page' }).click();
+        await T.see(pager(101, 145));
+        assert.equal(await page.getByText(pager(1, 100)).count(), 0);
+        assert.equal(await page.locator('#view tbody tr').count(), 45, 'the second results page renders the remaining 45 rows');
+        const acknowledgedInfo = `acked = true AND severity = 'info'`;
+        const observed = Number(T.db(`SELECT count(*) FROM alert_events WHERE ${acknowledgedInfo}`));
+        const activity = await T.api('/api/alerts/events?state=all&severity=info&unacked=false&page=1001&size=100');
+        assert.equal(activity.status, 200);
+        const pagination = activity.body.meta.pagination;
+        assert.equal(pagination.total, observed, 'canonical acknowledged info Activity matches the database predicate');
+        assert.equal(pagination.current_page, 1001);
+        assert.equal(pagination.per_page, 100);
+        assert.equal(pagination.last_page, Math.ceil(observed / 100));
+        assert.equal(activity.body.data.length, Math.min(100, observed - 100000));
+        let openGate;
+        const gate = new Promise(resolve => { openGate = resolve; });
+        release = openGate;
+        let summaryHeld = false;
+        let resultsHeld = false;
+        obsolete = async route => {
+          const url = new URL(route.request().url());
+          const summary = url.pathname === '/api/alerts/summary';
+          const sibling = url.pathname === '/api/results' && !url.searchParams.has('q') && !url.searchParams.has('status') && url.searchParams.get('size') === '100';
+          if (summary && !summaryHeld) {
+            summaryHeld = true;
+            await gate;
+            await route.fulfill({
+              status: 200, contentType: 'application/json',
+              body: JSON.stringify({ success: true, code: 200, message: '', data: { events: [], openCount: 999001, badgeCount: 999001 }, meta: {}, errors: null }),
+            }).catch(() => {});
+            return;
+          }
+          if (sibling && !resultsHeld) {
+            resultsHeld = true;
+            await gate;
+            await route.fulfill({ status: 500, body: 'failure' }).catch(() => {});
+            return;
+          }
+          await route.continue();
+        };
+        await page.route('**/api/alerts/summary', obsolete);
+        summaryRouted = true;
+        await page.route('**/api/results?**', obsolete);
+        resultsRouted = true;
+        await page.evaluate(() => { ST.load(); });
+        await T.eventually(() => summaryHeld && resultsHeld, 'both stale bootstrap requests were intercepted');
+        await page.evaluate(() => ST.load());
+        const search = await showCohort();
+        release();
+        release = () => {};
+        await T.settled();
+        T.expectRefusal(500);
+        assert.equal(await search.inputValue(), phrase);
+        await T.see('145 results');
+        await T.see(pager(1, 100));
+        assert.equal(await page.locator('#view tbody tr').count(), 100);
+        assert.equal(await T.heading('Results').isVisible(), true);
+        assert.equal(await page.getByText('Could not load data').count(), 0);
+        assert.notEqual(new URL(page.url()).hash, '#/signin');
+      } catch (error) {
+        await T.evidence?.captureFailure(page);
+        throw error;
+      } finally {
+        release();
+        if (onRequest) page.off('request', onRequest);
+        if (summaryRouted) await page.unroute('**/api/alerts/summary', obsolete).catch(() => {});
+        if (resultsRouted) await page.unroute('**/api/results?**', obsolete).catch(() => {});
+        const removeScoped = async () => {
+          T.db(`DELETE FROM alert_events WHERE ${eventIDs}`);
+          T.db(`DELETE FROM results WHERE ${resultIDs}`);
+          // History keeps its filters in module state, which only a reload clears for the next scenario.
+          await page.reload();
+          await T.settled();
+        };
+        if (T.evidence) await T.evidence.cleanup(removeScoped);
+        else await removeScoped();
+      }
+    },
   };
 }

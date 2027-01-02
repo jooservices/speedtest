@@ -26,6 +26,12 @@ type OwnerAlertsStore interface {
 	AcknowledgeAll(context.Context) (string, error)
 }
 
+// OwnerAlertsSummary is optionally implemented by an OwnerAlertsStore to serve the bounded attention bootstrap.
+// It is separate so existing OwnerAlertsStore implementations keep compiling unchanged.
+type OwnerAlertsSummary interface {
+	Summary(context.Context) (alerts.Summary, error)
+}
+
 // OwnerAlertsSelectiveAck is optionally implemented by an OwnerAlertsStore to preview and confirm acknowledging a
 // filtered scope. It is separate so existing OwnerAlertsStore implementations keep compiling unchanged.
 type OwnerAlertsSelectiveAck interface {
@@ -65,6 +71,9 @@ func ownerAlertsRoute(path string) bool {
 	if parts[2] == "rules" {
 		return len(parts) == 3 || len(parts) == 4
 	}
+	if parts[2] == "summary" {
+		return len(parts) == 3
+	}
 	if parts[2] != "events" {
 		return false
 	}
@@ -99,18 +108,42 @@ func (h *ownerAlerts) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// collection dispatches /api/alerts/rules, /api/alerts/events and the legacy /api/alerts/acknowledgements.
+// collection dispatches /api/alerts/rules, /api/alerts/events, /api/alerts/summary and the legacy /api/alerts/acknowledgements.
 func (h *ownerAlerts) collection(w http.ResponseWriter, r *http.Request, principal, name string) {
 	switch name {
 	case "rules":
 		h.ruleCollection(w, r, principal)
 	case "events":
 		h.eventCollection(w, r)
+	case "summary":
+		h.summary(w, r)
 	case "acknowledgements":
 		h.acknowledgeAll(w, r)
 	default:
 		writeRouteNotFound(w, r)
 	}
+}
+
+// summary serves GET /api/alerts/summary. The session, owner and rate-limit gates are the ones on serve.
+func (h *ownerAlerts) summary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, r, http.MethodGet)
+		return
+	}
+	reader, ok := h.store.(OwnerAlertsSummary)
+	if !ok {
+		writeAPIProblem(w, r, http.StatusInternalServerError, "Internal failure", "Internal failure; safe detail only.")
+		return
+	}
+	summary, err := reader.Summary(r.Context())
+	if err != nil {
+		writeAlertError(w, r, err)
+		return
+	}
+	if summary.Events == nil {
+		summary.Events = []alerts.Event{}
+	}
+	writeEnvelope(w, http.StatusOK, "Success", summary)
 }
 
 // ruleItem serves /api/alerts/rules/{id}.

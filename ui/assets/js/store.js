@@ -345,6 +345,7 @@
   };
   ST.events = function () { return state.events; };
   ST.openEventCount = function () { return state.events.filter(function (e) { return !e.acked && e.severity !== 'info' && (!e.resolvedAt || Date.now() - e.resolvedAt < 3 * DAY); }).length; };
+  ST.openAlertTotal = function () { return state.events.filter(function (e) { return !e.acked; }).length; };
   ST.ack = function (id, on) { if (on === false) state.acked[id] = false; else state.acked[id] = 1; persist(); ST.recomputeEvents(); ST.emit('data'); };
   ST.ackAll = function () { state.events.forEach(function (e) { state.acked[e.id] = 1; }); persist(); ST.recomputeEvents(); ST.emit('data'); };
   // Activity paging and selective acknowledgement over the whole history, as the center does: filters at one asOf instant.
@@ -496,7 +497,12 @@
       slack: { on: false, to: '' }, webhook: { on: false, to: '' } };
     ST.servers = [];
     var geos = {}, addresses = [], changes = [], schedules = { rules: {}, nodes: [], clashes: [] }, controller, revision = 0, ispPlans = {};
+    var activeHistory = [];
+    var alertOpen = 0, alertBadge = 0;
     var API = ST.api;
+    // Real attention counts come from the summary. Demo keeps the calculations above.
+    ST.openEventCount = function () { return alertBadge; };
+    ST.openAlertTotal = function () { return alertOpen; };
     ST.remote = { status: 'idle', error: null };
     ST.geo = function (ip) { return geos[ip] || null; };
     ST.recomputeEvents = function () {}; // Events are evaluated by the center.
@@ -520,39 +526,72 @@
       if (r.server && !ST.servers.some(function (s) { return s.id === r.server.id; })) ST.servers.push(r.server);
       if (r.geo) geos[r.ip] = r.geo;
     }
+    // The summary contract is {events, openCount, badgeCount}. Counts are totals, not the length of the six events.
+    function readAlertSummary(response) {
+      var data = response && response.data;
+      if (!data || !Array.isArray(data.events) || !Number.isInteger(data.openCount) || data.openCount < 0 ||
+          !Number.isInteger(data.badgeCount) || data.badgeCount < 0) {
+        throw new Error(tr('The command center returned an invalid response. Please retry.'));
+      }
+      return data;
+    }
+    // Copies of the active load only. cancelLoad drops the exposed generation; a newer ST.load replaces the list.
+    ST.loadDiagnostics = function () {
+      return activeHistory.map(function (record) {
+        return { operation: record.operation, id: record.id, status: record.status, reason: record.reason };
+      });
+    };
     ST.cancelLoad = function () {
       revision++;
       if (controller) controller.abort();
+      activeHistory = [];
       ST.remote.status = 'idle';
     };
     ST.load = async function () {
       ST.cancelLoad();
       var current = revision;
-      controller = new AbortController();
-      var options = { signal: controller.signal };
+      var loadController = new AbortController();
+      var signal = loadController.signal;
+      controller = loadController;
+      var history = [];
+      activeHistory = history;
+      function diagnose(operation) {
+        return function (outcome) {
+          if (current !== revision || history.length >= 32 || !outcome) return;
+          var id = typeof outcome.id === 'string' ? outcome.id : '';
+          var reason = typeof outcome.reason === 'string' ? outcome.reason : '';
+          if (!id || !reason) return;
+          history.push({ operation: operation, id: id, status: typeof outcome.status === 'number' ? outcome.status : null, reason: reason });
+        };
+      }
+      function call(operation) {
+        return { signal: signal, operation: operation, diagnose: diagnose(operation) };
+      }
       ST.remote = { status: 'loading', error: null };
       ST.emit('remote');
       try {
-        var session = await API.session(options);
+        var session = await API.session(call('Session'));
+        if (current !== revision) return;
         if (!session.data.user) { API.signIn(); throw new Error(tr('Sign in to view your nodes.')); }
         ST.session.apply(session.data.user);
-        var settings = await readSettings(options);
+        var settings = await readSettings(call('Settings'));
         if (current !== revision) return;
         var range = settings.data.range;
         var snapshot = await Promise.all([
-          API.list('/api/nodes', options),
-          API.list('/api/results?range=' + encodeURIComponent(range) + ST.engineQuery(), options),
-          API.list('/api/alerts/rules', options),
-          // state=all: acknowledged alerts stay visible under "All" and can be reopened (the center's default is open only).
-          API.list('/api/alerts/events?state=all&range=' + encodeURIComponent(range), options),
-          API.request('/api/isps?range=' + encodeURIComponent(range) + ST.engineQuery(), options),
-          API.list('/api/ip/addresses', options),
-          API.list('/api/ip/history', options),
-          API.request('/api/schedules', options)
+          API.list('/api/nodes', call('Nodes')),
+          API.list('/api/results?range=' + encodeURIComponent(range) + ST.engineQuery(), call('Results')),
+          API.list('/api/alerts/rules', call('Rules')),
+          // Bounded bootstrap. Activity pages the whole history itself. The results read keeps the statistics range.
+          API.request('/api/alerts/summary', call('Summary')),
+          API.request('/api/isps?range=' + encodeURIComponent(range) + ST.engineQuery(), call('ISPs')),
+          API.list('/api/ip/addresses', call('Addresses')),
+          API.list('/api/ip/history', call('History')),
+          API.request('/api/schedules', call('Schedules'))
         ]);
         if (current !== revision) return;
-        var plans = await loadPlans(snapshot[0], options);
+        var plans = await loadPlans(snapshot[0], { signal: signal });
         if (current !== revision) return;
+        var summary = readAlertSummary(snapshot[3]);
         geos = {}; ST.servers = [];
         var loadedSettings = Object.assign({}, state.settings, settings.data, { geoKey: '', enrollToken: '' });
         loadedSettings.language = state.settings.language;
@@ -566,7 +605,9 @@
         state.results = snapshot[1].map(result).sort(function (a, b) { return a.ts - b.ts; });
         state.results.forEach(remember);
         state.rules = snapshot[2];
-        state.events = snapshot[3].map(function (e) { return Object.assign({}, e, { ts: timestamp(e.ts), resolvedAt: timestamp(e.resolvedAt) }); });
+        state.events = summary.events.map(function (e) { return Object.assign({}, e, { ts: timestamp(e.ts), resolvedAt: timestamp(e.resolvedAt) }); });
+        alertOpen = summary.openCount;
+        alertBadge = summary.badgeCount;
         state.isps = snapshot[4].data;
         addresses = snapshot[5].map(function (a) {
           if (a.geo) geos[a.ip] = a.geo;
@@ -579,7 +620,9 @@
         ST.emit('settings');
       } catch (error) {
         if (current !== revision) return;
-        controller.abort();
+        loadController.abort();
+        if (current !== revision) return;
+        // Promise.all already rejected with the first failure. Sibling aborts stay on this generation's history.
         ST.remote = { status: 'error', error: error };
       }
       if (current === revision) ST.emit('remote');

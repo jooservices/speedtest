@@ -464,25 +464,99 @@ test('remote public mutation methods call the API instead of modifying seeded da
 test('remote snapshots use server events, IP changes and geolocation without recomputing demo rules', async t => {
   const { ST, data } = await setup(t);
   const list = ST.api.list;
+  const request = ST.api.request;
   const ts = data.result.ts;
   const geo = { ip: data.result.ip, version: 4, source: 'fixture', city: 'Fixture city' };
   ST.api.list = async (path, options) => {
     const rows = await list(path, options);
     if (path === '/api/nodes') return [Object.assign({}, data.node, { geo, latest: null, latestGood: null, lastSeen: null })];
     if (path.startsWith('/api/results')) return [Object.assign({}, data.result, { geo }), data.result];
-    if (path.startsWith('/api/alerts/events')) return [{ id: 'event', nodeId: data.node.id, ts, resolvedAt: null, acked: false }];
     if (path === '/api/ip/addresses') return rows.map(row => ({ ...row, geo }));
     if (path === '/api/ip/history') return [{ nodeId: data.node.id, ts, from: '203.0.113.8', to: data.result.ip }];
     return rows;
   };
+  ST.api.request = async (path, options) => path === '/api/alerts/summary'
+    ? envelope({ events: [{ id: 'event', nodeId: data.node.id, severity: 'warn', ts, resolvedAt: null, acked: false }], openCount: 4, badgeCount: 1 })
+    : request.call(ST.api, path, options);
   await ST.load();
   assert.equal(ST.remote.status, 'ready');
   assert.equal(ST.events()[0].ts, Date.parse(ts)); assert.equal(ST.events()[0].resolvedAt, null);
+  assert.equal(ST.openAlertTotal(), 4); assert.equal(ST.openEventCount(), 1);
   ST.recomputeEvents(); assert.equal(ST.events().length, 1);
   assert.equal(ST.geo(data.result.ip).city, 'Fixture city');
   assert.equal(ST.ipHistory(data.node.id).changes[0].ts, Date.parse(ts));
   assert.equal(ST.ipHistory('missing').changes.length, 0);
   assert.equal(ST.node(data.node.id).lastSeen, null);
+});
+test('a stale alert summary cannot replace a newer bootstrap', async t => {
+  const { ST, control } = await setup(t);
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  const row = (id, ts) => ({ id, nodeId: 'node-contract', severity: 'warn', ts, resolvedAt: null, acked: false, title: id, detail: '' });
+  const stale = { events: [row('stale', '2020-01-01T00:00:00Z')], openCount: 100005, badgeCount: 100005 };
+  const fresh = { events: [row('fresh', '2026-06-01T00:00:00Z')], openCount: 145, badgeCount: 12 };
+  let release, summaries = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  ST.api.request = (path, options) => {
+    if (path !== '/api/alerts/summary') return request.call(ST.api, path, options);
+    summaries++;
+    return summaries === 1 ? held.then(() => envelope(stale)) : Promise.resolve(envelope(fresh));
+  };
+  const first = ST.load();
+  const started = Date.now();
+  while (!control.responses.some(r => r.path === '/api/schedules')) {
+    if (Date.now() - started > 2000) throw new Error('timed out waiting for the first snapshot');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.events()[0].id, 'fresh');
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  release();
+  await first;
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.events()[0].id, 'fresh');
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  assert.equal(summaries, 2);
+});
+test('old activity bootstrap fails at last_page 1001 while the summary load stays ready and an explicit page remains readable', async t => {
+  const { ST } = await setup(t);
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  const calls = [];
+  const event = { id: 'event-fixture', nodeId: 'node-contract', severity: 'warn', ts: '2026-06-01T00:00:00Z', resolvedAt: null, acked: false, title: 'Slow', detail: '' };
+  ST.api.request = async (path, options) => {
+    calls.push(path);
+    const url = new URL(path, 'http://fixture.test');
+    if (url.pathname === '/api/alerts/events') {
+      const page = Number(url.searchParams.get('page') || 1);
+      const size = Number(url.searchParams.get('size') || 25);
+      return envelope([], { pagination: { current_page: page, per_page: size, total: 100005, last_page: 1001 } });
+    }
+    if (url.pathname === '/api/alerts/summary') return envelope({ events: [event], openCount: 145, badgeCount: 12 });
+    return request.call(ST.api, path, options);
+  };
+  await assert.rejects(ST.api.list('/api/alerts/events?state=all&range=7d'), /Too much/);
+  assert.deepEqual(calls.filter(path => path.startsWith('/api/alerts/events')), ['/api/alerts/events?state=all&range=7d&page=1&size=100']);
+  calls.length = 0;
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(calls.some(path => path.startsWith('/api/alerts/events')), false);
+  assert.equal(calls.includes('/api/alerts/summary'), true);
+  assert.ok(calls.some(path => path.startsWith('/api/results?range=')));
+  assert.equal(ST.events().length, 1);
+  assert.equal(ST.events()[0].ts, Date.parse(event.ts));
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  const page = await ST.listEvents({}, 1001, 25);
+  assert.equal(page.total, 100005);
+  assert.equal(page.lastPage, 1001);
+  assert.equal(page.asOf, null);
+  const activity = calls.filter(path => path.startsWith('/api/alerts/events'));
+  assert.deepEqual(activity, ['/api/alerts/events?state=all&page=1001&size=25']);
 });
 test('out-of-order snapshots are ignored even when a transport does not honor abort', async t => {
   const { ST } = await setup(t);
@@ -1256,4 +1330,171 @@ test('JOOST-250 first-result observation retries a missing result and surfaces o
   assert.deepEqual(waits, [1500], 'a non-404 response does not schedule another poll');
   assert.equal(requests.filter(path => path === '/api/results/result%2Fone').length, 3);
   assert.equal(replies.length, 0);
+});
+
+function quietConsole(t) {
+  const seen = [];
+  const warn = console.warn, error = console.error;
+  console.warn = (...args) => { seen.push(args.map(String).join(' ')); warn.apply(console, args); };
+  console.error = (...args) => { seen.push(args.map(String).join(' ')); error.apply(console, args); };
+  t.after(() => { console.warn = warn; console.error = error; });
+  return seen;
+}
+
+function bootstrapRuntime(extra) {
+  const calls = [];
+  const settings = { language: 'en', range: '7d', theme: 'dark', units: 'auto', timezone: 'browser', hour12: false, decimals: 1,
+    retentionDays: 365, geoAutoUpdate: true, engine: 'ookla', maxConcurrent: 1, stagger: true, quietStart: '', quietEnd: '',
+    notifyQuietStart: '', notifyQuietEnd: '', notifyQuietTimezone: 'UTC', notifyQuietCritical: true,
+    centerUrl: 'http://center.test', geoKeyConfigured: false, enrollKeyConfigured: false, notify: {} };
+  const page = rows => envelope(rows, { pagination: { current_page: 1, per_page: 100, total: rows.length, last_page: 1 } });
+  const fetch = async (url, init) => {
+    const requestID = init && init.headers && typeof init.headers.get === 'function' ? (init.headers.get('X-Request-ID') || '') : '';
+    calls.push({ path: url.pathname + url.search, requestID });
+    if (extra) {
+      const special = await extra(url, init, calls);
+      if (special) return special;
+    }
+    if (url.pathname === '/api/auth/me') {
+      return Response.json(envelope({ user: { id: 'owner', email: 'owner@example.test', role: 'owner' }, csrfToken: 'csrf', expiresAt: new Date(Date.now() + 60000).toISOString() }));
+    }
+    if (url.pathname === '/api/settings') return Response.json(envelope(settings));
+    if (url.pathname === '/api/alerts/summary') return Response.json(envelope({ events: [], openCount: 145, badgeCount: 12 }));
+    if (url.pathname === '/api/isps') return Response.json(envelope([]));
+    if (url.pathname === '/api/schedules') return Response.json(envelope({ rules: {}, nodes: [], clashes: [] }));
+    return Response.json(page([]));
+  };
+  return { ...runtime('http://center.test', { fetch }), calls };
+}
+
+test('a sibling abort cannot replace the initiating bootstrap failure', async t => {
+  const seen = quietConsole(t);
+  const { ST, calls } = bootstrapRuntime(async (url, init) => {
+    if (url.pathname === '/api/nodes') {
+      return Response.json({ type: '/problems/test-500', title: 'HTTP 500', status: 500, detail: 'token=secret-node' }, { status: 500 });
+    }
+    if (url.pathname === '/api/results') {
+      await new Promise((_resolve, reject) => {
+        const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        if (init.signal.aborted) abort();
+        else init.signal.addEventListener('abort', abort, { once: true });
+      });
+    }
+  });
+  await ST.load();
+  assert.equal(ST.remote.status, 'error');
+  assert.equal(ST.remote.error.status, 500);
+  assert.notEqual(ST.remote.error.name, 'AbortError');
+  await new Promise(resolve => setImmediate(resolve));
+  const history = ST.loadDiagnostics();
+  const nodes = history.filter(entry => entry.operation === 'Nodes' && entry.reason === 'http');
+  const canceled = history.filter(entry => entry.operation === 'Results' && entry.reason === 'canceled');
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].status, 500);
+  assert.equal(nodes[0].id, calls.find(call => call.path.startsWith('/api/nodes')).requestID);
+  assert.match(nodes[0].id, /^[0-9a-f]{32}$/);
+  assert.equal(canceled.length, 1);
+  assert.equal(canceled[0].status, null);
+  assert.equal(canceled[0].id, calls.find(call => call.path.startsWith('/api/results')).requestID);
+  assert.equal(JSON.stringify(history).includes('secret'), false);
+  assert.equal(JSON.stringify(history).includes('/api/'), false);
+  assert.equal(calls.some(call => call.path.startsWith('/api/alerts/events')), false);
+  assert.deepEqual(seen, []);
+});
+
+test('a late bootstrap failure cannot replace a newer snapshot', async t => {
+  const seen = quietConsole(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let sessions = 0;
+  const { ST, calls } = bootstrapRuntime(async url => {
+    if (url.pathname === '/api/auth/me') sessions++;
+    if (url.pathname === '/api/nodes' && sessions === 1) {
+      await gate;
+      return Response.json({ type: '/problems/test-500', title: 'HTTP 500', status: 500, detail: 'late token=secret' }, { status: 500 });
+    }
+  });
+  const first = ST.load();
+  const started = Date.now();
+  while (!calls.some(call => call.path.startsWith('/api/nodes'))) {
+    if (Date.now() - started > 2000) throw new Error('timed out waiting for the first list');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  const staleID = calls.find(call => call.path.startsWith('/api/nodes')).requestID;
+  assert.match(staleID, /^[0-9a-f]{32}$/);
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  const active = ST.loadDiagnostics().map(entry => entry.id);
+  release();
+  await first;
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.events().length, 0);
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  assert.equal(ST.loadDiagnostics().some(entry => entry.id === staleID), false);
+  assert.deepEqual(ST.loadDiagnostics().map(entry => entry.id), active);
+  assert.equal(calls.some(call => call.path.startsWith('/api/alerts/events')), false);
+  assert.ok(calls.some(call => call.path.startsWith('/api/alerts/summary')));
+  assert.deepEqual(seen, []);
+});
+
+test('a late stale 401 must not sign out the current view', async t => {
+  const seen = quietConsole(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let sessions = 0;
+  const { ST, context, calls } = bootstrapRuntime(async url => {
+    if (url.pathname === '/api/auth/me') {
+      sessions++;
+      if (sessions === 1) {
+        await gate;
+        return Response.json({ title: 'HTTP 401', status: 401, detail: 'expired token=secret' }, { status: 401 });
+      }
+    }
+  });
+  const first = ST.load();
+  const started = Date.now();
+  while (sessions < 1) {
+    if (Date.now() - started > 2000) throw new Error('timed out waiting for the first session');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  await ST.load();
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.session.user().id, 'owner');
+  assert.notEqual(context.location.hash, '#/signin');
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  const active = ST.loadDiagnostics().map(entry => ({ ...entry }));
+  const staleID = calls.find(call => call.path.startsWith('/api/auth/me')).requestID;
+  assert.match(staleID, /^[0-9a-f]{32}$/);
+  release();
+  await first;
+  assert.equal(ST.remote.status, 'ready');
+  assert.equal(ST.session.user() && ST.session.user().id, 'owner');
+  assert.notEqual(context.location.hash, '#/signin');
+  assert.equal(ST.openAlertTotal(), 145);
+  assert.equal(ST.openEventCount(), 12);
+  assert.equal(ST.events().length, 0);
+  assert.equal(ST.loadDiagnostics().some(entry => entry.id === staleID), false);
+  assert.deepEqual(ST.loadDiagnostics(), active);
+  assert.equal(calls.some(call => call.path.startsWith('/api/alerts/events')), false);
+  assert.deepEqual(seen, []);
+});
+
+test('an invalid alert summary uses the shared invalid response message', async t => {
+  const { ST } = await setup(t);
+  const request = ST.api.request;
+  t.after(() => { ST.api.request = request; });
+  ST.api.request = (path, options) => {
+    if (path === '/api/alerts/summary') return Promise.resolve(envelope({ events: null, openCount: 1, badgeCount: 1 }));
+    return request.call(ST.api, path, options);
+  };
+  await ST.load();
+  assert.equal(ST.remote.status, 'error');
+  assert.equal(ST.remote.error.message, 'The command center returned an invalid response. Please retry.');
+  assert.equal(ST.i18n.t('The command center returned an invalid response. Please retry.'), 'The command center returned an invalid response. Please retry.');
+  ST.i18n.setLanguage('vi');
+  assert.equal(ST.i18n.t('The command center returned an invalid response. Please retry.'), 'Trung tâm điều khiển trả về phản hồi không hợp lệ. Vui lòng thử lại.');
 });

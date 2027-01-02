@@ -441,12 +441,17 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 
 // logRequests writes the access log for every request except server errors. Each 5xx instead becomes one
 // outcome: an error log line and a Sentry event that share a server-generated request ID and carry fixed values.
+// A noted cancellation that committed no 5xx is logged with those same safe fields and is not a Sentry event.
 func logRequests(next http.Handler, logger *slog.Logger, release string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		failure := &requestFailure{}
 		response := &statusWriter{ResponseWriter: w}
 		next.ServeHTTP(response, r.WithContext(withRequestFailure(r.Context(), failure)))
+		if _, reason := failure.values(); reason == agentapi.ReasonCanceled && response.status < http.StatusInternalServerError {
+			reportSafeOutcome(r.Context(), logger, newServerOutcome(r, response.status, time.Since(started), release, failure))
+			return
+		}
 		status := response.status
 		if status == 0 {
 			status = http.StatusOK
@@ -458,7 +463,7 @@ func logRequests(next http.Handler, logger *slog.Logger, release string) http.Ha
 		if failure.panicked() {
 			// The handler panicked after committing a non-5xx status, so that status stands and there is no outcome.
 			// The access record still drops the raw path and caller ID, like every other failure record.
-			reportCommittedPanic(r.Context(), logger, newServerOutcome(r, status, time.Since(started), release, failure))
+			reportSafeOutcome(r.Context(), logger, newServerOutcome(r, status, time.Since(started), release, failure))
 			return
 		}
 		logger.InfoContext(r.Context(), "http request",

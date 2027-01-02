@@ -175,9 +175,11 @@ func withResponseIDLink(ctx context.Context, logger *slog.Logger, diagnosticID s
 	return logger
 }
 
-// reportCommittedPanic writes the access record of a request whose handler panicked after committing a non-5xx
-// status: the outcome's safe fields at INFO, with no Sentry outcome (the panic itself was already captured).
-func reportCommittedPanic(ctx context.Context, logger *slog.Logger, o serverOutcome) {
+// reportSafeOutcome writes one sanitized non-5xx access line for a canceled list that committed no 5xx
+// and for a panic after a committed non-5xx status. Nothing here is handed to error tracking. Status is
+// whatever the handler committed, including 0 when it committed none. A caller-supplied response ID is
+// linked only as response_id_sha256.
+func reportSafeOutcome(ctx context.Context, logger *slog.Logger, o serverOutcome) {
 	withResponseIDLink(ctx, logger, o.requestID).InfoContext(ctx, "http request",
 		slog.String("request_id", o.requestID),
 		slog.String("method", o.method),

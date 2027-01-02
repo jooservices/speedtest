@@ -218,3 +218,312 @@ test('AC2 results CSV uses the authenticated same-origin transport and rejects H
   status = 500;
   await assert.rejects(ST.api.resultsCSV('range=30d'));
 });
+
+function quietConsole(t) {
+  const seen = [];
+  const warn = console.warn, error = console.error;
+  console.warn = (...args) => { seen.push(args.map(String).join(' ')); warn.apply(console, args); };
+  console.error = (...args) => { seen.push(args.map(String).join(' ')); error.apply(console, args); };
+  t.after(() => { console.warn = warn; console.error = error; });
+  return seen;
+}
+
+test('an aborted request keeps its link when Chromium has no response status', async t => {
+  const seen = quietConsole(t);
+  const controller = new AbortController();
+  let wireID = '';
+  let fetches = 0;
+  const records = [];
+  const { ST } = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = i + 1;
+    },
+    fetch: (_url, init) => new Promise((_resolve, reject) => {
+      fetches++;
+      wireID = init.headers.get('X-Request-ID') || '';
+      const fail = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      if (init.signal.aborted) fail();
+      else init.signal.addEventListener('abort', fail, { once: true });
+    })
+  });
+  const pending = ST.api.request('/api/results?range=7d&token=secret-query', {
+    signal: controller.signal, operation: 'Results', diagnose: record => records.push(record)
+  });
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].operation, 'Results');
+  assert.equal(records[0].reason, 'canceled');
+  assert.equal(records[0].status, null);
+  assert.equal(records[0].id, '0102030405060708090a0b0c0d0e0f10');
+  assert.equal(wireID, records[0].id);
+  assert.equal(records[0].id.includes('-'), false);
+  assert.equal(Object.hasOwn(records[0], 'error'), false);
+  assert.equal(JSON.stringify(records).includes('secret'), false);
+  assert.equal(JSON.stringify(records).includes('range'), false);
+  const early = new AbortController();
+  early.abort();
+  await assert.rejects(ST.api.request('/api/results?token=secret-query', {
+    signal: early.signal, operation: 'Results', diagnose: record => records.push(record)
+  }), { name: 'AbortError' });
+  assert.equal(fetches, 1);
+  assert.equal(records.length, 1);
+  assert.equal(ST.api.trackedRequests, undefined);
+  assert.equal(ST.api.retainFailure, undefined);
+  assert.deepEqual(seen, []);
+});
+
+test('a tracked request without getRandomValues sends no id', async t => {
+  const seen = quietConsole(t);
+  let header = 'missing';
+  const records = [];
+  const { ST } = runtime('http://center.test', {
+    apiOnly: true,
+    crypto: { randomUUID: () => 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
+    fetch: (_url, init) => {
+      header = init.headers.has('X-Request-ID') ? init.headers.get('X-Request-ID') : '';
+      return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }
+  });
+  await assert.rejects(ST.api.request('/api/results?token=secret-query', {
+    operation: 'Results', diagnose: record => records.push(record)
+  }), { name: 'AbortError' });
+  assert.equal(header, '');
+  assert.deepEqual(records, []);
+  assert.equal(JSON.stringify(records).includes('secret'), false);
+  assert.deepEqual(seen, []);
+});
+
+test('an ordinary request is not tracked', async t => {
+  const seen = quietConsole(t);
+  let header = 'missing';
+  let draws = 0;
+  let diagnosed = 0;
+  const { ST } = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) { draws++; bytes.fill(9); },
+    fetch: (_url, init) => {
+      header = init.headers.has('X-Request-ID') ? init.headers.get('X-Request-ID') : '';
+      return Response.json(envelope({}));
+    }
+  });
+  await ST.api.request('/api/nodes');
+  assert.equal(header, '');
+  assert.equal(draws, 0);
+  assert.equal(diagnosed, 0);
+  await ST.api.request('/api/nodes', { operation: 'NotABootstrap', diagnose: () => { diagnosed++; } });
+  await ST.api.request('/api/nodes', { diagnose: () => { diagnosed++; } });
+  await ST.api.request('/api/nodes', { operation: 'toString', diagnose: () => { diagnosed++; } });
+  await ST.api.request('/api/nodes', { operation: 'constructor', diagnose: () => { diagnosed++; } });
+  assert.equal(header, '');
+  assert.equal(draws, 0);
+  assert.equal(diagnosed, 0);
+  assert.deepEqual(seen, []);
+});
+
+test('an initiating HTTP failure is not replaced by a later abort', async t => {
+  const seen = quietConsole(t);
+  const controller = new AbortController();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let wireID = '';
+  let draws = 0;
+  const records = [];
+  const aborted = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) { draws++; bytes.fill(draws); },
+    fetch: async (_url, init) => {
+      wireID = init.headers.get('X-Request-ID') || '';
+      await gate;
+      controller.abort();
+      return Response.json({ title: 'HTTP 500', status: 500, detail: 'token=secret' }, { status: 500 });
+    }
+  });
+  const pending = aborted.ST.api.request('/api/nodes?token=secret', {
+    signal: controller.signal, operation: 'Nodes', diagnose: record => records.push(record)
+  });
+  release();
+  const canceled = await pending.then(() => { throw new Error('resolved'); }, caught => caught);
+  assert.equal(canceled.name, 'AbortError');
+  assert.equal(records.length, 1);
+  assert.equal(records[0].operation, 'Nodes');
+  assert.equal(records[0].reason, 'canceled');
+  assert.equal(records[0].status, 500);
+  assert.equal(records[0].id, wireID);
+  assert.match(records[0].id, /^[0-9a-f]{32}$/);
+  assert.notEqual(aborted.context.location.hash, '#/signin');
+
+  const plainController = new AbortController();
+  let plainRelease;
+  const plainGate = new Promise(resolve => { plainRelease = resolve; });
+  let plainHeader = 'missing';
+  let plainDraws = 0;
+  const plainRecords = [];
+  const plain = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) { plainDraws++; bytes.fill(3); },
+    fetch: async (_url, init) => {
+      plainHeader = init.headers.has('X-Request-ID') ? init.headers.get('X-Request-ID') : '';
+      await plainGate;
+      plainController.abort();
+      return Response.json({ title: 'HTTP 500', status: 500, detail: 'token=secret' }, { status: 500 });
+    }
+  });
+  const plainPending = plain.ST.api.request('/api/nodes?token=secret', {
+    signal: plainController.signal, diagnose: record => plainRecords.push(record)
+  });
+  plainRelease();
+  const plainError = await plainPending.then(() => { throw new Error('resolved'); }, caught => caught);
+  assert.equal(plainError.name, 'AbortError');
+  assert.equal(plainHeader, '');
+  assert.equal(plainDraws, 0);
+  assert.deepEqual(plainRecords, []);
+  assert.notEqual(plain.context.location.hash, '#/signin');
+
+  const liveController = new AbortController();
+  let liveWire = '';
+  let liveAborted = false;
+  const liveRecords = [];
+  const live = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) { bytes.fill(4); },
+    fetch: async (_url, init) => {
+      liveWire = init.headers.get('X-Request-ID') || '';
+      liveAborted = !!(init.signal && init.signal.aborted);
+      return Response.json({ title: 'HTTP 500', status: 500, detail: 'token=secret' }, { status: 500 });
+    }
+  });
+  const liveError = await live.ST.api.request('/api/nodes?token=secret', {
+    signal: liveController.signal, operation: 'Nodes', diagnose: record => liveRecords.push(record)
+  }).then(() => { throw new Error('resolved'); }, caught => caught);
+  liveController.abort();
+  assert.equal(liveAborted, false);
+  assert.equal(liveError.status, 500);
+  assert.notEqual(liveError.name, 'AbortError');
+  assert.equal(liveRecords.length, 1);
+  assert.equal(liveRecords[0].reason, 'http');
+  assert.equal(liveRecords[0].status, 500);
+  assert.equal(liveRecords[0].operation, 'Nodes');
+  assert.equal(liveRecords[0].id, liveWire);
+  assert.equal(draws, 1);
+  assert.equal(JSON.stringify(records).includes('secret'), false);
+  assert.equal(JSON.stringify(liveRecords).includes('secret'), false);
+  assert.equal(Object.hasOwn(records[0], 'error'), false);
+  assert.deepEqual(seen, []);
+});
+
+// Holds a CSRF token and a cached read, so a test can show the failed request touched neither.
+async function primed(respond) {
+  const calls = [];
+  const { ST, context } = runtime('http://center.test', {
+    apiOnly: true,
+    getRandomValues(bytes) { bytes.fill(5); },
+    fetch: async (url, init) => {
+      calls.push({ path: url.pathname, csrf: init.headers.get('X-CSRF-Token') });
+      if (url.pathname === '/api/auth/me') return Response.json(envelope({ csrfToken: 'kept' }));
+      if (url.pathname === '/api/target') return respond();
+      return Response.json(envelope({}));
+    }
+  });
+  await ST.api.session();
+  await ST.api.request('/api/kept', { cacheMs: 5000 });
+  context.location.hash = '#/nodes';
+  return { ST, context, calls };
+}
+
+async function failure(ST, options) {
+  const records = [];
+  const error = await ST.api.request('/api/target', {
+    ...options, operation: 'Nodes', diagnose: record => records.push(record)
+  }).then(() => { throw new Error('resolved'); }, caught => caught);
+  return { error, records };
+}
+
+async function assertStateKept({ ST, context, calls }) {
+  assert.equal(context.location.hash, '#/nodes');
+  const before = calls.length;
+  await ST.api.request('/api/kept', { cacheMs: 5000 });
+  assert.equal(calls.length, before, 'the cached read survives');
+  await ST.api.request('/api/probe', { method: 'POST' });
+  assert.equal(calls.length, before + 1, 'the CSRF token is not fetched again');
+  assert.equal(calls.at(-1).csrf, 'kept');
+}
+
+function assertOneRecord(records, reason, status) {
+  assert.deepEqual(records.map(record => [record.reason, record.status]), [[reason, status]]);
+}
+
+for (const status of [204, 304]) {
+  test(`an abort while a ${status} write response is handled cancels it without state changes`, async () => {
+    const controller = new AbortController();
+    // No await separates the two abort checks, so the status read is the only place to abort between them.
+    const app = await primed(() => ({
+      headers: new Headers(),
+      get status() { controller.abort(); return status; }
+    }));
+
+    const { error, records } = await failure(app.ST, { method: 'DELETE', signal: controller.signal });
+
+    assert.equal(error, controller.signal.reason);
+    assert.equal(error.name, 'AbortError');
+    assertOneRecord(records, 'canceled', status);
+    await assertStateKept(app);
+  });
+}
+
+test('an abort during response.json() rethrows the signal reason without state changes', async () => {
+  const controller = new AbortController();
+  const reason = new Error('left the page');
+  const app = await primed(() => ({
+    status: 200, ok: true, headers: new Headers(),
+    json: async () => { controller.abort(reason); throw new SyntaxError('truncated'); }
+  }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE', signal: controller.signal });
+
+  assert.equal(error, reason);
+  assertOneRecord(records, 'canceled', 200);
+  await assertStateKept(app);
+});
+
+test('an AbortError from response.json() without an aborted signal is rethrown unchanged', async () => {
+  const original = Object.assign(new Error('body stream aborted'), { name: 'AbortError' });
+  const app = await primed(() => ({
+    status: 200, ok: true, headers: new Headers(),
+    json: async () => { throw original; }
+  }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE' });
+
+  assert.equal(error, original);
+  assertOneRecord(records, 'canceled', 200);
+  await assertStateKept(app);
+});
+
+test('malformed JSON on an HTTP error keeps the status and is classified as an HTTP failure', async () => {
+  const app = await primed(() => new Response('broken', { status: 502 }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE' });
+
+  assert.equal(error.status, 502);
+  assert.notEqual(error.name, 'AbortError');
+  assert.match(error.message, /invalid JSON/);
+  assertOneRecord(records, 'http', 502);
+  await assertStateKept(app);
+});
+
+test('an abort after JSON is parsed cancels the write without state changes', async () => {
+  const controller = new AbortController();
+  const app = await primed(() => ({
+    status: 200, ok: true, headers: new Headers(),
+    json: async () => { controller.abort(); return envelope({}); }
+  }));
+
+  const { error, records } = await failure(app.ST, { method: 'DELETE', signal: controller.signal });
+
+  assert.equal(error, controller.signal.reason);
+  assert.equal(error.name, 'AbortError');
+  assertOneRecord(records, 'canceled', 200);
+  await assertStateKept(app);
+});
