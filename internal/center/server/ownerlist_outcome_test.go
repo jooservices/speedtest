@@ -168,6 +168,12 @@ func (f *ownerListFixture) liveContextCanceledStore(t *testing.T) {
 	if len(lines) != 2 || f.rec.count()-eventsBefore != 2 || serverErrorCount(t, f.tel)-before != 2 {
 		t.Fatalf("live-context canceled store: lines %d events %d 5xx delta %v", len(lines), f.rec.count()-eventsBefore, serverErrorCount(t, f.tel)-before)
 	}
+	assertLiveContextLines(t, lines, browserID)
+	assertNoLeak(t, f.logs.String(), browserID)
+}
+
+func assertLiveContextLines(t *testing.T, lines []map[string]any, browserID string) {
+	t.Helper()
 	routes := map[string]bool{}
 	for _, line := range lines {
 		assertClassifiedListLine(t, line, agentapi.ReasonDependency)
@@ -180,7 +186,6 @@ func (f *ownerListFixture) liveContextCanceledStore(t *testing.T) {
 	if !routes["/api/nodes"] || !routes["/api/results"] {
 		t.Fatalf("routes = %v", routes)
 	}
-	assertNoLeak(t, f.logs.String(), browserID)
 }
 
 func (f *ownerListFixture) safeLinkedIdentity(t *testing.T) {
@@ -206,6 +211,12 @@ func (f *ownerListFixture) safeLinkedIdentity(t *testing.T) {
 	if lines[1]["response_id_sha256"] != sha256Hex(ownerListCallerID) || lines[1]["request_id"] == ownerListCallerID {
 		t.Fatalf("dependency link = %v", lines[1])
 	}
+	f.assertOnlyDependencyEvent(t, eventsBefore)
+	assertNoLeak(t, f.logs.String(), ownerListCallerID)
+}
+
+func (f *ownerListFixture) assertOnlyDependencyEvent(t *testing.T, eventsBefore int) {
+	t.Helper()
 	if f.rec.count()-eventsBefore != 1 {
 		t.Fatalf("sentry events %d, want only the dependency", f.rec.count()-eventsBefore)
 	}
@@ -213,7 +224,6 @@ func (f *ownerListFixture) safeLinkedIdentity(t *testing.T) {
 	if err != nil || strings.Contains(string(serialized), ownerListCallerID) || strings.Contains(string(serialized), sha256Hex(ownerListCallerID)) || strings.Contains(string(serialized), outcomeSentinel) {
 		t.Fatal("the dependency event carries the caller id, its digest, or the store text")
 	}
-	assertNoLeak(t, f.logs.String(), ownerListCallerID)
 }
 
 func (f *ownerListFixture) unrelatedDetailStaysAServerError(t *testing.T) {

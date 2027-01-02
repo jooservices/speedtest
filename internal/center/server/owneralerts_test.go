@@ -249,6 +249,15 @@ func TestOwnerAlertSummaryEnvelope(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("summary = %d cache=%q %s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
 	}
+	assertOwnerAlertSummaryBody(t, rec.Body.Bytes())
+	if strings.Join(store.calls, ",") != "summary" {
+		t.Fatalf("calls = %v", store.calls)
+	}
+	assertOwnerAlertSummaryNilEvents(t, h, store)
+}
+
+func assertOwnerAlertSummaryBody(t *testing.T, raw []byte) {
+	t.Helper()
 	var body struct {
 		Success bool           `json:"success"`
 		Code    int            `json:"code"`
@@ -257,19 +266,24 @@ func TestOwnerAlertSummaryEnvelope(t *testing.T) {
 		Meta    map[string]any `json:"meta"`
 		Errors  any            `json:"errors"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatal(err)
 	}
 	if !body.Success || body.Code != http.StatusOK || body.Message != "Success" || body.Errors != nil || len(body.Meta) != 0 {
 		t.Fatalf("envelope = %+v", body)
 	}
-	if body.Data.OpenCount != 9 || body.Data.BadgeCount != 3 || len(body.Data.Events) != 1 || body.Data.Events[0].ID != nodeID || body.Data.Events[0].Severity != "info" {
-		t.Fatalf("counts were recomputed from the page: %+v", body.Data)
-	}
-	if strings.Join(store.calls, ",") != "summary" {
-		t.Fatalf("calls = %v", store.calls)
-	}
+	assertOwnerAlertSummaryData(t, body.Data)
+}
 
+func assertOwnerAlertSummaryData(t *testing.T, data alerts.Summary) {
+	t.Helper()
+	if data.OpenCount != 9 || data.BadgeCount != 3 || len(data.Events) != 1 || data.Events[0].ID != nodeID || data.Events[0].Severity != "info" {
+		t.Fatalf("counts were recomputed from the page: %+v", data)
+	}
+}
+
+func assertOwnerAlertSummaryNilEvents(t *testing.T, h http.Handler, store *fakeOwnerAlerts) {
+	t.Helper()
 	store.summary = &alerts.Summary{OpenCount: 2, BadgeCount: 1}
 	empty := do(h, http.MethodGet, "/api/alerts/summary", "", ownerRead)
 	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), `"events":[]`) || !strings.Contains(empty.Body.String(), `"openCount":2`) || !strings.Contains(empty.Body.String(), `"badgeCount":1`) {
@@ -279,7 +293,12 @@ func TestOwnerAlertSummaryEnvelope(t *testing.T) {
 
 func TestOwnerAlertSummaryAuthAndRateLimit(t *testing.T) {
 	store := &fakeOwnerAlerts{}
-	full := alertsHandlerFor(store)
+	assertOwnerAlertSummaryRouteAuth(t, alertsHandlerFor(store))
+	assertOwnerAlertSummaryRateLimit(t, store)
+}
+
+func assertOwnerAlertSummaryRouteAuth(t *testing.T, full http.Handler) {
+	t.Helper()
 	if rec := do(full, http.MethodGet, "/api/alerts/summary", "", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("GET without session = %d", rec.Code)
 	}
@@ -289,7 +308,10 @@ func TestOwnerAlertSummaryAuthAndRateLimit(t *testing.T) {
 	if !ownerAlertsRoute("/api/alerts/summary") || ownerAlertsRoute("/api/alerts/summary/"+nodeID) || ownerAlertsRoute("/api/alerts/settings") {
 		t.Fatal("summary route detection")
 	}
+}
 
+func assertOwnerAlertSummaryRateLimit(t *testing.T, store *fakeOwnerAlerts) {
+	t.Helper()
 	limited := &ownerAlerts{store: store, limiter: newNodeRateLimiter(60, 1)}
 	serve := http.HandlerFunc(limited.serve)
 	asOwner := func(r *http.Request) {
