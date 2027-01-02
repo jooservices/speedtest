@@ -20,8 +20,9 @@ func TestFreeIPAPIPersistsCooldownsLongerThanADayIntegration(t *testing.T) {
 		atLeast             time.Duration
 	}{
 		{"retry-after two days", "Retry-After", "172800", 48*time.Hour - time.Minute},
-		{"retry-after http date", "Retry-After", time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat),
-			48*time.Hour - time.Minute},
+		// An empty value makes the mock generate the absolute date when it responds, after the prior cases
+		// and this case's database setup, so neither can age the fixture.
+		{"retry-after http date", "Retry-After", "", 48*time.Hour - time.Minute},
 		{"x-ttl two days", "X-Ttl", "172800", 48*time.Hour - time.Minute},
 		{"retry-after beyond a duration", "Retry-After", "9223372036854775807", 200 * 365 * 24 * time.Hour},
 		{"x-ttl beyond an integer", "X-Ttl", "99999999999999999999", 200 * 365 * 24 * time.Hour},
@@ -33,7 +34,11 @@ func TestFreeIPAPIPersistsCooldownsLongerThanADayIntegration(t *testing.T) {
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				requests.Add(1)
-				w.Header().Set(tc.header, tc.value)
+				value := tc.value
+				if value == "" {
+					value = time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+				}
+				w.Header().Set(tc.header, value)
 				w.WriteHeader(http.StatusTooManyRequests)
 			}))
 			t.Cleanup(server.Close)

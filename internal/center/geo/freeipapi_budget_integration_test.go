@@ -23,6 +23,10 @@ import (
 )
 
 func freeIPAPIBudgetPool(t *testing.T) (*pgxpool.Pool, context.Context) {
+	return freeIPAPIBudgetPoolWithTiming(t, 30*time.Second, nil)
+}
+
+func freeIPAPIBudgetPoolWithTiming(t *testing.T, operationTimeout time.Duration, afterSetup func()) (*pgxpool.Pool, context.Context) {
 	t.Helper()
 	values, err := godotenv.Read("../../../.env")
 	if err != nil {
@@ -33,9 +37,9 @@ func freeIPAPIBudgetPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	if err != nil || db.CheckDestructiveAllowed(cfg.AppEnv) != nil {
 		t.Fatal("unsafe worktree test configuration")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	t.Cleanup(cancel)
-	pool, err := db.Open(ctx, cfg.Database)
+	setupCtx, setupCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer setupCancel()
+	pool, err := db.Open(setupCtx, cfg.Database)
 	if err != nil {
 		t.Fatal("cannot connect to the isolated test database")
 	}
@@ -43,7 +47,26 @@ func freeIPAPIBudgetPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	dbtest.Reset(t, pool)
 	t.Cleanup(func() { dbtest.Reset(t, pool) })
 	dbtest.MigrateUp(t, pool)
+	if afterSetup != nil {
+		afterSetup()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	t.Cleanup(cancel)
 	return pool, ctx
+}
+
+func TestFreeIPAPIBudgetOperationContextStartsAfterSetupIntegration(t *testing.T) {
+	delayed := false
+	_, ctx := freeIPAPIBudgetPoolWithTiming(t, 500*time.Millisecond, func() {
+		delayed = true
+		time.Sleep(700 * time.Millisecond)
+	})
+	if !delayed {
+		t.Fatal("the injected setup delay did not run")
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("operation context expired before setup completed: %v", err)
+	}
 }
 
 func freeIPAPIRecorder(t *testing.T) (*httptest.Server, *atomic.Int32, func() []time.Time) {
