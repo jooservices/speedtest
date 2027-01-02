@@ -100,10 +100,14 @@ Images and `manifest.jsonl` are written locally under
 `.tmp/e2e/evidence/<run UUID>/<worker UUID-pid-thread>/`. Remote Chromium returns screenshot buffers to the local recorder, so the
 files remain in the worktree. The manifest records the source commit, run and worker IDs, scenario, normalized route and page type, theme,
 viewport, canonical page ID, timestamp, relative image path, status, image and manifest byte counts, coverage, missing page types, added
-capture time and gate failures. Each capture row also has its deadline and the relative start, end and outcome of its theme and screenshot
-phases, without absolute browser timing. A saved image's row adds its SHA-256 digest; a failed capture has a diagnostic and phase
-but no image digest. URL query strings and node IDs are never written. Each worker has a unique directory; files use exclusive creation. Runs
-and their evidence are kept until manually removed.
+capture time and gate failures. A row for an attempted capture also has its deadline, and `phaseEvents` lists the relative start, end and
+outcome of each theme or screenshot phase that ran, without absolute browser timing. A saved image's row adds its SHA-256 digest. A failed
+attempted capture adds a diagnostic, the recorded capture phase and elapsed time, but no image digest. The recorded phase is the stage
+reached when the failure was set; it does not prove that this phase's own operation failed (for example, `page-not-in-inventory` can follow
+a successful theme phase, and `image-size-limit` a successful screenshot phase). The `page-not-in-inventory` row that
+`capturePage` writes before any capture starts has no deadline, phase or `phaseEvents`; an interruption row has none of those fields
+either, nor a canonical page ID. URL query strings and node IDs are never written. Each worker has a unique directory; files use
+exclusive creation. Runs and their evidence are kept until manually removed.
 
 The standard `scripts/verify-final.sh` keeps a failed run under the Git common directory's
 `ai-gates/speedtest-final.*` path, outside the disposable stage checkout; a passing run removes only its own root.
