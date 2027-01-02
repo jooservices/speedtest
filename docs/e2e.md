@@ -81,6 +81,26 @@ Set `E2E_ONLY=SC-NODE-03,stats` (scenario IDs, areas or words of a title, comma 
 For the JOOST-216 seeded order check, run `E2E_SHUFFLE_SEED=1 make ui-coverage` on a guarded worktree. An odd seed swaps the adjacent Results/Statistics and IP groups. An even seed leaves the groups in their usual order. Both modes keep the sign-in and node setup before the groups, keep later changes in order and log the seed and all scenario IDs. Use the default unseeded command for the regular gate.
 
 
+### Checking the Alerts confirmation scope
+
+`SC-ALR-03` verifies the stored state of existing alerts after acknowledgement, reopening,
+cancellation and confirmation. The final check uses the full snapshot from before that
+confirmation and the union of the IDs from both successful previews. Every previewed ID must
+be present and acknowledged. One that is already absent from that snapshot is a selected
+mismatch and is not counted as a removed baseline row. Every other pre-existing
+row must keep its baseline acknowledgement state; a change or removal fails the check. The only
+open ID left after the confirmation is the late fixture, so an older open row outside both previews
+fails whether it stays open or is acknowledged, and counts as one nonselected mismatch. One row inserted
+after the snapshot counts as one added row. Fresh activity is acknowledged only when its ID was
+previewed. After the cancellation and unfiltered previews, the fixture inserts an unacknowledged
+alert with an event time within the preview cutoff. Cancel and Confirm must leave that late alert
+open. The fixture removes each row it inserts.
+
+On a scope failure, the browser gate logs selected and nonselected acknowledgement counts,
+mismatches, added and removed rows, and database read exceptions at the named checkpoint. It only
+reports counts. A read that fails before a snapshot is available reports `readErrors` and omits the
+state counts. A guarded worktree can replay the scenario with `E2E_ONLY=SC-ALR-03 make e2e`.
+
 ### Replaying a stale primary dashboard snapshot
 
 From a guarded E2E worktree, run `E2E_ONLY=SC-DASH-07 E2E_DASH_STALE_PRIMARY=1 node tests/e2e/main.mjs`.

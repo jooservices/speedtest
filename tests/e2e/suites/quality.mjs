@@ -134,18 +134,26 @@ export function qualitySuite(T) {
           assert.deepEqual(violations, [], `${title}: axe WCAG 2.2 AA violations`);
         });
         await stage('scan-accessible-names', async () => {
-          const found = await page.evaluate(() => {
-            const out = [];
-            const name = el => (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || el.textContent || '').trim()
-              || (el.labels && el.labels.length ? 'label' : '') || (el.querySelector && el.querySelector('img[alt]:not([alt=""])') ? 'img' : '');
-            for (const el of document.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=tab]')) {
-              if (el.closest('.leaflet-control-container, [hidden]')) continue;
-              if (!name(el)) out.push(`${el.tagName.toLowerCase()}.${el.className} has no accessible name`);
-            }
-            if (document.querySelectorAll('h1').length !== 1) out.push(`${document.querySelectorAll('h1').length} h1 elements`);
-            if (!document.documentElement.lang) out.push('html has no lang');
-            return out;
-          });
+          // Retry only while the measured transient loading panel shows; any other state is audited at once.
+          let found;
+          await T.eventually(async () => {
+            const audit = await page.evaluate(() => {
+              if (document.querySelector('#view [data-load-state="loading"]')) return 'loading';
+              const out = [];
+              const name = el => (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || el.getAttribute('title') || el.textContent || '').trim()
+                || (el.labels && el.labels.length ? 'label' : '') || (el.querySelector && el.querySelector('img[alt]:not([alt=""])') ? 'img' : '');
+              for (const el of document.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, [role=button], [role=tab]')) {
+                if (el.closest('.leaflet-control-container, [hidden]')) continue;
+                if (!name(el)) out.push(`${el.tagName.toLowerCase()}.${el.className} has no accessible name`);
+              }
+              if (document.querySelectorAll('h1').length !== 1) out.push(`${document.querySelectorAll('h1').length} h1 elements`);
+              if (!document.documentElement.lang) out.push('html has no lang');
+              return out;
+            });
+            if (audit === 'loading') return audit;
+            found = audit;
+            return true;
+          }, `${title}: the page is still loading its data`);
           assert.deepEqual(found, [], `${title}: ${found.join('; ')}`);
         });
         await stage('verify-focus', async () => {
