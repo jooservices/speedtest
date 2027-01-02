@@ -39,9 +39,41 @@ func q298CountedRequests(t *testing.T, ctx context.Context, pool *pgxpool.Pool) 
 	return total
 }
 
+// q298PacedLookup reads the durable deadline, whether a lease is held (never the token) and the database clock in
+// one statement, then waits on the test context until the deadline and the wake margin have passed.
+//
+// Without a lease the wait keeps the shared 6s ceiling. While a row holds a lease, its admission can follow the
+// lease expiry, which a release that fails at its settlement limit leaves in place (the product fails closed).
+// Both instances use the default timeout at 60/min over serial loopback traffic, so that wait is bounded by the
+// production lease hold, one 1.010s pacing interval and the wake margin.
 func q298PacedLookup(t *testing.T, ctx context.Context, pool *pgxpool.Pool, provider Fallback) {
 	t.Helper()
-	freeIPAPISleepUntil(t, ctx, pool, nextFreeIPAPIAdmission(t, ctx, pool).Add(10*time.Millisecond))
+	const (
+		ceiling    = 6 * time.Second
+		spacing    = 1010 * time.Millisecond
+		wakeMargin = 10 * time.Millisecond
+	)
+	var next, now time.Time
+	var leased bool
+	if err := pool.QueryRow(ctx, `SELECT next_request_at, lease_token IS NOT NULL, clock_timestamp()
+FROM geo_provider_usage WHERE provider=$1`, freeIPAPIWindowKey).Scan(&next, &leased, &now); err != nil {
+		t.Fatalf("read the shared next-admission time, lease state and database clock: %v", err)
+	}
+	target := next.Add(wakeMargin)
+	wait := target.Sub(now)
+	limit := ceiling
+	if leased {
+		limit = freeIPAPILeaseHold(defaultProviderConfig().Timeout) + spacing + wakeMargin
+	}
+	if wait > limit {
+		t.Fatalf("refusing to sleep %v until database time %s (lease held=%t, limit %v)",
+			wait, target.UTC().Format(time.RFC3339Nano), leased, limit)
+	}
+	if wait > 0 {
+		if err := sleepContext(ctx, wait); err != nil {
+			t.Fatalf("wait for the next admission: %v", err)
+		}
+	}
 	expectFreeIPAPILookup(t, ctx, provider, true)
 }
 

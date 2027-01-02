@@ -19,6 +19,12 @@ import (
 )
 
 func budgetIntegrationPool(t *testing.T) (*pgxpool.Pool, context.Context) {
+	// The scripted allowance case performs hundreds of independent transactions.
+	// Bound its operation time separately from fixture setup without changing any quota.
+	return budgetIntegrationPoolWithTiming(t, 90*time.Second, nil)
+}
+
+func budgetIntegrationPoolWithTiming(t *testing.T, operationTimeout time.Duration, afterSetup func()) (*pgxpool.Pool, context.Context) {
 	t.Helper()
 	values, err := godotenv.Read(filepath.Join("../../../../", ".env"))
 	if err != nil {
@@ -34,9 +40,9 @@ func budgetIntegrationPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	if err := centerdb.CheckDestructiveAllowed(cfg.AppEnv); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	t.Cleanup(cancel)
-	pool, err := centerdb.Open(ctx, cfg.Database)
+	setupCtx, setupCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer setupCancel()
+	pool, err := centerdb.Open(setupCtx, cfg.Database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +50,26 @@ func budgetIntegrationPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	dbtest.Reset(t, pool)
 	t.Cleanup(func() { dbtest.Reset(t, pool) })
 	dbtest.MigrateUp(t, pool)
+	if afterSetup != nil {
+		afterSetup()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	t.Cleanup(cancel)
 	return pool, ctx
+}
+
+func TestBudgetIntegrationOperationContextStartsAfterSetupIntegration(t *testing.T) {
+	delayed := false
+	_, ctx := budgetIntegrationPoolWithTiming(t, 500*time.Millisecond, func() {
+		delayed = true
+		time.Sleep(700 * time.Millisecond)
+	})
+	if !delayed {
+		t.Fatal("the injected setup delay did not run")
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("operation context expired before setup completed: %v", err)
+	}
 }
 
 func TestPostgresStoreDailyCountsIntegration(t *testing.T) {

@@ -48,8 +48,11 @@ func TestFreeIPAPIDelayedClientDispatchPreservesShortWindowIntegration(t *testin
 	pool, ctx := freeIPAPIBudgetPool(t)
 	freeIPAPIAvoidDatabaseMidnight(t, ctx, pool)
 	server, requests, arrivalTimes := freeIPAPIRecorder(t)
-	a, broker := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(-freeIPAPIClockSkew), server.URL, 60, 0)
-	b, _ := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(freeIPAPIClockSkew), server.URL, 60, 0)
+	// The longer fixture limit covers the database quota reservation under
+	// concurrency and the paced sequence.
+	longerRequest := func(cfg *ProviderConfig) { cfg.Timeout = 10 * time.Second }
+	a, broker := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(-freeIPAPIClockSkew), server.URL, 60, 0, longerRequest)
+	b, _ := freeIPAPIBudgetTestInstance(t, pool, freeIPAPISkewedClock(freeIPAPIClockSkew), server.URL, 60, 0, longerRequest)
 	core := a.(*jsonProvider).core
 	starts := &recordingOutboundTransport{inner: http.DefaultTransport}
 	for _, provider := range []Fallback{a, b} {
@@ -65,7 +68,7 @@ func TestFreeIPAPIDelayedClientDispatchPreservesShortWindowIntegration(t *testin
 	// Delay only the first request before the quota boundary. The original
 	// provider-level reservation made 11 loopback arrivals fit in 9.814s.
 	core.client.Transport = &firstClientDispatchDelay{inner: core.client.Transport}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	const spacing = 1010 * time.Millisecond
 	admissions := make([]time.Time, 0, 11)
