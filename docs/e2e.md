@@ -99,8 +99,10 @@ shots enabled by `E2E_SHOTS=1` use the same recorder, masking and limits.
 Images and `manifest.jsonl` are written locally under
 `.tmp/e2e/evidence/<run UUID>/<worker UUID-pid-thread>/`. Remote Chromium returns screenshot buffers to the local recorder, so the
 files remain in the worktree. The manifest records the source commit, run and worker IDs, scenario, normalized route and page type, theme,
-viewport, timestamp, relative image path, status, image and manifest byte counts, coverage, missing page types, added capture time and
-gate failures. URL query strings and node IDs are never written. Each worker has a unique directory; files use exclusive creation. Runs
+viewport, canonical page ID, timestamp, relative image path, status, image and manifest byte counts, coverage, missing page types, added
+capture time and gate failures. Each capture row also has its deadline and the relative start, end and outcome of its theme and screenshot
+phases, without absolute browser timing. A saved image's row adds its SHA-256 digest; a failed capture has a diagnostic and phase
+but no image digest. URL query strings and node IDs are never written. Each worker has a unique directory; files use exclusive creation. Runs
 and their evidence are kept until manually removed.
 
 The standard `scripts/verify-final.sh` keeps a failed run under the Git common directory's
@@ -126,7 +128,8 @@ diagnostic in the manifest and fails the evidence gate. Password inputs, textare
 two-factor keys, canvases and authenticator QR images are masked on every saved screenshot. If the masked capture fails there is no
 unmasked retry. Interruption writes a failure entry and leaves the run summary marked failed when the process can complete its teardown.
 
-The limits are 5 seconds per capture, 8 MiB per image, 256 MiB for images plus manifest per run, and 60 seconds of recorder setup and
+The limits are 5 seconds for each theme or screenshot phase of a capture (12 seconds for each of those phases in the required Statistics
+baseline capture), 8 MiB per image, 256 MiB for images plus manifest per run, and 60 seconds of recorder setup and
 capture overhead. The complete run fails its evidence gate if any of these bounds is exceeded, a required page is missing, an image or
 manifest write fails, the page closes or is unavailable, or the manifest cannot be finalized. Evidence is test output only; runs never
 perform cleanup actions. `tests/e2e/evidence.test.mjs` covers the page inventory, partial coverage, secret masking, parallel output,
