@@ -48,168 +48,188 @@ func (s *scriptedResults) ListResults(ctx context.Context, filter ownerapi.Resul
 	return s.fakeOwnerResults.ListResults(ctx, filter, page, size)
 }
 
+const (
+	ownerListCallerID    = "caller_list_4711"
+	ownerListSecretQuery = "?token=" + outcomeSentinel
+)
+
+type ownerListFixture struct {
+	rec     *eventRecorder
+	logs    bytes.Buffer
+	tel     *telemetry.Telemetry
+	nodes   *scriptedNodes
+	results *scriptedResults
+	handler http.Handler
+}
+
+func newOwnerListFixture(t *testing.T) *ownerListFixture {
+	t.Helper()
+	f := &ownerListFixture{rec: trackErrors(t), tel: telemetry.New("test"), nodes: &scriptedNodes{}, results: &scriptedResults{}}
+	f.handler = newNodeHandler(Options{
+		OwnerNodes: f.nodes, OwnerResults: f.results, NodeCredentials: &fakeNodeCredentialService{},
+		Logger: slog.New(slog.NewJSONHandler(&f.logs, nil)), Release: "1.2.3-test", Telemetry: f.tel,
+	})
+	return f
+}
+
 func TestOwnerListCanceledDeadlineAndDependency(t *testing.T) {
-	rec := trackErrors(t)
-	var logs bytes.Buffer
-	tel := telemetry.New("test")
-	nodes := &scriptedNodes{}
-	results := &scriptedResults{}
-	handler := newNodeHandler(Options{
-		OwnerNodes: nodes, OwnerResults: results, NodeCredentials: &fakeNodeCredentialService{},
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)), Release: "1.2.3-test", Telemetry: tel,
-	})
-	const callerID = "caller_list_4711"
-	secretQuery := "?token=" + outcomeSentinel
+	f := newOwnerListFixture(t)
+	t.Run("canceled_client_or_sibling", f.canceledClientOrSibling)
+	t.Run("deadline", f.deadline)
+	t.Run("dependency", f.dependency)
+	t.Run("live_context_canceled_store", f.liveContextCanceledStore)
+	t.Run("safe_linked_identity", f.safeLinkedIdentity)
+	t.Run("unrelated_detail_stays_a_server_error", f.unrelatedDetailStaysAServerError)
+}
 
-	t.Run("canceled_client_or_sibling", func(t *testing.T) {
-		logs.Reset()
-		before, eventsBefore := serverErrorCount(t, tel), rec.count()
-		nodes.fail = func(ctx context.Context) error { return ctx.Err() }
-		results.fail = func(context.Context) error { return errors.New("sibling store " + outcomeSentinel) }
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		nodeRec := serveOwnerList(handler, "/api/nodes"+secretQuery, ctx, callerID)
-		resultRec := serveOwnerList(handler, "/api/results"+secretQuery, ctx, "")
-		if nodeRec.Code == http.StatusInternalServerError || resultRec.Code == http.StatusInternalServerError ||
-			nodeRec.Body.Len() != 0 || resultRec.Body.Len() != 0 {
-			t.Fatalf("canceled lists: nodes %d %q results %d %q", nodeRec.Code, nodeRec.Body.String(), resultRec.Code, resultRec.Body.String())
-		}
-		errtrack.FlushOutcomes(2 * time.Second)
-		lines := requestLines(t, logs.String())
-		if len(lines) != 2 || rec.count() != eventsBefore || serverErrorCount(t, tel) != before {
-			t.Fatalf("canceled lists produced a server error: lines %d events %d→%d 5xx %v→%v", len(lines), eventsBefore, rec.count(), before, serverErrorCount(t, tel))
-		}
-		assertCancellationLine(t, lines[0], "/api/nodes", callerID)
-		assertCancellationLine(t, lines[1], "/api/results", "")
-		if resultRec.Header().Get(requestIDHeader) != lines[1]["request_id"] {
-			t.Fatalf("server-generated id = %v, response %q", lines[1]["request_id"], resultRec.Header().Get(requestIDHeader))
-		}
-		assertNoLeak(t, logs.String(), callerID)
-	})
+func (f *ownerListFixture) canceledClientOrSibling(t *testing.T) {
+	f.logs.Reset()
+	before, eventsBefore := serverErrorCount(t, f.tel), f.rec.count()
+	f.nodes.fail = func(ctx context.Context) error { return ctx.Err() }
+	f.results.fail = func(context.Context) error { return errors.New("sibling store " + outcomeSentinel) }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	nodeRec := serveOwnerList(f.handler, "/api/nodes"+ownerListSecretQuery, ctx, ownerListCallerID)
+	resultRec := serveOwnerList(f.handler, "/api/results"+ownerListSecretQuery, ctx, "")
+	if nodeRec.Code == http.StatusInternalServerError || resultRec.Code == http.StatusInternalServerError ||
+		nodeRec.Body.Len() != 0 || resultRec.Body.Len() != 0 {
+		t.Fatalf("canceled lists: nodes %d %q results %d %q", nodeRec.Code, nodeRec.Body.String(), resultRec.Code, resultRec.Body.String())
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := requestLines(t, f.logs.String())
+	if len(lines) != 2 || f.rec.count() != eventsBefore || serverErrorCount(t, f.tel) != before {
+		t.Fatalf("canceled lists produced a server error: lines %d events %d→%d 5xx %v→%v", len(lines), eventsBefore, f.rec.count(), before, serverErrorCount(t, f.tel))
+	}
+	assertCancellationLine(t, lines[0], "/api/nodes", ownerListCallerID)
+	assertCancellationLine(t, lines[1], "/api/results", "")
+	if resultRec.Header().Get(requestIDHeader) != lines[1]["request_id"] {
+		t.Fatalf("server-generated id = %v, response %q", lines[1]["request_id"], resultRec.Header().Get(requestIDHeader))
+	}
+	assertNoLeak(t, f.logs.String(), ownerListCallerID)
+}
 
-	t.Run("deadline", func(t *testing.T) {
-		logs.Reset()
-		before, eventsBefore := serverErrorCount(t, tel), rec.count()
-		fail := func(ctx context.Context) error { return ctx.Err() }
-		nodes.fail, results.fail = fail, fail
-		ctx, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		defer stop()
-		for _, path := range []string{"/api/nodes" + secretQuery, "/api/results" + secretQuery} {
-			rec := serveOwnerList(handler, path, ctx, "")
-			assertGenericProblem(t, rec)
-		}
-		errtrack.FlushOutcomes(2 * time.Second)
-		lines := outcomeLines(t, logs.String())
-		if len(lines) != 2 || rec.count()-eventsBefore != 2 || serverErrorCount(t, tel)-before != 2 {
-			t.Fatalf("deadline outcomes: lines %d events %d 5xx delta %v", len(lines), rec.count()-eventsBefore, serverErrorCount(t, tel)-before)
-		}
-		for _, line := range lines {
-			assertClassifiedListLine(t, line, agentapi.ReasonDeadline)
-		}
-		assertNoLeak(t, logs.String(), "")
-	})
-
-	t.Run("dependency", func(t *testing.T) {
-		logs.Reset()
-		before, eventsBefore := serverErrorCount(t, tel), rec.count()
-		fail := func(context.Context) error { return errors.New("dependency " + outcomeSentinel) }
-		nodes.fail, results.fail = fail, fail
-		for _, path := range []string{"/api/nodes" + secretQuery, "/api/results" + secretQuery} {
-			got := serveOwnerList(handler, path, context.Background(), "")
-			assertGenericProblem(t, got)
-		}
-		errtrack.FlushOutcomes(2 * time.Second)
-		lines := outcomeLines(t, logs.String())
-		if len(lines) != 2 || rec.count()-eventsBefore != 2 || serverErrorCount(t, tel)-before != 2 {
-			t.Fatalf("dependency outcomes: lines %d events %d 5xx delta %v", len(lines), rec.count()-eventsBefore, serverErrorCount(t, tel)-before)
-		}
-		for _, line := range lines {
-			assertClassifiedListLine(t, line, agentapi.ReasonDependency)
-		}
-		assertNoLeak(t, logs.String(), "")
-	})
-
-	t.Run("live_context_canceled_store", func(t *testing.T) {
-		logs.Reset()
-		before, eventsBefore := serverErrorCount(t, tel), rec.count()
-		const browserID = "0123456789abcdef0123456789abcdef"
-		fail := func(context.Context) error { return context.Canceled }
-		nodes.fail, results.fail = fail, fail
-		for _, path := range []string{"/api/nodes" + secretQuery, "/api/results" + secretQuery} {
-			got := serveOwnerList(handler, path, context.Background(), browserID)
-			assertGenericProblem(t, got)
-			if got.Body.Len() == 0 {
-				t.Fatalf("live-context store cancel committed no body on %s", path)
-			}
-		}
-		errtrack.FlushOutcomes(2 * time.Second)
-		lines := outcomeLines(t, logs.String())
-		if len(lines) != 2 || rec.count()-eventsBefore != 2 || serverErrorCount(t, tel)-before != 2 {
-			t.Fatalf("live-context canceled store: lines %d events %d 5xx delta %v", len(lines), rec.count()-eventsBefore, serverErrorCount(t, tel)-before)
-		}
-		routes := map[string]bool{}
-		for _, line := range lines {
-			assertClassifiedListLine(t, line, agentapi.ReasonDependency)
-			if line["reason"] == agentapi.ReasonCanceled || line["response_id_sha256"] != sha256Hex(browserID) || line["request_id"] == browserID {
-				t.Fatalf("live-context link = %v", line)
-			}
-			route, _ := line["route"].(string)
-			routes[route] = true
-		}
-		if !routes["/api/nodes"] || !routes["/api/results"] {
-			t.Fatalf("routes = %v", routes)
-		}
-		assertNoLeak(t, logs.String(), browserID)
-	})
-
-	t.Run("safe_linked_identity", func(t *testing.T) {
-		logs.Reset()
-		eventsBefore := rec.count()
-		nodes.fail = func(ctx context.Context) error { return ctx.Err() }
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		canceled := serveOwnerList(handler, "/api/nodes"+secretQuery, ctx, callerID)
-		results.fail = func(context.Context) error { return errors.New("dependency " + outcomeSentinel) }
-		failed := serveOwnerList(handler, "/api/results"+secretQuery, context.Background(), callerID)
-		assertGenericProblem(t, failed)
-		if canceled.Body.Len() != 0 || canceled.Code == http.StatusInternalServerError {
-			t.Fatalf("linked cancel = %d %q", canceled.Code, canceled.Body.String())
-		}
-		errtrack.FlushOutcomes(2 * time.Second)
-		lines := requestLines(t, logs.String())
-		if len(lines) != 2 {
-			t.Fatalf("linked lines = %d, want the cancel and the dependency", len(lines))
-		}
-		assertCancellationLine(t, lines[0], "/api/nodes", callerID)
-		assertClassifiedListLine(t, lines[1], agentapi.ReasonDependency)
-		if lines[1]["response_id_sha256"] != sha256Hex(callerID) || lines[1]["request_id"] == callerID {
-			t.Fatalf("dependency link = %v", lines[1])
-		}
-		if rec.count()-eventsBefore != 1 {
-			t.Fatalf("sentry events %d, want only the dependency", rec.count()-eventsBefore)
-		}
-		serialized, err := json.Marshal(outcomeEvents(rec)[len(outcomeEvents(rec))-1])
-		if err != nil || strings.Contains(string(serialized), callerID) || strings.Contains(string(serialized), sha256Hex(callerID)) || strings.Contains(string(serialized), outcomeSentinel) {
-			t.Fatal("the dependency event carries the caller id, its digest, or the store text")
-		}
-		assertNoLeak(t, logs.String(), callerID)
-	})
-
-	t.Run("unrelated_detail_stays_a_server_error", func(t *testing.T) {
-		logs.Reset()
-		before, eventsBefore := serverErrorCount(t, tel), rec.count()
-		nodes.fail = nil
-		nodes.getErr = errors.New("detail " + outcomeSentinel)
-		got := serveOwnerList(handler, "/api/nodes/"+nodeID+secretQuery, context.Background(), "")
+func (f *ownerListFixture) deadline(t *testing.T) {
+	f.logs.Reset()
+	before, eventsBefore := serverErrorCount(t, f.tel), f.rec.count()
+	fail := func(ctx context.Context) error { return ctx.Err() }
+	f.nodes.fail, f.results.fail = fail, fail
+	ctx, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, path := range []string{"/api/nodes" + ownerListSecretQuery, "/api/results" + ownerListSecretQuery} {
+		got := serveOwnerList(f.handler, path, ctx, "")
 		assertGenericProblem(t, got)
-		errtrack.FlushOutcomes(2 * time.Second)
-		lines := outcomeLines(t, logs.String())
-		if len(lines) != 1 || lines[0]["stage"] != unclassified || lines[0]["reason"] != unclassified ||
-			rec.count()-eventsBefore != 1 || serverErrorCount(t, tel)-before != 1 {
-			t.Fatalf("detail outcome = %v events %d", lines, rec.count()-eventsBefore)
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, f.logs.String())
+	if len(lines) != 2 || f.rec.count()-eventsBefore != 2 || serverErrorCount(t, f.tel)-before != 2 {
+		t.Fatalf("deadline outcomes: lines %d events %d 5xx delta %v", len(lines), f.rec.count()-eventsBefore, serverErrorCount(t, f.tel)-before)
+	}
+	for _, line := range lines {
+		assertClassifiedListLine(t, line, agentapi.ReasonDeadline)
+	}
+	assertNoLeak(t, f.logs.String(), "")
+}
+
+func (f *ownerListFixture) dependency(t *testing.T) {
+	f.logs.Reset()
+	before, eventsBefore := serverErrorCount(t, f.tel), f.rec.count()
+	fail := func(context.Context) error { return errors.New("dependency " + outcomeSentinel) }
+	f.nodes.fail, f.results.fail = fail, fail
+	for _, path := range []string{"/api/nodes" + ownerListSecretQuery, "/api/results" + ownerListSecretQuery} {
+		got := serveOwnerList(f.handler, path, context.Background(), "")
+		assertGenericProblem(t, got)
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, f.logs.String())
+	if len(lines) != 2 || f.rec.count()-eventsBefore != 2 || serverErrorCount(t, f.tel)-before != 2 {
+		t.Fatalf("dependency outcomes: lines %d events %d 5xx delta %v", len(lines), f.rec.count()-eventsBefore, serverErrorCount(t, f.tel)-before)
+	}
+	for _, line := range lines {
+		assertClassifiedListLine(t, line, agentapi.ReasonDependency)
+	}
+	assertNoLeak(t, f.logs.String(), "")
+}
+
+func (f *ownerListFixture) liveContextCanceledStore(t *testing.T) {
+	f.logs.Reset()
+	before, eventsBefore := serverErrorCount(t, f.tel), f.rec.count()
+	const browserID = "0123456789abcdef0123456789abcdef"
+	fail := func(context.Context) error { return context.Canceled }
+	f.nodes.fail, f.results.fail = fail, fail
+	for _, path := range []string{"/api/nodes" + ownerListSecretQuery, "/api/results" + ownerListSecretQuery} {
+		got := serveOwnerList(f.handler, path, context.Background(), browserID)
+		assertGenericProblem(t, got)
+		if got.Body.Len() == 0 {
+			t.Fatalf("live-context store cancel committed no body on %s", path)
 		}
-		assertNoLeak(t, logs.String(), "")
-	})
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, f.logs.String())
+	if len(lines) != 2 || f.rec.count()-eventsBefore != 2 || serverErrorCount(t, f.tel)-before != 2 {
+		t.Fatalf("live-context canceled store: lines %d events %d 5xx delta %v", len(lines), f.rec.count()-eventsBefore, serverErrorCount(t, f.tel)-before)
+	}
+	routes := map[string]bool{}
+	for _, line := range lines {
+		assertClassifiedListLine(t, line, agentapi.ReasonDependency)
+		if line["reason"] == agentapi.ReasonCanceled || line["response_id_sha256"] != sha256Hex(browserID) || line["request_id"] == browserID {
+			t.Fatalf("live-context link = %v", line)
+		}
+		route, _ := line["route"].(string)
+		routes[route] = true
+	}
+	if !routes["/api/nodes"] || !routes["/api/results"] {
+		t.Fatalf("routes = %v", routes)
+	}
+	assertNoLeak(t, f.logs.String(), browserID)
+}
+
+func (f *ownerListFixture) safeLinkedIdentity(t *testing.T) {
+	f.logs.Reset()
+	eventsBefore := f.rec.count()
+	f.nodes.fail = func(ctx context.Context) error { return ctx.Err() }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := serveOwnerList(f.handler, "/api/nodes"+ownerListSecretQuery, ctx, ownerListCallerID)
+	f.results.fail = func(context.Context) error { return errors.New("dependency " + outcomeSentinel) }
+	failed := serveOwnerList(f.handler, "/api/results"+ownerListSecretQuery, context.Background(), ownerListCallerID)
+	assertGenericProblem(t, failed)
+	if canceled.Body.Len() != 0 || canceled.Code == http.StatusInternalServerError {
+		t.Fatalf("linked cancel = %d %q", canceled.Code, canceled.Body.String())
+	}
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := requestLines(t, f.logs.String())
+	if len(lines) != 2 {
+		t.Fatalf("linked lines = %d, want the cancel and the dependency", len(lines))
+	}
+	assertCancellationLine(t, lines[0], "/api/nodes", ownerListCallerID)
+	assertClassifiedListLine(t, lines[1], agentapi.ReasonDependency)
+	if lines[1]["response_id_sha256"] != sha256Hex(ownerListCallerID) || lines[1]["request_id"] == ownerListCallerID {
+		t.Fatalf("dependency link = %v", lines[1])
+	}
+	if f.rec.count()-eventsBefore != 1 {
+		t.Fatalf("sentry events %d, want only the dependency", f.rec.count()-eventsBefore)
+	}
+	serialized, err := json.Marshal(outcomeEvents(f.rec)[len(outcomeEvents(f.rec))-1])
+	if err != nil || strings.Contains(string(serialized), ownerListCallerID) || strings.Contains(string(serialized), sha256Hex(ownerListCallerID)) || strings.Contains(string(serialized), outcomeSentinel) {
+		t.Fatal("the dependency event carries the caller id, its digest, or the store text")
+	}
+	assertNoLeak(t, f.logs.String(), ownerListCallerID)
+}
+
+func (f *ownerListFixture) unrelatedDetailStaysAServerError(t *testing.T) {
+	f.logs.Reset()
+	before, eventsBefore := serverErrorCount(t, f.tel), f.rec.count()
+	f.nodes.fail = nil
+	f.nodes.getErr = errors.New("detail " + outcomeSentinel)
+	got := serveOwnerList(f.handler, "/api/nodes/"+nodeID+ownerListSecretQuery, context.Background(), "")
+	assertGenericProblem(t, got)
+	errtrack.FlushOutcomes(2 * time.Second)
+	lines := outcomeLines(t, f.logs.String())
+	if len(lines) != 1 || lines[0]["stage"] != unclassified || lines[0]["reason"] != unclassified ||
+		f.rec.count()-eventsBefore != 1 || serverErrorCount(t, f.tel)-before != 1 {
+		t.Fatalf("detail outcome = %v events %d", lines, f.rec.count()-eventsBefore)
+	}
+	assertNoLeak(t, f.logs.String(), "")
 }
 
 func serveOwnerList(handler http.Handler, path string, ctx context.Context, callerID string) *httptest.ResponseRecorder {
